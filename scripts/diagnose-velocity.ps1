@@ -43,24 +43,6 @@ $os = Get-CimInstance Win32_OperatingSystem
 Say ("os: " + $os.Caption + " " + $os.Version + " (build " + $os.BuildNumber + ")")
 Say ("powershell: " + $PSVersionTable.PSVersion.ToString())
 
-Section "WebView2 Runtime"
-$client = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-$webviewFound = $false
-$webviewKeys = @(
-    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
-    "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
-    "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
-)
-foreach ($key in $webviewKeys) {
-    $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
-    if ($pv) {
-        Say ("version: " + $pv + " (registry " + $key + ")")
-        $webviewFound = $true
-        break
-    }
-}
-if (-not $webviewFound) { Say "not found in the registry" }
-
 Section "Velocity install"
 $candidates = @()
 if ($Exe) { $candidates += $Exe }

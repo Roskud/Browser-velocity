@@ -59,7 +59,6 @@ def misread(piece: str):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("webview2", "cef"), default="webview2")
     parser.add_argument("installer", type=pathlib.Path)
     parser.add_argument("scripts", nargs="+", type=pathlib.Path)
     args = parser.parse_args()
@@ -67,10 +66,6 @@ def main() -> int:
     failures, checked, languages = [], 0, set()
     for script in args.scripts:
         for name, language, pieces in messages(script):
-            # /DCEF_ENGINE removes the WebView2 bootstrapper. NSIS also
-            # removes these unreferenced strings from the compiled file.
-            if args.engine == "cef" and name in {"MsgWv2Missing", "MsgWv2Failed"}:
-                continue
             languages.add(language)
             if not pieces:
                 failures.append(f"{script.name}: {name} ({language}) has no text to look for")

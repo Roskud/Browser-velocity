@@ -1,7 +1,7 @@
 # Velocity on CEF (docs/CEF.md). Stage 0: the probe of engines/cef-probe -
 # the Chromium Embedded Framework built and started on Windows, a page loaded,
 # its title read and a file downloaded through the program's own handler.
-# Stage 1: the browser itself built with CEF (feature cef-engine) and its
+# Stage 1: the browser itself built with CEF and its
 # engine check run (`velocity --cef-check`). Reports are printed and kept.
 # Apart from the stable browser's CI.
 name: CEF
@@ -9,7 +9,7 @@ name: CEF
 on:
   workflow_dispatch:
   push:
-    branches: [CEF-Chromium]
+    branches: [main]
     paths:
       - "engines/cef-probe/**"
       - "src/**"
@@ -112,7 +112,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          cargo build --profile fastrel --no-default-features --features cef-engine --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
+          cargo build --profile fastrel --bin velocity 2>&1 | grep -v "^\s*Compiling " | tail -n 80
       - name: CEF's files next to the program
         run: |
           dll=$(find target -name libcef.dll -not -path "target/fastrel/libcef.dll" | head -n 1)

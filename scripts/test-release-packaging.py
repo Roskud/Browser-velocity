@@ -67,13 +67,9 @@ class ReleaseGates(unittest.TestCase):
         self.assertIn("Chromium/CEF", notes)
         self.assertNotIn("Нужен Microsoft Edge WebView2 Runtime", notes)
 
-    def test_webview2_keeps_its_standalone_download(self):
+    def test_non_cef_engine_is_refused(self):
         self.report("WebView2")
-        result = self.run_prepare()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((self.out / "velocity.exe").is_file())
-        notes = pathlib.Path(str(self.out) + ".notes.md").read_text(encoding="utf-8")
-        self.assertIn("Нужен Microsoft Edge WebView2 Runtime", notes)
+        self.assert_refused("did not run on Chromium/CEF")
 
     def test_cef_without_a_zip_is_refused(self):
         (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()
@@ -106,7 +102,7 @@ class ReleaseGates(unittest.TestCase):
         self.assert_refused("differs from the tested build")
 
     def test_different_engines_are_refused(self):
-        self.report("Chromium (CEF)", installed_engine="WebView2")
+        self.report("Chromium (CEF)", installed_engine="Chromium (CEF) other")
         self.assert_refused("different engines")
 
     def test_failed_browser_report_is_refused(self):

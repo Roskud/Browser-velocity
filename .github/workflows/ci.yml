@@ -3,7 +3,7 @@ name: CI
 # Builds and tests Velocity Browser. The Windows jobs are the authoritative
 # ones: `windows-checks` lints and unit-tests the real Windows build, and
 # `windows-release` builds the release executable with MSVC, runs the built-in
-# end-to-end self-test against the real WebView2 Runtime and packages the
+# end-to-end self-test against Chromium (CEF) and packages the
 # installer. They are separate jobs so that one failing does not hide the
 # result of the other.
 #
@@ -30,11 +30,6 @@ on:
         description: "Publish the tested build as the GitHub release v<version from Cargo.toml>"
         type: boolean
         default: false
-      engine:
-        description: "The browser's engine in this build: WebView2, or its own Chromium (CEF)"
-        type: choice
-        options: [webview2, cef]
-        default: webview2
 
 # A newer push replaces a run that is still going. A run that publishes a
 # release is in a group of its own: nothing cancels it and it cancels nothing.
@@ -98,6 +93,13 @@ jobs:
       - name: Toolchain
         run: rustup show; rustup component add clippy
 
+      # CEF's wrapper library is built with CMake and Ninja.
+      - name: Tools for CEF
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade cmake ninja
+          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $env:GITHUB_PATH
+
       - name: Clippy (full Windows build, warnings are errors)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -105,7 +107,7 @@ jobs:
         run: cargo test --all-targets
 
   windows-release:
-    name: Windows - release build, WebView2 self-test, installer
+    name: Windows - release build, CEF self-test, installer
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,7 +117,6 @@ jobs:
 
       # CEF's wrapper library is built with CMake and Ninja.
       - name: Tools for CEF
-        if: inputs.engine == 'cef'
         shell: pwsh
         run: |
           python -m pip install --quiet --upgrade cmake ninja
@@ -123,12 +124,7 @@ jobs:
 
       - name: Release build
         shell: bash
-        run: |
-          if [ "${{ inputs.engine }}" = "cef" ]; then
-            cargo build --release --no-default-features --features cef-engine --bin velocity
-          else
-            cargo build --release
-          fi
+        run: cargo build --release --bin velocity
         env:
           # Where the browser sends error reports (docs/CRASH_REPORTS.md): a
           # repository variable, not a secret - the address is no secret,
@@ -139,7 +135,6 @@ jobs:
       # The engine's files beside the program, where the installer takes
       # them from: those of the archive cef-dll-sys unpacked.
       - name: CEF's files next to the program
-        if: inputs.engine == 'cef'
         shell: bash
         run: |
           dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
@@ -194,92 +189,7 @@ jobs:
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: ./scripts/sign-windows.ps1 target\release\velocity.exe
 
-      - name: WebView2 Runtime
-        if: inputs.engine != 'cef'
-        shell: pwsh
-        run: |
-          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          $keys = @(
-            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
-            "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
-            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
-          )
-          $version = $null
-          foreach ($key in $keys) {
-            $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
-            if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
-          }
-          if (-not $version) {
-            Write-Host "WebView2 Runtime not found; installing the Evergreen bootstrapper from Microsoft"
-            $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
-            Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
-            Start-Process -FilePath $setup -ArgumentList '/silent','/install' -Wait
-            foreach ($key in $keys) {
-              $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
-              if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
-            }
-          }
-          if (-not $version) { throw "WebView2 Runtime is not available on this runner" }
-          Write-Host "WebView2 Runtime $version"
-
-      # A plain window with a plain WebView, in a few variants. When the
-      # self-test fails to start, this tells whether the WebView2 Runtime
-      # works in this session at all and which way of creating it does.
-      - name: Engine probe (velocity --diagnose)
-        if: inputs.engine != 'cef'
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          foreach ($mode in @('plain', 'child-inloop', 'second-user', 'second-timer', 'second-cleared')) {
-            $data = Join-Path $env:RUNNER_TEMP "velocity-diagnose-$mode"
-            $env:VELOCITY_DIAGNOSE_MODE = $mode
-            $process = Start-Process -FilePath .\target\release\velocity.exe `
-              -ArgumentList '--diagnose', '--user-data-dir', $data -PassThru
-            $finished = $process.WaitForExit(90000)
-            if (-not $finished) { $process.Kill(); $process.WaitForExit() }
-            Write-Host "===== diagnose mode=$mode finished=$finished exit=$($process.ExitCode) ====="
-            $report = Join-Path $data 'diagnose.json'
-            if (Test-Path $report) {
-              Get-Content $report | Out-Host
-              Copy-Item $report "dist\diagnose-$mode.json"
-            } else {
-              Write-Host '(no report)'
-              $log = Join-Path $data 'logs\velocity.log'
-              if (Test-Path $log) { Get-Content $log -Tail 40 | Out-Host }
-            }
-            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          }
-
-      # The loader honours WEBVIEW2_BROWSER_EXECUTABLE_FOLDER; pointing it at
-      # an empty folder is how a machine without the runtime is simulated.
-      # The browser must say so and exit, not wait or show a dialog.
-      - name: A missing WebView2 Runtime is reported
-        if: inputs.engine != 'cef'
-        shell: pwsh
-        run: |
-          $empty = Join-Path $env:RUNNER_TEMP 'no-webview2-here'
-          New-Item -ItemType Directory -Force $empty | Out-Null
-          $env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = $empty
-          $failed = $false
-          foreach ($case in @('diagnose', 'self-test')) {
-            $data = Join-Path $env:RUNNER_TEMP "velocity-noruntime-$case"
-            $report = Join-Path $env:RUNNER_TEMP "noruntime-$case.json"
-            $arguments = if ($case -eq 'diagnose') { @('--diagnose', '--user-data-dir', $data) }
-                         else { @('--user-data-dir', $data, '--self-test', $report) }
-            $process = Start-Process -FilePath .\target\release\velocity.exe -ArgumentList $arguments -PassThru
-            $finished = $process.WaitForExit(30000)
-            if (-not $finished) { $process.Kill(); $process.WaitForExit() }
-            $file = if ($case -eq 'diagnose') { Join-Path $data 'diagnose.json' } else { $report }
-            $text = if (Test-Path $file) { Get-Content $file -Raw } else { '' }
-            $named = $text -match 'webview2_runtime_missing'
-            Write-Host "===== no runtime, $case : finished=$finished exit=$($process.ExitCode) reported=$named ====="
-            if (-not $finished -or $process.ExitCode -ne 3 -or -not $named) { $failed = $true; Write-Host $text }
-          }
-          Remove-Item Env:WEBVIEW2_BROWSER_EXECUTABLE_FOLDER
-          if ($failed) { Write-Host '::error::a missing WebView2 Runtime was not reported as such'; exit 1 }
-
-      - name: End-to-end self-test (real WebView2)
+      - name: End-to-end self-test (real Chromium/CEF)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -298,7 +208,7 @@ jobs:
             $finished = $process.WaitForExit(200000)
             if (-not $finished) {
               Write-Host "::warning::self-test ($label) did not finish in time"
-              Get-Process | Where-Object { $_.Name -like 'msedgewebview2*' -or $_.Name -eq 'velocity' } |
+              Get-Process | Where-Object { $_.Name -eq 'velocity' } |
                 Format-Table Id, Name, SessionId, StartTime | Out-Host
               $process.Kill()
               $process.WaitForExit()
@@ -316,7 +226,6 @@ jobs:
               Get-Content $log -Tail 250 | Out-Host
               Copy-Item $log "dist\selftest-browser-$label.log"
             }
-            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             return ($finished -and $process.ExitCode -eq 0)
           }
           $ok = Invoke-SelfTest 'default' $false
@@ -397,7 +306,6 @@ jobs:
             New-Item -ItemType Directory -Force dist | Out-Null
             Copy-Item $log 'dist\end-of-session-browser.log'
           }
-          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (-not $running -or $targets.Count -eq 0 -or -not $finished -or $process.ExitCode -ne 0 -or -not $clean) {
             Write-Host "::error::the end of the Windows session did not close the browser in order"
             exit 1
@@ -406,7 +314,6 @@ jobs:
       - name: Installer
         shell: pwsh
         env:
-          ENGINE: ${{ inputs.engine }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
@@ -454,36 +361,29 @@ jobs:
             if ($script.Contains(' ')) { Write-Host "::error::the signing command cannot be passed to makensis from a path with spaces: $script"; exit 1 }
             $sign = @("/DSIGN_COMMAND=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script")
           }
-          # The engine's own files go into the installer of a build on CEF.
-          $engine = @()
-          if ($env:ENGINE -eq 'cef') { $engine = @('/DCEF_ENGINE') }
-          & $makensis @engine "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" @sign installer\velocity.nsi
+          & $makensis "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\dist\VelocityBrowser-$version-setup.exe" @sign installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The installer's own messages, as this makensis on this machine
           # compiled them: a second, uncompressed copy is made only to be
           # searched for them. (Text in an encoding the compiler guessed wrong
           # compiles without a warning and is shown as garbage.)
           New-Item -ItemType Directory -Force target\installer-check | Out-Null
-          & $makensis /V2 /DUNCOMPRESSED @engine "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\target\installer-check\uncompressed.exe" installer\velocity.nsi
+          & $makensis /V2 /DUNCOMPRESSED "/DVERSION=$version" "/DBIN_DIR=$PWD\target\release" "/DOUT_FILE=$PWD\target\installer-check\uncompressed.exe" installer\velocity.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $stringOptions = @()
-          if ($env:ENGINE -eq 'cef') { $stringOptions = @('--engine', 'cef') }
-          python scripts\check-installer-strings.py @stringOptions target\installer-check\uncompressed.exe installer\velocity.nsi installer\lang-ru.nsh
+          python scripts\check-installer-strings.py target\installer-check\uncompressed.exe installer\velocity.nsi installer\lang-ru.nsh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target\release\velocity.exe dist\velocity.exe
-          if ($env:ENGINE -eq 'cef') {
-            # CEF cannot run as a lone executable. Ship the same engine
-            # files as the installer, together with the signed browser.
-            $portable = Join-Path $env:RUNNER_TEMP 'velocity-cef-portable'
-            New-Item -ItemType Directory -Force $portable | Out-Null
-            Copy-Item target\release\velocity.exe $portable
-            foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', '*.json', 'CREDITS.html')) {
-              Copy-Item (Join-Path 'target\release' $pattern) $portable
-            }
-            Copy-Item target\release\locales $portable -Recurse
-            Copy-Item THIRD-PARTY-NOTICES.md (Join-Path $portable 'LICENSES-THIRD-PARTY.txt')
-            Compress-Archive -Path (Join-Path $portable '*') -DestinationPath "dist\VelocityBrowser-$version-windows-x64.zip" -Force
+          # CEF cannot run as a lone executable. Ship the same engine
+          # files as the installer, together with the signed browser.
+          $portable = Join-Path $env:RUNNER_TEMP 'velocity-cef-portable'
+          New-Item -ItemType Directory -Force $portable | Out-Null
+          Copy-Item target\release\velocity.exe $portable
+          foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', '*.json', 'CREDITS.html')) {
+            Copy-Item (Join-Path 'target\release' $pattern) $portable
           }
+          Copy-Item target\release\locales $portable -Recurse
+          Copy-Item THIRD-PARTY-NOTICES.md (Join-Path $portable 'LICENSES-THIRD-PARTY.txt')
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath "dist\VelocityBrowser-$version-windows-x64.zip" -Force
           # Whether what is published is signed, and by whom: the release
           # notes say so (scripts/prepare-release.py).
           $setup = Get-Item "dist\VelocityBrowser-$version-setup.exe"
@@ -521,6 +421,10 @@ jobs:
             $check = Join-Path $env:RUNNER_TEMP 'signing-check'
             New-Item -ItemType Directory -Force $check | Out-Null
             Copy-Item target\release\velocity.exe (Join-Path $check 'velocity.exe')
+            foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', '*.json', 'CREDITS.html')) {
+              Copy-Item (Join-Path 'target\release' $pattern) $check
+            }
+            Copy-Item target\release\locales $check -Recurse -Force
             ./scripts/sign-windows.ps1 -AllowUntrusted (Join-Path $check 'velocity.exe')
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $script = Join-Path $PWD 'scripts\sign-windows.ps1'
@@ -589,7 +493,6 @@ jobs:
           $run = Start-Process -FilePath $exe -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' -PassThru
           $finished = $run.WaitForExit(200000)
           if (-not $finished) { $run.Kill(); $run.WaitForExit() }
-          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
           # The browser's own log explains a failed step; it goes into the artifact.
           $log = Join-Path $data 'logs\velocity.log'

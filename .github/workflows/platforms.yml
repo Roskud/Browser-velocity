@@ -119,7 +119,7 @@ jobs:
           if-no-files-found: ignore
 
   windows-arm64:
-    name: Windows ARM64 - build, WebView2 self-test
+    name: Windows ARM64 - build, CEF self-test
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
@@ -138,6 +138,12 @@ jobs:
         with:
           key: windows-arm64
 
+      - name: Tools for CEF
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade cmake ninja
+          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $env:GITHUB_PATH
+
       - name: Release build
         shell: pwsh
         run: |
@@ -148,33 +154,18 @@ jobs:
         env:
           VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
 
-      - name: WebView2 Runtime
-        shell: pwsh
+      - name: CEF's files next to the program
+        shell: bash
         run: |
-          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          $keys = @(
-            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client",
-            "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
-            "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
-          )
-          $version = $null
-          foreach ($key in $keys) {
-            $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
-            if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
-          }
-          if (-not $version) {
-            $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
-            Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
-            Start-Process -FilePath $setup -ArgumentList '/silent','/install' -Wait
-            foreach ($key in $keys) {
-              $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
-              if ($pv -and $pv -ne '0.0.0.0') { $version = $pv; break }
-            }
-          }
-          if (-not $version) { throw "WebView2 Runtime is not available on this runner" }
-          Write-Host "WebView2 Runtime $version on $env:PROCESSOR_ARCHITECTURE"
+          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          echo "CEF from: $dll"
+          test -n "$dll"
+          from=$(dirname "$dll")
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" -exec cp -f {} target/release/ \;
+          mkdir -p target/release/locales
+          cp -f "$from"/locales/* target/release/locales/
 
-      - name: End-to-end self-test (real WebView2)
+      - name: End-to-end self-test (real Chromium/CEF)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -199,7 +190,6 @@ jobs:
             Copy-Item $log 'dist\selftest-browser-windows-arm64.log'
           }
           Copy-Item target\release\velocity.exe 'dist\velocity-arm64.exe'
-          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           if (-not $finished -or $process.ExitCode -ne 0) { exit 1 }
 
       - name: Upload build

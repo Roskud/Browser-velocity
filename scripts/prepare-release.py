@@ -130,41 +130,41 @@ def main() -> None:
 
     built_engine = built.get("environment", {}).get("engine", "")
     installed_engine = installed.get("environment", {}).get("engine", "")
-    cef = "CEF" in built_engine
-    if cef != ("CEF" in installed_engine):
+    if "CEF" not in built_engine or "CEF" not in installed_engine:
+        fail("the reports did not run on Chromium/CEF")
+    if built_engine != installed_engine:
         fail("the built and installed copies used different engines")
-    portable = f"VelocityBrowser-{version}-windows-x64.zip" if cef else "velocity.exe"
+    portable = f"VelocityBrowser-{version}-windows-x64.zip"
     setup = f"VelocityBrowser-{version}-setup.exe"
     for name in (setup, portable, "velocity.exe"):
         if not (dist / name).is_file():
             fail(f"{name} is not in the build")
 
-    if cef:
-        # Never publish a CEF executable without its runtime, or a ZIP
-        # carrying a different executable from the tested and signed one.
-        try:
-            with zipfile.ZipFile(dist / portable) as archive:
-                required = {"velocity.exe", "libcef.dll", "chrome_elf.dll", "resources.pak",
-                            "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat",
-                            "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "CREDITS.html",
-                            "LICENSES-THIRD-PARTY.txt", "d3dcompiler_47.dll", "dxcompiler.dll",
-                            "vk_swiftshader.dll", "vulkan-1.dll"}
-                missing = required - set(archive.namelist())
-                locales = [entry for entry in archive.infolist()
-                           if entry.filename.startswith("locales/") and entry.filename.endswith(".pak")]
-                if missing or not locales:
-                    fail(f"the CEF portable ZIP lacks runtime files: {sorted(missing)}")
-                if any(archive.getinfo(name).file_size == 0 for name in required) or any(
-                    entry.file_size == 0 for entry in locales
-                ):
-                    fail("the CEF portable ZIP contains an empty required file")
-                damaged = archive.testzip()
-                if damaged is not None:
-                    fail(f"the CEF portable ZIP contains a damaged file: {damaged}")
-                if archive.read("velocity.exe") != (dist / "velocity.exe").read_bytes():
-                    fail("the portable CEF executable differs from the tested build")
-        except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, zlib.error) as error:
-            fail(f"the CEF portable ZIP could not be verified: {error}")
+    # Never publish a CEF executable without its runtime, or a ZIP
+    # carrying a different executable from the tested and signed one.
+    try:
+        with zipfile.ZipFile(dist / portable) as archive:
+            required = {"velocity.exe", "libcef.dll", "chrome_elf.dll", "resources.pak",
+                        "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat",
+                        "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "CREDITS.html",
+                        "LICENSES-THIRD-PARTY.txt", "d3dcompiler_47.dll", "dxcompiler.dll",
+                        "vk_swiftshader.dll", "vulkan-1.dll"}
+            missing = required - set(archive.namelist())
+            locales = [entry for entry in archive.infolist()
+                       if entry.filename.startswith("locales/") and entry.filename.endswith(".pak")]
+            if missing or not locales:
+                fail(f"the CEF portable ZIP lacks runtime files: {sorted(missing)}")
+            if any(archive.getinfo(name).file_size == 0 for name in required) or any(
+                entry.file_size == 0 for entry in locales
+            ):
+                fail("the CEF portable ZIP contains an empty required file")
+            damaged = archive.testzip()
+            if damaged is not None:
+                fail(f"the CEF portable ZIP contains a damaged file: {damaged}")
+            if archive.read("velocity.exe") != (dist / "velocity.exe").read_bytes():
+                fail("the portable CEF executable differs from the tested build")
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, zlib.error) as error:
+        fail(f"the CEF portable ZIP could not be verified: {error}")
 
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(dist / setup, out / setup)
@@ -203,15 +203,9 @@ def main() -> None:
         changes = unwrapped(changelog_section(changelog.read_text(encoding="utf-8"), version))
     changes = f"## Что в этой версии\n\n{changes}\n\n" if changes else ""
 
-    engine_name = "Chromium/CEF" if cef else "WebView2"
-    portable_description = (
-        "Браузер вместе с Chromium/CEF: распакуйте весь архив и запустите velocity.exe."
-        if cef else "Браузер одним файлом: запускается без установки."
-    )
-    runtime_note = (
-        "Chromium/CEF включён в установщик и ZIP. WebView2 Runtime не требуется."
-        if cef else "Нужен Microsoft Edge WebView2 Runtime. В Windows 11 он есть изначально; если его нет, установщик предложит скачать его с сайта Microsoft."
-    )
+    engine_name = "Chromium/CEF"
+    portable_description = "Браузер вместе с Chromium/CEF: распакуйте весь архив и запустите velocity.exe."
+    runtime_note = "Chromium/CEF включён в установщик и ZIP. WebView2 Runtime не требуется."
     notes = f"""Velocity Browser {version} для Windows 10 и 11 (x64).
 
 ## Что скачать
