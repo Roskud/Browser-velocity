@@ -1687,7 +1687,32 @@ impl ContentView {
         self.shared.browser.borrow().is_some()
     }
 
+    /// Browser navigation takes precedence over the old document's pending
+    /// dialogs and HTTP authentication. Their callbacks can hold a navigation
+    /// before CEF reports the new document or resets the dialog state.
+    pub(crate) fn cancel_navigation_questions(&self) {
+        let questions: Vec<_> = self
+            .shared
+            .waiting
+            .borrow()
+            .iter()
+            .filter_map(|(&id, waiting)| match waiting {
+                Waiting::Dialog(_) => Some((id, ViewEvent::DialogGone { id })),
+                Waiting::Login(_) => Some((id, ViewEvent::LoginGone { id })),
+                _ => None,
+            })
+            .collect();
+        for (id, event) in questions {
+            let waiting = self.shared.waiting.borrow_mut().remove(&id);
+            if let Some(waiting) = waiting {
+                refuse(waiting);
+                self.shared.send(event);
+            }
+        }
+    }
+
     pub fn load_url(&self, url: &str) {
+        self.cancel_navigation_questions();
         let url = url.to_string();
         self.ask(|pending| pending.url = Some(url));
     }
@@ -1749,18 +1774,22 @@ impl ContentView {
     }
 
     pub fn back(&self) {
+        self.cancel_navigation_questions();
         self.with_browser(|browser| browser.go_back());
     }
 
     pub fn forward(&self) {
+        self.cancel_navigation_questions();
         self.with_browser(|browser| browser.go_forward());
     }
 
     pub fn reload(&self) {
+        self.cancel_navigation_questions();
         self.with_browser(|browser| browser.reload());
     }
 
     pub fn reload_ignoring_cache(&self) {
+        self.cancel_navigation_questions();
         self.with_browser(|browser| browser.reload_ignore_cache());
     }
 

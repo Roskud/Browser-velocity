@@ -364,9 +364,13 @@ fn serve(
         });
         load = seen.iter().filter(|seen| seen.as_str() == path).count();
     }
-    if path == "/sign-in" {
+    if matches!(path, "/sign-in" | "/question-only/sign-in") {
         // A site that asks for a login (HTTP Basic), then shows its page.
-        let (status, extra, body) = if signed_in {
+        // The cancellation check must still ask after the preceding check
+        // populated Chromium's HTTP authentication cache. This independent
+        // realm rejects credentials: it only tests leaving an unanswered ask.
+        let question_only = path == "/question-only/sign-in";
+        let (status, extra, body) = if signed_in && !question_only {
             (
                 "200 OK",
                 "",
@@ -375,7 +379,11 @@ fn serve(
         } else {
             (
                 "401 Unauthorized",
-                "WWW-Authenticate: Basic realm=\"Velocity Test\"\r\n",
+                if question_only {
+                    "WWW-Authenticate: Basic realm=\"Velocity Pending Question\"\r\n"
+                } else {
+                    "WWW-Authenticate: Basic realm=\"Velocity Test\"\r\n"
+                },
                 "<!doctype html><title>Velocity Not Signed In</title>",
             )
         };
@@ -6072,7 +6080,14 @@ fn step_site_login_left(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
         return Poll::Skip("WebView2 asks for a site's login itself".into());
     }
     let mut state = test.login_left;
-    let poll = question_left(test, app, first, "/sign-in", "login:", &mut state);
+    let poll = question_left(
+        test,
+        app,
+        first,
+        "/question-only/sign-in",
+        "login:",
+        &mut state,
+    );
     test.login_left = state;
     poll
 }

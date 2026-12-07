@@ -1257,6 +1257,7 @@ impl ContentView {
 
     /// Navigates by replacing the current history entry.
     pub fn navigate_replacing(&self, platform_url: &str) {
+        self.view.cancel_navigation_questions();
         self.shared.attribution.expect(platform_url);
         match serde_json::to_string(platform_url) {
             Ok(literal) => self.eval(&format!("location.replace({literal})")),
