@@ -98,6 +98,10 @@ const MEMORY_WARNING_GAP: Duration = Duration::from_secs(600);
 const TRANSLATE_FOLLOW_GAP: Duration = Duration::from_secs(2);
 /// Delay before the popup WebView is created in the background.
 const WARMUP_DELAY: Duration = Duration::from_millis(350);
+/// The warm-up waits for a toolbar to be ready - the engine's processes the
+/// popup and the spare view start would slow the toolbar's down - but no
+/// longer than this after the start.
+const WARMUP_LATEST: Duration = Duration::from_secs(2);
 /// A spare WebView is prepared this long after the previous one was used,
 /// and this long after start-up, so that it never competes with a page that
 /// is being loaded right now.
@@ -135,6 +139,8 @@ pub struct App {
     /// When to look again for VPN subscriptions that are due an update.
     next_subscription_check: Instant,
     warmup_due: Option<Instant>,
+    /// When the warm-up starts at the latest (see [`WARMUP_LATEST`]).
+    warmup_latest: Instant,
     /// Which part of the warm-up is next: the popup views first, the rest a
     /// moment later (each turn of the loop has its own stall to answer for).
     warmup_stage: u8,
@@ -194,6 +200,7 @@ impl App {
             next_memory_check: Instant::now() + MEMORY_CHECK_INTERVAL,
             next_subscription_check: Instant::now() + subscriptions::CHECK_EVERY,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
+            warmup_latest: Instant::now() + WARMUP_LATEST,
             warmup_stage: 0,
             spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
@@ -2108,7 +2115,12 @@ impl App {
         self.list_windows();
         let now = Instant::now();
 
-        if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
+        let toolbar_waited_for = self.warmup_stage == 0
+            && now < self.warmup_latest
+            && !self.windows.values().any(BrowserWindow::chrome_ready);
+        if toolbar_waited_for && self.warmup_due.is_some_and(|due| now >= due) {
+            self.warmup_due = Some(now + Duration::from_millis(50));
+        } else if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
             self.warmup_due = None;
             watchdog::note("warming up");
             if self.warmup_stage == 0 {
