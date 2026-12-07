@@ -1524,6 +1524,27 @@ on("state", (snapshot) => {
   state = snapshot;
   render();
 });
+// A tab dragged from another window over this one's tabs: a mark shows
+// where it would go if let go there.
+let dropMark = null;
+on("tabs.drop_hint", ({ index }) => {
+  if (index === null || index === undefined || !state) {
+    dropMark?.remove();
+    dropMark = null;
+    return;
+  }
+  const nodes = state.tabs.map((tab) => tabNodes.get(tab.id)).filter((node) => node && node.isConnected);
+  if (!nodes.length) return;
+  const strip = els.tabs.getBoundingClientRect();
+  const before = nodes[Math.min(index, nodes.length - 1)].getBoundingClientRect();
+  const x = index >= nodes.length ? before.right : before.left;
+  if (!dropMark) {
+    dropMark = h("div.tab-drop-mark", { "aria-hidden": "true" });
+    document.body.append(dropMark);
+  }
+  dropMark.style.cssText = `left:${Math.round(x - 1)}px;top:${Math.round(strip.top + 4)}px;height:${Math.round(strip.height - 8)}px`;
+});
+
 on("favicon", ({ id, data }) => {
   if (data) favicons.set(id, data);
   else favicons.delete(id);

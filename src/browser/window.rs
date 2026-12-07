@@ -299,6 +299,8 @@ pub struct BrowserWindow {
     /// from the window's left), in the strip's order: where a tab dropped
     /// onto this window goes.
     pub(crate) tab_middles: Vec<(TabId, f64)>,
+    /// Where a tab dragged from another window would go, shown on the strip.
+    pub(crate) drop_hint: Option<usize>,
     /// A number of its own for the run, by which a page names it (the
     /// tab menu's "Move to window").
     pub serial: u64,
@@ -520,6 +522,7 @@ impl BrowserWindow {
             blocked_popups: HashMap::new(),
             popup_times: HashMap::new(),
             tab_middles: Vec::new(),
+            drop_hint: None,
             serial: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

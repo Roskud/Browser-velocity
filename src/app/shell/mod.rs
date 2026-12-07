@@ -424,6 +424,25 @@ impl App {
         list.sort_by_key(|entry| entry.serial);
     }
 
+    /// Shows in the window whose tabs are at `at` (physical pixels) where a
+    /// tab dragged from window `from` would go; the other windows show none.
+    fn show_tab_drop_hint(&mut self, from: WindowId, at: Option<(i32, i32)>) {
+        let private = self.windows.get(&from).is_some_and(|win| win.private);
+        let hint = at.and_then(|point| self.window_with_tabs_at(point, from, private));
+        for (id, win) in &mut self.windows {
+            let index = match &hint {
+                Some(state::TabDestination::Window { id: there, index }) if there == id => {
+                    Some(*index)
+                }
+                _ => None,
+            };
+            if win.drop_hint != index {
+                win.drop_hint = index;
+                win.chrome_event("tabs.drop_hint", &json!({ "index": index }));
+            }
+        }
+    }
+
     fn window_with_tabs_at(
         &self,
         (x, y): (i32, i32),
@@ -939,6 +958,7 @@ impl App {
                 }
             }
             AppAction::ExtensionWindows => self.extension_windows_work(target),
+            AppAction::TabDragHint { from, at } => self.show_tab_drop_hint(from, at),
             AppAction::MoveTab { from, tab, to } => self.move_tab(target, from, tab, to),
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
             AppAction::HistoryCleared => self.on_history_cleared(),

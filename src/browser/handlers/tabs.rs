@@ -186,12 +186,18 @@ pub fn handle(
             }
             let card: Card = parse!(raw);
             let dark = core.appearance().dark;
-            match card.id {
+            let scale = win.window.scale_factor();
+            let at = match card.id {
                 Some(id) if card.x.is_finite() && card.y.is_finite() => {
-                    win.show_drag_card(Some((id, card.x, card.y)), dark)
+                    win.show_drag_card(Some((id, card.x, card.y)), dark);
+                    Some(((card.x * scale) as i32, (card.y * scale) as i32))
                 }
-                _ => win.show_drag_card(None, dark),
-            }
+                _ => {
+                    win.show_drag_card(None, dark);
+                    None
+                }
+            };
+            core.queue(crate::app::shell::state::AppAction::TabDragHint { from: win.id(), at });
             done()
         }
         "tabs.bounds" => {

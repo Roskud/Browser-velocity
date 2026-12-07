@@ -87,6 +87,13 @@ pub enum AppAction {
     /// Windows of extensions' own (`extension_windows`): bridge pages to
     /// open or windows asked for, which need the event loop.
     ExtensionWindows,
+    /// A tab of window `from` is being dragged off its strip, at a point of
+    /// the screen (physical pixels), or no longer (`None`): the window whose
+    /// tabs are there shows where it would go.
+    TabDragHint {
+        from: WindowId,
+        at: Option<(i32, i32)>,
+    },
     /// Move a tab to another window, or to a new one.
     MoveTab {
         from: WindowId,

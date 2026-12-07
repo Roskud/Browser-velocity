@@ -201,6 +201,16 @@ body.chrome {
 .tab.dragging.detaching {
   opacity: 0;
 }
+/* Where a tab dragged from another window would go. */
+.tab-drop-mark {
+  position: fixed;
+  z-index: 100;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 60%, transparent);
+  pointer-events: none;
+}
 .tab.tab-ghost {
   position: fixed;
   z-index: 100;
