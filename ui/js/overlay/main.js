@@ -435,7 +435,11 @@ const views = {
     if (data.blocked > 0) fact("shield", t("tabcard.blocked", { count: data.blocked }));
     return h(
       "div.tab-card",
-      h("div.tab-card-title", { text: data.title || site }),
+      h(
+        "div.tab-card-head",
+        favicon(data.favicon || null, site || data.title || ""),
+        h("div.tab-card-title", { text: data.title || site })
+      ),
       site && site !== data.title ? h("div.tab-card-site", { text: site }) : null,
       facts.length ? h("div.tab-card-facts", facts) : null
     );

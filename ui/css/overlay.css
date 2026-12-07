@@ -943,3 +943,14 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > * {
 .tab-card-fact.warn .icon {
   color: var(--warn);
 }
+.tab-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.tab-card-head .favicon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}

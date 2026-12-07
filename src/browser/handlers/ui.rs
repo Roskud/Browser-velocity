@@ -400,6 +400,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                     "id": tab.id,
                     "title": tab.title,
                     "url": tab.url,
+                    "favicon": tab.favicon,
                     "state": tab.state,
                     "proxied": tab.context != crate::tabs::DEFAULT_CONTEXT,
                     "audible": tab.audible,
