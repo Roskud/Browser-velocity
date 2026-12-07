@@ -1035,3 +1035,33 @@ html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
 :root[data-tab-close="always"] .tab .tab-close {
   opacity: 1;
 }
+
+/* ---- Response to the pointer (Settings > Appearance > animations) ------- */
+/* A tab under the pointer shows a faint line where the chosen one has its
+   accent, and its icon leans in a little. */
+html[data-animations="on"] .tab:not(.active):not(.dragging)::after {
+  content: "";
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: 0;
+  height: 2px;
+  border-radius: 0 0 2px 2px;
+  background: var(--accent-gradient);
+  opacity: 0;
+  transform: scaleX(0.4);
+  transition: opacity var(--fast) var(--ease), transform var(--medium) var(--ease);
+}
+html[data-animations="on"] .tab:not(.active):not(.dragging):hover::after {
+  opacity: 0.45;
+  transform: scaleX(1);
+}
+html[data-animations="on"] .tab-icon {
+  transition: transform var(--fast) var(--ease);
+}
+html[data-animations="on"] .tab:not(.dragging):hover .tab-icon {
+  transform: scale(1.1);
+}
+html[data-animations="on"] .tab-close:active {
+  transform: scale(0.88);
+}
