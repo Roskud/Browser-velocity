@@ -74,7 +74,12 @@ pub fn run(args: &Args) -> i32 {
 
     let report_dir = root.clone();
     let stuck_facts = facts.clone();
-    watchdog::arm(Duration::from_secs(60), move |stage, running| {
+    let timeout = if cfg!(all(windows, feature = "cef-engine")) {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    };
+    watchdog::arm(timeout, move |stage, running| {
         write_report(
             &report_dir,
             &json!({
@@ -92,9 +97,9 @@ pub fn run(args: &Args) -> i32 {
 
 #[cfg(all(windows, feature = "cef-engine"))]
 fn probe(_mode: &str, root: &Path, _facts: Value) -> i32 {
-    // The CEF check owns its event loop and writes its result before exiting.
-    // It exercises the bundled runtime without consulting Edge's registry.
-    watchdog::disarm();
+    // The outer watchdog remains armed if initialization or the UI loop
+    // stalls before the CEF check can enforce its own 90-second deadline.
+    watchdog::stage("cef_diagnose");
     crate::webview::cef::check::run(&root.join("diagnose.json"))
 }
 
