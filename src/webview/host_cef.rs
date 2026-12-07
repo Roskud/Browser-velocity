@@ -82,6 +82,34 @@ fn context_webrtc_policy(args: &str, guarded: bool) -> std::result::Result<Strin
     }
 }
 
+/// The addresses extensions opened as Chrome windows of the engine's own
+/// (`cef::take_stray_urls`), each with the network context of the window it
+/// was in. One whose context is not known, or is private, is dropped: a tab
+/// in another context would reach the site through another proxy.
+pub fn stray_pages() -> Vec<(String, String)> {
+    super::cef::take_stray_urls()
+        .into_iter()
+        .filter_map(|(url, request)| {
+            let request = request?;
+            let name = CONTEXTS.with_borrow(|contexts| {
+                contexts
+                    .iter()
+                    .find(|(_, context)| context.is(&request))
+                    .map(|(name, context)| (name.clone(), context.private))
+            });
+            match name {
+                Some((name, false)) => Some((url, name)),
+                _ => {
+                    tracing::info!(
+                        "an extension's window of an unknown or private context was dropped"
+                    );
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// The CEF request context of a network context: its folder is the
 /// context's own inside CEF's root folder. A private one is kept in memory
 /// only, apart from the ordinary one: nothing of it is written, and it

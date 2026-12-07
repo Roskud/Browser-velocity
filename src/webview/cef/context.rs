@@ -99,6 +99,13 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether `other` is this context, or one sharing its storage.
+    pub fn is(&self, other: &RequestContext) -> bool {
+        let mut other = other.clone();
+        self.inner.is_same(Some(&mut other)) == 1
+            || self.inner.is_sharing_with(Some(&mut other)) == 1
+    }
+
     /// Makes a context (on CEF's UI thread: the browser's main thread). It
     /// is ready a moment later: see [`Context::when_ready`].
     pub fn new(spec: &ContextSpec) -> Result<Context, ContextError> {

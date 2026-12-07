@@ -216,8 +216,8 @@ impl App {
     /// of the last window used that is not private.
     #[cfg(all(windows, feature = "cef-engine"))]
     fn open_stray_urls(&mut self) {
-        let urls = crate::webview::cef::take_stray_urls();
-        if urls.is_empty() {
+        let pages = crate::webview::host::stray_pages();
+        if pages.is_empty() {
             return;
         }
         let window = self
@@ -230,23 +230,11 @@ impl App {
         let Some(win) = window.and_then(|id| self.windows.get_mut(&id)) else {
             return;
         };
-        for url in urls {
-            if crate::navigation::is_web_url(&url) {
-                win.open_url(
-                    &mut self.core,
-                    &url,
-                    crate::browser::window::Disposition::Foreground,
-                    None,
-                );
-            } else if self.core.is_offered_extension_page(&url) {
-                win.open_tab(
-                    &mut self.core,
-                    &url,
-                    InsertAt::End,
-                    true,
-                    None,
-                    DEFAULT_CONTEXT,
-                );
+        for (url, context) in pages {
+            // In the context (and so through the proxy) of the extension's
+            // window it was to open in.
+            if crate::navigation::is_web_url(&url) || self.core.is_offered_extension_page(&url) {
+                win.open_tab(&mut self.core, &url, InsertAt::End, true, None, &context);
             } else {
                 tracing::info!(
                     "an extension's window for an address not opened as a tab was dropped"

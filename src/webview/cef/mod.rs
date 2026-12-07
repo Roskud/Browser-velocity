@@ -38,7 +38,7 @@ thread_local! {
     /// Addresses that Chrome windows of the engine's own (an extension's
     /// `tabs.create` or `windows.create`) were to show: the browser opens
     /// them as its tabs instead (`take_stray_urls`).
-    static STRAY_URLS: std::cell::RefCell<Vec<String>> =
+    static STRAY_URLS: std::cell::RefCell<Vec<(String, Option<RequestContext>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// CEF as the browser runs it: started once, on the main thread.
     static RUNTIME: std::cell::RefCell<Option<Runtime>> = const { std::cell::RefCell::new(None) };
@@ -218,8 +218,9 @@ wrap_life_span_handler! {
 }
 
 /// The addresses Chrome windows of the engine's own were to show since the
-/// last call: the browser opens them as tabs of its own.
-pub fn take_stray_urls() -> Vec<String> {
+/// last call, each with the request context of its window: the browser
+/// opens them as tabs of its own, in that context.
+pub fn take_stray_urls() -> Vec<(String, Option<RequestContext>)> {
     STRAY_URLS.with_borrow_mut(std::mem::take)
 }
 
@@ -283,9 +284,13 @@ wrap_request_handler! {
                 return 0;
             }
             tracing::info!("a Chrome window of the engine's own is opened as a tab instead");
+            let context = browser
+                .as_ref()
+                .and_then(|browser| browser.host())
+                .and_then(|host| host.request_context());
             STRAY_URLS.with_borrow_mut(|urls| {
                 if urls.len() < 16 {
-                    urls.push(url);
+                    urls.push((url, context));
                 }
             });
             if let Some(browser) = browser {
