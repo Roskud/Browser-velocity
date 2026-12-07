@@ -5,6 +5,8 @@ mod diagnose;
 mod extension_windows;
 pub(crate) mod jump_list;
 pub mod platform;
+#[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+mod recovery_probe;
 mod selftest;
 pub mod services;
 pub mod state;
@@ -155,6 +157,8 @@ pub struct App {
     /// offered once the browser has started (see `offer_crash_report`).
     previous_run_unclean: bool,
     self_test: Option<selftest::SelfTest>,
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    recovery_probe: Option<recovery_probe::Probe>,
     /// The icon in the notification area, while "Keep running in the
     /// tray" is on (see `sync_tray`).
     tray: Option<tray::Tray>,
@@ -199,6 +203,8 @@ impl App {
             previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
             previous_session,
             self_test: None,
+            #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+            recovery_probe: None,
             tray: None,
             in_tray: None,
             extension_windows: extension_windows::ExtensionWindows::default(),
@@ -424,6 +430,7 @@ impl App {
     fn open_startup_windows(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         let args = self.core.args.clone();
         let restore_requested = args.restart_of.is_some()
+            || crate::app::supervisor::restored()
             || self.core.settings.startup_mode == StartupMode::RestoreSession;
         let last = self.previous_session.clone();
         let crashed = last
@@ -437,7 +444,7 @@ impl App {
         self.clear_after_unclean_exit(last.as_ref().is_some_and(|s| !s.clean_exit));
 
         let mut opened = Vec::new();
-        if restore_requested && !args.private {
+        if restore_requested && (!args.private || crate::app::supervisor::restored()) {
             if let Some(session) = &last {
                 for window in session.windows.iter().filter(|w| !w.tabs.is_empty()) {
                     let id = self.open_window(
@@ -1499,6 +1506,7 @@ impl App {
             .is_some_and(|profile| profile != crate::profiles::DEFAULT_PROFILE_ID);
         if self.self_test.is_some()
             || self.core.args.self_test.is_some()
+            || self.core.args.cef_recovery_probe
             || other_profile
             || self.jump_list_language.as_deref() == Some(self.core.language.as_str())
         {
@@ -1516,7 +1524,8 @@ impl App {
         let wanted = self.core.settings.minimize_to_tray
             && self.exit_code.is_none()
             // The self-test drives windows itself and leaves no icon behind.
-            && self.self_test.is_none();
+            && self.self_test.is_none()
+            && !self.core.args.cef_recovery_probe;
         let labels = tray::labels(&self.core.language);
         match (&self.tray, wanted) {
             (Some(tray), true) => tray.set_labels(labels),
@@ -1709,6 +1718,8 @@ impl App {
         if self.exit_code.is_some() {
             return;
         }
+        #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+        crate::app::supervisor::disarm();
         self.save_session(true);
         // The icon goes with the windows: one left behind would linger in
         // the notification area until the mouse passed over it.
@@ -1987,7 +1998,10 @@ impl App {
                 self.refresh_due_subscriptions(true);
                 self.core.metrics.mark("warmup_done");
                 // Once per run, quietly ask whether a newer version was published.
-                if self.core.settings.update_notifications_enabled && !self.core.update_checked {
+                if self.core.settings.update_notifications_enabled
+                    && !self.core.update_checked
+                    && !self.core.args.cef_recovery_probe
+                {
                     self.start_update_check();
                 }
                 // After a run that did not end as it should, an error report is
@@ -1995,6 +2009,7 @@ impl App {
                 if self.previous_run_unclean
                     && self.core.settings.crash_reports_ask
                     && self.core.args.self_test.is_none()
+                    && !self.core.args.cef_recovery_probe
                 {
                     self.offer_crash_report();
                 }
@@ -2003,6 +2018,7 @@ impl App {
                 if self.core.settings.default_browser_prompt
                     && crate::app::default_browser::supported()
                     && self.core.args.self_test.is_none()
+                    && !self.core.args.cef_recovery_probe
                 {
                     let events = self.core.events.clone();
                     platform::ask_default_browser(move |is_default| {
@@ -2133,6 +2149,40 @@ impl App {
         watchdog::note("extension popups");
         for win in self.windows.values_mut() {
             win.extension_popup_tick(&self.core, now);
+        }
+
+        #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+        {
+            if self.exit_code.is_none()
+                && crate::app::supervisor::needs_ready()
+                && self.windows.values().any(BrowserWindow::chrome_ready)
+            {
+                let snapshot = self.session_snapshot(false);
+                if self
+                    .core
+                    .db
+                    .call(move |conn| session::save(conn, "current", &snapshot))
+                    .is_ok()
+                {
+                    if let Err(error) = crate::app::supervisor::mark_ready(&self.core.profile.id) {
+                        tracing::warn!(%error, "could not mark the browser ready for crash recovery");
+                    } else if crate::app::supervisor::restored() {
+                        for win in self.windows.values_mut() {
+                            win.add_infobar(
+                                "info",
+                                crate::browser::window::recovery::RESTARTED_TAG,
+                                "infobar.engine_restarted",
+                                json!({}),
+                                vec![],
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(mut probe) = self.recovery_probe.take() {
+                probe.poll(self);
+                self.recovery_probe = Some(probe);
+            }
         }
 
         if let Some(mut test) = self.self_test.take() {
@@ -2289,6 +2339,15 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         eprintln!("--self-test requires --user-data-dir (it must not run on a real profile)");
         return 2;
     }
+    if args.cef_recovery_probe
+        && !args.user_data_dir.as_deref().is_some_and(|root| {
+            root.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("selftest-cef-recovery-"))
+        })
+    {
+        eprintln!("--cef-recovery-probe requires a dedicated selftest-cef-recovery-* data folder");
+        return 2;
+    }
     let level = args
         .log_level
         .clone()
@@ -2392,6 +2451,12 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
     };
 
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    if let Err(error) = crate::app::supervisor::identify_profile(&profile.id) {
+        return fatal(&format!(
+            "Cannot identify the profile for crash recovery: {error}"
+        ));
+    }
     let db = match Db::open(&profile_paths.db(), &PROFILE_SCHEMA) {
         Ok(db) => db,
         Err(err) => return fatal(&format!("Cannot open the profile database: {err}")),
@@ -2408,7 +2473,11 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 .save_key(conn, "proxy_mode")
                 .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
         }
-        let last_session = session::rotate_at_startup(conn)?;
+        let last_session = if crate::app::supervisor::supervised() {
+            session::begin_supervised_run(conn, crate::app::supervisor::restored())?
+        } else {
+            session::rotate_at_startup(conn)?
+        };
         let cut_short = downloads::mark_stale_interrupted(conn)?;
         if !cut_short.is_empty() {
             // What those downloads left in the folder: off this thread, the
@@ -2508,6 +2577,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             }
             Err(err) => return fatal(&format!("Cannot start the self-test: {err}")),
         }
+    }
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    if app.core.args.cef_recovery_probe {
+        app.recovery_probe = Some(recovery_probe::Probe::new());
     }
     app.sync_tray();
     app.sync_jump_list();

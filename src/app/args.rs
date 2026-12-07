@@ -43,6 +43,8 @@ pub struct Args {
     /// Set by the browser when it relaunches itself: wait for this process id
     /// to exit before starting, then restore the previous session.
     pub restart_of: Option<u32>,
+    /// Internal browser fixture used to verify CEF process recovery.
+    pub cef_recovery_probe: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -89,6 +91,11 @@ impl Args {
                 "--user-data-dir" => out.user_data_dir = Some(PathBuf::from(value(&mut iter)?)),
                 "--log-level" => out.log_level = Some(value(&mut iter)?),
                 "--self-test" => out.self_test = Some(PathBuf::from(value(&mut iter)?)),
+                "--cef-recovery-probe"
+                    if cfg!(all(windows, target_arch = "x86_64", feature = "cef-engine")) =>
+                {
+                    out.cef_recovery_probe = true
+                }
                 "--restart-of" => {
                     out.restart_of = Some(
                         value(&mut iter)?

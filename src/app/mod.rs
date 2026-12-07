@@ -8,3 +8,4 @@ pub mod logging;
 pub mod paths;
 #[cfg(shell)]
 pub mod shell;
+pub mod supervisor;
