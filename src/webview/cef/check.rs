@@ -138,6 +138,7 @@ struct Found {
     devtools: Option<Result<String, String>>,
     private_title_ms: Option<u128>,
     private_error: Option<String>,
+    private_policy_applied: bool,
     confirm_json: Option<String>,
     events: Vec<String>,
     popup_requested: bool,
@@ -252,6 +253,7 @@ pub fn run(report: &Path) -> i32 {
     let context = match super::context::Context::new(&super::context::ContextSpec {
         data_dir: Some(work.join("profile").join("check")),
         languages: "en-US,en".into(),
+        webrtc_policy: "default".into(),
     }) {
         Ok(context) => context,
         Err(err) => {
@@ -263,6 +265,7 @@ pub fn run(report: &Path) -> i32 {
     let preference_peer = super::context::Context::new(&super::context::ContextSpec {
         data_dir: Some(work.join("profile").join("preference-peer")),
         languages: "en-US,en".into(),
+        webrtc_policy: "default".into(),
     })
     .ok();
     let preference_peer_ready = Rc::new(std::cell::Cell::new(false));
@@ -332,9 +335,18 @@ pub fn run(report: &Path) -> i32 {
     let private_view = super::context::Context::new(&super::context::ContextSpec {
         data_dir: None,
         languages: "en-US,en".into(),
+        webrtc_policy: "disable_non_proxied_udp".into(),
     })
     .ok()
     .map(|private| {
+        let private = Rc::new(private);
+        let ready = private.clone();
+        let facts = found.clone();
+        private.when_ready(move |result| {
+            facts.borrow_mut().private_policy_applied = result.is_ok()
+                && ready.preference("webrtc.ip_handling_policy")
+                    == Some(json!("disable_non_proxied_udp"));
+        });
         let events = private_events.clone();
         let view = ContentView::create_with(
             window.hwnd(),
@@ -779,6 +791,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
         (
             "secondary_browsers_closed",
             secondary_created == secondary_closed,
+        ),
+        (
+            "context_webrtc_policy_applied_before_a_page",
+            found.private_policy_applied,
         ),
         ("browser_created", found.created_ms.is_some()),
         ("page_title", found.title_ms.is_some()),

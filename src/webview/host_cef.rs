@@ -63,17 +63,42 @@ impl Drop for PrivateTab {
     }
 }
 
+/// The native preference mirrors the validated arguments, and a guarded
+/// context always keeps the strongest policy even if a switch is missing.
+fn context_webrtc_policy(args: &str, guarded: bool) -> std::result::Result<String, String> {
+    if guarded {
+        return Ok("disable_non_proxied_udp".into());
+    }
+    let args = super::args::split_browser_args(args);
+    let policy = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--force-webrtc-ip-handling-policy="))
+        .unwrap_or("default");
+    match policy {
+        "default"
+        | "default_public_and_private_interfaces"
+        | "default_public_interface_only"
+        | "disable_non_proxied_udp" => Ok(policy.into()),
+        _ => Err(format!("unsupported WebRTC policy: {policy}")),
+    }
+}
+
 /// The CEF request context of a network context: its folder is the
 /// context's own inside CEF's root folder. A private one is kept in memory
 /// only, apart from the ordinary one: nothing of it is written, and it
 /// shares no cookie or storage with it.
 fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
+    let policy = context_webrtc_policy(&net.browser_args, net.webrtc_guarded)
+        .map_err(HostError::Platform)?;
     let key = if private {
         format!("{}#private", net.name)
     } else {
         net.name.clone()
     };
     if let Some(context) = CONTEXTS.with_borrow(|contexts| contexts.get(&key).cloned()) {
+        context
+            .prepare_webrtc_policy(&policy)
+            .map_err(HostError::Platform)?;
         return Ok(context);
     }
     let data_dir = if private {
@@ -87,6 +112,7 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
         Context::new(&ContextSpec {
             data_dir,
             languages: String::new(),
+            webrtc_policy: policy,
         })
         .map_err(|err| HostError::Platform(err.to_string()))?,
     );
@@ -2147,5 +2173,35 @@ fn pick_files(
             paths.push(path_of(&items.GetItemAt(index)?)?);
         }
         Ok(Some(paths))
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::context_webrtc_policy;
+
+    #[test]
+    fn guarded_contexts_keep_native_protection_even_without_a_switch() {
+        assert_eq!(
+            context_webrtc_policy("--no-proxy-server", true).unwrap(),
+            "disable_non_proxied_udp"
+        );
+    }
+
+    #[test]
+    fn unguarded_contexts_preserve_the_users_explicit_policy() {
+        assert_eq!(
+            context_webrtc_policy(
+                "--force-webrtc-ip-handling-policy=default_public_interface_only",
+                false
+            )
+            .unwrap(),
+            "default_public_interface_only"
+        );
+        assert_eq!(
+            context_webrtc_policy("--no-proxy-server", false).unwrap(),
+            "default"
+        );
+        assert!(context_webrtc_policy("--force-webrtc-ip-handling-policy=invalid", false).is_err());
     }
 }

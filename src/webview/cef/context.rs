@@ -3,10 +3,10 @@
 //!
 //! A profile has one on disk; a private window has one in memory only (no
 //! cache path: nothing of it is written, and it is gone with its last
-//! page). The proxy and the WebRTC policy are the browser process's own
-//! switches (`RuntimeSettings::switches`, the same arguments WebView2 is
-//! given). Context preferences are available on the UI thread after
-//! initialization; writing them requires a non-null CEF error buffer.
+//! page). The proxy is the browser process's own switch. WebRTC policy is
+//! also applied natively per context, before any page is created. Context
+//! preferences are available on the UI thread after initialization; writing
+//! them requires a non-null CEF error buffer.
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -21,6 +21,8 @@ pub struct ContextSpec {
     pub data_dir: Option<PathBuf>,
     /// `Accept-Language`, e.g. `ru-RU,ru,en`.
     pub languages: String,
+    /// Native Chromium WebRTC policy, applied before creating any page.
+    pub webrtc_policy: String,
 }
 
 /// Why a context could not be set up as asked.
@@ -28,6 +30,8 @@ pub struct ContextSpec {
 pub enum ContextError {
     #[error("CEF made no request context")]
     NotMade,
+    #[error("CEF could not apply the context's policy: {0}")]
+    Preference(String),
 }
 
 /// What happens once the context is ready (or failed).
@@ -41,6 +45,7 @@ struct State {
     /// `None` while CEF readies the context.
     outcome: RefCell<Option<Result<(), String>>>,
     waiting: RefCell<Vec<Ready>>,
+    webrtc_policy: RefCell<String>,
 }
 
 impl State {
@@ -56,13 +61,12 @@ impl State {
 wrap_request_context_handler! {
     struct Readiness {
         state: Rc<State>,
-        spec: ContextSpec,
     }
 
     impl RequestContextHandler {
         fn on_request_context_initialized(&self, request_context: Option<&mut RequestContext>) {
             let outcome = match request_context {
-                Some(context) => configure(context, &self.spec).map_err(|err| err.to_string()),
+                Some(context) => configure(context, &self.state.webrtc_policy.borrow()).map_err(|err| err.to_string()),
                 None => Err("CEF gave no context".into()),
             };
             match &outcome {
@@ -75,8 +79,14 @@ wrap_request_context_handler! {
 }
 
 /// The browser's settings on a context CEF has readied.
-fn configure(context: &RequestContext, spec: &ContextSpec) -> Result<(), ContextError> {
-    let _ = spec;
+fn configure(context: &RequestContext, policy: &str) -> Result<(), ContextError> {
+    validate_webrtc_policy(policy).map_err(ContextError::Preference)?;
+    set_preference(
+        context,
+        "webrtc.ip_handling_policy",
+        &serde_json::json!(policy),
+    )
+    .map_err(ContextError::Preference)?;
     super::scheme::serve_on(context);
     Ok(())
 }
@@ -102,8 +112,11 @@ impl Context {
             accept_language_list: CefString::from(spec.languages.as_str()),
             ..Default::default()
         };
-        let state = Rc::new(State::default());
-        let mut handler = Readiness::new(state.clone(), spec.clone());
+        let state = Rc::new(State {
+            webrtc_policy: RefCell::new(spec.webrtc_policy.clone()),
+            ..Default::default()
+        });
+        let mut handler = Readiness::new(state.clone());
         let inner = request_context_create_context(Some(&settings), Some(&mut handler))
             .ok_or(ContextError::NotMade)?;
         Ok(Context {
@@ -134,6 +147,27 @@ impl Context {
         }
     }
 
+    /// Reapply the context's policy before making another page. If the
+    /// profile is not ready yet, its initializer uses this latest value.
+    /// A rejected preference prevents subsequent pages from being made.
+    pub fn prepare_webrtc_policy(&self, policy: &str) -> Result<(), String> {
+        validate_webrtc_policy(policy)?;
+        let ready = self.state.outcome.borrow().clone();
+        if let Some(outcome) = ready {
+            outcome?;
+            if let Err(error) = set_preference(
+                &self.inner,
+                "webrtc.ip_handling_policy",
+                &serde_json::json!(policy),
+            ) {
+                self.state.settle(Err(error.clone()));
+                return Err(error);
+            }
+        }
+        *self.state.webrtc_policy.borrow_mut() = policy.into();
+        Ok(())
+    }
+
     /// Reads a registered preference of this profile, on CEF's UI thread.
     pub fn preference(&self, name: &str) -> Option<serde_json::Value> {
         read_preference(&self.inner, name)
@@ -143,6 +177,20 @@ impl Context {
     /// managed or unknown setting is an error, never a successful no-op.
     pub fn set_preference(&self, name: &str, value: &serde_json::Value) -> Result<(), String> {
         set_preference(&self.inner, name, value)
+    }
+}
+
+fn validate_webrtc_policy(policy: &str) -> Result<(), String> {
+    if matches!(
+        policy,
+        "default"
+            | "default_public_and_private_interfaces"
+            | "default_public_interface_only"
+            | "disable_non_proxied_udp"
+    ) {
+        Ok(())
+    } else {
+        Err(format!("unsupported WebRTC policy: {policy}"))
     }
 }
 
