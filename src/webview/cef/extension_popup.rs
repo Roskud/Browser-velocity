@@ -85,7 +85,7 @@ pub fn create_extension_popup_view(
         // `chrome.windows` from Velocity, as under WebView2: for an
         // extension whose bridge page is open to answer its calls.
         if windows {
-            vec![crate::extensions::windows::SHIM.to_string()]
+            vec![crate::extensions::windows::shim_when_chrome_is_there()]
         } else {
             Vec::new()
         },

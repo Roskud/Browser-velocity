@@ -42,6 +42,24 @@ pub const BRIDGE_PAGE: &str = "velocity/bridge.html";
 const BRIDGE_SCRIPT_FILE: &str = "velocity/bridge.js";
 
 pub const SHIM: &str = include_str!("windows_shim.js");
+
+/// [`SHIM`] for an engine that runs a page's first scripts before the page
+/// has `chrome` (CEF, as a document's script context is made): `chrome` is
+/// set on the page a moment later, and its APIs put into it after that, but
+/// before any script of the page runs. The shim runs then - in a microtask
+/// queued as `chrome` is set, which runs once its APIs are in - so that what
+/// it gives takes the place of the engine's for the page's own scripts.
+pub fn shim_when_chrome_is_there() -> String {
+    format!(
+        "(() => {{ const run = () => {{ {SHIM} }}; \
+         if (globalThis.chrome && globalThis.chrome.runtime && globalThis.chrome.runtime.id) {{ run(); return; }} \
+         if (Object.getOwnPropertyDescriptor(globalThis, \"chrome\")) return; \
+         Object.defineProperty(globalThis, \"chrome\", {{ configurable: true, enumerable: true, \
+           get() {{ return undefined; }}, \
+           set(value) {{ Object.defineProperty(globalThis, \"chrome\", {{ value, writable: true, configurable: true, enumerable: true }}); \
+             queueMicrotask(run); }} }}); }})();"
+    )
+}
 const BRIDGE_HTML: &str = include_str!("windows_bridge.html");
 const BRIDGE_SCRIPT: &str = include_str!("windows_bridge.js");
 
@@ -746,6 +764,15 @@ pub fn own_dir(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shim_waits_for_chrome_and_runs_once_it_is_there() {
+        let script = shim_when_chrome_is_there();
+        assert!(script.contains(SHIM));
+        assert!(script.contains("queueMicrotask(run)"));
+        // A page that has `chrome` already is given the shim at once.
+        assert!(script.contains("globalThis.chrome.runtime.id) { run(); return; }"));
+    }
 
     const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 

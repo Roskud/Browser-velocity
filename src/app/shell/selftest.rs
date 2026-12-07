@@ -5007,10 +5007,18 @@ fn extension_window_on_screen(
     Err("extension windows are WebView2's".into())
 }
 
+/// On CEF the window has no settings of the engine's to read back: what
+/// paints behind its page is given when it is made, and forms are filled
+/// and passwords saved by Velocity, not by the engine. Said so, not checked.
+#[cfg(all(windows, feature = "cef-engine"))]
+fn extension_window_settings(_win: &BrowserWindow, _core: &super::Core) -> Result<String, String> {
+    Ok("CEF keeps no settings of the window to read back (its background is given when it is made; forms and passwords are Velocity's own) - not checked here".into())
+}
+
 /// What the engine has of the extension window's settings, against what the
 /// browser gives it: white behind a page that paints no background, no drag
 /// regions of the window declared by its page, and forms as the user chose.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "cef-engine")))]
 fn extension_window_settings(win: &BrowserWindow, core: &super::Core) -> Result<String, String> {
     let Some(seen) = win
         .extension_popup_view()
