@@ -419,6 +419,8 @@ function cancelTabPointer() {
 // How far above or below the tab strip a dragged tab has to be taken to
 // come off it - into a window of its own, or onto another window's tabs.
 const DETACH_DISTANCE = 32;
+// The host can make a window follow the pointer (Windows).
+const TEAR_OFF = /Windows/.test(navigator.userAgent);
 
 function moveTabPointer(event) {
   if (!drag) return;
@@ -435,6 +437,18 @@ function moveTabPointer(event) {
     event.clientY < strip.top - DETACH_DISTANCE ||
     event.clientX < -DETACH_DISTANCE ||
     event.clientX > window.innerWidth + DETACH_DISTANCE;
+  // Pulled off the strip with the button still down: the tab goes to a
+  // window of its own at once, which follows the pointer over the whole
+  // screen until the button is let go (onto another window's tabs, it goes
+  // there).
+  if (away && TEAR_OFF) {
+    drag.moved = true;
+    drag.to = drag.from;
+    const { id } = drag;
+    endTabPointer({ type: "tearoff" });
+    send("tabs.tear_off", { id, x: event.screenX, y: event.screenY });
+    return;
+  }
   if (away !== drag.detached && (drag.moved || away)) {
     drag.detached = away;
     drag.moved = true;

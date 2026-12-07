@@ -689,6 +689,28 @@ test("dragging a tab reorders it", async ({ page }) => {
   expect(move).toEqual({ id: 2, index: 3 });
 });
 
+test.describe("on Windows", () => {
+  test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" });
+
+  test("a tab pulled off the strip is torn off at once, with the button still down", async ({ page }) => {
+    await open(page);
+    const second = page.locator(".tab").nth(1);
+    const from = await second.boundingBox();
+    const strip = await page.locator("#tabs").boundingBox();
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(from.x + from.width / 2, strip.y + strip.height + 160, { steps: 10 });
+    // Before the button is let go: the host makes its window follow the pointer.
+    await expect.poll(() => page.evaluate(() => window.__mock.count("tabs.tear_off"))).toBe(1);
+    const torn = await page.evaluate(() => window.__mock.last("tabs.tear_off"));
+    expect(torn.id).toBe(2);
+    await expect(page.locator(".tab.detaching")).toHaveCount(0);
+    await page.mouse.up();
+    expect(await page.evaluate(() => window.__mock.count("tabs.detach"))).toBe(0);
+    expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
+  });
+});
+
 test("a tab dragged off the strip goes to where it is let go; brought back, it is only moved", async ({ page }) => {
   await open(page);
   const second = page.locator(".tab").nth(1);

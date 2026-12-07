@@ -175,6 +175,30 @@ pub fn handle(
         // A tab being dragged off the strip, at a point of the screen
         // (logical pixels): its card follows the pointer over the whole
         // screen. Without a point, the drag is over.
+        // A tab pulled off the strip with the button still down, at a point
+        // of the screen (logical pixels): its window follows the pointer.
+        "tabs.tear_off" => {
+            #[derive(Deserialize)]
+            struct TearOff {
+                id: TabId,
+                x: f64,
+                y: f64,
+            }
+            let tear: TearOff = parse!(raw);
+            if !tear.x.is_finite() || !tear.y.is_finite() {
+                return Some(Err(CmdError::invalid("not a point")));
+            }
+            if win.strip.get(tear.id).is_none() {
+                return Some(Err(CmdError::invalid("no such tab")));
+            }
+            let scale = win.window.scale_factor();
+            core.queue(crate::app::shell::state::AppAction::TearOffTab {
+                from: win.id(),
+                tab: tear.id,
+                at: ((tear.x * scale) as i32, (tear.y * scale) as i32),
+            });
+            done()
+        }
         "tabs.drag_card" => {
             #[derive(Deserialize)]
             struct Card {

@@ -123,6 +123,9 @@ pub struct App {
     pub windows: HashMap<WindowId, BrowserWindow>,
     /// Windows in focus order, most recent last.
     focus_order: Vec<WindowId>,
+    /// A window following the pointer with a tab torn off another one,
+    /// while the button is down (`follow_torn_off_tab`).
+    torn_off: Option<WindowId>,
     _instance: Option<InstanceGuard>,
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
@@ -183,6 +186,7 @@ impl App {
             core,
             windows: HashMap::new(),
             focus_order: Vec::new(),
+            torn_off: None,
             _instance: Some(instance),
             exit_code: None,
             session_save_due: None,
@@ -396,9 +400,6 @@ impl App {
         }
     }
 
-    /// The window of the same kind (private or not) whose tabs are at
-    /// `point` (physical pixels of the screen), other than `except`, and
-    /// where among its tabs.
     /// Keeps the list of windows a tab's menu offers to move it to: while
     /// there is only one window, none.
     fn list_windows(&mut self) {
@@ -424,6 +425,79 @@ impl App {
         list.sort_by_key(|entry| entry.serial);
     }
 
+    /// Tab `tab` pulled off window `from`'s strip, the button still down at
+    /// `at`: in a window of its own from now on (the window itself, for its
+    /// only tab), which Windows moves with the pointer.
+    fn tear_off_tab(
+        &mut self,
+        target: &EventLoopWindowTarget<UserEvent>,
+        from: WindowId,
+        tab: TabId,
+        at: (i32, i32),
+    ) {
+        let Some(source) = self.windows.get(&from) else {
+            return;
+        };
+        let window = if source.strip.len() <= 1 {
+            Some(from)
+        } else {
+            let before: std::collections::HashSet<WindowId> =
+                self.windows.keys().copied().collect();
+            self.move_tab(
+                target,
+                from,
+                tab,
+                state::TabDestination::NewWindow { at: Some(at) },
+            );
+            self.windows.keys().find(|id| !before.contains(id)).copied()
+        };
+        let Some(win) = window.and_then(|id| self.windows.get(&id)) else {
+            return;
+        };
+        if win.window.is_maximized() {
+            win.window.set_maximized(false);
+        }
+        // Held by its tab: the pointer stays over the window's tabs.
+        let scale = win.window.scale_factor();
+        win.window
+            .set_outer_position(tao::dpi::PhysicalPosition::new(
+                at.0 - (120.0 * scale) as i32,
+                at.1 - (16.0 * scale) as i32,
+            ));
+        win.window.set_focus();
+        let _ = win.window.drag_window();
+        self.torn_off = window;
+    }
+
+    /// While a torn-off tab's window follows the pointer, the window whose
+    /// tabs are under it shows where the tab would go; let go there, the tab
+    /// goes into it.
+    fn follow_torn_off_tab(&mut self) {
+        let Some(id) = self.torn_off else {
+            return;
+        };
+        let Some((down, point)) = pointer_state() else {
+            self.torn_off = None;
+            return;
+        };
+        if down {
+            self.show_tab_drop_hint(id, Some(point));
+            return;
+        }
+        self.torn_off = None;
+        self.show_tab_drop_hint(id, None);
+        let Some(win) = self.windows.get(&id) else {
+            return;
+        };
+        let (private, only) = (win.private, win.strip.len() == 1);
+        let tab = win.strip.active_id();
+        if let (true, Some(tab)) = (only, tab) {
+            if let Some(to) = self.window_with_tabs_at(point, id, private) {
+                self.core.queue(AppAction::MoveTab { from: id, tab, to });
+            }
+        }
+    }
+
     /// Shows in the window whose tabs are at `at` (physical pixels) where a
     /// tab dragged from window `from` would go; the other windows show none.
     fn show_tab_drop_hint(&mut self, from: WindowId, at: Option<(i32, i32)>) {
@@ -443,6 +517,9 @@ impl App {
         }
     }
 
+    /// The window of the same kind (private or not) whose tabs are at
+    /// `point` (physical pixels of the screen), other than `except`, and
+    /// where among its tabs.
     fn window_with_tabs_at(
         &self,
         (x, y): (i32, i32),
@@ -959,6 +1036,7 @@ impl App {
             }
             AppAction::ExtensionWindows => self.extension_windows_work(target),
             AppAction::TabDragHint { from, at } => self.show_tab_drop_hint(from, at),
+            AppAction::TearOffTab { from, tab, at } => self.tear_off_tab(target, from, tab, at),
             AppAction::MoveTab { from, tab, to } => self.move_tab(target, from, tab, to),
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
             AppAction::HistoryCleared => self.on_history_cleared(),
@@ -2011,6 +2089,7 @@ impl App {
         self.refocus_after_extension_window();
         #[cfg(all(windows, feature = "cef-engine"))]
         self.open_stray_urls();
+        self.follow_torn_off_tab();
         {
             let now = Instant::now();
             let core = &mut self.core;
@@ -2728,6 +2807,31 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
         switches,
     };
     crate::webview::cef::start(&settings, wake).map_err(|err| err.to_string())
+}
+
+/// Whether the main mouse button is down, and where the pointer is
+/// (physical pixels of the screen).
+#[cfg(windows)]
+fn pointer_state() -> Option<(bool, (i32, i32))> {
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            WindowsAndMessaging::GetCursorPos,
+        },
+    };
+    let mut point = POINT::default();
+    // SAFETY: plain queries of the pointer's state.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        let down = GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000 != 0;
+        Some((down, (point.x, point.y)))
+    }
+}
+
+#[cfg(not(windows))]
+fn pointer_state() -> Option<(bool, (i32, i32))> {
+    None
 }
 
 #[cfg(test)]

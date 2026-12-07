@@ -94,6 +94,15 @@ pub enum AppAction {
         from: WindowId,
         at: Option<(i32, i32)>,
     },
+    /// A tab was pulled off its strip with the button still down: it goes
+    /// to a window of its own at once, which follows the pointer until the
+    /// button is let go (onto another window's tabs: it goes there).
+    TearOffTab {
+        from: WindowId,
+        tab: TabId,
+        /// The pointer, in physical pixels of the screen.
+        at: (i32, i32),
+    },
     /// Move a tab to another window, or to a new one.
     MoveTab {
         from: WindowId,
