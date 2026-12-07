@@ -373,3 +373,162 @@ pub enum DownloadAction {
     /// discarded.
     Review,
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    #[cfg(not(all(windows, feature = "cef-engine")))]
+    #[error("WebView error: {0}")]
+    Wry(#[from] wry::Error),
+    #[error("{0}")]
+    Platform(String),
+}
+
+pub type Result<T> = std::result::Result<T, HostError>;
+
+/// A network context: one WebView2 environment (browser process group) with
+/// its own user data folder and browser arguments. Tabs with different proxy
+/// settings live in different contexts.
+pub struct NetContext {
+    pub name: String,
+    pub data_dir: PathBuf,
+    pub browser_args: String,
+    /// Loopback port of the Velocity gateway serving this context, if any.
+    pub gateway_port: Option<u16>,
+    /// Number of tab views that currently live in this context.
+    pub(crate) live: Rc<Cell<usize>>,
+    /// The engine of this context is started with extensions allowed.
+    pub extensions: bool,
+    /// WebRTC must not send UDP around the proxy here: every document of
+    /// the context gets [`WEBRTC_GUARD`], since WebView2 does not honour the
+    /// engine's switch for that policy.
+    pub webrtc_guarded: bool,
+    /// What the engine should run for extensions, waiting for a view of
+    /// this context through which it can be told.
+    pub(crate) extension_plan: Option<ExtensionPlan>,
+    /// When the engine was last told a plan it has not answered yet. One
+    /// plan at a time: each is worked out from what the engine has at that
+    /// moment, and two at once would each see what the other is changing.
+    pub(crate) extension_plan_told: Rc<Cell<Option<std::time::Instant>>>,
+    #[cfg(all(windows, not(feature = "cef-engine")))]
+    pub(crate) environment:
+        Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    #[cfg(not(windows))]
+    pub(crate) web_context: wry::WebContext,
+}
+
+impl NetContext {
+    pub fn new(
+        name: &str,
+        data_dir: PathBuf,
+        browser_args: String,
+        gateway_port: Option<u16>,
+        extensions: bool,
+    ) -> NetContext {
+        NetContext {
+            extensions,
+            webrtc_guarded: false,
+            extension_plan: None,
+            extension_plan_told: Rc::new(Cell::new(None)),
+            name: name.to_string(),
+            #[cfg(not(windows))]
+            web_context: wry::WebContext::new(Some(data_dir.clone())),
+            data_dir,
+            browser_args,
+            gateway_port,
+            live: Rc::new(Cell::new(0)),
+            #[cfg(all(windows, not(feature = "cef-engine")))]
+            environment: None,
+        }
+    }
+
+    /// How many tab views live in this context right now. While it is not
+    /// zero the context's data folder is in use by the web engine.
+    pub fn live_views(&self) -> usize {
+        self.live.get()
+    }
+}
+
+impl NetContext {
+    /// Leaves a plan for the engine of this context. It is carried out
+    /// through the next view created in the context, or through one that is
+    /// there ([`ContentView::apply_extension_plan`]) - after the plan the
+    /// engine is busy with, if it is busy with one; a plan left before that
+    /// replaces the one before it, which is told so.
+    pub fn plan_extensions(&mut self, plan: ExtensionPlan) {
+        if let Some(previous) = self.extension_plan.replace(plan) {
+            (previous.done)(crate::extensions::EngineReport {
+                unavailable: Some("replaced by a newer plan".into()),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// The waiting plan as an order for the engine, if there is one and
+    /// the engine is not busy with another (the caller comes back when that
+    /// one has been answered). `record_dir` keeps what the browser gave this
+    /// engine. A context without extensions answers the plan at once and
+    /// gives no order.
+    pub fn extension_order(&mut self, record_dir: &std::path::Path) -> Option<ExtensionOrder> {
+        // An answer that does not come - the view it was asked through is
+        // gone, say - must not keep every later plan waiting.
+        const GIVEN_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+        if self
+            .extension_plan_told
+            .get()
+            .is_some_and(|told| told.elapsed() < GIVEN_UP_AFTER)
+        {
+            return None;
+        }
+        let plan = self.extension_plan.take()?;
+        if !self.extensions {
+            (plan.done)(crate::extensions::EngineReport {
+                unavailable: Some(if cfg!(windows) {
+                    "extensions are not allowed in this run of the engine".into()
+                } else {
+                    "extensions need the WebView2 engine".into()
+                }),
+                ..Default::default()
+            });
+            return None;
+        }
+        use crate::extensions::store;
+        let ExtensionPlan { wanted, done } = plan;
+        let synced = store::read_synced(record_dir);
+        // A version the engine was not given yet is installed over the one
+        // it has.
+        let renew = wanted
+            .iter()
+            .filter(|extension| synced.get(&extension.id) != Some(&extension.directory))
+            .map(|extension| extension.id.clone())
+            .collect();
+        // Written down before the engine has them: should its answer never
+        // come, they are still known as the browser's.
+        let ahead = store::synced_ahead(
+            &synced,
+            wanted.iter().map(|extension| extension.id.as_str()),
+        );
+        if ahead != synced {
+            store::write_synced(record_dir, &ahead);
+        }
+        let given_before: Vec<String> = synced.into_keys().collect();
+        let told = self.extension_plan_told.clone();
+        let asked = std::time::Instant::now();
+        told.set(Some(asked));
+        Some(ExtensionOrder {
+            wanted,
+            renew,
+            given_before: given_before.clone(),
+            done: Box::new(move |mut report| {
+                report.given_before = given_before;
+                // An answer after this plan was given up on: a later plan
+                // may have been told since, and what this one saw is not
+                // written down.
+                report.late = told.get() != Some(asked);
+                if !report.late {
+                    told.set(None);
+                }
+                done(report)
+            }),
+        })
+    }
+}

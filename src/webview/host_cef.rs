@@ -1,10 +1,9 @@
 //! The browser's views on CEF (docs/CEF.md, stage 1), behind the interface
-//! of the WebView2 views (`host.rs`, built as `host_wv` with CEF).
+//! of the WebView2 views (`host.rs`).
 //!
 //! What does not depend on the engine - appearance, the navigation policy
 //! of a tab, the kinds of data, cookies and downloads as the browser sees
-//! them - is `host_wv`'s and used from there. The views move to CEF one by
-//! one; those not moved yet are still `host_wv`'s.
+//! them, the network contexts - is `webview::common`'s.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
@@ -13,7 +12,7 @@ pub use super::common::{
     DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, Parent, StoredCookie,
     UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND, LIGHT_BACKGROUND, WEBRTC_GUARD,
 };
-pub use super::host_wv::{HostError, NetContext, Result};
+pub use super::common::{HostError, NetContext, Result};
 
 #[path = "cef/extension_popup.rs"]
 mod extension_popup;
@@ -140,6 +139,19 @@ fn carry_out_extension_plan(parent: isize, net: &mut NetContext) {
             unavailable: Some(err.to_string()),
             ..Default::default()
         }),
+    }
+}
+
+impl NetContext {
+    /// The roles of the engine's processes: CEF's are the browser's own,
+    /// not one group per context, and are not told per context.
+    pub fn process_kinds(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
+    /// Has CEF's profile of this context been made yet?
+    pub fn is_started(&self) -> bool {
+        CONTEXTS.with_borrow(|contexts| contexts.contains_key(&self.name))
     }
 }
 

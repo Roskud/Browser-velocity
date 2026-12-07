@@ -24,10 +24,7 @@ pub mod host;
 #[cfg(all(windows, feature = "cef-engine"))]
 #[path = "host_cef.rs"]
 pub mod host;
-#[cfg(all(windows, feature = "cef-engine"))]
-#[path = "host.rs"]
-#[allow(dead_code)]
-pub mod host_wv;
+
 pub mod net_log;
 #[cfg(windows)]
 pub mod win;
