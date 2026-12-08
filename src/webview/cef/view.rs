@@ -1393,6 +1393,18 @@ wrap_focus_handler! {
     }
 
     impl FocusHandler {
+        /// A page that is not on the screen never takes the keyboard: a
+        /// view made or loaded in the background (a tab opened behind, the
+        /// spare view) would otherwise take it from the one the user is
+        /// typing into, as the engine focuses a new page by itself.
+        fn on_set_focus(&self, _browser: Option<&mut Browser>, source: FocusSource) -> i32 {
+            let refused = !self.shared.visible.get();
+            if refused {
+                tracing::debug!(?source, "a hidden page asked for the focus; refused");
+            }
+            i32::from(refused)
+        }
+
         fn on_got_focus(&self, _browser: Option<&mut Browser>) {
             self.shared.send(ViewEvent::Focused);
         }

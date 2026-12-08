@@ -2941,8 +2941,11 @@ mod system_input {
     /// Whose window `hwnd` is: the toolbar's, the popup's, the tab's (with
     /// its class), or another's (by its class alone).
     fn owner(win: &BrowserWindow, hwnd: HWND) -> String {
-        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT};
-        let ours = [
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, IsWindowVisible, GA_PARENT, GA_ROOT,
+        };
+        let mut ours = vec![
             ("the toolbar", win.chrome_view().native_window()),
             (
                 "the popup",
@@ -2952,7 +2955,14 @@ mod system_input {
                 "the tab",
                 win.active_view().and_then(|view| view.native_window()),
             ),
+            (
+                "the spare view",
+                win.spare.as_ref().and_then(|view| view.native_window()),
+            ),
         ];
+        for view in win.views.values() {
+            ours.push(("a tab behind", view.native_window()));
+        }
         let mut up = hwnd;
         for _ in 0..6 {
             if up.0.is_null() {
@@ -2964,7 +2974,19 @@ mod system_input {
             // SAFETY: a plain query.
             up = unsafe { GetAncestor(up, GA_PARENT) };
         }
-        format!("another window: {}", class_of(hwnd))
+        // SAFETY: plain queries.
+        let (root, shown) =
+            unsafe { (GetAncestor(hwnd, GA_ROOT), IsWindowVisible(hwnd).as_bool()) };
+        let place = if root.0 as isize == win.window.hwnd() as isize {
+            "in the browser's window".to_string()
+        } else {
+            format!("in a window of its own, {}", class_of(root))
+        };
+        format!(
+            "another window: {}, {place}, {}",
+            class_of(hwnd),
+            if shown { "shown" } else { "hidden" }
+        )
     }
 
     /// The windows the keyboard's focus went to since [`watch_focus`].
