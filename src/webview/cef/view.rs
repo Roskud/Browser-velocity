@@ -685,8 +685,11 @@ wrap_life_span_handler! {
             let Some(browser) = browser else {
                 return;
             };
-            if !self.shared.visible.get() {
-                if let Some(host) = browser.host() {
+            if let Some(host) = browser.host() {
+                // Made without taking the keyboard: from now on it is a
+                // page like any other, which a click activates.
+                allow_activation(&host);
+                if !self.shared.visible.get() {
                     host.was_hidden(1);
                 }
             }
@@ -1576,6 +1579,26 @@ fn place(host: &BrowserHost, bounds: Pixels) {
     host.was_resized();
 }
 
+/// Takes `WS_EX_NOACTIVATE`, which a page made hidden is made with, off
+/// its window.
+fn allow_activation(host: &BrowserHost) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+        },
+    };
+    let hwnd = HWND(host.window_handle().0.cast());
+    // SAFETY: as in `place`.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let without = style & !(WS_EX_NOACTIVATE.0 as isize);
+        if without != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without);
+        }
+    }
+}
+
 fn show(host: &BrowserHost, visible: bool) {
     use windows::Win32::{
         Foundation::HWND,
@@ -1706,8 +1729,12 @@ impl ContentView {
             }
             .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
             if !options.visible {
-                // Made hidden: no flash of a page that is not to be seen.
+                // Made hidden: no flash of a page that is not to be seen,
+                // and the keyboard is not taken from where the user types
+                // (CEF focuses a page it makes unless told not to; the style
+                // is taken off once the page is made, `on_after_created`).
                 window_info.style &= !windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0;
+                window_info.ex_style |= windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0;
             }
             let (r, g, b, a) = options.background;
             let settings = BrowserSettings {
