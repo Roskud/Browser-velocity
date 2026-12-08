@@ -141,9 +141,14 @@ jobs:
           echo "CEF from: $dll"
           test -n "$dll"
           from=$(dirname "$dll")
-          find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" -exec cp -f {} target/release/ \;
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" ! -name "CMakeLists.txt" ! -name "archive.json" -exec cp -f {} target/release/ \;
+          rm -rf target/release/locales
           mkdir -p target/release/locales
-          cp -f "$from"/locales/* target/release/locales/
+          for pak in en-US.pak en-GB.pak ru.pak; do
+            if [ -f "$from/locales/$pak" ]; then
+              cp -f "$from/locales/$pak" target/release/locales/
+            fi
+          done
           ls -la target/release | head -n 40
 
       # Code signing (docs/CODE_SIGNING.md). The build is signed only when a
@@ -378,12 +383,26 @@ jobs:
           $portable = Join-Path $env:RUNNER_TEMP 'velocity-cef-portable'
           New-Item -ItemType Directory -Force $portable | Out-Null
           Copy-Item target\release\velocity.exe $portable
-          foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', '*.json', 'CREDITS.html')) {
+          foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', 'vk_swiftshader_icd.json', 'CREDITS.html')) {
             Copy-Item (Join-Path 'target\release' $pattern) $portable
           }
           Copy-Item target\release\locales $portable -Recurse
           Copy-Item THIRD-PARTY-NOTICES.md (Join-Path $portable 'LICENSES-THIRD-PARTY.txt')
-          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath "dist\VelocityBrowser-$version-windows-x64.zip" -Force
+          $zipOut = Join-Path $PWD "dist\VelocityBrowser-$version-windows-x64.zip"
+          if (Test-Path $zipOut) { Remove-Item -LiteralPath $zipOut -Force }
+          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          if (Test-Path $sevenZip) {
+            Push-Location $portable
+            try {
+              & $sevenZip a -tzip -mx=9 $zipOut * | Out-Host
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } finally {
+              Pop-Location
+            }
+          } else {
+            Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zipOut -Force
+          }
           # Whether what is published is signed, and by whom: the release
           # notes say so (scripts/prepare-release.py).
           $setup = Get-Item "dist\VelocityBrowser-$version-setup.exe"
@@ -421,7 +440,7 @@ jobs:
             $check = Join-Path $env:RUNNER_TEMP 'signing-check'
             New-Item -ItemType Directory -Force $check | Out-Null
             Copy-Item target\release\velocity.exe (Join-Path $check 'velocity.exe')
-            foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', '*.json', 'CREDITS.html')) {
+            foreach ($pattern in @('*.dll', '*.pak', '*.bin', '*.dat', 'vk_swiftshader_icd.json', 'CREDITS.html')) {
               Copy-Item (Join-Path 'target\release' $pattern) $check
             }
             Copy-Item target\release\locales $check -Recurse -Force

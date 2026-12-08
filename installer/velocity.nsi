@@ -19,6 +19,7 @@ Unicode true
   SetCompress off
 !else
   SetCompressor /SOLID lzma
+  SetCompressorDictSize 32
 !endif
 RequestExecutionLevel user
 
@@ -137,7 +138,11 @@ Section "Install"
   File "${BIN_DIR}\${EXE}"
   !insertmacro CefRuntimeFiles InstallRuntimeFile
   SetOutPath "$INSTDIR\locales"
-  File "${BIN_DIR}\locales\*.pak"
+  File "${BIN_DIR}\locales\en-US.pak"
+  File "${BIN_DIR}\locales\ru.pak"
+  !if /FileExists "${BIN_DIR}\locales\en-GB.pak"
+    File "${BIN_DIR}\locales\en-GB.pak"
+  !endif
   SetOutPath "$INSTDIR"
   File /oname=LICENSES-THIRD-PARTY.txt "..\THIRD-PARTY-NOTICES.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
