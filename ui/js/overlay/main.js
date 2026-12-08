@@ -1598,7 +1598,15 @@ const views = {
       const owner = focused && focused.dataset && focused.dataset.action ? focused.closest("[data-extension]") : null;
       const before = owner ? [owner.dataset.extension, focused.dataset.action] : null;
       const place = before ? Array.from(list.querySelectorAll(".ext-row"), (row) => row.dataset.extension).indexOf(before[0]) : -1;
+      // The row the arrows lit stays lit, drawn anew (a list the host sent
+      // meanwhile): the next Enter is still that row's.
+      const litRow = list.querySelector(".ext-open.selected");
+      const lit = litRow ? litRow.closest("[data-extension]").dataset.extension : null;
       draw();
+      if (lit) {
+        const again = list.querySelector(`.ext-row[data-extension="${CSS.escape(lit)}"] .ext-open`);
+        if (again) again.classList.add("selected");
+      }
       if (!(next && focusOn(next)) && before && !focusOn(before)) {
         const rows = list.querySelectorAll(".ext-open");
         (rows[Math.min(place, rows.length - 1)] || manage).focus();

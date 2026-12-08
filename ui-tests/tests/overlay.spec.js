@@ -1775,6 +1775,23 @@ test("Enter goes to the control that has the focus, not to a row the arrows lit 
   expect(await calls(page, "extensions.pin")).toBe(1);
 });
 
+test("a list the host sends keeps the row the arrows lit, and Enter is still that row's", async ({ page }) => {
+  await openPopup(page, "extensions_menu", extensionsMenu);
+  const selected = page.locator(".menu-item.selected");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(selected.locator(".label")).toHaveText("Notes helper");
+  // The host's new list (an extension pinned elsewhere) comes in meanwhile.
+  const next = clone(extensionsMenu);
+  next.items = next.items.map((item) => ({ ...item, pinned: !item.pinned }));
+  next.items[1] = { ...next.items[1], popup: true, problem: null };
+  await page.evaluate((data) => window.__mock.emit("extensions.update", data), next);
+  await expect(selected).toHaveCount(1);
+  await expect(selected.locator(".label")).toHaveText("Notes helper");
+  await page.keyboard.press("Enter");
+  expect(await lastCall(page, "extensions.popup")).toEqual({ id: next.items[1].id });
+});
+
 test("the keyboard stays in the extensions menu through the question before a removal", async ({ page }) => {
   const errors = await openPopup(page, "extensions_menu", extensionsMenu);
   const focusedText = () => page.evaluate(() => (document.activeElement.textContent || "").trim() || document.activeElement.tagName);
