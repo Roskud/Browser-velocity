@@ -116,24 +116,54 @@ pub fn stray_pages() -> Vec<(String, String)> {
 /// browsers send makes the user stand out).
 fn apply_tracking(context: &Context, level: crate::settings::TrackingLevel) {
     use crate::settings::TrackingLevel;
-    let wanted = [
-        (
-            "enable_do_not_track",
-            serde_json::json!(level == TrackingLevel::Strict),
-        ),
-        (
-            // Chromium's cookie controls: 0 allows, 1 blocks third-party
-            // cookies.
-            "profile.cookie_controls_mode",
-            serde_json::json!(i32::from(level == TrackingLevel::Strict)),
-        ),
-    ];
+    set_preferences(
+        context,
+        &[
+            (
+                "enable_do_not_track",
+                serde_json::json!(level == TrackingLevel::Strict),
+            ),
+            (
+                // Chromium's cookie controls: 0 allows, 1 blocks third-party
+                // cookies.
+                "profile.cookie_controls_mode",
+                serde_json::json!(i32::from(level == TrackingLevel::Strict)),
+            ),
+        ],
+    );
+}
+
+/// The engine's own form filling, as the settings say: addresses and cards
+/// (`general_autofill`), and its own password manager
+/// (`password_autosave`) - apart from Velocity's, which fills from its
+/// vault whatever this says.
+fn apply_autofill(context: &Context, autofill: bool, engine_passwords: bool) {
+    set_preferences(
+        context,
+        &[
+            ("autofill.profile_enabled", serde_json::json!(autofill)),
+            ("autofill.credit_card_enabled", serde_json::json!(autofill)),
+            (
+                "credentials_enable_service",
+                serde_json::json!(engine_passwords),
+            ),
+            (
+                "credentials_enable_autosignin",
+                serde_json::json!(engine_passwords),
+            ),
+        ],
+    );
+}
+
+/// Sets preferences of a profile that are not already so; one the engine
+/// does not have is left (it has none of the feature then either).
+fn set_preferences(context: &Context, wanted: &[(&str, serde_json::Value)]) {
     for (name, value) in wanted {
-        if context.preference(name).as_ref() == Some(&value) {
+        if context.preference(name).as_ref() == Some(value) {
             continue;
         }
-        if let Err(err) = context.set_preference(name, &value) {
-            tracing::debug!(name, %err, "a preference of tracking prevention could not be set");
+        if let Err(err) = context.set_preference(name, value) {
+            tracing::debug!(name, %err, "a preference of the engine could not be set");
         }
     }
 }
@@ -988,10 +1018,16 @@ fn create_page_view(
     let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
     let request_context = context_of(context, spec.private)?;
     downloads_go_to(&request_context, &spec.settings.download_dir);
-    let (target, level) = (request_context.clone(), spec.settings.tracking);
+    let target = request_context.clone();
+    let (level, autofill, engine_passwords) = (
+        spec.settings.tracking,
+        spec.settings.general_autofill,
+        spec.settings.password_autosave,
+    );
     request_context.when_ready(move |ready| {
         if ready.is_ok() {
             apply_tracking(&target, level);
+            apply_autofill(&target, autofill, engine_passwords);
         }
     });
     let view = cef_view::ContentView::create_with(
