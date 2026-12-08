@@ -838,6 +838,35 @@ pub fn collect_garbage(conn: &Connection, root: &Path) -> storage::Result<usize>
     Ok(removed)
 }
 
+/// Outcome of deferred post-paint extension maintenance.
+#[derive(Debug, Default)]
+pub struct DeferredMaintenance {
+    pub removed_dirs: usize,
+    pub equipped: Vec<String>,
+    pub refreshed: Option<(Vec<Installed>, Vec<Wanted>)>,
+}
+
+/// Runs extension store cleanup (`collect_garbage` + `equip_installed`) off the
+/// critical startup path; if any installed extension was newly equipped, returns
+/// the refreshed `(installed, wanted)` lists so the running shell stays in sync.
+pub fn run_deferred_maintenance(
+    conn: &Connection,
+    root: &Path,
+) -> storage::Result<DeferredMaintenance> {
+    let removed_dirs = collect_garbage(conn, root)?;
+    let equipped = equip_installed(conn, root)?;
+    let refreshed = if equipped.is_empty() {
+        None
+    } else {
+        Some(installed_and_wanted(conn, root)?)
+    };
+    Ok(DeferredMaintenance {
+        removed_dirs,
+        equipped,
+        refreshed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,6 +1417,24 @@ mod tests {
         assert_eq!(collect_garbage(&conn, &root).unwrap(), 0);
         // A root that is not there is nothing to collect.
         assert_eq!(collect_garbage(&conn, &dir.path().join("none")).unwrap(), 0);
+    }
+
+    #[test]
+    fn deferred_maintenance_cleans_garbage_and_returns_refreshed_state() {
+        let mut conn = conn();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("extensions");
+        let pkg = package(
+            r#"{"manifest_version":3,"name":"E","version":"1.0","background":{"service_worker":"bg.js"}}"#,
+        );
+        let staged = stage(&root, &pkg, "local", NewState::default()).unwrap();
+        let installed = record(&mut conn, &staged).unwrap().installed;
+        let stale = root.join(&installed.id).join("0.1-11111111");
+        fs::create_dir_all(&stale).unwrap();
+        let outcome = run_deferred_maintenance(&conn, &root).unwrap();
+        assert_eq!(outcome.removed_dirs, 1);
+        assert!(!stale.exists());
+        assert!(root.join(WINDOWS_CHECKED).is_file());
     }
 
     #[test]

@@ -180,6 +180,30 @@ pub fn chrome_package_address(id: &str, engine_version: Option<&str>) -> url::Ur
     address
 }
 
+/// Where the Chrome Web Store answers over `https` whether an update of the
+/// extension `id` is available (`response=updatecheck`), without downloading
+/// the `.crx` package when up-to-date.
+pub fn chrome_update_check(
+    id: &str,
+    current_version: Option<&str>,
+    engine_version: Option<&str>,
+) -> url::Url {
+    let version = version_or(engine_version, "140.0.0.0");
+    let installed = version_or(current_version, "0.0.0.0");
+    let mut address = url::Url::parse("https://clients2.google.com/service/update2/crx")
+        .expect("a fixed address");
+    address
+        .query_pairs_mut()
+        .append_pair("response", "updatecheck")
+        .append_pair("prodversion", version)
+        .append_pair("acceptformat", "crx3")
+        .append_pair(
+            "x",
+            &format!("id={id}&v={installed}&installsource=ondemand&uc"),
+        );
+    address
+}
+
 /// Where Edge's update service says, over `https`, where the package of the
 /// extension `id` is, which version it is and what its SHA-256 is. The
 /// query is the one seen answered: without `v=0.0.0.0` (a version older
@@ -241,11 +265,54 @@ fn on_edge_download_network(url: &url::Url) -> bool {
             if host.len() > EDGE_DOWNLOAD_SUFFIX.len() && host.ends_with(EDGE_DOWNLOAD_SUFFIX))
 }
 
-/// Reads the answer of Edge's update service about the extension `id`.
-/// Only what the answer says about that extension counts, and only if both
-/// it and its package are "ok"; the address must be on Microsoft's download
-/// network, and the SHA-256 must be there.
-pub fn parse_update_check(answer: &[u8], id: &str) -> Result<EdgePackage, UpdateCheckError> {
+/// The package of an extension of Chrome Web Store, as its update service
+/// describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromePackage {
+    pub codebase: url::Url,
+    pub version: String,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// Answer of the Chrome Web Store `response=updatecheck` service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromeUpdate {
+    UpToDate,
+    Available(ChromePackage),
+}
+
+fn is_valid_extension_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    !parts.is_empty()
+        && parts.len() <= 4
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 10 && part.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
+/// True when `candidate` is strictly newer than `current` (comparing up to
+/// 4 numeric dot-separated components, trailing zeros padded).
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let parse = |v: &str| -> Option<[u64; 4]> {
+        if !is_valid_extension_version(v) {
+            return None;
+        }
+        let mut out = [0u64; 4];
+        for (i, part) in v.split('.').enumerate() {
+            out[i] = part.parse::<u64>().ok()?;
+        }
+        Some(out)
+    };
+    match (parse(candidate), parse(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn extract_app_updatecheck(
+    answer: &[u8],
+    id: &str,
+) -> Result<Vec<(String, String)>, UpdateCheckError> {
     use UpdateCheckError::{BadAnswer, NotInStore};
     let text = std::str::from_utf8(answer).map_err(|_| BadAnswer("it is not text"))?;
     let mut app_status: Option<String> = None;
@@ -276,13 +343,58 @@ pub fn parse_update_check(answer: &[u8], id: &str) -> Result<EdgePackage, Update
             _ => {}
         }
     }
-    // An answer about another extension than the one asked for is no
-    // answer.
     let app_status = app_status.ok_or(BadAnswer("it is not about the extension asked for"))?;
     if app_status != "ok" {
         return Err(NotInStore);
     }
-    let check = check.ok_or(BadAnswer("it names no package"))?;
+    check.ok_or(BadAnswer("it names no package"))
+}
+
+/// Reads the answer of the Chrome Web Store `response=updatecheck` service
+/// about the extension `id`.
+pub fn parse_chrome_update_check(
+    answer: &[u8],
+    id: &str,
+) -> Result<ChromeUpdate, UpdateCheckError> {
+    use UpdateCheckError::{BadAnswer, NotInStore};
+    let check = extract_app_updatecheck(answer, id)?;
+    match attribute(&check, "status") {
+        Some("noupdate") => return Ok(ChromeUpdate::UpToDate),
+        Some("ok") => {}
+        _ => return Err(NotInStore),
+    }
+    let codebase = attribute(&check, "codebase")
+        .and_then(|codebase| url::Url::parse(codebase).ok())
+        .ok_or(BadAnswer("it gives no address"))?;
+    if codebase.scheme() != "https"
+        || !codebase.username().is_empty()
+        || codebase.password().is_some()
+        || codebase.host_str().is_none()
+    {
+        return Err(BadAnswer("the address is not a safe https URL"));
+    }
+    let version = attribute(&check, "version")
+        .filter(|version| is_valid_extension_version(version))
+        .ok_or(BadAnswer("it gives no version"))?
+        .to_string();
+    let sha256 = match attribute(&check, "hash_sha256") {
+        Some(raw) => Some(hex_sha256(raw).ok_or(BadAnswer("it gives a bad checksum"))?),
+        None => None,
+    };
+    Ok(ChromeUpdate::Available(ChromePackage {
+        codebase,
+        version,
+        sha256,
+    }))
+}
+
+/// Reads the answer of Edge's update service about the extension `id`.
+/// Only what the answer says about that extension counts, and only if both
+/// it and its package are "ok"; the address must be on Microsoft's download
+/// network, and the SHA-256 must be there.
+pub fn parse_update_check(answer: &[u8], id: &str) -> Result<EdgePackage, UpdateCheckError> {
+    use UpdateCheckError::{BadAnswer, NotInStore};
+    let check = extract_app_updatecheck(answer, id)?;
     if attribute(&check, "status") != Some("ok") {
         return Err(NotInStore);
     }
@@ -295,13 +407,7 @@ pub fn parse_update_check(answer: &[u8], id: &str) -> Result<EdgePackage, Update
         ));
     }
     let version = attribute(&check, "version")
-        .filter(|version| {
-            let parts: Vec<&str> = version.split('.').collect();
-            parts.len() <= 4
-                && parts.iter().all(|part| {
-                    !part.is_empty() && part.len() <= 10 && part.chars().all(|c| c.is_ascii_digit())
-                })
-        })
+        .filter(|version| is_valid_extension_version(version))
         .ok_or(BadAnswer("it gives no version"))?
         .to_string();
     let sha256 = attribute(&check, "hash_sha256")
@@ -536,6 +642,39 @@ pub async fn fetch(
             other => other,
         },
     }
+}
+
+/// Checks the Chrome Web Store for an update to `id` via lightweight XML
+/// `response=updatecheck`, avoiding a full `.crx` download when up-to-date.
+pub async fn check_chrome_update(
+    fetcher: &Fetcher,
+    id: &str,
+    current_version: Option<&str>,
+    engine_version: Option<&str>,
+) -> Result<ChromeUpdate, FetchError> {
+    let check = chrome_update_check(id, current_version, engine_version);
+    let answer = match fetcher
+        .get(&check, AGENT, MAX_UPDATE_CHECK_BYTES, UPDATE_CHECK_TIMEOUT)
+        .await
+    {
+        Ok(answer) => answer,
+        Err(DownloadError::Status(204 | 404)) => {
+            return Err(FetchError::NotInStore(Store::ChromeWebStore))
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let parsed = parse_chrome_update_check(&answer, id).map_err(|err| match err {
+        UpdateCheckError::NotInStore => FetchError::NotInStore(Store::ChromeWebStore),
+        bad => FetchError::BadAnswer(bad),
+    })?;
+    Ok(match (parsed, current_version) {
+        (ChromeUpdate::Available(pkg), Some(current))
+            if !is_newer_version(&pkg.version, current) =>
+        {
+            ChromeUpdate::UpToDate
+        }
+        (other, _) => other,
+    })
 }
 
 async fn fetch_chrome(
@@ -904,6 +1043,52 @@ mod tests {
                 .as_str()
                 .contains("prodversion=142.0.3595.53&"));
         }
+    }
+
+    #[test]
+    fn chrome_update_check_xml_and_version_comparison() {
+        let url = chrome_update_check(ID, Some("1.2.3"), Some("158.0.7.0"));
+        assert_eq!(url.host_str(), Some("clients2.google.com"));
+        assert!(url.as_str().contains("response=updatecheck"));
+        assert!(url.as_str().contains("prodversion=158.0.7.0"));
+        assert!(url.as_str().contains("v%3D1.2.3"));
+
+        let up_to_date = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><gupdate xmlns="http://www.google.com/update2/response" protocol="2.0"><app appid="{ID}" status="ok"><updatecheck status="noupdate"/></app></gupdate>"#
+        );
+        assert_eq!(
+            parse_chrome_update_check(up_to_date.as_bytes(), ID).unwrap(),
+            ChromeUpdate::UpToDate
+        );
+
+        let available = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><gupdate xmlns="http://www.google.com/update2/response" protocol="2.0"><app appid="{ID}" status="ok"><updatecheck status="ok" codebase="https://clients2.googleusercontent.com/crx/blobs/abc?a=1&amp;b=2" version="1.10.0" hash_sha256="{}"/></app></gupdate>"#,
+            "a".repeat(64)
+        );
+        assert_eq!(
+            parse_chrome_update_check(available.as_bytes(), ID).unwrap(),
+            ChromeUpdate::Available(ChromePackage {
+                codebase: url::Url::parse(
+                    "https://clients2.googleusercontent.com/crx/blobs/abc?a=1&b=2"
+                )
+                .unwrap(),
+                version: "1.10.0".into(),
+                sha256: Some([0xAA; 32]),
+            })
+        );
+
+        // Plain HTTP codebase is refused for Chrome Web Store.
+        let insecure = available.replace("https://", "http://");
+        assert!(matches!(
+            parse_chrome_update_check(insecure.as_bytes(), ID),
+            Err(UpdateCheckError::BadAnswer(_))
+        ));
+
+        assert!(is_newer_version("1.10.0", "1.2.0"));
+        assert!(is_newer_version("2.0", "1.9.9.9"));
+        assert!(!is_newer_version("1.2.0.0", "1.2"));
+        assert!(!is_newer_version("1.1.9", "1.2.0"));
+        assert!(!is_newer_version("bad", "1.2.0"));
     }
 
     /// The answer of Edge's update service, as it was seen for uBlock Origin.

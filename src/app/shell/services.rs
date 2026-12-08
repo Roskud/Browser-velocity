@@ -95,25 +95,44 @@ impl Core {
         self.filter.set_enabled(self.settings.adblock_enabled);
     }
 
-    /// Loads caches that are not needed for the first paint.
+    /// Loads caches and runs deferred extension store maintenance that are not
+    /// needed for the first paint.
     pub fn load_startup_caches(&mut self) {
+        let extensions_root = crate::extensions::store::root_of(self.profile_paths.dir());
         self.db_then(
-            |conn| {
+            move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT host, data FROM favicons ORDER BY updated_at DESC LIMIT 400",
                 )?;
-                let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(Into::into)
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let maintenance =
+                    crate::extensions::store::run_deferred_maintenance(conn, &extensions_root)
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(%err, "deferred extension maintenance failed");
+                            Default::default()
+                        });
+                Ok((rows, maintenance))
             },
             |app, result| {
-                if let Ok(rows) = result {
+                if let Ok((rows, maintenance)) = result {
                     // Oldest first, so the most recently updated of these
                     // ends up least likely to be evicted first.
                     for (host, data) in rows.into_iter().rev() {
                         app.core.remember_loaded_favicon(host, data);
+                    }
+                    if maintenance.removed_dirs > 0 {
+                        tracing::debug!(
+                            removed = maintenance.removed_dirs,
+                            "deferred extension garbage collected"
+                        );
+                    }
+                    if let Some((installed, wanted)) = maintenance.refreshed {
+                        app.core.extensions_installed = installed;
+                        app.core.extensions_wanted = wanted;
                     }
                     // The bookmarks bar shows them too.
                     app.core.bookmarks_rev += 1;
