@@ -499,6 +499,12 @@ fn ui_event(flavor: UrlFlavor, sink: &ViewSink, event: cef_view::ViewEvent) {
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
         Cef::Created => tracing::debug!("a UI page of CEF's was made"),
         Cef::CreateFailed(err) => tracing::error!(%err, "a UI page could not be made"),
+        // ERR_ABORTED: the load was ended on purpose - another document
+        // asked for, or the view closed while it loaded (a window made
+        // for a moved tab and closed again at once).
+        Cef::LoadFailed { code: -3, url, .. } => {
+            tracing::debug!(%url, "a UI document's load was ended before it was done")
+        }
         Cef::LoadFailed { code, text, url } => {
             tracing::error!(code, %text, %url, "a UI document did not load")
         }
