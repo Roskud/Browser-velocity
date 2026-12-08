@@ -685,6 +685,15 @@ impl BrowserWindow {
         if let Some(view) = self.active_view() {
             view.place(layout.content(), epoch);
         }
+        #[cfg(windows)]
+        if chrome.height > 0.0 && !self.minimized {
+            self.chrome.raise();
+            if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
+                if open.shown {
+                    overlay.raise();
+                }
+            }
+        }
     }
 
     /// Shows the address of the link under the pointer of the tab in front
@@ -1352,6 +1361,10 @@ impl BrowserWindow {
                 let mark = Instant::now();
                 view.raise();
                 view.set_visible(true);
+                // A native Chrome child can temporarily cover the toolbar
+                // while CEF places it. Keep the toolbar in front for input.
+                #[cfg(windows)]
+                self.chrome.raise();
                 // A popup that is open stays above the tab.
                 if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
                     if open.shown {

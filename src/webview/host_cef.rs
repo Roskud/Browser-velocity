@@ -609,6 +609,26 @@ impl UiView {
         self.view.raise();
     }
 
+    pub(crate) fn receives_pointer_at(&self, x: i32, y: i32) -> bool {
+        use windows::Win32::{
+            Foundation::{HWND, POINT},
+            UI::WindowsAndMessaging::{
+                ChildWindowFromPointEx, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+            },
+        };
+        let Some(hwnd) = self.view.hwnd() else {
+            return false;
+        };
+        // SAFETY: the live toolbar is a direct child of this parent.
+        unsafe {
+            ChildWindowFromPointEx(
+                HWND(self.parent_hwnd as *mut _),
+                POINT { x, y },
+                CWP_SKIPDISABLED | CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT,
+            ) == HWND(hwnd as *mut _)
+        }
+    }
+
     pub fn open_devtools(&self) {
         self.view.open_devtools();
     }

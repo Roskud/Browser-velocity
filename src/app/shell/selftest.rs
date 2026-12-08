@@ -1619,6 +1619,12 @@ fn step_geometry(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
                 rect.2, rect.3, client.0, expected
             ));
         }
+        if !win
+            .chrome_view()
+            .receives_pointer_at(client.0 / 2, (62.0 * scale).round() as i32)
+        {
+            return Poll::Fail("the address bar is covered by another native view".into());
+        }
         let content = win.active_view().and_then(|view| view.geometry(parent));
         let Some((content_rect, _)) = content else {
             return Poll::Fail("cannot read tab geometry".into());
