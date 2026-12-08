@@ -5201,6 +5201,19 @@ struct DozenTabsCheck {
     stalls_before: usize,
     /// How many of them had a view of their own when all had loaded.
     made: usize,
+    /// The engine's page processes before the tabs opened, and at the most
+    /// while they were open.
+    renderers_before: usize,
+    renderers_open: usize,
+}
+
+/// How many page (renderer) processes the engine has now.
+fn renderer_count(app: &App) -> usize {
+    app.core
+        .engine_processes()
+        .iter()
+        .filter(|process| process.kind == "renderer")
+        .count()
 }
 
 /// A dozen tabs opened at once behind the one in front (as from a folder of
@@ -5211,6 +5224,7 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(window) = main_window_id(&app.windows, test.first_tab) else {
         return Poll::Fail("no window".into());
     };
+    let renderers = renderer_count(app);
     let core = &mut app.core;
     let Some(win) = app.windows.get_mut(&window) else {
         return Poll::Fail("no window".into());
@@ -5236,6 +5250,8 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             loaded_in: None,
             stalls_before,
             made: 0,
+            renderers_before: renderers,
+            renderers_open: 0,
         });
         return Poll::Pending;
     }
@@ -5259,6 +5275,7 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .iter()
             .filter(|tab| win.view(**tab).is_some())
             .count();
+        check.renderers_open = renderers;
         for tab in check.tabs.clone() {
             win.close_tab(core, tab);
         }
@@ -5266,6 +5283,11 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Pending;
     }
     if check.started.elapsed() < Duration::from_secs(1) {
+        return Poll::Pending;
+    }
+    // The pages' processes end with their tabs (the engine may keep one a
+    // moment for reuse): none is left behind for good.
+    if renderers > check.renderers_before && check.started.elapsed() < Duration::from_secs(10) {
         return Poll::Pending;
     }
     let left = check
@@ -5282,8 +5304,15 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         check.loaded_in.unwrap_or_default().as_millis(),
         counters.webview_create_max_ms
     );
+    let line = format!(
+        "{line}; the engine's page processes: {} before, {} with the tabs open, {renderers} after",
+        check.renderers_before, check.renderers_open
+    );
     if left > 0 {
         return Poll::Fail(format!("not every tab closed: {line}"));
+    }
+    if renderers > check.renderers_before {
+        return Poll::Fail(format!("page processes were left behind: {line}"));
     }
     if !new_stalls.is_empty() {
         return Poll::Fail(format!(
