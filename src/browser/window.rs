@@ -253,6 +253,8 @@ pub struct BrowserWindow {
     overlay: Option<UiView>,
     overlay_token: Option<String>,
     overlay_open: Option<OverlayOpen>,
+    /// The last popup closed: its kind, whether it had been shown, and why.
+    last_overlay_close: Option<(String, bool, &'static str)>,
     overlay_generation: u64,
     /// An extension's window that is open (see `extension_popup`).
     extension_popup: Option<extension_popup::ExtensionPopup>,
@@ -501,6 +503,7 @@ impl BrowserWindow {
             overlay: None,
             overlay_token: None,
             overlay_open: None,
+            last_overlay_close: None,
             overlay_generation: 0,
             extension_popup: None,
             extension_popup_closed: None,
@@ -2344,6 +2347,11 @@ impl BrowserWindow {
         }
     }
 
+    /// How many popups were asked for so far, and how the last one closed.
+    pub fn overlay_history(&self) -> (u64, Option<&(String, bool, &'static str)>) {
+        (self.overlay_generation, self.last_overlay_close.as_ref())
+    }
+
     /// Has the open popup been placed and revealed?
     pub fn overlay_is_shown(&self) -> bool {
         self.overlay_open.as_ref().map(|o| o.shown).unwrap_or(false)
@@ -2500,6 +2508,7 @@ impl BrowserWindow {
     ) -> Option<(String, Option<u64>)> {
         let open = self.overlay_open.take()?;
         tracing::debug!(kind = %open.kind, shown = open.shown, why, "popup closed");
+        self.last_overlay_close = Some((open.kind.clone(), open.shown, why));
         if open.kind == "page_menu" {
             // The engine is waiting for the menu's outcome. If it was already
             // answered this does nothing; otherwise the menu was dismissed.

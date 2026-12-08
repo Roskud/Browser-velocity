@@ -2691,6 +2691,8 @@ struct TypingCheck {
     asked_downs: bool,
     /// What window was under the pointer after the click.
     under: String,
+    /// Popups asked for before the click.
+    asked_before: u64,
 }
 
 /// What a user types after a click on the address bar reaches it: the
@@ -2725,10 +2727,11 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
             answer: Arc::new(std::sync::Mutex::new(None)),
             asked_downs: false,
             under: String::new(),
+            asked_before: win.overlay_history().0,
         };
         ask(
             win.chrome_view(),
-            "(() => { window.__velocityDowns = 0; document.addEventListener('mousedown', () => { window.__velocityDowns += 1; }, true); const r = document.getElementById('omnibox').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
+            "(() => { window.__velocityDowns = 0; window.__velocityClicks = 0; document.addEventListener('mousedown', () => { window.__velocityDowns += 1; }, true); document.addEventListener('click', () => { window.__velocityClicks += 1; }, true); const r = document.getElementById('omnibox').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
             &check.answer,
         );
         test.typing = Some(check);
@@ -2765,17 +2768,23 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                 if !check.asked_downs {
                     // What the toolbar's document heard, before saying so.
                     check.asked_downs = true;
-                    ask(win.chrome_view(), "window.__velocityDowns", &check.answer);
+                    ask(
+                        win.chrome_view(),
+                        "[window.__velocityDowns, window.__velocityClicks]",
+                        &check.answer,
+                    );
                     check.under = system_input::window_at_pointer(win);
                     return Poll::Pending;
                 }
                 let Some(downs) = answer else {
                     return Poll::Pending;
                 };
+                let (asked, last) = win.overlay_history();
                 return Poll::Fail(format!(
-                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; the toolbar's document heard {downs} press(es) of the button; under the pointer: {}; focus: {})",
+                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; asked for {} popup(s) since the click, the last closed: {last:?}; the toolbar's document heard [presses, clicks] {downs}; under the pointer: {}; focus: {})",
                     win.overlay_kind(),
                     win.overlay_is_shown(),
+                    asked - check.asked_before,
                     check.under,
                     system_input::focus()
                 ));
@@ -2805,6 +2814,9 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                 return Poll::Pending;
             };
             let focus = system_input::focus();
+            let open = win.overlay_kind().map(str::to_owned);
+            let last = win.overlay_history().1.cloned();
+            let focus = format!("{focus}; popup open: {open:?}, the last closed: {last:?}");
             win.dismiss_overlay(core, "self-test");
             if answer.contains(TYPED) {
                 Poll::Pass(format!(
