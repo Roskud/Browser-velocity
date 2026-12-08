@@ -1399,11 +1399,14 @@ wrap_focus_handler! {
         /// A page that is not on the screen never takes the keyboard: a
         /// view made or loaded in the background (a tab opened behind, the
         /// spare view) would otherwise take it from the one the user is
-        /// typing into, as the engine focuses a new page by itself.
+        /// typing into. Nor does a page take it for a load of its own, as in
+        /// Chrome: what the user types into the address bar while the page
+        /// loads (or a script sends it elsewhere) stays there; the browser
+        /// gives the page the keyboard itself when the user goes to it.
         fn on_set_focus(&self, _browser: Option<&mut Browser>, source: FocusSource) -> i32 {
-            let refused = !self.shared.visible.get();
+            let refused = !self.shared.visible.get() || source == FocusSource::NAVIGATION;
             if refused {
-                tracing::debug!(?source, "a hidden page asked for the focus; refused");
+                tracing::debug!(?source, "a page asked for the focus; refused");
             }
             i32::from(refused)
         }
