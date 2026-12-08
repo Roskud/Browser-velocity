@@ -252,6 +252,11 @@ jobs:
             if (Test-Path $log) {
               Get-Content $log -Tail 250 | Out-Host
               Copy-Item $log "dist\selftest-browser-$label.log"
+              Write-Host "===== self-test steps ($label) ====="
+              Select-String -Path $log -Pattern 'self-test step' | ForEach-Object {
+                $line = $_.Line
+                Write-Host $line.Substring(0, [Math]::Min(600, $line.Length))
+              }
             }
             return ($finished -and $process.ExitCode -eq 0)
           }

@@ -6712,6 +6712,39 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         );
         return Poll::Pending;
     }
+    // Waiting for them to start and looking at the screen, then taking
+    // them away: no report of the engine's is waited for here (the one that
+    // said they run was read before).
+    if test.users_extensions_phase == 10 {
+        if test
+            .settle_since
+            .is_some_and(|since| since.elapsed() < Duration::from_secs(5))
+        {
+            return Poll::Pending;
+        }
+        if let Err(stray) = stray_windows(app) {
+            return Poll::Fail(format!("with the user's extensions running: {stray}"));
+        }
+        test.users_extensions_phase = 11;
+    }
+    if test.users_extensions_phase == 11 {
+        test.users_extensions_phase = 2;
+        let ids: Vec<String> = test
+            .users_extensions
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        app.core.db_then(
+            move |conn| {
+                for id in &ids {
+                    store::remove(conn, &root, id)?;
+                }
+                Ok(())
+            },
+            move |app, _| sync(app, slot),
+        );
+        return Poll::Pending;
+    }
     let Some(report) = test
         .users_extensions_report
         .lock()
@@ -6750,36 +6783,6 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         // own), then look at what is shown.
         test.users_extensions_phase = 10;
         test.settle_since = Some(Instant::now());
-        return Poll::Pending;
-    }
-    if test.users_extensions_phase == 10 {
-        if test
-            .settle_since
-            .is_some_and(|since| since.elapsed() < Duration::from_secs(5))
-        {
-            return Poll::Pending;
-        }
-        if let Err(stray) = stray_windows(app) {
-            return Poll::Fail(format!("with the user's extensions running: {stray}"));
-        }
-        test.users_extensions_phase = 11;
-    }
-    if test.users_extensions_phase == 11 {
-        test.users_extensions_phase = 2;
-        let ids: Vec<String> = test
-            .users_extensions
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect();
-        app.core.db_then(
-            move |conn| {
-                for id in &ids {
-                    store::remove(conn, &root, id)?;
-                }
-                Ok(())
-            },
-            move |app, _| sync(app, slot),
-        );
         return Poll::Pending;
     }
     let left: Vec<String> = test
