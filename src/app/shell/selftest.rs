@@ -663,6 +663,10 @@ pub struct SelfTest {
     tab_move: Option<TabMoveCheck>,
     /// The address bar typed in as a user does (`step_address_bar_typing`).
     typing: Option<TypingCheck>,
+    /// The tabs before the user's extensions came, and when they went:
+    /// the tabs they opened (welcome, farewell) are closed after them.
+    users_tabs_before: Vec<TabId>,
+    users_done_at: Option<Instant>,
     frozen: Option<FrozenCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
@@ -1340,6 +1344,8 @@ impl SelfTest {
             extension_windows: None,
             tab_move: None,
             typing: None,
+            users_tabs_before: Vec::new(),
+            users_done_at: None,
             frozen: None,
             settle_since: None,
             webauthn: None,
@@ -2682,6 +2688,9 @@ struct TypingCheck {
     phase: u8,
     since: Instant,
     answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked_downs: bool,
+    /// What window was under the pointer after the click.
+    under: String,
 }
 
 /// What a user types after a click on the address bar reaches it: the
@@ -2714,10 +2723,12 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
             phase: 0,
             since: Instant::now(),
             answer: Arc::new(std::sync::Mutex::new(None)),
+            asked_downs: false,
+            under: String::new(),
         };
         ask(
             win.chrome_view(),
-            "(() => { const r = document.getElementById('omnibox').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
+            "(() => { window.__velocityDowns = 0; document.addEventListener('mousedown', () => { window.__velocityDowns += 1; }, true); const r = document.getElementById('omnibox').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
             &check.answer,
         );
         test.typing = Some(check);
@@ -2751,10 +2762,21 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                 return Poll::Pending;
             }
             if win.overlay_kind() != Some("omnibox") || !win.overlay_is_shown() {
+                if !check.asked_downs {
+                    // What the toolbar's document heard, before saying so.
+                    check.asked_downs = true;
+                    ask(win.chrome_view(), "window.__velocityDowns", &check.answer);
+                    check.under = system_input::window_at_pointer(win);
+                    return Poll::Pending;
+                }
+                let Some(downs) = answer else {
+                    return Poll::Pending;
+                };
                 return Poll::Fail(format!(
-                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; focus: {})",
+                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; the toolbar's document heard {downs} press(es) of the button; under the pointer: {}; focus: {})",
                     win.overlay_kind(),
                     win.overlay_is_shown(),
+                    check.under,
                     system_input::focus()
                 ));
             }
@@ -2880,6 +2902,61 @@ mod system_input {
         }
     }
 
+    /// Which of the browser's windows is under the pointer: the toolbar's,
+    /// the popup's, the tab's, or another (by its class).
+    pub fn window_at_pointer(win: &BrowserWindow) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, WindowFromPoint, GA_PARENT,
+        };
+        let mut point = POINT::default();
+        // SAFETY: plain queries.
+        let under = unsafe {
+            if GetCursorPos(&mut point).is_err() {
+                return "unknown".into();
+            }
+            WindowFromPoint(point)
+        };
+        let ours = [
+            ("the toolbar", win.chrome_view().native_window()),
+            (
+                "the popup",
+                win.overlay_view().and_then(|view| view.native_window()),
+            ),
+            (
+                "the tab",
+                win.active_view().and_then(|view| view.native_window()),
+            ),
+        ];
+        // The window under the pointer, or one it is in.
+        let mut hwnd = under;
+        for _ in 0..6 {
+            if hwnd.0.is_null() {
+                break;
+            }
+            if let Some((name, _)) = ours.iter().find(|(_, own)| *own == Some(hwnd.0 as isize)) {
+                return format!("{name} ({} at {},{})", class_of(under), point.x, point.y);
+            }
+            // SAFETY: a plain query.
+            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        }
+        format!(
+            "another window: {} at {},{}",
+            class_of(under),
+            point.x,
+            point.y
+        )
+    }
+
+    fn class_of(hwnd: HWND) -> String {
+        if hwnd.0.is_null() {
+            return "none".to_string();
+        }
+        let mut name = [0u16; 64];
+        // SAFETY: a buffer of the size given.
+        let length = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+        String::from_utf16_lossy(&name[..length])
+    }
+
     /// Which window has the keyboard's focus, and which is in front, by
     /// their classes.
     pub fn focus() -> String {
@@ -2917,6 +2994,10 @@ mod system_input {
     pub fn type_text(_text: &str) {}
 
     pub fn focus() -> String {
+        String::new()
+    }
+
+    pub fn window_at_pointer(_win: &BrowserWindow) -> String {
         String::new()
     }
 }
@@ -6615,6 +6696,12 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     let Some(from) = std::env::var_os(USERS_EXTENSIONS) else {
         return Poll::Skip(format!("{USERS_EXTENSIONS} names no extensions to run"));
     };
+    if first {
+        test.users_tabs_before = main_window_id(&app.windows, test.first_tab)
+            .and_then(|id| app.windows.get(&id))
+            .map(|win| win.strip.tabs().iter().map(|tab| tab.id).collect())
+            .unwrap_or_default();
+    }
     if !app.core.extensions_allowed {
         return Poll::Skip("extensions are not allowed in this run (--allow-extensions)".into());
     }
@@ -6807,8 +6894,36 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         .iter()
         .map(|(id, _)| named(id))
         .collect();
+    // What they opened as they came and went (a page of welcome, one of
+    // farewell) is closed, a moment after they went: the steps after them
+    // see the browser as it was.
+    let done_at = *test.users_done_at.get_or_insert_with(Instant::now);
+    if done_at.elapsed() < Duration::from_secs(2) {
+        // The report was read: it is put back for the next turn.
+        if let Ok(mut slot) = test.users_extensions_report.lock() {
+            *slot = Some(report);
+        }
+        return Poll::Pending;
+    }
+    let opened: Vec<TabId> = main_window_id(&app.windows, test.first_tab)
+        .and_then(|id| app.windows.get(&id))
+        .map(|win| {
+            win.strip
+                .tabs()
+                .iter()
+                .map(|tab| tab.id)
+                .filter(|id| !test.users_tabs_before.contains(id))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    {
+        win.close_tabs(&mut app.core, &opened);
+    }
     Poll::Pass(format!(
-        "installed, the engine ran every one of them, and removed, it had them no more: {}",
+        "installed, the engine ran every one of them, and removed, it had them no more ({} page(s) they opened closed after them): {}",
+        opened.len(),
         names.join(", ")
     ))
 }

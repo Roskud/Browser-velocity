@@ -43,6 +43,9 @@ use crate::extensions::{
     EngineReport,
 };
 
+/// The engine ended a load before it was done (`net::ERR_ABORTED`).
+const ERR_ABORTED: i32 = -3;
+
 /// Where the hidden pages are made: off every screen and one pixel large.
 /// CEF shows a page of Chrome's runtime whatever its window was made as,
 /// and one in sight would cover the browser's own.
@@ -159,6 +162,9 @@ struct Removal {
     made_folder: Option<PathBuf>,
     was_enabled: bool,
     asked: Cell<bool>,
+    /// Loads of its page the engine ended before they were done (the
+    /// extension starting again just then), tried again so far.
+    retries: Cell<u8>,
 }
 
 impl Removal {
@@ -635,6 +641,14 @@ impl Job {
                     return;
                 };
                 if job.removal.borrow().is_none() {
+                    // An aborted load is tried again once the removal is
+                    // there (`on_removal_event`).
+                    if let ViewEvent::LoadFailed {
+                        code: ERR_ABORTED, ..
+                    } = &event
+                    {
+                        return;
+                    }
                     if let ViewEvent::CreateFailed(err)
                     | ViewEvent::LoadFailed { text: err, .. }
                     | ViewEvent::RendererGone { text: err, .. } = &event
@@ -669,6 +683,7 @@ impl Job {
             made_folder,
             was_enabled,
             asked: Cell::new(false),
+            retries: Cell::new(0),
         };
         if let Some(err) = sync_failure.borrow_mut().take() {
             removal.clean_up();
@@ -680,6 +695,41 @@ impl Job {
     }
 
     fn on_removal_event(self: &Rc<Self>, event: ViewEvent) {
+        // The engine ended the page's load before it was done - the
+        // extension (just installed or turned on) starting again: loaded
+        // again a moment later, a few times.
+        if let ViewEvent::LoadFailed {
+            code: ERR_ABORTED, ..
+        } = &event
+        {
+            let again = {
+                let removal = self.removal.borrow();
+                let Some(removal) = removal.as_ref() else {
+                    return;
+                };
+                let again = !removal.asked.get() && removal.retries.get() < 3;
+                if again {
+                    removal.retries.set(removal.retries.get() + 1);
+                }
+                again
+            };
+            if again {
+                let number = self.number;
+                super::on_main_thread_after(std::time::Duration::from_millis(500), move || {
+                    let job = JOBS.with_borrow(|jobs| jobs.get(&number).cloned());
+                    let Some(job) = job else {
+                        return;
+                    };
+                    let removal = job.removal.borrow();
+                    if let Some(removal) = removal.as_ref() {
+                        removal
+                            .view
+                            .load_url(&format!("chrome-extension://{}/{REMOVAL_PAGE}", removal.id));
+                    }
+                });
+                return;
+            }
+        }
         let failed = match &event {
             ViewEvent::Loaded(_) => None,
             ViewEvent::CreateFailed(err) => Some(err.clone()),

@@ -625,6 +625,11 @@ impl UiView {
         geometry(self.view.hwnd()?, parent)
     }
 
+    /// The view's own window, once CEF has made it (for the self-test).
+    pub fn native_window(&self) -> Option<isize> {
+        self.view.hwnd()
+    }
+
     pub fn is_shown(&self) -> bool {
         self.view.hwnd().is_some_and(is_shown)
     }
@@ -1995,6 +2000,11 @@ impl ContentView {
         parent: windows::Win32::Foundation::HWND,
     ) -> Option<super::win_common::Geometry> {
         geometry(self.view.hwnd()?, parent)
+    }
+
+    /// The view's own window, once CEF has made it (for the self-test).
+    pub fn native_window(&self) -> Option<isize> {
+        self.view.hwnd()
     }
 
     pub fn is_shown(&self) -> bool {
