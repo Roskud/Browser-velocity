@@ -2960,6 +2960,25 @@ mod system_input {
             .map_err(|err| format!("the wheel could not be turned: {err}"))
     }
 
+    /// Does Windows animate what is within windows (its setting that the
+    /// engine's smooth scrolling follows)?
+    pub fn animations_on() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut on = windows::core::BOOL(0);
+        // SAFETY: a BOOL to write to, as the query asks.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut on as *mut windows::core::BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        on.as_bool()
+    }
+
     /// Types `text` as keys of the system's.
     pub fn type_text(text: &str) {
         let mut inputs = Vec::new();
@@ -3167,6 +3186,10 @@ mod system_input {
     }
 
     pub fn type_text(_text: &str) {}
+
+    pub fn animations_on() -> bool {
+        false
+    }
 
     pub fn wheel(
         _win: &BrowserWindow,
@@ -5117,6 +5140,9 @@ fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 number("wheels"),
                 number("scrolled"),
                 number("scrolls"),
+            ) + &format!(
+                "; the system animates within windows: {}",
+                system_input::animations_on()
             );
             if number("wheels") <= 0 || number("scrolled") <= 0 {
                 return Poll::Fail(format!("the wheel did not scroll the page: {line}"));
