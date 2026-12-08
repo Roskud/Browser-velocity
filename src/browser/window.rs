@@ -961,7 +961,9 @@ impl BrowserWindow {
         match created {
             Ok(view) => {
                 core.metrics.record_webview_creation(elapsed_ms);
-                core.filter_work = true;
+                if !view.filters_settled() {
+                    core.filter_work = true;
+                }
                 self.install_view(id, view, zoom, muted, &display_url);
                 true
             }
@@ -1012,11 +1014,12 @@ impl BrowserWindow {
     /// none. Called while the window is idle; costs one WebView creation
     /// then, so that the next new tab does not.
     pub fn prepare_spare_view(&mut self, core: &mut Core) {
-        if self.spare.is_some()
-            || !core.settings.preload_new_tab
-            // Data that is still to be cleared must not be opened first.
-            || core.pending_exit_clear.is_some()
-            || core.ensure_context(DEFAULT_CONTEXT).is_err()
+        if !can_prepare_spare_view(
+            self.spare.is_some(),
+            core.settings.preload_new_tab,
+            core.memory_short,
+            core.pending_exit_clear.is_some(),
+        ) || core.ensure_context(DEFAULT_CONTEXT).is_err()
         {
             return;
         }
@@ -1045,7 +1048,9 @@ impl BrowserWindow {
             Ok(view) => {
                 core.metrics
                     .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
-                core.filter_work = true;
+                if !view.filters_settled() {
+                    core.filter_work = true;
+                }
                 tracing::debug!("spare view prepared");
                 self.spare = Some(view);
             }
@@ -1542,6 +1547,9 @@ impl BrowserWindow {
 
     /// Unloads a background tab's WebView; it reloads when activated.
     pub fn discard_tab(&mut self, core: &mut Core, id: TabId) -> bool {
+        if core.memory_short {
+            self.drop_spare_view();
+        }
         if self.strip.active_id() == Some(id) {
             return false;
         }
@@ -2727,6 +2735,16 @@ fn page_protected(filter: &crate::privacy::FilterShared, url: &str) -> bool {
     }
 }
 
+/// Whether a spare view may be prepared right now.
+fn can_prepare_spare_view(
+    has_spare: bool,
+    preload_new_tab: bool,
+    memory_short: bool,
+    pending_exit_clear: bool,
+) -> bool {
+    !has_spare && preload_new_tab && !memory_short && !pending_exit_clear
+}
+
 /// The look asked of the window frame; `None` leaves it to the system.
 #[cfg(windows)]
 fn frame_theme(theme: crate::settings::Theme) -> Option<tao::window::Theme> {
@@ -2898,5 +2916,14 @@ mod tests {
         filter.set_enabled(false);
         assert!(!page_protected(&filter, "velocity://settings"));
         assert!(!page_protected(&filter, "https://docs.rs/"));
+    }
+
+    #[test]
+    fn spare_view_is_skipped_when_memory_is_short() {
+        assert!(super::can_prepare_spare_view(false, true, false, false));
+        assert!(!super::can_prepare_spare_view(false, true, true, false));
+        assert!(!super::can_prepare_spare_view(true, true, false, false));
+        assert!(!super::can_prepare_spare_view(false, false, false, false));
+        assert!(!super::can_prepare_spare_view(false, true, false, true));
     }
 }

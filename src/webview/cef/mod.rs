@@ -21,7 +21,10 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        mpsc::{self, RecvTimeoutError},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +48,101 @@ thread_local! {
     /// When CEF last asked for work, or a page of its was made or went:
     /// until a while after that, the loop comes back often (see `pump`).
     static LAST_ACTIVITY: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Earliest deadline CEF asked for (`on_schedule_message_pump_work` or
+/// `Runtime::schedule`), shared across threads so delayed work arms the
+/// pump timer without waking the UI thread until the deadline arrives.
+static NEXT_DUE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Channel to the background timer thread that wakes the UI loop when a
+/// delayed CEF deadline expires.
+static PUMP_TIMER: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
+
+fn record_due(at: Instant) {
+    if let Ok(mut due) = NEXT_DUE.lock() {
+        *due = Some(due.map_or(at, |current| current.min(at)));
+    }
+}
+
+fn take_due() -> Option<Instant> {
+    NEXT_DUE.lock().ok().and_then(|mut due| due.take())
+}
+
+fn peek_due() -> Option<Instant> {
+    NEXT_DUE.lock().ok().and_then(|due| *due)
+}
+
+fn start_pump_timer(wake: Wake) {
+    let (tx, rx) = mpsc::channel::<Instant>();
+    if let Ok(mut slot) = PUMP_TIMER.lock() {
+        *slot = Some(tx);
+    }
+    let spawned = std::thread::Builder::new()
+        .name("velocity-cef-timer".into())
+        .spawn(move || {
+            let mut next: Option<Instant> = None;
+            loop {
+                let request = match next {
+                    None => match rx.recv() {
+                        Ok(deadline) => deadline,
+                        Err(_) => return,
+                    },
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        match rx.recv_timeout(left) {
+                            Ok(deadline) => deadline,
+                            Err(RecvTimeoutError::Timeout) => {
+                                next = None;
+                                if let Some(due) = peek_due() {
+                                    if due <= Instant::now() {
+                                        (wake)(Duration::ZERO);
+                                    } else {
+                                        next = Some(due);
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                };
+                next = Some(next.map_or(request, |current| current.min(request)));
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(%err, "cannot start CEF pump timer thread");
+        if let Ok(mut slot) = PUMP_TIMER.lock() {
+            *slot = None;
+        }
+    }
+}
+
+fn stop_pump_timer() {
+    if let Ok(mut slot) = PUMP_TIMER.lock() {
+        *slot = None;
+    }
+    let _ = take_due();
+}
+
+/// Schedules a CEF pump turn after `delay`: immediate (`<= 1 ms`) wakes the
+/// UI loop at once; delayed work arms the background timer without waking the
+/// UI thread prematurely.
+fn schedule_from_cef(wake: &Wake, delay: Duration) {
+    if delay <= Duration::from_millis(1) {
+        record_due(Instant::now() + delay);
+        (wake)(Duration::ZERO);
+        return;
+    }
+    let at = Instant::now() + delay;
+    record_due(at);
+    let sent = PUMP_TIMER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|tx| tx.send(at).is_ok()))
+        .unwrap_or(false);
+    if !sent {
+        (wake)(delay);
+    }
 }
 
 /// Something of CEF's happened that may need turns it does not ask for.
@@ -124,8 +222,8 @@ pub fn stop() -> bool {
 pub const MAX_PUMP_DELAY: Duration = Duration::from_millis(33);
 
 /// The same once CEF has been quiet for [`BUSY_FOR`]: it asks for the work
-/// it knows of, and an idle browser is not to wake 30 times a second.
-pub const IDLE_PUMP_DELAY: Duration = Duration::from_millis(250);
+/// it knows of, and an idle browser is not to wake 4 times a second.
+pub const IDLE_PUMP_DELAY: Duration = Duration::from_secs(5);
 
 /// How long CEF counts as busy after it asked for work, or a page of its
 /// was made or went.
@@ -375,7 +473,7 @@ wrap_browser_process_handler! {
         }
 
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
-            (self.wake)(Duration::from_millis(delay_ms.max(0) as u64));
+            schedule_from_cef(&self.wake, Duration::from_millis(delay_ms.max(0) as u64));
         }
     }
 }
@@ -705,8 +803,6 @@ pub enum StartError {
 /// CEF, started in this process. Shut down with [`Runtime::shutdown`] once
 /// every browser has closed.
 pub struct Runtime {
-    /// When CEF asked for its next turn of work.
-    due: Cell<Option<Instant>>,
     last_pump: Cell<Instant>,
     /// CEF's root folder: every context's folder is in it.
     data_dir: PathBuf,
@@ -720,6 +816,7 @@ impl Runtime {
         if args.as_cmd_line().is_none() {
             return Err(StartError::CommandLine);
         }
+        start_pump_timer(wake.clone());
         let mut app = VelocityApp::new(wake, Arc::new(settings.switches.clone()));
         let cef_settings = Settings {
             // The browser and every sub-process are the same executable; the
@@ -742,11 +839,12 @@ impl Runtime {
             std::ptr::null_mut(),
         ) != 1
         {
+            stop_pump_timer();
             return Err(StartError::Initialize(settings.data_dir.clone()));
         }
         scheme::serve_all();
+        record_due(Instant::now());
         Ok(Runtime {
-            due: Cell::new(Some(Instant::now())),
             last_pump: Cell::new(Instant::now()),
             data_dir: settings.data_dir.clone(),
         })
@@ -757,10 +855,7 @@ impl Runtime {
         // Scheduling a maintenance timer is not browser lifecycle activity.
         // Keep its exact deadline without extending the busy fallback: CEF
         // schedules future work even while every page is idle.
-        let at = Instant::now() + delay;
-        if self.due.get().is_none_or(|due| at < due) {
-            self.due.set(Some(at));
-        }
+        record_due(Instant::now() + delay);
     }
 
     /// Does CEF's work if it is due. Returns when the loop should come back:
@@ -769,10 +864,10 @@ impl Runtime {
     /// [`IDLE_PUMP_DELAY`] once it is quiet.
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
-        let requested = self.due.get().is_some_and(|due| due <= now);
+        let requested = peek_due().is_some_and(|due| due <= now);
         let fallback = fallback_delay(now, LAST_ACTIVITY.get());
         if requested || now >= self.last_pump.get() + fallback {
-            self.due.set(None);
+            let _ = take_due();
             self.last_pump.set(now);
             let (regular, fallback) = PUMP_COUNTS.get();
             PUMP_COUNTS.set((
@@ -784,11 +879,12 @@ impl Runtime {
         // Creation and closure also require work before or after a live
         // browser exists. CEF does not schedule every required pump turn.
         let latest = self.last_pump.get() + fallback_delay(now, LAST_ACTIVITY.get());
-        self.due.get().map_or(latest, |due| due.min(latest))
+        peek_due().map_or(latest, |due| due.min(latest))
     }
 
     /// Stops CEF: every browser must have closed (`on_before_close`).
     pub fn shutdown(self) -> bool {
+        stop_pump_timer();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut idle_since = None;
         loop {
@@ -830,16 +926,16 @@ mod pump_tests {
 
     #[test]
     fn a_maintenance_timer_does_not_keep_the_fallback_busy() {
+        let _ = take_due();
         let now = Instant::now();
         let previous = LAST_ACTIVITY.replace(Some(now - BUSY_FOR - Duration::from_secs(1)));
         let runtime = Runtime {
-            due: Cell::new(None),
             last_pump: Cell::new(now),
             data_dir: PathBuf::new(),
         };
         runtime.schedule(Duration::from_secs(60));
         let delay = fallback_delay(Instant::now(), LAST_ACTIVITY.get());
-        let scheduled = runtime.due.get();
+        let scheduled = take_due();
         LAST_ACTIVITY.set(previous);
         assert_eq!(delay, IDLE_PUMP_DELAY);
         assert!(scheduled.is_some_and(|at| at >= now + Duration::from_secs(60)));
@@ -852,5 +948,31 @@ mod pump_tests {
         assert_eq!(fallback_delay(now, Some(now)), MAX_PUMP_DELAY);
         let quiet = now + BUSY_FOR + Duration::from_millis(1);
         assert_eq!(fallback_delay(quiet, Some(now)), IDLE_PUMP_DELAY);
+        assert!(IDLE_PUMP_DELAY >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn delayed_cef_work_does_not_wake_ui_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _ = take_due();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = wakes.clone();
+        let wake: Wake = Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        start_pump_timer(wake.clone());
+        schedule_from_cef(&wake, Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            0,
+            "delayed schedule must not wake UI thread immediately"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && wakes.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop_pump_timer();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }

@@ -349,43 +349,47 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 impl NetPolicy {
-    /// Whether a request is stopped. A page the user opens is checked as
-    /// such (the filter blocks it only when it is on the list itself).
-    pub fn blocks(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
-        let blocked = self.would_block(url, page_url, main_frame);
-        if blocked {
-            if let Some(report) = &self.blocked {
-                report(BlockedRequest {
-                    url: url.to_string(),
-                    page_host: host_of(page_url).unwrap_or_default(),
-                });
-            }
-        }
-        blocked
+    pub fn filter_enabled(&self) -> bool {
+        self.filter.as_ref().is_some_and(|f| f.is_enabled())
     }
 
-    /// [`NetPolicy::blocks`] without telling anyone.
-    pub fn would_block(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
+    fn check_block(&self, url: &str, page_url: &str, main_frame: bool) -> Option<String> {
         use crate::privacy::filter::RequestKind;
-        let Some(filter) = &self.filter else {
-            return false;
-        };
-        if !filter.is_enabled() {
-            return false;
-        }
-        let Some(host) = host_of(url) else {
-            return false;
-        };
+        let filter = self.filter.as_ref().filter(|f| f.is_enabled())?;
+        let host = host_of(url)?;
         let page_host = host_of(page_url).unwrap_or_else(|| host.clone());
         if !filter.protects(&page_host) {
-            return false;
+            return None;
         }
         let kind = if main_frame {
             RequestKind::MainFrame
         } else {
             RequestKind::Subresource
         };
-        filter.current().should_block(&host, &page_host, kind)
+        filter
+            .current()
+            .should_block(&host, &page_host, kind)
+            .then_some(page_host)
+    }
+
+    /// Whether a request is stopped. A page the user opens is checked as
+    /// such (the filter blocks it only when it is on the list itself).
+    pub fn blocks(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
+        let Some(page_host) = self.check_block(url, page_url, main_frame) else {
+            return false;
+        };
+        if let Some(report) = &self.blocked {
+            report(BlockedRequest {
+                url: url.to_string(),
+                page_host,
+            });
+        }
+        true
+    }
+
+    /// [`NetPolicy::blocks`] without telling anyone.
+    pub fn would_block(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
+        self.check_block(url, page_url, main_frame).is_some()
     }
 }
 
@@ -681,6 +685,11 @@ wrap_life_span_handler! {
             let Some(browser) = browser else {
                 return;
             };
+            if !self.shared.visible.get() {
+                if let Some(host) = browser.host() {
+                    host.was_hidden(1);
+                }
+            }
             *self.shared.browser.borrow_mut() = Some(browser.clone());
             PAGES.with_borrow_mut(|pages| {
                 pages.insert(browser.identifier(), Rc::downgrade(&self.shared))
@@ -1083,17 +1092,10 @@ wrap_dialog_handler! {
     }
 }
 
-/// The stand-in of a blocked script, if it is one that has one.
-fn stand_in(request: &Request) -> Option<&'static str> {
-    if request.resource_type() != ResourceType::SCRIPT {
-        return None;
-    }
-    crate::privacy::surrogate::for_url(&CefString::from(&request.url()).to_string())
-}
-
 wrap_resource_request_handler! {
     struct Resources {
         net: Arc<NetPolicy>,
+        surrogate: Arc<std::sync::Mutex<Option<&'static str>>>,
     }
 
     impl ResourceRequestHandler {
@@ -1104,12 +1106,13 @@ wrap_resource_request_handler! {
             request: Option<&mut Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
+            if let Ok(mut slot) = self.surrogate.lock() {
+                *slot = None;
+            }
             let Some(request) = request else {
                 return ReturnValue::CONTINUE;
             };
             let url = CefString::from(&request.url()).to_string();
-            // The top-level site, as the request itself carries it.
-            let page = CefString::from(&request.first_party_for_cookies()).to_string();
             let main_frame = request.resource_type() == ResourceType::MAIN_FRAME;
             let networked = ["http:", "https:", "ws:", "wss:", "ftp:"]
                 .iter()
@@ -1117,31 +1120,38 @@ wrap_resource_request_handler! {
             if self.net.refuse_network && networked {
                 return ReturnValue::CANCEL;
             }
+            if !self.net.filter_enabled() {
+                return ReturnValue::CONTINUE;
+            }
+            // The top-level site, as the request itself carries it.
+            let page = CefString::from(&request.first_party_for_cookies()).to_string();
             if !self.net.blocks(&url, &page, main_frame) {
                 return ReturnValue::CONTINUE;
             }
             // A script the page waits on gets its harmless stand-in (see
             // `resource_handler`); anything else is refused.
-            if stand_in(request).is_some() {
-                ReturnValue::CONTINUE
-            } else {
-                ReturnValue::CANCEL
+            if !main_frame && request.resource_type() == ResourceType::SCRIPT {
+                if let Some(body) = crate::privacy::surrogate::for_url(&url) {
+                    if let Ok(mut slot) = self.surrogate.lock() {
+                        *slot = Some(body);
+                    }
+                    return ReturnValue::CONTINUE;
+                }
             }
+            ReturnValue::CANCEL
         }
 
         fn resource_handler(
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            request: Option<&mut Request>,
+            _request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
-            let request = request?;
-            let url = CefString::from(&request.url()).to_string();
-            let page = CefString::from(&request.first_party_for_cookies()).to_string();
-            if !self.net.would_block(&url, &page, false) {
-                return None;
-            }
-            stand_in(request).map(super::scheme::script_response)
+            self.surrogate
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .map(super::scheme::script_response)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1206,7 +1216,10 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            Some(Resources::new(self.net.clone()))
+            Some(Resources::new(
+                self.net.clone(),
+                Arc::new(std::sync::Mutex::new(None)),
+            ))
         }
 
         fn on_before_browse(
