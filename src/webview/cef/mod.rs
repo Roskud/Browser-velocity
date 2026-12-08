@@ -68,6 +68,21 @@ fn take_due() -> Option<Instant> {
     NEXT_DUE.lock().ok().and_then(|mut due| due.take())
 }
 
+/// Takes the deadline CEF asked for if it has come; one still ahead stays
+/// (the pump timer wakes the loop for it).
+fn take_due_reached(now: Instant) -> bool {
+    NEXT_DUE
+        .lock()
+        .ok()
+        .is_some_and(|mut due| match *due {
+            Some(at) if at <= now => {
+                *due = None;
+                true
+            }
+            _ => false,
+        })
+}
+
 fn peek_due() -> Option<Instant> {
     NEXT_DUE.lock().ok().and_then(|due| *due)
 }
@@ -223,11 +238,11 @@ pub const MAX_PUMP_DELAY: Duration = Duration::from_millis(33);
 
 /// The same once CEF has been quiet for [`BUSY_FOR`]: it asks for the work
 /// it knows of, and an idle browser is not to wake 4 times a second.
-pub const IDLE_PUMP_DELAY: Duration = Duration::from_secs(5);
+pub const IDLE_PUMP_DELAY: Duration = Duration::from_secs(1);
 
 /// How long CEF counts as busy after it asked for work, or a page of its
 /// was made or went.
-pub const BUSY_FOR: Duration = Duration::from_millis(500);
+pub const BUSY_FOR: Duration = Duration::from_secs(2);
 
 /// The longest wait before the next turn, as busy as CEF is at `now`.
 fn fallback_delay(now: Instant, last_activity: Option<Instant>) -> Duration {
@@ -1033,10 +1048,12 @@ impl Runtime {
     /// [`IDLE_PUMP_DELAY`] once it is quiet.
     pub fn pump(&self) -> Instant {
         let now = Instant::now();
-        let requested = peek_due().is_some_and(|due| due <= now);
+        // A turn CEF asked for that has come is taken; one it asked for
+        // later stays, whatever turn is done now: taken early, it was lost,
+        // and CEF stood still until the fallback (a page that did not load).
+        let requested = take_due_reached(now);
         let fallback = fallback_delay(now, LAST_ACTIVITY.get());
         if requested || now >= self.last_pump.get() + fallback {
-            let _ = take_due();
             self.last_pump.set(now);
             let (regular, fallback) = PUMP_COUNTS.get();
             PUMP_COUNTS.set((
@@ -1117,7 +1134,20 @@ mod pump_tests {
         assert_eq!(fallback_delay(now, Some(now)), MAX_PUMP_DELAY);
         let quiet = now + BUSY_FOR + Duration::from_millis(1);
         assert_eq!(fallback_delay(quiet, Some(now)), IDLE_PUMP_DELAY);
-        assert!(IDLE_PUMP_DELAY >= Duration::from_secs(2));
+        assert!(IDLE_PUMP_DELAY >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_turn_asked_for_later_is_not_lost_to_an_earlier_one() {
+        let _ = take_due();
+        let now = Instant::now();
+        record_due(now + Duration::from_secs(30));
+        // A turn done now (the fallback, or another reason) leaves it.
+        assert!(!take_due_reached(now));
+        assert!(peek_due().is_some_and(|at| at > now));
+        // Once it has come, it is taken.
+        assert!(take_due_reached(now + Duration::from_secs(31)));
+        assert!(peek_due().is_none());
     }
 
     #[test]
