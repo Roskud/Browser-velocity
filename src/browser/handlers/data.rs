@@ -973,11 +973,20 @@ pub fn handle(
             }
             let open: Open = parse!(raw);
             let show = command == "downloads.show";
+            let private = win.private;
             // Looked up and checked against the open policy on the
             // database's thread; the shell's answer is the reply. The window
             // waits for neither.
             core.db.spawn(
-                move |conn| Ok(download_to_open(conn, open.id, open.confirmed, show)),
+                move |conn| {
+                    Ok(download_to_open(
+                        conn,
+                        open.id,
+                        open.confirmed,
+                        show,
+                        private,
+                    ))
+                },
                 move |found| {
                     let path = match found {
                         Ok(Ok(path)) => path,
@@ -1112,17 +1121,35 @@ pub fn handle(
             if core.downloads_live.contains_key(&id.id) {
                 return Some(Err(CmdError::invalid("the download is still running")));
             }
-            core.queue(AppAction::DownloadsChanged);
-            db(core, responder, move |conn| {
-                downloads::remove(conn, id.id)?;
-                Ok(Value::Null)
-            })
+            let private = win.private;
+            core.db_then(
+                move |conn| Ok(remove_download(conn, id.id, private)),
+                move |app, result| match result {
+                    Ok(Ok(())) => {
+                        app.core.queue(AppAction::DownloadsChanged);
+                        responder.send(Ok(Value::Null));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "downloads.clear" => {
-            core.queue(AppAction::DownloadsChanged);
-            db(core, responder, |conn| {
-                Ok(json!({ "removed": downloads::clear_finished(conn)? }))
-            })
+            let private = win.private;
+            core.db_then(
+                move |conn| clear_finished_for_mode(conn, private),
+                move |app, result| match result {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            app.core.queue(AppAction::DownloadsChanged);
+                        }
+                        responder.send(Ok(json!({ "removed": removed })));
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         _ => unknown(command),
     }
@@ -1156,9 +1183,13 @@ fn download_to_open(
     id: i64,
     confirmed: bool,
     show_in_folder: bool,
+    private: bool,
 ) -> Result<std::path::PathBuf, CmdError> {
     let download =
         downloads::get(conn, id)?.ok_or_else(|| CmdError::not_found("download not found"))?;
+    if download.private != private {
+        return Err(CmdError::not_found("download not found"));
+    }
     let path = std::path::PathBuf::from(&download.path);
     if !path.is_absolute() || !path.exists() {
         return Err(CmdError::new("file_missing", "the file is no longer there"));
@@ -1176,6 +1207,28 @@ fn download_to_open(
     }
 }
 
+/// Removes a finished download only if it belongs to the caller's window mode.
+fn remove_download(conn: &rusqlite::Connection, id: i64, private: bool) -> Result<(), CmdError> {
+    let download =
+        downloads::get(conn, id)?.ok_or_else(|| CmdError::not_found("download not found"))?;
+    if download.private != private {
+        return Err(CmdError::not_found("download not found"));
+    }
+    downloads::remove(conn, id)?;
+    Ok(())
+}
+
+/// Clears finished downloads strictly for the caller's window mode (`private`).
+fn clear_finished_for_mode(
+    conn: &rusqlite::Connection,
+    private: bool,
+) -> crate::storage::Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')",
+        [private],
+    )?)
+}
+
 /// The reply to a request the shell answered. A file or folder that is not
 /// there is said so with `missing` (the code the page has words for);
 /// anything else that went wrong, as the shell put it.
@@ -1191,7 +1244,7 @@ fn shell_reply(opened: std::io::Result<()>, missing: &str) -> CmdResult {
 
 #[cfg(test)]
 mod download_tests {
-    use super::{download_to_open, shell_reply};
+    use super::{clear_finished_for_mode, download_to_open, remove_download, shell_reply};
     use crate::{
         downloads::{self, DownloadState},
         storage::{open_memory_connection, PROFILE_SCHEMA},
@@ -1240,27 +1293,88 @@ mod download_tests {
         let setup = record("setup.exe", DownloadState::Completed);
         let broken = record("broken.zip", DownloadState::Interrupted);
         let code = |id, confirmed, show| {
-            download_to_open(&conn, id, confirmed, show)
+            download_to_open(&conn, id, confirmed, show, false)
                 .unwrap_err()
                 .code
         };
 
-        assert!(download_to_open(&conn, report, false, false)
+        assert!(download_to_open(&conn, report, false, false, false)
             .unwrap()
             .ends_with("report.pdf"));
         // A program: only once the user said yes - but it may always be
         // shown in its folder.
         assert_eq!(code(setup, false, false), "confirm_required");
-        assert!(download_to_open(&conn, setup, true, false)
+        assert!(download_to_open(&conn, setup, true, false, false)
             .unwrap()
             .ends_with("setup.exe"));
-        assert!(download_to_open(&conn, setup, false, true).is_ok());
+        assert!(download_to_open(&conn, setup, false, true, false).is_ok());
         assert_eq!(code(broken, true, false), "invalid_argument");
         assert_eq!(code(9999, true, false), "not_found");
         // A file that is gone is said so before the shell is asked.
         std::fs::remove_file(dir.path().join("report.pdf")).unwrap();
         assert_eq!(code(report, false, false), "file_missing");
         assert_eq!(code(report, false, true), "file_missing");
+    }
+
+    #[test]
+    fn private_downloads_are_isolated_across_open_show_remove_and_clear() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let record = |name: &str, state: DownloadState, private: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let path = path.to_string_lossy().into_owned();
+            let id =
+                downloads::insert(&conn, "https://example.com/f", &path, "", 1, private).unwrap();
+            if state != DownloadState::InProgress {
+                downloads::finish(&conn, id, state, None, None).unwrap();
+            }
+            id
+        };
+
+        let normal_done = record("normal.pdf", DownloadState::Completed, false);
+        let private_done = record("private.pdf", DownloadState::Completed, true);
+        let private_running = record("private-active.bin", DownloadState::InProgress, true);
+
+        // Cross-mode open, show-in-folder, and remove are all rejected as not_found.
+        assert_eq!(
+            download_to_open(&conn, private_done, false, false, false)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            download_to_open(&conn, private_done, false, true, false)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            download_to_open(&conn, normal_done, false, false, true)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            remove_download(&conn, private_done, false)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            remove_download(&conn, normal_done, true).unwrap_err().code,
+            "not_found"
+        );
+
+        // Same-mode clear removes only finished rows of that mode.
+        assert_eq!(clear_finished_for_mode(&conn, true).unwrap(), 1);
+        assert!(downloads::get(&conn, private_done).unwrap().is_none());
+        assert!(downloads::get(&conn, private_running).unwrap().is_some());
+        assert!(downloads::get(&conn, normal_done).unwrap().is_some());
+
+        // Same-mode remove deletes the matching download.
+        assert!(remove_download(&conn, normal_done, false).is_ok());
+        assert!(downloads::get(&conn, normal_done).unwrap().is_none());
     }
 }
 

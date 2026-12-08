@@ -91,20 +91,44 @@ pub async fn fetch_and_verify_installer(
     };
     let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
     let release = parse_latest(&json)?;
-    if !is_newer(crate::VERSION, &release.version) {
-        return Err(UpdateError::NotNewer);
-    }
-    let installer = release.installer.ok_or(UpdateError::NoInstaller)?;
-    let sums = release.sums.ok_or(UpdateError::NoInstaller)?;
+    let (installer, sums) = validate_release_for_install(&release)?;
     let sums_url = url::Url::parse(&sums.url).map_err(|_| UpdateError::BadAnswer)?;
     let installer_url = url::Url::parse(&installer.url).map_err(|_| UpdateError::BadAnswer)?;
     let sums_txt =
         String::from_utf8_lossy(&fetch(sums_url, MAX_METADATA_BYTES).await?).into_owned();
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
-    if !checksum_matches(&sums_txt, &installer.name, &bytes) {
+    verify_installer_bytes(&sums_txt, installer, &bytes)?;
+    Ok((installer.name.clone(), bytes))
+}
+
+/// Ensures a parsed GitHub release is a newer, non-prerelease Windows build
+/// with both an installer within `MAX_INSTALLER_BYTES` and `SHA256SUMS.txt`.
+pub fn validate_release_for_install(release: &Release) -> Result<(&Asset, &Asset), UpdateError> {
+    if release.prerelease || !is_newer(crate::VERSION, &release.version) {
+        return Err(UpdateError::NotNewer);
+    }
+    let installer = release.installer.as_ref().ok_or(UpdateError::NoInstaller)?;
+    let sums = release.sums.as_ref().ok_or(UpdateError::NoInstaller)?;
+    if installer.size > MAX_INSTALLER_BYTES as u64 {
+        return Err(UpdateError::BadAnswer);
+    }
+    Ok((installer, sums))
+}
+
+/// Checks downloaded installer bytes against both the published asset size and
+/// `SHA256SUMS.txt`.
+pub fn verify_installer_bytes(
+    sums_txt: &str,
+    installer: &Asset,
+    bytes: &[u8],
+) -> Result<(), UpdateError> {
+    if installer.size > 0 && bytes.len() as u64 != installer.size {
         return Err(UpdateError::ChecksumMismatch);
     }
-    Ok((installer.name, bytes))
+    if !checksum_matches(sums_txt, &installer.name, bytes) {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    Ok(())
 }
 
 /// A file published with a release.
@@ -197,13 +221,19 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
         || is_prerelease_tag(&tag);
+    let raw_html_url = string("html_url");
+    let html_url = if raw_html_url.starts_with("https://") {
+        raw_html_url
+    } else {
+        String::new()
+    };
     Ok(Release {
         version: version_of(&tag).to_string(),
         prerelease,
         tag,
         name: string("name"),
         notes: string("body"),
-        html_url: string("html_url"),
+        html_url,
         installer,
         sums,
     })
@@ -278,7 +308,24 @@ pub fn published_checksum(sums_txt: &str, filename: &str) -> Option<String> {
 
 /// The SHA-256 of `bytes`, as lower-case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest_to_hex(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+
+/// Streams `reader` in chunks and returns its SHA-256 as lower-case hex.
+pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(digest_to_hex(ctx.finish()))
+}
+
+fn digest_to_hex(digest: ring::digest::Digest) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest.as_ref() {
         hex.push_str(&format!("{byte:02x}"));
@@ -290,6 +337,19 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// `filename`? False if the file is not listed.
 pub fn checksum_matches(sums_txt: &str, filename: &str, bytes: &[u8]) -> bool {
     published_checksum(sums_txt, filename).is_some_and(|hex| hex == sha256_hex(bytes))
+}
+
+/// Streams `reader` and verifies its SHA-256 matches `SHA256SUMS.txt` for
+/// `filename`.
+pub fn checksum_matches_reader<R: std::io::Read>(
+    sums_txt: &str,
+    filename: &str,
+    reader: &mut R,
+) -> std::io::Result<bool> {
+    let Some(expected) = published_checksum(sums_txt, filename) else {
+        return Ok(false);
+    };
+    Ok(sha256_reader(reader)? == expected)
 }
 
 /// What the browser tells the page about updates.
@@ -500,5 +560,101 @@ mod tests {
         // No flag at all: as GitHub answered before it had one.
         let unflagged = parse_latest(&release_json("v99.0.0", None)).unwrap();
         assert!(UpdateStatus::from_release(&unflagged).newer);
+    }
+
+    #[test]
+    fn non_https_release_html_url_is_cleared() {
+        for bad_url in [
+            "http://example.com/release",
+            "javascript:alert(1)",
+            "file:///C:/setup.exe",
+        ] {
+            let json = serde_json::to_vec(&serde_json::json!({
+                "tag_name": "v99.0.0",
+                "name": "v99.0.0",
+                "body": "notes",
+                "html_url": bad_url,
+                "assets": []
+            }))
+            .unwrap();
+            let release = parse_latest(&json).unwrap();
+            assert!(release.html_url.is_empty(), "{bad_url}");
+            assert!(UpdateStatus::from_release(&release).url.is_empty());
+        }
+    }
+
+    #[test]
+    fn install_validation_rejects_prereleases_and_oversized_assets() {
+        let sums = Asset {
+            name: SUMS_FILE.to_string(),
+            url: "https://github.com/x/SHA256SUMS.txt".to_string(),
+            size: 128,
+        };
+        let installer = Asset {
+            name: "VelocityBrowser-99.0.0-setup.exe".to_string(),
+            url: "https://github.com/x/VelocityBrowser-99.0.0-setup.exe".to_string(),
+            size: 1024,
+        };
+        let base = Release {
+            tag: "v99.0.0".to_string(),
+            prerelease: false,
+            version: "99.0.0".to_string(),
+            name: "Velocity Browser 99.0.0".to_string(),
+            notes: String::new(),
+            html_url: "https://github.com/x/v99.0.0".to_string(),
+            installer: Some(installer.clone()),
+            sums: Some(sums.clone()),
+        };
+        assert!(validate_release_for_install(&base).is_ok());
+
+        let pre = Release {
+            prerelease: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            validate_release_for_install(&pre),
+            Err(UpdateError::NotNewer)
+        );
+
+        let oversized = Release {
+            installer: Some(Asset {
+                size: MAX_INSTALLER_BYTES as u64 + 1,
+                ..installer
+            }),
+            ..base
+        };
+        assert_eq!(
+            validate_release_for_install(&oversized),
+            Err(UpdateError::BadAnswer)
+        );
+    }
+
+    #[test]
+    fn installer_verification_enforces_asset_size_and_streaming_sha256() {
+        let payload = b"0123456789abcdef".repeat(10_000);
+        let hex = sha256_hex(&payload);
+        let sums = format!("{hex}  VelocityBrowser-99.0.0-setup.exe\n");
+        let matching_asset = Asset {
+            name: "VelocityBrowser-99.0.0-setup.exe".to_string(),
+            url: "https://github.com/x/VelocityBrowser-99.0.0-setup.exe".to_string(),
+            size: payload.len() as u64,
+        };
+        assert!(verify_installer_bytes(&sums, &matching_asset, &payload).is_ok());
+
+        // Size mismatch must fail even when checksum matches the received bytes.
+        let wrong_size = Asset {
+            size: payload.len() as u64 + 1,
+            ..matching_asset
+        };
+        assert_eq!(
+            verify_installer_bytes(&sums, &wrong_size, &payload),
+            Err(UpdateError::ChecksumMismatch)
+        );
+
+        let mut cursor = std::io::Cursor::new(&payload);
+        assert!(
+            checksum_matches_reader(&sums, "VelocityBrowser-99.0.0-setup.exe", &mut cursor)
+                .unwrap()
+        );
     }
 }

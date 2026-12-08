@@ -29,6 +29,7 @@ use crate::app::{args::Args, paths::AppPaths};
 
 const CHANNEL_ENV: &str = "VELOCITY_SUPERVISOR_CHANNEL";
 const PROBE_GATE_ENV: &str = "VELOCITY_RECOVERY_PROBE_GATE";
+const SUPERVISOR_LOG_LIMIT: u64 = 512 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -208,15 +209,25 @@ pub fn bootstrap(args: &Args) -> Option<i32> {
 
 fn note(paths: Option<&AppPaths>, message: &str) {
     if let Some(paths) = paths {
-        if fs::create_dir_all(paths.logs_dir()).is_ok() {
-            if let Ok(mut log) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(paths.logs_dir().join("supervisor.log"))
-            {
-                let _ = writeln!(log, "{} {message}", crate::storage::now_ms());
-            }
-        }
+        append_supervisor_log(&paths.logs_dir(), message, SUPERVISOR_LOG_LIMIT);
+    }
+}
+
+/// Appends one supervisor line to `supervisor.log`, rotating to
+/// `supervisor.log.old` once the active log reaches `max_bytes`.
+fn append_supervisor_log(dir: &Path, message: &str, max_bytes: u64) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let log_path = dir.join("supervisor.log");
+    let current_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    if current_len >= max_bytes {
+        let old_path = dir.join("supervisor.log.old");
+        let _ = fs::remove_file(&old_path);
+        let _ = fs::rename(&log_path, &old_path);
+    }
+    if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(log, "{} {message}", crate::storage::now_ms());
     }
 }
 
@@ -461,5 +472,32 @@ impl ProbeProcess {
             .child
             .try_wait()?
             .map(|status| status.code().unwrap_or(1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_supervisor_log;
+
+    #[test]
+    fn supervisor_log_rotates_to_old_when_limit_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("supervisor.log");
+        let old = dir.path().join("supervisor.log.old");
+
+        append_supervisor_log(dir.path(), "first entry", 40);
+        let first_len = std::fs::metadata(&active).unwrap().len();
+        assert!(first_len > 0);
+        assert!(!old.exists());
+
+        // Write enough to cross the cap and trigger rotation on the next entry.
+        append_supervisor_log(dir.path(), &"x".repeat(40), 40);
+        append_supervisor_log(dir.path(), "after rotation", 40);
+
+        let old_text = std::fs::read_to_string(&old).unwrap();
+        let active_text = std::fs::read_to_string(&active).unwrap();
+        assert!(old_text.contains("first entry"));
+        assert!(active_text.contains("after rotation"));
+        assert!(!active_text.contains("first entry"));
     }
 }

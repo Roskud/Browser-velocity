@@ -77,15 +77,44 @@ pub fn handle(
             core.proxy
                 .fetch_update(super::INSTALL_TIMEOUT, move |result| match result {
                     Ok((name, bytes)) => {
-                        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-                            match run_installer(&name, &bytes) {
-                                Ok(()) => {
-                                    responder.send(Ok(json!({ "launched": true })));
-                                    app.core.queue(crate::app::shell::state::AppAction::Quit);
+                        // Stream to disk off both the UI loop and the async runtime.
+                        let stage = move || {
+                            let staged = stage_installer(&name, &bytes);
+                            drop(bytes);
+                            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                                let staged = match staged {
+                                    Ok(staged) => staged,
+                                    Err(err) => {
+                                        responder.send(Err(error("update_launch_failed", err)));
+                                        return;
+                                    }
+                                };
+                                if !app.core.downloads_live.is_empty() {
+                                    drop(staged);
+                                    responder.send(Err(error(
+                                        "downloads_active",
+                                        "finish active downloads before installing an update",
+                                    )));
+                                    return;
                                 }
-                                Err(err) => responder.send(Err(error("update_launch_failed", err))),
-                            }
-                        })));
+                                match launch_staged_installer(staged) {
+                                    Ok(()) => {
+                                        responder.send(Ok(json!({ "launched": true })));
+                                        app.core.queue(crate::app::shell::state::AppAction::Quit);
+                                    }
+                                    Err(err) => {
+                                        responder.send(Err(error("update_launch_failed", err)));
+                                    }
+                                }
+                            })));
+                        };
+                        if std::thread::Builder::new()
+                            .name("velocity-update-stage".into())
+                            .spawn(stage)
+                            .is_err()
+                        {
+                            tracing::warn!("could not spawn update staging thread");
+                        }
                     }
                     Err(err) => responder.send(Err(error(err.code(), err))),
                 });
@@ -112,9 +141,38 @@ fn installer_filename(name: &str) -> String {
     }
 }
 
-/// Writes the installer to a temporary file and launches it. The browser
-/// quits afterwards so the installer can replace its own files.
-fn run_installer(name: &str, bytes: &[u8]) -> std::io::Result<()> {
+/// A temporary installer file on disk; deletes itself on drop unless
+/// [`StagedInstaller::disarm`] is called after spawning it.
+struct StagedInstaller {
+    path: Option<std::path::PathBuf>,
+}
+
+impl StagedInstaller {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagedInstaller {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Streams the already-verified installer bytes to a unique temporary file off
+/// the UI thread, re-verifying SHA-256 on the written stream and removing any
+/// partial file if writing fails.
+fn stage_installer(name: &str, bytes: &[u8]) -> std::io::Result<StagedInstaller> {
     // This process's id makes the path unpredictable: by the time it
     // exists, nothing could have pre-created or been watching it in
     // advance, unlike a name derived only from the (public) release
@@ -125,35 +183,90 @@ fn run_installer(name: &str, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         installer_filename(name)
     ));
-    write_exclusively(&path, bytes)?;
-    std::process::Command::new(&path).spawn()?;
+    let expected = super::sha256_hex(bytes);
+    let mut cursor = std::io::Cursor::new(bytes);
+    let written = write_exclusively_from_reader(&path, &mut cursor)?;
+    if written != expected {
+        let _ = std::fs::remove_file(&path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged installer digest mismatch",
+        ));
+    }
+    Ok(StagedInstaller::new(path))
+}
+
+/// Spawns the staged installer and releases ownership only if launch succeeds.
+fn launch_staged_installer(mut staged: StagedInstaller) -> std::io::Result<()> {
+    let path = staged
+        .path()
+        .ok_or_else(|| std::io::Error::other("missing staged installer path"))?;
+    std::process::Command::new(path).spawn()?;
+    staged.disarm();
     Ok(())
 }
 
-/// Creates `path` fresh (failing if anything is already there) and writes
-/// `bytes` to it with no other process able to open it meanwhile, so the
-/// already-verified bytes this function writes are exactly what ends up on
-/// disk at that path - nothing else can plant different ones at the same
-/// name first or in between.
-#[cfg(windows)]
+/// Writes `bytes` exclusively to a fresh `path`. Kept for tests and simple
+/// callers; delegates to [`write_exclusively_from_reader`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_exclusively(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    let mut cursor = std::io::Cursor::new(bytes);
+    write_exclusively_from_reader(path, &mut cursor).map(|_| ())
+}
+
+/// Creates `path` fresh (failing if anything is already there) and streams
+/// `reader` to it in 64 KiB chunks while hashing SHA-256. Any write/flush/sync
+/// error drops the file handle first and removes the partial file.
+fn write_exclusively_from_reader<R: std::io::Read>(
+    path: &std::path::Path,
+    reader: &mut R,
+) -> std::io::Result<String> {
+    use std::io::Write;
+    let file = open_exclusive_new(path)?;
+    let write_res = (|| -> std::io::Result<String> {
+        let mut writer = std::io::BufWriter::new(file);
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|err| err.into_error())?;
+        file.sync_all()?;
+        let mut hex = String::with_capacity(64);
+        for byte in ctx.finish().as_ref() {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        Ok(hex)
+    })();
+    if write_res.is_err() {
+        // File handle is already dropped here, so Windows allows removal.
+        let _ = std::fs::remove_file(path);
+    }
+    write_res
+}
+
+#[cfg(windows)]
+fn open_exclusive_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .share_mode(0)
-        .open(path)?
-        .write_all(bytes)
+        .open(path)
 }
 
 #[cfg(not(windows))]
-fn write_exclusively(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+fn open_exclusive_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)?
-        .write_all(bytes)
+        .open(path)
 }
 
 #[cfg(test)]
@@ -212,6 +325,58 @@ mod tests {
         // that doesn't depend on actually winning or losing that race.
         assert!(write_exclusively(&path, b"the real installer").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"planted by someone else");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn write_exclusively_cleans_up_partial_file_on_read_error() {
+        struct FailingReader(bool);
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    let chunk = b"partial";
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    Ok(chunk.len())
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "stream aborted",
+                    ))
+                }
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "velocity-update-test-partial-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(write_exclusively_from_reader(&path, &mut FailingReader(false)).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn staged_installer_guard_cleans_up_unless_disarmed() {
+        let path = std::env::temp_dir().join(format!(
+            "velocity-update-test-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"payload").unwrap();
+        {
+            let _guard = StagedInstaller::new(path.clone());
+        }
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"payload").unwrap();
+        {
+            let mut guard = StagedInstaller::new(path.clone());
+            guard.disarm();
+        }
+        assert!(path.exists());
         std::fs::remove_file(&path).unwrap();
     }
 }
