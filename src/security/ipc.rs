@@ -179,6 +179,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Page(P::NewTab), Who::Page(P::Settings)],
     ),
     // --- history -------------------------------------------------------------
+    ("history.query", &[Who::Overlay, Who::Page(P::History)]),
     ("history.", &[Who::Page(P::History)]),
     // --- bookmarks -----------------------------------------------------------
     ("bookmarks.bar", &[Who::Chrome, Who::Page(P::NewTab)]),

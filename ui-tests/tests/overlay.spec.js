@@ -498,6 +498,40 @@ test("the tab search lists the tabs closed last after the open ones, and opens o
   expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ nth: 1 });
 });
 
+test("the tab search searches recent history alongside tabs and supports Home, End, and Delete", async ({ page }) => {
+  await openPopup(page, "tab_search");
+  const input = page.locator(".tab-search-input");
+  const rows = page.locator(".tab-search-list .menu-item");
+
+  // Matching a history entry not open as a tab shows the History section and deduplicates repeats.
+  await input.fill("docs");
+  await expect(rows).toHaveCount(1);
+  await expect(page.locator(".tab-search-list .menu-title")).toHaveText("History");
+  await expect(rows.first()).toContainText("Docs.rs");
+  await expect(rows.first()).toContainText("docs.rs");
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-0");
+
+  // Enter opens the selected history entry in a new foreground tab.
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.open"))).toEqual({
+    url: "https://docs.rs/",
+    disposition: "foreground",
+  });
+
+  // Home, End, and Delete on open tabs.
+  await openPopup(page, "tab_search");
+  await expect(rows).toHaveCount(4);
+  await input.press("End");
+  await expect(rows.nth(3)).toHaveClass(/selected/);
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-3");
+  await input.press("Home");
+  await expect(rows.nth(0)).toHaveClass(/selected/);
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-0");
+  await input.press("Delete");
+  expect(await page.evaluate(() => window.__mock.last("tabs.close"))).toEqual({ id: 1 });
+  await expect(rows).toHaveCount(3);
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

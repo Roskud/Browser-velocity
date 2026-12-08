@@ -627,7 +627,9 @@ const views = {
 
   // The window's tabs, searched by their titles and addresses
   // (Ctrl+Shift+A): typed words narrow the list, the arrows choose, Enter
-  // or a click switches to the tab.
+  // Search over open tabs, recently closed tabs, and browsing history;
+  // Enter or a click activates, reopens, or opens the chosen entry, and
+  // Delete closes the selected open tab.
   async tab_search() {
     const { tabs, active, closed = [] } = await call("tabs.list");
     const box = h("div.menu.tab-search");
@@ -645,43 +647,65 @@ const views = {
       },
     });
     const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
-    // The open tabs, then those closed last (opened again when chosen).
-    const entries = [
-      ...tabs.map((tab) => ({ tab })),
-      ...closed.map((tab, nth) => ({ tab, nth })),
-    ];
+    let openEntries = tabs.map((tab) => ({ kind: "open", tab }));
+    const closedEntries = closed.map((tab, nth) => ({ kind: "closed", tab, nth }));
+    let historyEntries = [];
     let found = [];
     let selected = 0;
     let shown = false;
-    const pick = (entry) => {
+    let querySeq = 0;
+    const pick = (entry, event) => {
       if (!entry) return;
-      if (entry.nth === undefined) send("tabs.activate", { id: entry.tab.id });
-      else send("tabs.reopen_closed", { nth: entry.nth });
-      close();
+      if (entry.kind === "open") {
+        send("tabs.activate", { id: entry.tab.id });
+        close();
+      } else if (entry.kind === "closed") {
+        send("tabs.reopen_closed", { nth: entry.nth });
+        close();
+      } else {
+        openPage(entry.item.url, event && event.ctrlKey ? "background" : "foreground");
+      }
     };
     const row = (entry, index) => {
-      const { tab } = entry;
+      const data = entry.kind === "history" ? entry.item : entry.tab;
+      const isCurrent = entry.kind === "open" && data.id !== undefined && data.id === active;
+      const hintText = isCurrent ? t("tab_search.current") : entry.kind === "history" && data.host ? data.host : "";
+      const lead =
+        entry.kind === "open"
+          ? favicon(null, data.title || data.url)
+          : entry.kind === "closed"
+            ? icon("history")
+            : favicon(data.favicon, data.title || data.url);
       const button = h(
         "button.menu-item",
         {
           id: `tab-search-opt-${index}`,
           class: index === selected ? "selected" : "",
-          title: tab.url || "",
+          title: data.url || "",
           attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
         },
-        entry.nth === undefined ? favicon(null, tab.title || tab.url) : icon("history"),
-        h("span.label", { text: tab.title || tab.url || t("tab.untitled") }),
-        tab.id !== undefined && tab.id === active ? h("span.hint", { text: t("tab_search.current") }) : null
+        lead,
+        h("span.label", { text: data.title || data.url || t("tab.untitled") }),
+        hintText ? h("span.hint", { text: hintText }) : null
       );
-      button.addEventListener("click", () => pick(entry));
+      button.addEventListener("click", (event) => pick(entry, event));
+      if (entry.kind === "history") {
+        button.addEventListener("auxclick", (event) => {
+          if (event.button === 1) openPage(entry.item.url, "background");
+        });
+      }
       return button;
+    };
+    const matchesWords = (item, words) => {
+      const text = `${item.title || ""} ${item.url || ""}`.toLocaleLowerCase();
+      return words.every((word) => text.includes(word));
     };
     const draw = () => {
       const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-      found = entries.filter(({ tab }) => {
-        const text = `${tab.title || ""} ${tab.url || ""}`.toLocaleLowerCase();
-        return words.every((word) => text.includes(word));
-      });
+      const openMatches = openEntries.filter(({ tab }) => matchesWords(tab, words));
+      const closedMatches = closedEntries.filter(({ tab }) => matchesWords(tab, words));
+      const historyMatches = words.length ? historyEntries.filter(({ item }) => matchesWords(item, words)) : [];
+      found = [...openMatches, ...closedMatches, ...historyMatches];
       selected = Math.min(selected, Math.max(0, found.length - 1));
       if (!found.length) {
         input.removeAttribute("aria-activedescendant");
@@ -689,8 +713,11 @@ const views = {
       } else {
         const rows = [];
         found.forEach((entry, index) => {
-          if (entry.nth !== undefined && (index === 0 || found[index - 1].nth === undefined)) {
-            rows.push(h("div.menu-title", { text: t("tab_search.closed") }));
+          const prev = index > 0 ? found[index - 1] : null;
+          if (entry.kind === "closed" && (!prev || prev.kind !== "closed")) {
+            rows.push(h("div.menu-title", { text: t("tab_search.closed"), attrs: { role: "presentation" } }));
+          } else if (entry.kind === "history" && (!prev || prev.kind !== "history")) {
+            rows.push(h("div.menu-title", { text: t("menu.history"), attrs: { role: "presentation" } }));
           }
           rows.push(row(entry, index));
         });
@@ -701,9 +728,39 @@ const views = {
       }
       if (shown) reportSize();
     };
+    const refreshHistory = async () => {
+      const q = input.value.trim();
+      const seq = ++querySeq;
+      if (!q) {
+        historyEntries = [];
+        draw();
+        return;
+      }
+      let visits = [];
+      try {
+        visits = (await call("history.query", { text: q, limit: 30 })) || [];
+      } catch {
+        visits = [];
+      }
+      if (seq !== querySeq) return;
+      const seen = new Set([
+        ...openEntries.map((e) => e.tab.url).filter(Boolean),
+        ...closedEntries.map((e) => e.tab.url).filter(Boolean),
+      ]);
+      const next = [];
+      for (const item of visits) {
+        if (!item || !item.url || seen.has(item.url)) continue;
+        seen.add(item.url);
+        next.push({ kind: "history", item });
+        if (next.length >= 10) break;
+      }
+      historyEntries = next;
+      draw();
+    };
     input.addEventListener("input", () => {
       selected = 0;
       draw();
+      refreshHistory();
     });
     input.addEventListener("keydown", (event) => {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -711,9 +768,26 @@ const views = {
         if (!found.length) return;
         selected = (selected + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length;
         draw();
+      } else if (event.key === "Home" || event.key === "End") {
+        if (!found.length) return;
+        event.preventDefault();
+        selected = event.key === "Home" ? 0 : found.length - 1;
+        draw();
       } else if (event.key === "Enter") {
         event.preventDefault();
-        pick(found[selected]);
+        pick(found[selected], event);
+      } else if (
+        event.key === "Delete" &&
+        input.selectionStart === input.value.length &&
+        input.selectionEnd === input.value.length
+      ) {
+        const entry = found[selected];
+        if (entry && entry.kind === "open") {
+          event.preventDefault();
+          send("tabs.close", { id: entry.tab.id });
+          openEntries = openEntries.filter((e) => e.tab.id !== entry.tab.id);
+          draw();
+        }
       }
     });
     mount(box, [input, list]);

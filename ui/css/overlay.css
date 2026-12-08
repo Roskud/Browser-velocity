@@ -144,6 +144,14 @@ html[data-animations="on"] .menu-item:hover .icon {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tab-search-list .menu-item .hint {
+  flex: 0 1 auto;
+  max-width: 140px;
+  margin-left: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tab-search-list .empty {
   padding: 10px;
   color: var(--text-3);
