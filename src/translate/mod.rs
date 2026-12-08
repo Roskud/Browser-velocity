@@ -150,6 +150,18 @@ pub fn offer(page: &PageText, user: &str) -> Option<Offer> {
     }
 }
 
+/// Whether `offer` should be shown given the user's `never_languages` list.
+/// Matches by normalized primary language tag (e.g. `"en-US"` matches `"en"`).
+pub fn should_offer(offer: &Offer, never_languages: &[String]) -> bool {
+    let Some(from) = offer.from.as_deref().and_then(primary_language) else {
+        return true;
+    };
+    !never_languages
+        .iter()
+        .filter_map(|lang| primary_language(lang))
+        .any(|lang| lang == from)
+}
+
 /// Collects the page's own translatable text, each run tagged (so the
 /// answer that comes back for it can be put back exactly where it came
 /// from) and cached (so going back to the original needs no second trip to
@@ -710,5 +722,15 @@ mod tests {
             script.contains(&format!("const translations = {expected_json};")),
             "{script}"
         );
+    }
+
+    #[test]
+    fn should_offer_respects_never_languages_across_region_tags() {
+        let en = Offer {
+            from: Some("en".to_string()),
+        };
+        assert!(!should_offer(&en, &["en-US".to_string()]));
+        assert!(should_offer(&en, &["de".to_string()]));
+        assert!(should_offer(&Offer { from: None }, &["en".to_string()]));
     }
 }

@@ -1337,10 +1337,19 @@ const passwordSearch = h("input.input", {
     savedPasswords.query = passwordSearch.value;
     drawSavedPasswords();
   },
+  onkeydown: (event) => {
+    if (event.key === "Escape" && passwordSearch.value) {
+      event.preventDefault();
+      event.stopPropagation();
+      passwordSearch.value = "";
+      savedPasswords.query = "";
+      drawSavedPasswords();
+    }
+  },
 });
 
 const savedPasswordList = h("ul.saved-password-list");
-const savedPasswordNote = h("p.saved-password-note");
+const savedPasswordNote = h("p.saved-password-note", { attrs: { "aria-live": "polite" } });
 
 /** Forgets a revealed password: its timer stops and the text goes from the page. */
 function forgetPassword(id) {
@@ -1397,6 +1406,8 @@ function drawSavedPasswords() {
 /** One saved password: its site and user name, what is shown, and the actions. */
 function passwordItem(entry) {
   const shown = savedPasswords.revealed.get(entry.id);
+  const entryLabel = entry.username ? `${entry.site} (${entry.username})` : entry.site;
+  const showLabel = shown ? t("set.passwords.hide") : t("set.passwords.show");
   return h(
     "li.saved-password",
     h("div.saved-password-text", h("div.saved-password-site", { text: entry.site }), h("div.saved-password-user", { text: entry.username || "—" })),
@@ -1407,23 +1418,27 @@ function passwordItem(entry) {
     h(
       "div.saved-password-actions",
       h("button.btn.small", {
-        text: shown ? t("set.passwords.hide") : t("set.passwords.show"),
+        text: showLabel,
         dataset: { id: entry.id, action: "show" },
+        attrs: { "aria-label": `${showLabel}: ${entryLabel}`, "aria-pressed": String(!!shown) },
         onclick: () => togglePassword(entry),
       }),
       h("button.btn.small", {
         text: t("common.copy"),
         dataset: { id: entry.id, action: "copy" },
+        attrs: { "aria-label": `${t("common.copy")}: ${entryLabel}` },
         onclick: () => copyPassword(entry),
       }),
       h("button.btn.small", {
         text: t("common.edit"),
         dataset: { id: entry.id, action: "edit" },
+        attrs: { "aria-label": `${t("common.edit")}: ${entryLabel}` },
         onclick: () => editPassword(entry),
       }),
       h("button.btn.small", {
         text: t("common.delete"),
         dataset: { id: entry.id, action: "delete" },
+        attrs: { "aria-label": `${t("common.delete")}: ${entryLabel}` },
         onclick: () => deletePassword(entry),
       })
     )
@@ -1502,12 +1517,29 @@ async function editPassword(entry) {
     spellcheck: false,
     attrs: { "data-field": "password-user", autocomplete: "off" },
   });
-  const password = h("input.input", {
+  const password = h("input.input.wide", {
     type: "password",
     spellcheck: false,
     placeholder: entry ? t("set.passwords.edit.keep") : "",
     attrs: { "data-field": "password-value", autocomplete: "new-password" },
   });
+  const toggleVisibility = h(
+    "button.icon-btn",
+    {
+      type: "button",
+      title: t("set.passwords.show"),
+      attrs: { "aria-label": t("set.passwords.show"), "aria-pressed": "false", "data-action": "password-toggle" },
+      onclick: () => {
+        const reveal = password.type === "password";
+        password.type = reveal ? "text" : "password";
+        const label = t(reveal ? "set.passwords.hide" : "set.passwords.show");
+        toggleVisibility.title = label;
+        toggleVisibility.setAttribute("aria-label", label);
+        toggleVisibility.setAttribute("aria-pressed", String(reveal));
+      },
+    },
+    icon("eye")
+  );
   const saved = await dialog({
     title: t(entry ? "set.passwords.edit.title" : "set.passwords.add.title"),
     iconName: "key",
@@ -1516,7 +1548,7 @@ async function editPassword(entry) {
         "div.form",
         h("label.field", h("span.field-label", { text: t("set.passwords.edit.site") }), site),
         h("label.field", h("span.field-label", { text: t("set.passwords.edit.user") }), username),
-        h("label.field", h("span.field-label", { text: t("set.passwords.edit.password") }), password)
+        h("label.field", h("span.field-label", { text: t("set.passwords.edit.password") }), h("div.inline-form", password, toggleVisibility))
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },

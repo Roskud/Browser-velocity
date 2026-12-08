@@ -1151,6 +1151,7 @@ function barParams(params) {
 const BAR_ICONS = {
   "infobar.translate": "globe",
   "infobar.translate_unknown": "globe",
+  "infobar.translating": "globe",
   "infobar.translated": "globe",
   "infobar.password_fill": "key",
   "infobar.password_save": "key",
@@ -1215,10 +1216,19 @@ function renderInfobars() {
         if (fields.length) payload.values = Object.fromEntries(fields.map((field) => [field.id, field.node.value]));
         send("infobar.action", payload);
       };
+      const busy = bar.text_key === "infobar.translating" || !!(bar.params && bar.params.busy);
+      const barRole = busy ? "status" : bar.kind === "danger" || bar.kind === "warn" ? "alert" : null;
       return h(
         "div.infobar",
-        { class: bar.kind || "info" },
+        {
+          class: bar.kind || "info",
+          attrs: {
+            role: barRole,
+            "aria-busy": busy ? "true" : null,
+          },
+        },
         icon(BAR_ICONS[bar.text_key] || (bar.kind === "danger" || bar.kind === "warn" ? "alert" : "info")),
+        busy ? h("span.spinner", { attrs: { "aria-hidden": "true" } }) : null,
         h("span.text", { text: bar.text_key ? t(bar.text_key, barParams(bar.params)) : bar.text || "" }),
         fields.map((field) => field.node),
         checkNode,

@@ -1746,7 +1746,11 @@ impl BrowserWindow {
             Command::OpenExtensions => self.open_internal(core, InternalPage::Extensions),
             Command::TranslatePage => {
                 if let Some(id) = self.strip.active_id() {
-                    self.translate_tab(core, id, None);
+                    if self.nav.get(&id).is_some_and(|meta| meta.translated) {
+                        self.show_original(core, id);
+                    } else {
+                        self.translate_tab(core, id, None);
+                    }
                 }
             }
             Command::OpenAbout => self.open_display_or_focus(
@@ -1856,11 +1860,7 @@ impl BrowserWindow {
         let Some(offer) = crate::translate::offer(&page, target) else {
             return;
         };
-        if offer
-            .from
-            .as_ref()
-            .is_some_and(|from| core.settings.translate_never.contains(from))
-        {
+        if !crate::translate::should_offer(&offer, &core.settings.translate_never) {
             return;
         }
         let mut actions = vec![InfobarAction {
@@ -1895,9 +1895,11 @@ impl BrowserWindow {
     /// The tab never goes anywhere - its address, its session, whether it
     /// is signed in, none of it is any different for being translated.
     pub fn translate_tab(&mut self, core: &mut Core, id: TabId, from: Option<&str>) {
-        let Some(view) = self.views.get(&id) else {
+        if self.nav.get(&id).is_some_and(|meta| meta.translate_busy)
+            || !self.views.contains_key(&id)
+        {
             return;
-        };
+        }
         if !self
             .strip
             .get(id)
@@ -1913,6 +1915,20 @@ impl BrowserWindow {
         let from = from.map(str::to_string);
         let window = self.id();
         let events = core.events.clone();
+        // Show translating feedback right away while text is collected.
+        let tag = format!("translate:{id}");
+        self.remove_infobars_tagged(&tag);
+        self.add_tab_infobar(
+            id,
+            "info",
+            &tag,
+            "infobar.translating",
+            json!({ "busy": true }),
+            Vec::new(),
+        );
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
         view.eval_with_result(crate::translate::COLLECT_SCRIPT, move |answer| {
             let from = from.clone();
             let target = target.clone();
@@ -2016,6 +2032,7 @@ impl BrowserWindow {
         let Some(texts) = texts else {
             self.nav.entry(id).or_default().translate_busy = false;
             if !job.follow {
+                self.remove_infobars_tagged(&format!("translate:{id}"));
                 self.toast("info", "toast.translate_unavailable", json!({}));
             }
             return;
