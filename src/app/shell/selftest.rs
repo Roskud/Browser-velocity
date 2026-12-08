@@ -661,6 +661,8 @@ pub struct SelfTest {
     /// Progress of `step_tab_move`: phase, the tab, its first window, its
     /// view, the page's answer.
     tab_move: Option<TabMoveCheck>,
+    /// The address bar typed in as a user does (`step_address_bar_typing`).
+    typing: Option<TypingCheck>,
     frozen: Option<FrozenCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
@@ -1082,6 +1084,11 @@ impl SelfTest {
                     run: step_overlay,
                 },
                 Step {
+                    name: "address_bar_takes_typing",
+                    timeout: second(20),
+                    run: step_address_bar_typing,
+                },
+                Step {
                     name: "toolbar_layout_feedback",
                     timeout: second(15),
                     run: step_layout_feedback,
@@ -1332,6 +1339,7 @@ impl SelfTest {
             memory_short: None,
             extension_windows: None,
             tab_move: None,
+            typing: None,
             frozen: None,
             settle_since: None,
             webauthn: None,
@@ -2667,6 +2675,249 @@ fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         _ => Poll::Pending,
+    }
+}
+
+struct TypingCheck {
+    phase: u8,
+    since: Instant,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// What a user types after a click on the address bar reaches it: the
+/// click is the system's own (`SendInput`), as is each key, so that the
+/// keyboard's focus goes where Windows gives it, not where the browser asks.
+const TYPED: &str = "velocitytyping";
+
+fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("typed as the system types on Windows only".into());
+    }
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    let ask = |view: &crate::webview::host::UiView,
+               script: &str,
+               slot: &Arc<std::sync::Mutex<Option<String>>>| {
+        let slot = slot.clone();
+        view.eval_with_result(script, move |answer| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(answer);
+            }
+        });
+    };
+    if first {
+        let check = TypingCheck {
+            phase: 0,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+        };
+        ask(
+            win.chrome_view(),
+            "(() => { const r = document.getElementById('omnibox').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
+            &check.answer,
+        );
+        test.typing = Some(check);
+        return Poll::Pending;
+    }
+    let Some(check) = test.typing.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // Where the address bar is: clicked there.
+        0 => {
+            let Some(answer) = answer else {
+                return Poll::Pending;
+            };
+            let Ok([x, y]) = serde_json::from_str::<[f64; 2]>(&answer) else {
+                return Poll::Fail(format!(
+                    "the toolbar did not say where its address bar is: {answer}"
+                ));
+            };
+            if let Err(err) = system_input::click(win, x, y) {
+                return Poll::Fail(err);
+            }
+            check.phase = 1;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        // The address bar's popup opened: typed into.
+        1 => {
+            if check.since.elapsed() < Duration::from_millis(600) {
+                return Poll::Pending;
+            }
+            if win.overlay_kind() != Some("omnibox") || !win.overlay_is_shown() {
+                return Poll::Fail(format!(
+                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; focus: {})",
+                    win.overlay_kind(),
+                    win.overlay_is_shown(),
+                    system_input::focus()
+                ));
+            }
+            system_input::type_text(TYPED);
+            check.phase = 2;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        2 => {
+            if check.since.elapsed() < Duration::from_millis(600) {
+                return Poll::Pending;
+            }
+            let Some(overlay) = win.overlay_view() else {
+                return Poll::Fail("the popup went".into());
+            };
+            ask(
+                overlay,
+                "(() => { const input = document.querySelector('input'); return [input ? input.value : null, document.hasFocus(), document.activeElement ? document.activeElement.tagName : null]; })()",
+                &check.answer,
+            );
+            check.phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            let Some(answer) = answer else {
+                return Poll::Pending;
+            };
+            let focus = system_input::focus();
+            win.dismiss_overlay(core, "self-test");
+            if answer.contains(TYPED) {
+                Poll::Pass(format!(
+                    "a click of the system's on the address bar opened its popup, and the keys typed reached it ({answer}; focus: {focus})"
+                ))
+            } else {
+                Poll::Fail(format!(
+                    "the keys typed after a click on the address bar did not reach it: the popup has {answer}; the keyboard's focus is on {focus}"
+                ))
+            }
+        }
+    }
+}
+
+/// The system's own pointer and keys, as a user's are.
+#[cfg(windows)]
+mod system_input {
+    use crate::browser::window::BrowserWindow;
+    use windows::Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEINPUT, VIRTUAL_KEY,
+            },
+            WindowsAndMessaging::{
+                GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, SetCursorPos,
+                SetForegroundWindow, GUITHREADINFO,
+            },
+        },
+    };
+
+    /// A click at `x`, `y` of the toolbar's document (its CSS pixels).
+    pub fn click(win: &BrowserWindow, x: f64, y: f64) -> Result<(), String> {
+        use tao::platform::windows::WindowExtWindows;
+        let parent = HWND(win.window.hwnd() as _);
+        let scale = win.window.scale_factor();
+        let mut origin = POINT::default();
+        // SAFETY: plain calls on the browser's live window; inputs of the
+        // sizes given.
+        unsafe {
+            if !ClientToScreen(parent, &mut origin).as_bool() {
+                return Err("Windows did not say where the window is".into());
+            }
+            let _ = SetForegroundWindow(parent);
+            let (sx, sy) = (
+                origin.x + (x * scale).round() as i32,
+                origin.y + (y * scale).round() as i32,
+            );
+            SetCursorPos(sx, sy).map_err(|err| format!("the pointer could not be moved: {err}"))?;
+            let press = |flags| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            };
+            let inputs = [press(MOUSEEVENTF_LEFTDOWN), press(MOUSEEVENTF_LEFTUP)];
+            if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != 2 {
+                return Err("Windows took no click (no desktop to click on?)".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Types `text` as keys of the system's.
+    pub fn type_text(text: &str) {
+        let mut inputs = Vec::new();
+        for unit in text.encode_utf16() {
+            for up in [false, true] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: if up {
+                                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                            } else {
+                                KEYEVENTF_UNICODE
+                            },
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+        }
+        // SAFETY: inputs of the size given.
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Which window has the keyboard's focus, and which is in front, by
+    /// their classes.
+    pub fn focus() -> String {
+        let class = |hwnd: HWND| {
+            if hwnd.0.is_null() {
+                return "none".to_string();
+            }
+            let mut name = [0u16; 64];
+            // SAFETY: a buffer of the size given.
+            let length = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+            String::from_utf16_lossy(&name[..length])
+        };
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a structure of the size it says.
+        let (front, focused) = unsafe {
+            let front = GetForegroundWindow();
+            let _ = GetGUIThreadInfo(0, &mut info);
+            (front, info.hwndFocus)
+        };
+        format!("{} (window in front: {})", class(focused), class(front))
+    }
+}
+
+#[cfg(not(windows))]
+mod system_input {
+    use crate::browser::window::BrowserWindow;
+
+    pub fn click(_win: &BrowserWindow, _x: f64, _y: f64) -> Result<(), String> {
+        Err("typed as the system types on Windows only".into())
+    }
+
+    pub fn type_text(_text: &str) {}
+
+    pub fn focus() -> String {
+        String::new()
     }
 }
 
@@ -6495,6 +6746,25 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         if !problems.is_empty() {
             return Poll::Fail(problems.join("; "));
         }
+        // Let them start as they do (a page of welcome, a window of their
+        // own), then look at what is shown.
+        test.users_extensions_phase = 10;
+        test.settle_since = Some(Instant::now());
+        return Poll::Pending;
+    }
+    if test.users_extensions_phase == 10 {
+        if test
+            .settle_since
+            .is_some_and(|since| since.elapsed() < Duration::from_secs(5))
+        {
+            return Poll::Pending;
+        }
+        if let Err(stray) = stray_windows(app) {
+            return Poll::Fail(format!("with the user's extensions running: {stray}"));
+        }
+        test.users_extensions_phase = 11;
+    }
+    if test.users_extensions_phase == 11 {
         test.users_extensions_phase = 2;
         let ids: Vec<String> = test
             .users_extensions
