@@ -5067,11 +5067,9 @@ fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             if let Some(view) = win.view(check.tab) {
                 view.eval("window.__measure()");
             }
-            let content = win.layout_now().content();
-            let (x, y) = (
-                content.x + content.width / 2.0,
-                content.y + content.height / 2.0,
-            );
+            let (width, height) = win.logical_size();
+            let top = win.chrome_height();
+            let (x, y) = (width / 2.0, top + (height - top) / 2.0);
             if let Err(err) = system_input::wheel(win, x, y, 40, Duration::from_millis(40)) {
                 return Poll::Fail(err);
             }
