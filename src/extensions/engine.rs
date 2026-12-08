@@ -143,8 +143,8 @@ impl App {
             move |app, read| {
                 match read {
                     Ok((installed, wanted)) => {
-                        // The first extension to run on CEF: the tabs made
-                        // before it are made again as pages it sees.
+                        // The first extension installed on CEF: the tabs
+                        // made before it are made again as pages it sees.
                         let ran = app.core.content_settings().extensions_run;
                         app.core.extensions_wanted = wanted;
                         let runs = app.core.content_settings().extensions_run;

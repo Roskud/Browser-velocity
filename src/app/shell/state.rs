@@ -726,11 +726,9 @@ impl Core {
             password_assist: self.settings.password_autofill
                 || self.settings.password_offer_save
                 || self.settings.password_suggest,
-            extensions_run: self.extensions_allowed
-                && self
-                    .extensions_wanted
-                    .iter()
-                    .any(|extension| extension.enabled),
+            // Installed, not only turned on: turning an extension on or
+            // off then makes no tab again (its page loaded once more).
+            extensions_run: self.extensions_allowed && !self.extensions_wanted.is_empty(),
         }
     }
 
