@@ -4223,15 +4223,7 @@ fn stray_windows(app: &App) -> Result<String, String> {
             continue;
         }
         let (class, rect) = describe(hwnd);
-        // The windowing library's own window for its events (never drawn).
-        if class.starts_with("Tao ") {
-            continue;
-        }
-        let on_screen = rect.right > rect.left
-            && rect.bottom > rect.top
-            && rect.right > -10_000
-            && rect.bottom > -10_000;
-        if on_screen {
+        if is_stray_top_level_window(&class, rect.left, rect.top, rect.right, rect.bottom) {
             stray.push(format!(
                 "a window of the engine's own ({class}) at ({}, {}) {}x{}",
                 rect.left,
@@ -9777,6 +9769,15 @@ fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
+/// `tao`'s own event-loop target windows live in the browser process and are
+/// not engine (Chromium/CEF) windows.
+fn is_stray_top_level_window(class: &str, left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    if class.starts_with("Tao ") {
+        return false;
+    }
+    right > left && bottom > top && right > -10_000 && bottom > -10_000
+}
+
 fn zone_identifier(path: &std::path::Path) -> Option<String> {
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
@@ -9808,7 +9809,9 @@ fn is_non_loopback_url(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_internet_zone, is_non_loopback_url, zone_identifier};
+    use super::{
+        has_internet_zone, is_non_loopback_url, is_stray_top_level_window, zone_identifier,
+    };
 
     #[test]
     fn program_download_zone_identifier_checks_non_loopback_urls_and_zone_id_3() {
@@ -9823,5 +9826,30 @@ mod tests {
         let path = dir.path().join("tool.exe");
         std::fs::write(&path, b"exe").unwrap();
         assert!(zone_identifier(&path).is_none());
+    }
+
+    #[test]
+    fn stray_top_level_window_excludes_tao_event_target_and_offscreen_windows() {
+        assert!(!is_stray_top_level_window(
+            "Tao Thread Event Target",
+            0,
+            0,
+            16,
+            16
+        ));
+        assert!(is_stray_top_level_window(
+            "Chrome_WidgetWin_1",
+            0,
+            0,
+            800,
+            600
+        ));
+        assert!(!is_stray_top_level_window(
+            "Chrome_WidgetWin_1",
+            -20_000,
+            -20_000,
+            -19_200,
+            -19_400
+        ));
     }
 }
