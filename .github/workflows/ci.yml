@@ -220,6 +220,16 @@ jobs:
             echo "VELOCITY_SELFTEST_REAL_SITES=1" >> "$GITHUB_ENV"
           fi
 
+      # A desktop animates within windows (the runner's does not): the
+      # engine scrolls smoothly then, as it does for users, and the self-test
+      # sees it so.
+      - name: Animations within windows, as on a desktop
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Win32 -Name Spi -MemberDefinition '[DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint action, uint param, System.IntPtr value, uint flags);'
+          # SPI_SETCLIENTAREAANIMATION, on; SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+          [Win32.Spi]::SystemParametersInfo(0x1043, 0, [System.IntPtr]1, 3)
+
       - name: End-to-end self-test (real Chromium/CEF)
         shell: pwsh
         run: |

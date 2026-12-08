@@ -677,6 +677,7 @@ pub struct SelfTest {
     smooth: Option<SmoothCheck>,
     dozen_tabs: Option<DozenTabsCheck>,
     real_sites: Option<RealSitesCheck>,
+    after_idle: Option<AfterIdleCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1277,6 +1278,11 @@ impl SelfTest {
                     run: step_dozen_tabs,
                 },
                 Step {
+                    name: "a_page_loads_at_once_after_idling",
+                    timeout: second(40),
+                    run: step_load_after_idle,
+                },
+                Step {
                     name: "real_sites_load_without_a_stall",
                     timeout: second(150),
                     run: step_real_sites,
@@ -1379,6 +1385,7 @@ impl SelfTest {
             smooth: None,
             dozen_tabs: None,
             real_sites: None,
+            after_idle: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -5169,6 +5176,13 @@ fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             if number("max") > 500 {
                 return Poll::Fail(format!("the page stood still for a while: {line}"));
             }
+            // Where the system animates, each notch is scrolled over frames
+            // of its own, as in Chrome: many more scroll events than notches.
+            if system_input::animations_on() && number("scrolls") <= number("wheels") * 2 {
+                return Poll::Fail(format!(
+                    "the wheel jumped the page instead of scrolling it smoothly: {line}"
+                ));
+            }
             Poll::Pass(line)
         }
     }
@@ -5376,6 +5390,89 @@ fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     check.tab = None;
     check.index += 1;
     Poll::Pending
+}
+
+struct AfterIdleCheck {
+    round: usize,
+    tab: Option<TabId>,
+    since: Instant,
+    times: Vec<u128>,
+}
+
+/// Rounds of `step_load_after_idle`, and how long the browser idles before each.
+const IDLE_ROUNDS: usize = 5;
+const IDLE_BEFORE: Duration = Duration::from_secs(3);
+
+/// A page opened after the browser has idled loads at once: the engine is
+/// not left waiting for a turn of work (as it was when a turn it asked for
+/// was lost, and only the once-a-second fallback of an idle browser came).
+fn step_load_after_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.after_idle = Some(AfterIdleCheck {
+            round: 0,
+            tab: None,
+            since: Instant::now(),
+            times: Vec::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.after_idle.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    match check.tab {
+        None => {
+            if check.round >= IDLE_ROUNDS {
+                let line = format!(
+                    "after {} s of idling each time, a page loaded in {} ms",
+                    IDLE_BEFORE.as_secs(),
+                    check
+                        .times
+                        .iter()
+                        .map(u128::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                if check.times.iter().any(|ms| *ms >= 1000) {
+                    return Poll::Fail(format!("the engine was left waiting: {line}"));
+                }
+                return Poll::Pass(line);
+            }
+            if check.since.elapsed() < IDLE_BEFORE {
+                return Poll::Pending;
+            }
+            check.tab = Some(win.open_tab(
+                core,
+                &test.server.url("/page2"),
+                crate::tabs::InsertAt::End,
+                true,
+                None,
+                crate::tabs::DEFAULT_CONTEXT,
+            ));
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        Some(tab) => {
+            let Some(loading) = win.strip.get(tab).map(|tab| tab.loading) else {
+                return Poll::Fail("the page's tab went".into());
+            };
+            if loading || win.view(tab).is_none() {
+                return Poll::Pending;
+            }
+            check.times.push(check.since.elapsed().as_millis());
+            win.close_tab(core, tab);
+            check.tab = None;
+            check.round += 1;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+    }
 }
 
 struct TabMoveCheck {
