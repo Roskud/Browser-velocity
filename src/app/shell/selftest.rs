@@ -6888,7 +6888,7 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         }
         test.users_extensions = packages
             .iter()
-            .map(|package| (package.id.clone(), package.manifest.name.clone()))
+            .map(|package| (package.id.clone(), package.name.clone()))
             .collect();
         test.users_extensions_phase = 1;
         app.core.db_then(
