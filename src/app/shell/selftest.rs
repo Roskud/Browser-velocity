@@ -582,6 +582,12 @@ fn serve(
             // one every 100 ms (a hidden page's timers run once a second).
             b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Ticking</title></head><body><script>let last = Date.now(); window.__gap = 0; setInterval(() => { const now = Date.now(); window.__gap = Math.max(window.__gap, now - last); last = now; }, 100);</script></body></html>".to_vec(),
         ),
+        "/smooth" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            SMOOTH_PAGE.as_bytes().to_vec(),
+        ),
         "/move-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -668,6 +674,7 @@ pub struct SelfTest {
     users_tabs_before: Vec<TabId>,
     users_done_at: Option<Instant>,
     frozen: Option<FrozenCheck>,
+    smooth: Option<SmoothCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1258,6 +1265,11 @@ impl SelfTest {
                     run: step_frozen_tab,
                 },
                 Step {
+                    name: "scrolling_is_smooth",
+                    timeout: second(30),
+                    run: step_smooth_scrolling,
+                },
+                Step {
                     name: "tab_moves_to_another_window_as_it_is",
                     timeout: second(40),
                     run: step_tab_move,
@@ -1347,6 +1359,7 @@ impl SelfTest {
             users_tabs_before: Vec::new(),
             users_done_at: None,
             frozen: None,
+            smooth: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -2895,6 +2908,58 @@ mod system_input {
         Ok(())
     }
 
+    /// Turns the wheel of the system's `notches` times, one notch every
+    /// `gap`, with the pointer at `x`, `y` of the window (its CSS pixels).
+    pub fn wheel(
+        win: &BrowserWindow,
+        x: f64,
+        y: f64,
+        notches: u32,
+        gap: std::time::Duration,
+    ) -> Result<(), String> {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+        let parent = HWND(win.window.hwnd() as _);
+        let scale = win.window.scale_factor();
+        let mut origin = POINT::default();
+        // SAFETY: plain calls on the browser's live window.
+        unsafe {
+            if !ClientToScreen(parent, &mut origin).as_bool() {
+                return Err("Windows did not say where the window is".into());
+            }
+            let _ = SetForegroundWindow(parent);
+            SetCursorPos(
+                origin.x + (x * scale).round() as i32,
+                origin.y + (y * scale).round() as i32,
+            )
+            .map_err(|err| format!("the pointer could not be moved: {err}"))?;
+        }
+        std::thread::Builder::new()
+            .name("selftest-wheel".into())
+            .spawn(move || {
+                for _ in 0..notches {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                // One notch down (WHEEL_DELTA, negative).
+                                mouseData: (-120i32) as u32,
+                                dwFlags: MOUSEEVENTF_WHEEL,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    // SAFETY: one input of the size given.
+                    unsafe {
+                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    }
+                    std::thread::sleep(gap);
+                }
+            })
+            .map(|_| ())
+            .map_err(|err| format!("the wheel could not be turned: {err}"))
+    }
+
     /// Types `text` as keys of the system's.
     pub fn type_text(text: &str) {
         let mut inputs = Vec::new();
@@ -3102,6 +3167,16 @@ mod system_input {
     }
 
     pub fn type_text(_text: &str) {}
+
+    pub fn wheel(
+        _win: &BrowserWindow,
+        _x: f64,
+        _y: f64,
+        _notches: u32,
+        _gap: std::time::Duration,
+    ) -> Result<(), String> {
+        Err("scrolled as the system scrolls on Windows only".into())
+    }
 
     pub fn focus() -> String {
         String::new()
@@ -4903,6 +4978,156 @@ fn step_frozen_tab(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             ))
         }
         _ => Poll::Fail("lost track of the step".into()),
+    }
+}
+
+/// A long page that keeps the time between its frames from
+/// `window.__measure()` on, and how far it was scrolled.
+const SMOOTH_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Smooth</title>
+<style>p{margin:0;padding:12px 16px;border-bottom:1px solid #ddd;font:15px/1.5 sans-serif}p:nth-child(odd){background:#f4f6fa}</style></head>
+<body><script>
+for (let i = 0; i < 600; i++) { const p = document.createElement("p"); p.textContent = "Line " + i + " of a long page that is scrolled by the wheel of the system's."; document.body.appendChild(p); }
+window.__gaps = []; window.__wheels = 0; window.__scrolls = 0;
+addEventListener("wheel", () => { window.__wheels += 1; }, { passive: true });
+addEventListener("scroll", () => { window.__scrolls += 1; }, { passive: true });
+window.__measure = () => {
+  window.__gaps = []; let last = 0; window.__until = performance.now() + 2500;
+  const frame = (now) => { if (last) window.__gaps.push(now - last); last = now; if (now < window.__until) requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  return true;
+};
+window.__report = () => {
+  const gaps = window.__gaps.slice().sort((a, b) => a - b);
+  const at = (q) => gaps.length ? Math.round(gaps[Math.min(gaps.length - 1, Math.floor(q * gaps.length))]) : -1;
+  return { frames: gaps.length, p50: at(0.5), p95: at(0.95), max: gaps.length ? Math.round(gaps[gaps.length - 1]) : -1, long: gaps.filter((g) => g > 50).length, scrolled: Math.round(scrollY), wheels: window.__wheels, scrolls: window.__scrolls };
+};
+</script></body></html>"#;
+
+struct SmoothCheck {
+    phase: u8,
+    tab: TabId,
+    front: TabId,
+    since: Instant,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// What the frames of a page are like while the wheel of the system's
+/// scrolls it: as smooth as the user sees it, the browser's own loop (which
+/// carries the wheel to the engine) included.
+fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("scrolled as the system scrolls on Windows only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let url = test.server.url("/smooth");
+        let tab = win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.smooth = Some(SmoothCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.smooth.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let loading = win.strip.get(check.tab).map(|tab| tab.loading);
+    let Some(loading) = loading else {
+        return Poll::Fail("the page's tab went".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // Loaded and painted: measured while the wheel turns over it.
+        0 => {
+            if loading || win.view(check.tab).is_none() {
+                return Poll::Pending;
+            }
+            if check.since.elapsed() < Duration::from_millis(500) {
+                return Poll::Pending;
+            }
+            if let Some(view) = win.view(check.tab) {
+                view.eval("window.__measure()");
+            }
+            let content = win.layout_now().content();
+            let (x, y) = (
+                content.x + content.width / 2.0,
+                content.y + content.height / 2.0,
+            );
+            if let Err(err) = system_input::wheel(win, x, y, 40, Duration::from_millis(40)) {
+                return Poll::Fail(err);
+            }
+            check.since = Instant::now();
+            check.phase = 1;
+            Poll::Pending
+        }
+        1 => {
+            if check.since.elapsed() < Duration::from_millis(2700) {
+                return Poll::Pending;
+            }
+            if let Some(view) = win.view(check.tab) {
+                let slot = check.answer.clone();
+                view.eval_with_result("JSON.stringify(window.__report())", move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                });
+            }
+            check.phase = 2;
+            Poll::Pending
+        }
+        _ => {
+            let Some(answer) = answer else {
+                return Poll::Pending;
+            };
+            let (tab, front) = (check.tab, check.front);
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            let text: String = serde_json::from_str(&answer).unwrap_or(answer);
+            let report: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let number = |key: &str| {
+                report
+                    .get(key)
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(-1)
+            };
+            let line = format!(
+                "{} frames in 2.5 s, between two: {} ms typically, {} ms for 95 %, {} ms at the longest, {} over 50 ms; the wheel turned {} time(s), the page scrolled {} px ({} scroll events)",
+                number("frames"),
+                number("p50"),
+                number("p95"),
+                number("max"),
+                number("long"),
+                number("wheels"),
+                number("scrolled"),
+                number("scrolls"),
+            );
+            if number("wheels") <= 0 || number("scrolled") <= 0 {
+                return Poll::Fail(format!("the wheel did not scroll the page: {line}"));
+            }
+            if number("max") > 500 {
+                return Poll::Fail(format!("the page stood still for a while: {line}"));
+            }
+            Poll::Pass(line)
+        }
     }
 }
 
