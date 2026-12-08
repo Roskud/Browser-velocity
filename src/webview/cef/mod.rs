@@ -50,38 +50,69 @@ thread_local! {
     static LAST_ACTIVITY: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// Earliest deadline CEF asked for (`on_schedule_message_pump_work` or
+/// The turns of work CEF asked for (`on_schedule_message_pump_work` or
 /// `Runtime::schedule`), shared across threads so delayed work arms the
 /// pump timer without waking the UI thread until the deadline arrives.
-static NEXT_DUE: Mutex<Option<Instant>> = Mutex::new(None);
-/// Channel to the background timer thread that wakes the UI loop when a
-/// delayed CEF deadline expires.
-static PUMP_TIMER: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
+///
+/// As CEF has it: a request for work at once is kept until a turn is done;
+/// a request for work later replaces the one for later before it - it is
+/// not the earlier of the two that counts. Kept as the earlier, the later
+/// one was lost when the earlier came: CEF does not ask again for delayed
+/// work it already asked for, and stood still until the fallback turn.
+static NEXT_DUE: Mutex<Due> = Mutex::new(Due {
+    now: false,
+    later: None,
+});
+
+struct Due {
+    /// A turn is wanted at once.
+    now: bool,
+    /// A turn is wanted then.
+    later: Option<Instant>,
+}
+
+/// Up to this much ahead, a turn asked for counts as one asked for at once.
+const AT_ONCE: Duration = Duration::from_millis(1);
 
 fn record_due(at: Instant) {
     if let Ok(mut due) = NEXT_DUE.lock() {
-        *due = Some(due.map_or(at, |current| current.min(at)));
+        if at <= Instant::now() + AT_ONCE {
+            due.now = true;
+        } else {
+            due.later = Some(at);
+        }
     }
 }
 
 fn take_due() -> Option<Instant> {
-    NEXT_DUE.lock().ok().and_then(|mut due| due.take())
-}
-
-/// Takes the deadline CEF asked for if it has come; one still ahead stays
-/// (the pump timer wakes the loop for it).
-fn take_due_reached(now: Instant) -> bool {
-    NEXT_DUE.lock().ok().is_some_and(|mut due| match *due {
-        Some(at) if at <= now => {
-            *due = None;
-            true
-        }
-        _ => false,
+    NEXT_DUE.lock().ok().and_then(|mut due| {
+        let at = due.now.then(Instant::now).or(due.later);
+        due.now = false;
+        due.later = None;
+        at
     })
 }
 
+/// Takes the turns CEF asked for that have come: one at once, and one for
+/// later once its time is there. One still ahead stays (the pump timer
+/// wakes the loop for it).
+fn take_due_reached(now: Instant) -> bool {
+    NEXT_DUE.lock().ok().is_some_and(|mut due| {
+        let at_once = std::mem::take(&mut due.now);
+        let later = due.later.is_some_and(|at| at <= now);
+        if later {
+            due.later = None;
+        }
+        at_once || later
+    })
+}
+
+/// When the next turn CEF asked for is due.
 fn peek_due() -> Option<Instant> {
-    NEXT_DUE.lock().ok().and_then(|due| *due)
+    NEXT_DUE
+        .lock()
+        .ok()
+        .and_then(|due| due.now.then(Instant::now).or(due.later))
 }
 
 fn start_pump_timer(wake: Wake) {
@@ -118,7 +149,8 @@ fn start_pump_timer(wake: Wake) {
                         }
                     }
                 };
-                next = Some(next.map_or(request, |current| current.min(request)));
+                // The latest request is the one in force (see `NEXT_DUE`).
+                next = Some(request);
             }
         });
     if let Err(err) = spawned {
@@ -140,8 +172,8 @@ fn stop_pump_timer() {
 /// UI loop at once; delayed work arms the background timer without waking the
 /// UI thread prematurely.
 fn schedule_from_cef(wake: &Wake, delay: Duration) {
-    if delay <= Duration::from_millis(1) {
-        record_due(Instant::now() + delay);
+    if delay <= AT_ONCE {
+        record_due(Instant::now());
         (wake)(Duration::ZERO);
         return;
     }
@@ -1107,8 +1139,12 @@ fn cef_path(path: &Path) -> CefString {
 mod pump_tests {
     use super::*;
 
+    /// The turns asked for are one for the process: one test at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_maintenance_timer_does_not_keep_the_fallback_busy() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take_due();
         let now = Instant::now();
         let previous = LAST_ACTIVITY.replace(Some(now - BUSY_FOR - Duration::from_secs(1)));
@@ -1135,7 +1171,35 @@ mod pump_tests {
     }
 
     #[test]
+    fn a_later_request_replaces_the_one_for_later_before_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_due();
+        let now = Instant::now();
+        record_due(now + Duration::from_millis(500));
+        record_due(now + Duration::from_secs(20));
+        // The first one is not in force any more: its time is no turn.
+        assert!(!take_due_reached(now + Duration::from_secs(1)));
+        assert!(take_due_reached(now + Duration::from_secs(21)));
+        assert!(peek_due().is_none());
+    }
+
+    #[test]
+    fn a_turn_at_once_leaves_the_one_for_later() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_due();
+        let now = Instant::now();
+        record_due(now + Duration::from_secs(20));
+        record_due(now);
+        assert!(take_due_reached(Instant::now()));
+        // Done at once, the one for later still stands.
+        assert!(peek_due().is_some_and(|at| at > now + Duration::from_secs(19)));
+        assert!(!take_due_reached(Instant::now()));
+        assert!(take_due_reached(now + Duration::from_secs(21)));
+    }
+
+    #[test]
     fn a_turn_asked_for_later_is_not_lost_to_an_earlier_one() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take_due();
         let now = Instant::now();
         record_due(now + Duration::from_secs(30));
@@ -1150,6 +1214,7 @@ mod pump_tests {
     #[test]
     fn delayed_cef_work_does_not_wake_ui_immediately() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take_due();
         let wakes = Arc::new(AtomicUsize::new(0));
         let seen = wakes.clone();
