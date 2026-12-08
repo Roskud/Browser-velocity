@@ -212,23 +212,15 @@ pub fn carry_out(
     // An answer of the engine's that never comes - a page that is never
     // made or loaded, a DevTools call that is never answered - ends the
     // order at the time limit, reported as such.
-    let timer = std::thread::Builder::new()
-        .name("velocity-extensions-limit".into())
-        .spawn(move || {
-            std::thread::sleep(TIME_LIMIT);
-            super::on_main_thread(move || {
-                let job = JOBS.with_borrow(|jobs| jobs.get(&number).cloned());
-                if let Some(job) = job {
-                    job.fail(format!(
-                        "the engine did not answer within {} s",
-                        TIME_LIMIT.as_secs()
-                    ));
-                }
-            });
-        });
-    if let Err(err) = timer {
-        tracing::warn!(%err, "no time limit for an order of extensions");
-    }
+    super::on_main_thread_after(TIME_LIMIT, move || {
+        let job = JOBS.with_borrow(|jobs| jobs.get(&number).cloned());
+        if let Some(job) = job {
+            job.fail(format!(
+                "the engine did not answer within {} s",
+                TIME_LIMIT.as_secs()
+            ));
+        }
+    });
     let ready = job.clone();
     context.when_ready(move |outcome| {
         if let Err(err) = outcome {

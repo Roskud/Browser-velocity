@@ -383,24 +383,21 @@ fn hide_secondary_window(browser: &Browser) {
 /// panels for it (downloads), over everything and with no window to go
 /// with them.
 fn close_if_still_blank(id: i32) {
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(5));
-        on_main_thread(move || {
-            let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
-            let Some(browser) = browser else {
-                return;
-            };
-            let blank = browser.main_frame().is_none_or(|frame| {
-                let url = CefString::from(&frame.url()).to_string();
-                url.is_empty() || url == "about:blank"
-            });
-            if blank {
-                tracing::info!("a hidden window of an extension's showed nothing and is closed");
-                if let Some(host) = browser.host() {
-                    host.close_browser(1);
-                }
-            }
+    on_main_thread_after(Duration::from_secs(5), move || {
+        let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
+        let Some(browser) = browser else {
+            return;
+        };
+        let blank = browser.main_frame().is_none_or(|frame| {
+            let url = CefString::from(&frame.url()).to_string();
+            url.is_empty() || url == "about:blank"
         });
+        if blank {
+            tracing::info!("a hidden window of an extension's showed nothing and is closed");
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        }
     });
 }
 
@@ -767,6 +764,17 @@ pub fn on_main_thread(work: impl FnOnce() + Send + 'static) {
         work,
     )))));
     post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Runs `work` on the browser's main thread after `delay`, in CEF's own
+/// queue: if CEF stops first, the task goes with it (a thread of ours that
+/// slept would post to an engine that is gone).
+pub fn on_main_thread_after(delay: Duration, work: impl FnOnce() + Send + 'static) {
+    let mut task = MainTask::new(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+        work,
+    )))));
+    let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms);
 }
 
 /// Switches of the browser process.
