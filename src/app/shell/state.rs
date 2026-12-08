@@ -267,6 +267,9 @@ pub struct Core {
     pub extensions_installed: Vec<crate::extensions::store::Installed>,
     /// A fingerprint of the extension icons the toolbars were last sent.
     pub extension_icons_sent: u64,
+    /// Extensions whose toolbar button was clicked without a `default_popup`,
+    /// waiting for `extension_windows` to dispatch `action.onClicked`.
+    pub extension_action_clicks: Vec<String>,
     /// The number the last download was recorded under: the next one is
     /// numbered at once, and written down without the window waiting.
     pub last_download_id: i64,
@@ -420,6 +423,7 @@ impl Core {
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),
             extension_icons_sent: 0,
+            extension_action_clicks: Vec::new(),
             last_download_id: 0,
             extension_upload: None,
             extension_pending: crate::extensions::commands::offers(),

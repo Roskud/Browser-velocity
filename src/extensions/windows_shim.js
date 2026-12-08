@@ -364,6 +364,50 @@
     }
   }
 
+  // Toolbar action (`chrome.action` / `chrome.browserAction`): badges, titles,
+  // and `onClicked` for extensions without a popup.
+  const actionMethod = (apiName, rpcName) => {
+    return function (details, callback) {
+      const cb = typeof callback === "function" ? callback : typeof details === "function" ? details : null;
+      const arg = details && typeof details === "object" ? details : {};
+      const ownNs = api[apiName];
+      const ownFn = ownNs && typeof ownNs[rpcName] === "function" ? ownNs[rpcName].bind(ownNs) : null;
+      const promise = call(`action.${rpcName}`, [arg], false)
+        .catch(() => undefined)
+        .then(() => {
+          if (!ownFn) return undefined;
+          return new Promise((resolve) => {
+            try {
+              const res = ownFn(arg, () => {
+                void api.runtime.lastError;
+                resolve(undefined);
+              });
+              if (res && typeof res.then === "function") res.then(() => resolve(undefined), () => resolve(undefined));
+            } catch (error) {
+              resolve(undefined);
+            }
+          });
+        });
+      if (!cb) return promise;
+      promise.then(() => cb(), () => cb());
+      return undefined;
+    };
+  };
+  const onActionClicked = event("action.onClicked");
+  for (const nsName of ["action", "browserAction"]) {
+    const existing = api[nsName];
+    const target = existing && typeof existing === "object" ? existing : {};
+    define(target, "setBadgeText", actionMethod(nsName, "setBadgeText"));
+    define(target, "setBadgeBackgroundColor", actionMethod(nsName, "setBadgeBackgroundColor"));
+    define(target, "setTitle", actionMethod(nsName, "setTitle"));
+    define(target, "onClicked", onActionClicked);
+    if (!existing) {
+      try {
+        Object.defineProperty(api, nsName, { value: target, configurable: true, enumerable: true, writable: true });
+      } catch (error) {}
+    }
+  }
+
   function define(target, name, value) {
     try {
       Object.defineProperty(target, name, { value, configurable: true, enumerable: true, writable: true });

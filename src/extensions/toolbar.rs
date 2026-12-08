@@ -155,6 +155,92 @@ pub fn item_menu(
     })
 }
 
+/// Per-extension `chrome.action` / `chrome.browserAction` state driven by the
+/// extension's background or pages via the Velocity bridge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionState {
+    pub badge_text: String,
+    pub badge_color: Option<String>,
+    pub title: Option<String>,
+}
+
+impl ActionState {
+    /// Updates the badge text, trimming surrounding whitespace and capping to
+    /// a short toolbar-friendly length.
+    pub fn set_badge_text(&mut self, text: Option<&str>) {
+        let trimmed = text.unwrap_or("").trim();
+        self.badge_text = trimmed.chars().take(8).collect();
+    }
+
+    /// Updates the badge background color from either a CSS color string
+    /// (`#rgb`, `#rrggbb`, `#rrggbbaa`) or a 3/4-element `[r, g, b(, a)]` array.
+    pub fn set_badge_background_color(&mut self, color: &Value) {
+        self.badge_color = parse_badge_color(color);
+    }
+
+    /// Updates the toolbar tooltip / accessible title.
+    pub fn set_title(&mut self, title: Option<&str>) {
+        let trimmed = title.unwrap_or("").trim();
+        self.title = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(200).collect())
+        };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.badge_text.is_empty() && self.badge_color.is_none() && self.title.is_none()
+    }
+}
+
+/// Parses a Chrome extension badge color (`"#rrggbb"` or `[r, g, b, a]`) into a
+/// safe CSS color string, returning `None` for invalid or empty inputs.
+pub fn parse_badge_color(value: &Value) -> Option<String> {
+    if let Some(raw) = value.as_str() {
+        let s = raw.trim();
+        if let Some(hex) = s.strip_prefix('#') {
+            if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(format!("#{hex}"));
+            }
+        }
+        return None;
+    }
+    if let Some(arr) = value.as_array() {
+        if arr.len() != 3 && arr.len() != 4 {
+            return None;
+        }
+        let r = arr[0].as_u64().filter(|&v| v <= 255)?;
+        let g = arr[1].as_u64().filter(|&v| v <= 255)?;
+        let b = arr[2].as_u64().filter(|&v| v <= 255)?;
+        if arr.len() == 3 {
+            return Some(format!("rgb({r}, {g}, {b})"));
+        }
+        let a = arr[3].as_u64().filter(|&v| v <= 255)?;
+        let alpha = (a as f64) / 255.0;
+        return Some(format!("rgba({r}, {g}, {b}, {alpha:.3})"));
+    }
+    None
+}
+
+/// Serializes all non-empty extension action states for the chrome `extension_actions` event.
+pub fn actions_json(actions: &HashMap<String, ActionState>) -> Value {
+    let map: Map<String, Value> = actions
+        .iter()
+        .filter(|(_, state)| !state.is_empty())
+        .map(|(id, state)| {
+            (
+                id.clone(),
+                json!({
+                    "badge": state.badge_text,
+                    "color": state.badge_color,
+                    "title": state.title,
+                }),
+            )
+        })
+        .collect();
+    Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +383,46 @@ mod tests {
         assert_eq!(page_kind("velocity://newtab"), "internal");
         assert_eq!(page_kind("about:blank"), "other");
         assert_eq!(page_kind("chrome-extension://abc/popup.html"), "other");
+    }
+
+    #[test]
+    fn action_state_tracks_badges_colors_and_titles() {
+        let mut state = ActionState::default();
+        assert!(state.is_empty());
+
+        state.set_badge_text(Some(" 1234567890 "));
+        assert_eq!(state.badge_text, "12345678");
+        assert!(!state.is_empty());
+
+        state.set_badge_background_color(&json!("#ff00aa"));
+        assert_eq!(state.badge_color.as_deref(), Some("#ff00aa"));
+        state.set_badge_background_color(&json!([10, 20, 30]));
+        assert_eq!(state.badge_color.as_deref(), Some("rgb(10, 20, 30)"));
+        state.set_badge_background_color(&json!([10, 20, 30, 255]));
+        assert_eq!(
+            state.badge_color.as_deref(),
+            Some("rgba(10, 20, 30, 1.000)")
+        );
+        // Invalid colors are rejected safely.
+        state.set_badge_background_color(&json!("javascript:alert(1)"));
+        assert_eq!(state.badge_color, None);
+        state.set_badge_background_color(&json!([300, 0, 0]));
+        assert_eq!(state.badge_color, None);
+
+        state.set_title(Some("  Blocked 5 trackers  "));
+        assert_eq!(state.title.as_deref(), Some("Blocked 5 trackers"));
+
+        let mut map = HashMap::new();
+        map.insert("a".repeat(32), state.clone());
+        map.insert("b".repeat(32), ActionState::default());
+        let json = actions_json(&map);
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj[&"a".repeat(32)]["badge"], "12345678");
+        assert_eq!(obj[&"a".repeat(32)]["title"], "Blocked 5 trackers");
+
+        state.set_badge_text(None);
+        state.set_title(Some("   "));
+        assert!(state.is_empty());
     }
 }

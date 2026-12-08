@@ -56,6 +56,9 @@ let tabsShown = false;
 let extensionIcons = {};
 /** Counts the icon maps received, so a new one redraws the pins. */
 let extensionIconsRev = 0;
+/** Extension action badges and titles by id, pushed on change. */
+let extensionActions = {};
+let extensionActionsRev = 0;
 /** Buttons of the pinned extensions by id, reused across renders. */
 const pinNodes = new Map();
 
@@ -892,7 +895,7 @@ function renderExtensions() {
   // Extensions that cannot run now (a restart, a mandatory proxy waiting
   // for one, an engine error) are drawn dimmed, and stay clickable.
   const stopped = !extensions.running || !!extensions.held;
-  const signature = JSON.stringify([pinned, stopped, extensionIconsRev]);
+  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev]);
   if (els.extPins.dataset.sig === signature) return;
   els.extPins.dataset.sig = signature;
   const seen = new Set();
@@ -904,17 +907,24 @@ function renderExtensions() {
       node = createPin(item.id);
       pinNodes.set(item.id, node);
     }
-    const name = item.name || item.id;
+    const action = extensionActions[item.id] || {};
+    const name = action.title || item.name || item.id;
     if (node.title !== name) {
       node.title = name;
       node.setAttribute("aria-label", name);
     }
     // Only a data: image is shown (favicon() checks); else the first letter.
     const face = extensionIcons[item.id] || "";
-    if (node.face !== face || node.faceName !== name) {
+    const badge = typeof action.badge === "string" ? action.badge : "";
+    const color = typeof action.color === "string" ? action.color : "";
+    if (node.face !== face || node.faceName !== name || node.badgeText !== badge || node.badgeColor !== color) {
       node.face = face;
       node.faceName = name;
-      mount(node, favicon(face, name));
+      node.badgeText = badge;
+      node.badgeColor = color;
+      const badgeEl = badge ? h("span.ext-badge", { text: badge }) : null;
+      if (badgeEl && color) badgeEl.style.backgroundColor = color;
+      mount(node, [favicon(face, item.name || item.id), badgeEl]);
     }
     node.classList.toggle("dim", stopped || !!item.problem);
     const expected = previous ? previous.nextSibling : els.extPins.firstChild;
@@ -1691,6 +1701,12 @@ on("extension_icons", (data) => {
   if (!state) return;
   renderExtensions();
   fitToolbar();
+});
+on("extension_actions", (data) => {
+  extensionActions = data && typeof data === "object" ? data : {};
+  extensionActionsRev += 1;
+  if (!state) return;
+  renderExtensions();
 });
 on("toast", showToast);
 // The user changed the theme, the accent or the density.

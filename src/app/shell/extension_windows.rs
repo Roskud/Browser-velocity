@@ -90,6 +90,8 @@ pub struct ExtensionWindows {
     refocus: bool,
     /// What `close` found of the focus (the self-test's report).
     closed_focus: Vec<String>,
+    /// Per-extension `chrome.action` / `chrome.browserAction` badge & title state.
+    actions: std::collections::HashMap<String, crate::extensions::toolbar::ActionState>,
 }
 
 impl Default for ExtensionWindows {
@@ -107,6 +109,7 @@ impl Default for ExtensionWindows {
             focus_given: 0,
             refocus: false,
             closed_focus: Vec::new(),
+            actions: std::collections::HashMap::new(),
         }
     }
 }
@@ -402,6 +405,9 @@ impl App {
             windows.close(id, "its extension does not run any more");
         }
         windows
+            .actions
+            .retain(|id, _| wanted.iter().any(|w| w == id));
+        windows
             .bridges
             .retain(|bridge| wanted.contains(&bridge.extension));
         if wanted != windows.wanted {
@@ -418,6 +424,16 @@ impl App {
     /// the windows asked for.
     pub(crate) fn extension_windows_work(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.open_extension_bridges(target);
+        for id in std::mem::take(&mut self.core.extension_action_clicks) {
+            let tab = self
+                .browser_window_for_extensions()
+                .and_then(|win| win.strip.active())
+                .filter(|tab| tab.url.starts_with("http://") || tab.url.starts_with("https://"))
+                .map(|tab| json!({ "url": tab.url, "title": tab.title, "active": true }))
+                .unwrap_or_else(|| json!({ "active": true }));
+            self.extension_windows
+                .tell(DEFAULT_CONTEXT, &id, "action.onClicked", json!([tab]));
+        }
         for asked in std::mem::take(&mut self.extension_windows.asked) {
             let made = self.make_extension_window(target, &asked);
             let windows = &mut self.extension_windows;
@@ -1002,11 +1018,15 @@ impl App {
                     );
                     return;
                 }
-                let answer = match Request::parse(&call.method, &call.args, &call.from) {
-                    Ok(request) => {
-                        self.extension_window_call(&context, &extension, call.id, request)
+                let answer = if call.method.starts_with("action.") {
+                    Some(self.handle_extension_action(&extension, &call.method, &call.args))
+                } else {
+                    match Request::parse(&call.method, &call.args, &call.from) {
+                        Ok(request) => {
+                            self.extension_window_call(&context, &extension, call.id, request)
+                        }
+                        Err(err) => Some(Err(err)),
                     }
-                    Err(err) => Some(Err(err)),
                 };
                 if let Some(answer) = answer {
                     self.extension_windows
@@ -1034,6 +1054,43 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_extension_action(
+        &mut self,
+        extension: &str,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let details = args.first().unwrap_or(&Value::Null);
+        let entry = self
+            .extension_windows
+            .actions
+            .entry(extension.to_string())
+            .or_default();
+        match method {
+            "action.setBadgeText" => {
+                entry.set_badge_text(details.get("text").and_then(Value::as_str));
+            }
+            "action.setBadgeBackgroundColor" => {
+                let color = details.get("color").unwrap_or(&Value::Null);
+                entry.set_badge_background_color(color);
+            }
+            "action.setTitle" => {
+                entry.set_title(details.get("title").and_then(Value::as_str));
+            }
+            _ => return Err(format!("unknown action method: {method}")),
+        }
+        if entry.is_empty() {
+            self.extension_windows.actions.remove(extension);
+        }
+        let payload = crate::extensions::toolbar::actions_json(&self.extension_windows.actions);
+        for win in self.windows.values() {
+            if !win.private {
+                win.chrome_event("extension_actions", &payload);
+            }
+        }
+        Ok(Value::Null)
     }
 
     /// Carries out a call; `None` when it is answered later (a window to

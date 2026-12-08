@@ -995,6 +995,20 @@ pub fn handle(
                     "no anchor for the extension's window",
                 )));
             };
+            let state = core.extension_state();
+            let can_click_action = !win.private
+                && state.running
+                && !state.held
+                && !core.extension_problems.contains_key(&popup.id)
+                && core
+                    .extensions_installed
+                    .iter()
+                    .any(|ext| ext.id == popup.id && ext.enabled && ext.popup_page.is_none());
+            if can_click_action {
+                core.extension_action_clicks.push(popup.id);
+                core.queue(crate::app::shell::state::AppAction::ExtensionWindows);
+                return Some(Ok(Value::Null));
+            }
             Some(
                 win.open_extension_popup(core, &popup.id, anchor)
                     .map(|()| Value::Null),

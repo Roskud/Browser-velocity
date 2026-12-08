@@ -610,7 +610,29 @@ body.chrome {
   display: none;
 }
 .ext-pin {
+  position: relative;
   flex: none;
+}
+.ext-badge {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  min-width: 12px;
+  max-width: 24px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: calc(6px * var(--round));
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border: 1px solid var(--bg-0);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 10px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+  pointer-events: none;
 }
 /* Not running now: dimmed, and still a button - its menu says why. */
 .ext-pin.dim .favicon {
