@@ -215,6 +215,10 @@ jobs:
           if ls "$root"/*/1/manifest.json >/dev/null 2>&1; then
             echo "VELOCITY_SELFTEST_EXTENSIONS_FROM=$(cygpath -w "$root")" >> "$GITHUB_ENV"
           fi
+          # The web is there: the self-test also opens real, heavy sites.
+          if curl -fsS -o /dev/null --max-time 15 https://en.wikipedia.org/; then
+            echo "VELOCITY_SELFTEST_REAL_SITES=1" >> "$GITHUB_ENV"
+          fi
 
       - name: End-to-end self-test (real Chromium/CEF)
         shell: pwsh
