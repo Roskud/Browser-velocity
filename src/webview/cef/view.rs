@@ -2185,6 +2185,12 @@ impl ContentView {
                 return;
             }
         };
+        if requires_hidden_before_devtools(method, &params) && self.shared.visible.get() {
+            // Chromium requires the WebContents to be hidden before freezing;
+            // hiding synchronously avoids a visible -> frozen -> was_hidden(1)
+            // lifecycle race when a tab is slept right after switching away.
+            self.set_visible(false);
+        }
         if self.shared.devtools_observer.borrow().is_none() {
             let mut observer = DevtoolsAnswers::new(self.shared.clone());
             *self.shared.devtools_observer.borrow_mut() =
@@ -2218,6 +2224,11 @@ impl ContentView {
             }
         });
     }
+}
+
+fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> bool {
+    method == "Page.setWebLifecycleState"
+        && params.get("state").and_then(|v| v.as_str()) == Some("frozen")
 }
 
 #[cfg(test)]
@@ -2254,5 +2265,21 @@ mod tests {
             .width,
             0
         );
+    }
+
+    #[test]
+    fn freezing_lifecycle_requires_hidden_view_first() {
+        assert!(requires_hidden_before_devtools(
+            "Page.setWebLifecycleState",
+            &serde_json::json!({"state": "frozen"})
+        ));
+        assert!(!requires_hidden_before_devtools(
+            "Page.setWebLifecycleState",
+            &serde_json::json!({"state": "active"})
+        ));
+        assert!(!requires_hidden_before_devtools(
+            "Memory.forciblyPurgeJavaScriptMemory",
+            &serde_json::json!({})
+        ));
     }
 }
