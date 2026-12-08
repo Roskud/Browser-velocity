@@ -4223,6 +4223,10 @@ fn stray_windows(app: &App) -> Result<String, String> {
             continue;
         }
         let (class, rect) = describe(hwnd);
+        // The windowing library's own window for its events (never drawn).
+        if class.starts_with("Tao ") {
+            continue;
+        }
         let on_screen = rect.right > rect.left
             && rect.bottom > rect.top
             && rect.right > -10_000
@@ -4420,7 +4424,12 @@ fn step_frozen_tab(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         3 => {
-            if check.since.elapsed() < Duration::from_millis(500) {
+            if state.1 == TabState::Crashed {
+                return Poll::Fail(
+                    "the page's renderer went down when the frozen page ran on again".into(),
+                );
+            }
+            if check.since.elapsed() < Duration::from_millis(1500) {
                 return Poll::Pending;
             }
             let answer = check.gap.lock().ok().and_then(|mut slot| slot.take());

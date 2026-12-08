@@ -1825,14 +1825,10 @@ impl ContentView {
         );
     }
 
-    /// A frozen page gives back what its scripts can do without (a full
-    /// garbage collection in its renderer); waking needs nothing undone.
-    pub fn set_low_memory(&self, low: bool) {
-        if low {
-            self.view
-                .devtools_call("Memory.forciblyPurgeJavaScriptMemory", "{}", |_| {});
-        }
-    }
+    /// A frozen page keeps its memory: Chromium's forced purge of a page's
+    /// JavaScript memory (`Memory.forciblyPurgeJavaScriptMemory`) brought
+    /// its renderer down once the page ran on again.
+    pub fn set_low_memory(&self, _low: bool) {}
 
     /// The content filter of CEF's tabs reads the whole list on every
     /// request (on CEF's network thread): nothing to register.
