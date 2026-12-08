@@ -196,6 +196,26 @@ jobs:
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: ./scripts/sign-windows.ps1 target\release\velocity.exe
 
+      # Extensions people use, as the store gives them, for the self-test's
+      # step with "the user's extensions": what they do as they start (a
+      # page of welcome, a window of their own) is seen as a user sees it.
+      # Without the store (no network), the step is skipped.
+      - name: Real extensions from the Chrome Web Store
+        continue-on-error: true
+        shell: bash
+        run: |
+          root="$RUNNER_TEMP/user-extensions"
+          rm -rf "$root"
+          for id in nngceckbapebfimnlniiiahkandclblb cfhdojbkjhnklbpkdaibdccddilifddb ddkjiahejlhfcafbddmgiahcphecmpfh eimadpbcbfnmbkopoojfekhnkhdbieeh; do
+            url="https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx3&x=id%3D${id}%26uc"
+            if curl -fsSL --retry 3 -o "$RUNNER_TEMP/$id.crx" "$url"; then
+              python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$RUNNER_TEMP/$id.crx" "$root/$id/1" && echo "extension $id unpacked"
+            fi
+          done
+          if ls "$root"/*/1/manifest.json >/dev/null 2>&1; then
+            echo "VELOCITY_SELFTEST_EXTENSIONS_FROM=$(cygpath -w "$root")" >> "$GITHUB_ENV"
+          fi
+
       - name: End-to-end self-test (real Chromium/CEF)
         shell: pwsh
         run: |
