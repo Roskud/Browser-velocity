@@ -383,7 +383,7 @@ fn hide_secondary_window(browser: &Browser) {
 /// panels for it (downloads), over everything and with no window to go
 /// with them.
 fn close_if_still_blank(id: i32) {
-    on_main_thread_after(Duration::from_secs(5), move || {
+    on_main_thread_after(Duration::from_secs(1), move || {
         let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
         let Some(browser) = browser else {
             return;
@@ -569,6 +569,27 @@ wrap_request_handler! {
     }
 }
 
+// Chrome shows its window when its first page starts to load, after the
+// browser had put it away when it was made: put away again at each turn of
+// its loading.
+wrap_load_handler! {
+    struct SecondaryLoad;
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            _is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if let Some(browser) = browser {
+                hide_secondary_window(browser);
+            }
+        }
+    }
+}
+
 wrap_client! {
     struct SecondaryClient;
 
@@ -579,6 +600,10 @@ wrap_client! {
 
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(SecondaryRequests::new())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(SecondaryLoad::new())
         }
     }
 }

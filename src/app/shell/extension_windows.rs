@@ -472,43 +472,6 @@ impl App {
         }
     }
 
-    /// A page of an extension's own that the engine was to show in a window
-    /// of its own (a call that did not reach Velocity: no bridge in the
-    /// tab's context, or not yet): shown in a window of Velocity's, as one
-    /// asked for through the bridge is - Bitwarden's window for a passkey,
-    /// for one. Only a page of an extension that is installed and runs.
-    #[cfg(all(windows, feature = "cef-engine"))]
-    pub(crate) fn open_stray_extension_page(&mut self, url: &str, context: &str) -> bool {
-        let Some(extension) = crate::extensions::id::extension_of_url(url).map(str::to_string)
-        else {
-            return false;
-        };
-        let runs = self.core.extensions_allowed
-            && self
-                .core
-                .extensions_wanted
-                .iter()
-                .any(|wanted| wanted.id == extension && wanted.enabled);
-        if !runs {
-            return false;
-        }
-        let Target::OwnPage(url) = rules::target_of(url, &extension) else {
-            return false;
-        };
-        self.extension_windows.asked.push(Asked {
-            extension,
-            context: context.to_string(),
-            url,
-            kind: Kind::Popup,
-            focused: true,
-            placement: Placement::default(),
-            state: None,
-            call: None,
-        });
-        self.core.queue(AppAction::ExtensionWindows);
-        true
-    }
-
     /// The windows of extensions' own that are open (for the self-test's
     /// look at what is shown).
     #[cfg(windows)]

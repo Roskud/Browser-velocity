@@ -245,12 +245,6 @@ impl App {
                 if let Some(win) = window.and_then(|id| self.windows.get_mut(&id)) {
                     win.open_tab(&mut self.core, &url, InsertAt::End, true, None, &context);
                 }
-            } else if crate::extensions::id::extension_of_url(&url).is_some() {
-                // The extension's own page: in a window of the extension's,
-                // as Velocity opens those it asks for.
-                if !self.open_stray_extension_page(&url, &context) {
-                    tracing::info!("a window of an extension that does not run was dropped");
-                }
             } else {
                 tracing::info!(
                     "an extension's window for an address not opened as a tab was dropped"
