@@ -175,6 +175,10 @@ fn is_reserved_device(component: &str) -> bool {
 /// that leads out, nothing Windows reads differently from how it is
 /// written.
 pub fn safe_path(name: &str) -> Option<String> {
+    let mut name = name;
+    while let Some(rest) = name.strip_prefix("./") {
+        name = rest;
+    }
     // Windows counts path length in UTF-16 code units, not Rust chars: a
     // codepoint outside the Basic Multilingual Plane (many emoji, CJK
     // Extension-B and beyond) is 1 char but a surrogate pair, 2 units.
@@ -249,11 +253,16 @@ impl Package {
         let archive = Archive::open(archive_bytes, LIMITS)?;
         // An archive made by packing a folder rather than its content has
         // everything one level down.
+        fn strip_dot_slash(mut name: &str) -> &str {
+            while let Some(rest) = name.strip_prefix("./") {
+                name = rest;
+            }
+            name
+        }
         let has_manifest = |prefix: &str| {
-            archive
-                .entries()
-                .iter()
-                .any(|entry| entry.name.strip_prefix(prefix) == Some("manifest.json"))
+            archive.entries().iter().any(|entry| {
+                strip_dot_slash(&entry.name).strip_prefix(prefix) == Some("manifest.json")
+            })
         };
         let prefix = if has_manifest("") {
             String::new()
@@ -261,8 +270,9 @@ impl Package {
             let mut tops = archive
                 .entries()
                 .iter()
-                .filter(|entry| !is_litter(&entry.name))
-                .filter_map(|entry| entry.name.split_once('/').map(|(top, _)| top));
+                .map(|entry| strip_dot_slash(&entry.name))
+                .filter(|name| !is_litter(name))
+                .filter_map(|name| name.split_once('/').map(|(top, _)| top));
             match tops.next() {
                 Some(top) if tops.all(|other| other == top) && has_manifest(&format!("{top}/")) => {
                     format!("{top}/")
@@ -276,7 +286,7 @@ impl Package {
             if entry.is_directory {
                 continue;
             }
-            let Some(name) = entry.name.strip_prefix(&prefix) else {
+            let Some(name) = strip_dot_slash(&entry.name).strip_prefix(&prefix) else {
                 left_out += 1;
                 continue;
             };
@@ -443,9 +453,9 @@ impl Package {
         };
         let name = text(&manifest.name);
         let description = text(&manifest.description);
-        let icon = manifest.icon.as_deref().and_then(|path| {
-            let kind = icon_type(path)?;
-            let image = file(path)?;
+        let icon = manifest.icon_candidates().into_iter().find_map(|path| {
+            let kind = icon_type(&path)?;
+            let image = file(&path)?;
             (image.len() <= MAX_ICON_BYTES).then(|| (kind, image.to_vec()))
         });
         let assessment = assess(&manifest);
@@ -847,9 +857,49 @@ mod tests {
             "a b/c d.js",
             "файл.js",
             ".hidden",
+            "./popup.html",
+            "././lib/a.js",
         ] {
             assert!(safe_path(name).is_some(), "{name}");
         }
+        assert_eq!(safe_path("./popup.html").as_deref(), Some("popup.html"));
+        assert_eq!(safe_path("./"), None);
+        assert_eq!(safe_path("."), None);
+        assert_eq!(safe_path("a/./b.js"), None);
+    }
+
+    #[test]
+    fn archives_with_dot_slash_and_oversized_largest_icon_fall_back_cleanly() {
+        let manifest = r#"{
+            "manifest_version": 3,
+            "name": "DotSlash",
+            "version": "1.0",
+            "action": { "default_popup": "./popup.html?v=2#main" },
+            "icons": { "512": "./icons/huge.png", "128": "./icons/ok.png" }
+        }"#;
+        let huge = vec![0x89u8; MAX_ICON_BYTES + 1];
+        let small = [0x89, b'P', b'N', b'G', 9, 8, 7];
+        let package = Package::from_bytes(
+            &archive(&[
+                File::new("./manifest.json", manifest.as_bytes()),
+                File::new("./popup.html", b"<!doctype html>"),
+                File::stored("./icons/huge.png", &huge),
+                File::stored("./icons/ok.png", &small),
+            ]),
+            &["en"],
+        )
+        .unwrap();
+        assert_eq!(
+            package.manifest.popup_page.as_deref(),
+            Some("popup.html?v=2#main")
+        );
+        assert_eq!(
+            package.icon,
+            Some(("image/png", small.to_vec())),
+            "must fall back to next-largest icon <= MAX_ICON_BYTES"
+        );
+        assert!(names(&package).contains(&"manifest.json"));
+        assert!(names(&package).contains(&"icons/ok.png"));
     }
 
     #[test]

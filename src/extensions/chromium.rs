@@ -86,6 +86,7 @@ pub fn sites_of(value: Option<&Value>) -> super::sync::Sites {
     };
     match value.get("hostAccess").and_then(Value::as_str) {
         Some("ON_ALL_SITES") => Sites::All,
+        Some("ON_CLICK") => Sites::OnClick,
         Some(_) => Sites::Only(
             value
                 .get("hosts")
@@ -112,15 +113,27 @@ pub fn pattern_of_host(host: &str) -> String {
     format!("*://{host}/*")
 }
 
-/// Limits extension `id` to `sites` (`None`: every site it asks for).
+/// Limits extension `id` to `sites` (`None`: every site it asks for;
+/// `[ON_CLICK_MARKER]`: on click only).
 pub fn set_sites(id: &str, sites: Option<&[String]>) -> String {
+    set_host_access(id, &super::sync::SitePolicy::from_wanted(sites))
+}
+
+/// Applies `policy` (`ON_ALL_SITES`, `ON_CLICK`, or `ON_SPECIFIC_SITES`) to
+/// extension `id` via `chrome.developerPrivate`.
+pub fn set_host_access(id: &str, policy: &super::sync::SitePolicy) -> String {
+    use super::sync::SitePolicy;
     let id = json!(id);
-    match sites {
-        None => script(&format!(
+    match policy {
+        SitePolicy::All => script(&format!(
             "await chrome.developerPrivate.updateExtensionConfiguration(\
              {{extensionId: {id}, hostAccess: 'ON_ALL_SITES'}}); return true;"
         )),
-        Some(sites) => {
+        SitePolicy::OnClick => script(&format!(
+            "await chrome.developerPrivate.updateExtensionConfiguration(\
+             {{extensionId: {id}, hostAccess: 'ON_CLICK'}}); return true;"
+        )),
+        SitePolicy::Only(sites) => {
             let wanted = json!(sites
                 .iter()
                 .map(|host| pattern_of_host(host))
@@ -201,11 +214,20 @@ mod tests {
         );
         assert_eq!(
             sites_of(Some(&json!({"hostAccess": "ON_CLICK", "hosts": []}))),
-            Sites::Only(vec![])
+            Sites::OnClick
         );
         let script = set_sites("abc", Some(&["a.example".to_string()]));
         assert!(script.contains(r#"const wanted = ["*://a.example/*"]"#));
         assert!(set_sites("abc", None).contains("ON_ALL_SITES"));
+        let on_click = set_sites(
+            "abc",
+            Some(&[crate::extensions::sync::ON_CLICK_MARKER.to_string()]),
+        );
+        assert!(on_click.contains("ON_CLICK"));
+        assert!(
+            set_host_access("abc", &crate::extensions::sync::SitePolicy::OnClick)
+                .contains("ON_CLICK")
+        );
     }
 
     #[test]

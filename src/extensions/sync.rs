@@ -14,6 +14,38 @@ pub struct Listed {
     pub sites: Sites,
 }
 
+/// Sentinel entry stored in `Wanted::sites` to represent `ON_CLICK` host
+/// access while preserving the `Option<Vec<String>>` wire/storage shape.
+/// Valid hostnames from `store::site_host` always contain `.`, so this never
+/// collides with a real site.
+pub const ON_CLICK_MARKER: &str = "on_click";
+
+/// Desired site-access mode derived from `Wanted::sites`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SitePolicy {
+    All,
+    OnClick,
+    Only(Vec<String>),
+}
+
+impl SitePolicy {
+    pub fn from_wanted(wanted: Option<&[String]>) -> SitePolicy {
+        match wanted {
+            None => SitePolicy::All,
+            Some([single]) if single == ON_CLICK_MARKER => SitePolicy::OnClick,
+            Some(hosts) => SitePolicy::Only(hosts.to_vec()),
+        }
+    }
+
+    pub fn into_wanted(self) -> Option<Vec<String>> {
+        match self {
+            SitePolicy::All => None,
+            SitePolicy::OnClick => Some(vec![ON_CLICK_MARKER.to_string()]),
+            SitePolicy::Only(hosts) => Some(hosts),
+        }
+    }
+}
+
 /// What an engine says of an extension's sites.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Sites {
@@ -22,6 +54,8 @@ pub enum Sites {
     Unlimited,
     /// Every site it asks for.
     All,
+    /// Only when the user clicks the extension on the site.
+    OnClick,
     /// Only these hosts.
     Only(Vec<String>),
 }
@@ -29,11 +63,11 @@ pub enum Sites {
 impl Sites {
     /// Whether it is as `wanted` says (`None`: every site).
     fn is(&self, wanted: Option<&[String]>) -> bool {
-        match (self, wanted) {
-            (Sites::Unlimited, _) | (Sites::All, None) => true,
-            (Sites::Only(have), Some(wanted)) => {
+        match (self, SitePolicy::from_wanted(wanted)) {
+            (Sites::Unlimited, _) | (Sites::All, SitePolicy::All) => true,
+            (Sites::OnClick, SitePolicy::OnClick) => true,
+            (Sites::Only(have), SitePolicy::Only(mut wanted)) => {
                 let mut have = have.clone();
-                let mut wanted = wanted.to_vec();
                 have.sort();
                 wanted.sort();
                 have == wanted
@@ -153,6 +187,37 @@ mod tests {
         let mut unlimited = listed("a", true);
         unlimited.sites = Sites::Unlimited;
         assert!(steps(&[unlimited], &[only], &[], &[]).set_sites.is_empty());
+    }
+
+    #[test]
+    fn on_click_mode_is_distinct_from_all_and_specific_sites() {
+        let mut want_click = wanted("a", true);
+        want_click.sites = SitePolicy::OnClick.into_wanted();
+
+        let mut at_click = listed("a", true);
+        at_click.sites = Sites::OnClick;
+        assert!(steps(&[at_click.clone()], &[want_click.clone()], &[], &[])
+            .set_sites
+            .is_empty());
+
+        // Switching from All -> OnClick and OnClick -> All.
+        let at_all = listed("a", true);
+        assert_eq!(
+            steps(&[at_all], &[want_click.clone()], &[], &[]).set_sites,
+            vec![("a".to_string(), Some(vec![ON_CLICK_MARKER.to_string()]))]
+        );
+        assert_eq!(
+            steps(&[at_click.clone()], &[wanted("a", true)], &[], &[]).set_sites,
+            vec![("a".to_string(), None)]
+        );
+
+        // OnClick must not falsely match specific-sites (even an empty list).
+        let mut want_empty_only = wanted("a", true);
+        want_empty_only.sites = Some(vec![]);
+        assert_eq!(
+            steps(&[at_click], &[want_empty_only], &[], &[]).set_sites,
+            vec![("a".to_string(), Some(vec![]))]
+        );
     }
 
     #[test]

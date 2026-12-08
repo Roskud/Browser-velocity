@@ -126,14 +126,17 @@ struct Job {
     folder: RefCell<Option<PathBuf>>,
     loaded: Cell<bool>,
     started: std::time::Instant,
-    /// Each listed extension's folder, as the engine loaded it.
-    removal_paths: RefCell<std::collections::HashMap<String, PathBuf>>,
+    /// Each listed extension's folder and prior enabled state, as the engine
+    /// loaded it.
+    removal_paths: RefCell<std::collections::HashMap<String, (PathBuf, bool)>>,
     /// The removal under way.
     removal: RefCell<Option<Removal>>,
     /// The credentials the profile answers the browser's proxy with, and
     /// the page that gives them to the profile first (see `prime`).
     proxy_login: Option<(String, String)>,
     primer: RefCell<Option<ContentView>>,
+    /// Whether the manager page has been opened (after priming if needed).
+    opened: Cell<bool>,
     /// Its number among the jobs of this run (see `JOBS`), and whether it
     /// has answered.
     number: u64,
@@ -154,6 +157,7 @@ struct Removal {
     /// The page's file, and the folder if it was made for it.
     file: PathBuf,
     made_folder: Option<PathBuf>,
+    was_enabled: bool,
     asked: Cell<bool>,
 }
 
@@ -195,6 +199,7 @@ pub fn carry_out(
         removal: RefCell::new(None),
         proxy_login,
         primer: RefCell::new(None),
+        opened: Cell::new(false),
         number: NEXT_JOB.replace(NEXT_JOB.get() + 1),
         finished: Cell::new(false),
     });
@@ -237,12 +242,40 @@ pub fn carry_out(
         {
             return ready.fail(format!("the engine's developer mode is refused: {err}"));
         }
-        ready.prime();
-        ready.open();
+        ready.start();
     });
 }
 
+/// Whether `prime` settled with an error or succeeded (pure helper for unit tests).
+fn primer_settled(event: &ViewEvent) -> Option<Result<(), &'static str>> {
+    match event {
+        ViewEvent::Loaded(_) => Some(Ok(())),
+        ViewEvent::LoadFailed { .. } => Some(Err("load failed")),
+        ViewEvent::CreateFailed(_) => Some(Err("create failed")),
+        ViewEvent::Closed => Some(Err("closed")),
+        _ => None,
+    }
+}
+
+/// Whether an extension's enabled state must be restored to `false` after a
+/// failed removal (only when it was originally disabled and temporarily
+/// enabled to host its removal page).
+fn should_restore_disabled(was_enabled: bool, outcome: &Result<(), String>) -> bool {
+    !was_enabled && outcome.is_err()
+}
+
 impl Job {
+    /// Primes the profile's proxy credentials first when needed, opening the
+    /// manager page only once priming has settled so service workers do not
+    /// race `407` authentication.
+    fn start(self: &Rc<Self>) {
+        if self.proxy_login.is_some() {
+            self.prime();
+        } else {
+            self.open();
+        }
+    }
+
     /// Gives the profile the credentials it answers the browser's proxy
     /// with, before its extensions ask it for anything. Chromium answers a
     /// proxy from what it was told for the profile; an extension's service
@@ -252,21 +285,23 @@ impl Job {
     /// itself: nothing goes out.
     fn prime(self: &Rc<Self>) {
         let Some(login) = self.proxy_login.clone() else {
+            self.open();
             return;
         };
         let events = Rc::downgrade(self);
         let owner = Owner {
             events: Box::new(move |event| {
-                let over = matches!(
-                    event,
-                    ViewEvent::Loaded(_)
-                        | ViewEvent::LoadFailed { .. }
-                        | ViewEvent::CreateFailed(_)
-                );
-                if let (true, Some(job)) = (over, events.upgrade()) {
+                let Some(outcome) = primer_settled(&event) else {
+                    return;
+                };
+                if let Err(why) = outcome {
+                    tracing::warn!(why, "proxy primer page for CEF extensions did not load");
+                }
+                if let Some(job) = events.upgrade() {
                     if let Some(primer) = job.primer.borrow_mut().take() {
                         close_later(primer);
                     }
+                    job.open();
                 }
             }),
             download_path: Box::new(|_| DownloadDecision::Refuse),
@@ -288,10 +323,17 @@ impl Job {
                 ..Options::default()
             },
         );
-        *self.primer.borrow_mut() = Some(view);
+        if self.opened.get() || self.finished.get() {
+            close_later(view);
+        } else {
+            *self.primer.borrow_mut() = Some(view);
+        }
     }
 
     fn open(self: &Rc<Self>) {
+        if self.finished.get() || self.opened.replace(true) {
+            return;
+        }
         let events = Rc::downgrade(self);
         let owner = Owner {
             events: Box::new(move |event| {
@@ -492,7 +534,12 @@ impl Job {
     fn remember_paths(&self, list: &[EngineExtension]) {
         self.removal_paths.replace(
             list.iter()
-                .map(|extension| (extension.id.clone(), PathBuf::from(&extension.path)))
+                .map(|extension| {
+                    (
+                        extension.id.clone(),
+                        (PathBuf::from(&extension.path), extension.enabled),
+                    )
+                })
                 .collect(),
         );
     }
@@ -539,44 +586,60 @@ impl Job {
 
     /// Has extension `id` remove itself, from a blank page of its own.
     fn remove(self: &Rc<Self>, id: String) {
-        let Some(folder) = self.removal_paths.borrow().get(&id).cloned() else {
+        let Some((folder, was_enabled)) = self.removal_paths.borrow().get(&id).cloned() else {
             self.report
                 .borrow_mut()
                 .refused
                 .push((id, "the engine did not say where it is".into()));
             return self.next();
         };
+        if was_enabled {
+            return self.open_removal(id, folder, true);
+        }
         // A page of a turned-off extension does not open: it is turned on
-        // for the moment it takes to go.
+        // for the moment it takes to go, and turned back off if removal fails.
         self.evaluate(set_enabled(&id, true), move |job, answer| {
             if let Err(err) = answer {
                 job.report.borrow_mut().refused.push((id, err));
                 return job.next();
             }
-            job.open_removal(id, folder);
+            job.open_removal(id, folder, false);
         });
     }
 
-    fn open_removal(self: &Rc<Self>, id: String, folder: PathBuf) {
+    fn open_removal(self: &Rc<Self>, id: String, folder: PathBuf, was_enabled: bool) {
         let made_folder = (!folder.exists()).then(|| folder.clone());
         let file = folder.join(REMOVAL_PAGE);
         let written =
             std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, REMOVAL_DOCUMENT));
         if let Err(err) = written {
-            self.report.borrow_mut().refused.push((
+            self.fail_removal(
                 id,
+                was_enabled,
                 format!("its page for leaving could not be written: {err}"),
-            ));
-            return self.next();
+            );
+            return;
         }
         let url = format!("chrome-extension://{id}/{REMOVAL_PAGE}");
         let events = Rc::downgrade(self);
         let own = url.clone();
+        let sync_failure: Rc<RefCell<Option<String>>> = Rc::default();
+        let sync_slot = Rc::clone(&sync_failure);
         let owner = Owner {
             events: Box::new(move |event| {
-                if let Some(job) = events.upgrade() {
-                    job.on_removal_event(event);
+                let Some(job) = events.upgrade() else {
+                    return;
+                };
+                if job.removal.borrow().is_none() {
+                    if let ViewEvent::CreateFailed(err)
+                    | ViewEvent::LoadFailed { text: err, .. }
+                    | ViewEvent::RendererGone { text: err, .. } = &event
+                    {
+                        *sync_slot.borrow_mut() = Some(format!("its page did not open: {err}"));
+                    }
+                    return;
                 }
+                job.on_removal_event(event);
             }),
             download_path: Box::new(|_| DownloadDecision::Refuse),
             navigation: Box::new(move |request| request.url == own),
@@ -595,13 +658,21 @@ impl Job {
                 ..Options::default()
             },
         );
-        *self.removal.borrow_mut() = Some(Removal {
+        let removal = Removal {
             id,
             view,
             file,
             made_folder,
+            was_enabled,
             asked: Cell::new(false),
-        });
+        };
+        if let Some(err) = sync_failure.borrow_mut().take() {
+            removal.clean_up();
+            close_later(removal.view.clone());
+            self.fail_removal(removal.id, removal.was_enabled, err);
+            return;
+        }
+        *self.removal.borrow_mut() = Some(removal);
     }
 
     fn on_removal_event(self: &Rc<Self>, event: ViewEvent) {
@@ -644,14 +715,28 @@ impl Job {
         };
         removal.clean_up();
         close_later(removal.view.clone());
-        let mut report = self.report.borrow_mut();
         match result {
             // Counted as gone once the engine no longer lists it.
-            Ok(()) => report.removed.push(removal.id),
-            Err(err) => report.refused.push((removal.id, err)),
+            Ok(()) => {
+                self.report.borrow_mut().removed.push(removal.id);
+                self.next();
+            }
+            Err(err) => self.fail_removal(removal.id, removal.was_enabled, err),
         }
-        drop(report);
-        self.next();
+    }
+
+    fn fail_removal(self: &Rc<Self>, id: String, was_enabled: bool, err: String) {
+        self.report.borrow_mut().refused.push((id.clone(), err));
+        if should_restore_disabled(was_enabled, &Err(String::new())) {
+            self.evaluate(set_enabled(&id, false), |job, restore| {
+                if let Err(why) = restore {
+                    tracing::warn!(%why, "could not restore disabled state after failed removal");
+                }
+                job.next();
+            });
+        } else {
+            self.next();
+        }
     }
 
     fn fail(self: &Rc<Self>, why: String) {
@@ -686,5 +771,41 @@ impl Job {
         if let Some(done) = self.done.borrow_mut().take() {
             done(std::mem::take(&mut *self.report.borrow_mut()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primer_only_settles_on_terminal_view_events() {
+        assert_eq!(primer_settled(&ViewEvent::Created), None);
+        assert_eq!(primer_settled(&ViewEvent::Address("x".into())), None);
+        assert_eq!(primer_settled(&ViewEvent::Loaded(204)), Some(Ok(())));
+        assert!(matches!(
+            primer_settled(&ViewEvent::LoadFailed {
+                code: -1,
+                text: "err".into(),
+                url: "http://velocity-front.invalid/".into()
+            }),
+            Some(Err("load failed"))
+        ));
+        assert!(matches!(
+            primer_settled(&ViewEvent::CreateFailed("fail".into())),
+            Some(Err("create failed"))
+        ));
+        assert!(matches!(
+            primer_settled(&ViewEvent::Closed),
+            Some(Err("closed"))
+        ));
+    }
+
+    #[test]
+    fn disabled_extension_restores_off_state_only_when_removal_fails() {
+        assert!(!should_restore_disabled(true, &Ok(())));
+        assert!(!should_restore_disabled(true, &Err("nope".into())));
+        assert!(!should_restore_disabled(false, &Ok(())));
+        assert!(should_restore_disabled(false, &Err("page failed".into())));
     }
 }

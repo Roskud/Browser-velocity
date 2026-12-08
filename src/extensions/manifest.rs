@@ -126,12 +126,14 @@ pub fn is_host_pattern(permission: &str) -> bool {
     permission == "<all_urls>" || permission.contains("://")
 }
 
-/// A path inside the extension as the manifest gives it, if it is one: not
-/// absolute, not leading out of the directory, no query.
-fn inner_path(value: Option<&Value>) -> Option<String> {
-    let text = value?.as_str()?.trim();
-    let path = text.split(['?', '#']).next().unwrap_or("");
-    let path = path.trim_start_matches('/');
+/// Normalizes a relative path inside the extension (accepting leading `/` or
+/// `./`), rejecting empty paths, traversal (`..`), mid-path `.`, backslashes,
+/// schemes/colons, or control characters.
+fn normalize_inner_path(raw: &str) -> Option<&str> {
+    let mut path = raw;
+    while let Some(rest) = path.strip_prefix('/').or_else(|| path.strip_prefix("./")) {
+        path = rest;
+    }
     if path.is_empty()
         || path.len() > 512
         || path.contains("://")
@@ -144,7 +146,28 @@ fn inner_path(value: Option<&Value>) -> Option<String> {
     {
         return None;
     }
-    Some(path.to_string())
+    Some(path)
+}
+
+/// A path inside the extension as the manifest gives it, if it is one: not
+/// absolute, not leading out of the directory, no query.
+fn inner_path(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    let path = text.split(['?', '#']).next().unwrap_or("");
+    normalize_inner_path(path).map(str::to_string)
+}
+
+/// A page path inside the extension (such as `default_popup` or
+/// `options_page`), preserving any `?query` or `#hash` suffix.
+fn inner_page_path(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.len() > 512 || text.chars().any(char::is_control) {
+        return None;
+    }
+    let split_at = text.find(['?', '#']).unwrap_or(text.len());
+    let (raw_path, suffix) = text.split_at(split_at);
+    let path = normalize_inner_path(raw_path)?;
+    Some(format!("{path}{suffix}"))
 }
 
 /// JSON as Chromium reads a manifest: a byte order mark and comments are
@@ -273,32 +296,22 @@ impl Manifest {
         let popup_page = ["action", "browser_action", "page_action"]
             .iter()
             .find_map(|key| {
-                inner_path(
+                inner_page_path(
                     document
                         .get(*key)
                         .and_then(|action| action.get("default_popup")),
                 )
             });
-        let options_page = inner_path(document.get("options_page")).or_else(|| {
-            inner_path(
+        let options_page = inner_page_path(document.get("options_page")).or_else(|| {
+            inner_page_path(
                 document
                     .get("options_ui")
                     .and_then(|options| options.get("page")),
             )
         });
-        // The largest icon: the list is by size in pixels.
-        let icon = document
-            .get("icons")
-            .and_then(Value::as_object)
-            .and_then(|icons| {
-                icons
-                    .iter()
-                    .filter_map(|(size, path)| {
-                        Some((size.parse::<u32>().ok()?, inner_path(Some(path))?))
-                    })
-                    .max_by_key(|(size, _)| *size)
-            })
-            .map(|(_, path)| path);
+        // The largest icon: the list is by size in pixels (with `default_icon`
+        // as fallback if `icons` has none).
+        let icon = icon_candidates_from(&document).into_iter().next();
         let kind = if document.contains_key("theme") {
             Kind::Theme
         } else if document.contains_key("app") {
@@ -339,6 +352,12 @@ impl Manifest {
             has_background: document.contains_key("background"),
             document,
         })
+    }
+
+    /// Icon paths from `manifest.json` ordered from largest to smallest (first
+    /// top-level `icons`, then action `default_icon` fallbacks), deduplicated.
+    pub fn icon_candidates(&self) -> Vec<String> {
+        icon_candidates_from(&self.document)
     }
 
     /// The manifest as a file again, with `key` set: the public key that
@@ -393,6 +412,40 @@ pub fn message_from(messages_json: &[u8], key: &str) -> Option<String> {
         .find(|(name, _)| name.eq_ignore_ascii_case(key))?;
     let message = shown(entry.get("message")?.as_str()?);
     (!message.is_empty()).then_some(message)
+}
+
+/// Icon candidates from `document`, ordered largest-first (`icons` then
+/// action `default_icon` fallbacks) and deduplicated.
+fn icon_candidates_from(document: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let collect_map = |map: &Map<String, Value>, out: &mut Vec<String>| {
+        let mut sized: Vec<(u32, String)> = map
+            .iter()
+            .filter_map(|(size, path)| Some((size.parse::<u32>().ok()?, inner_path(Some(path))?)))
+            .collect();
+        sized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, path) in sized {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    };
+    if let Some(icons) = document.get("icons").and_then(Value::as_object) {
+        collect_map(icons, &mut out);
+    }
+    for key in ["action", "browser_action", "page_action"] {
+        let Some(default_icon) = document.get(key).and_then(|a| a.get("default_icon")) else {
+            continue;
+        };
+        if let Some(map) = default_icon.as_object() {
+            collect_map(map, &mut out);
+        } else if let Some(path) = inner_path(Some(default_icon)) {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 fn valid_locale(locale: &str) -> bool {
@@ -479,7 +532,10 @@ mod tests {
             ]
         );
         assert_eq!(manifest.optional_hosts, ["https://*.example.org/*"]);
-        assert_eq!(manifest.popup_page.as_deref(), Some("popup/index.html"));
+        assert_eq!(
+            manifest.popup_page.as_deref(),
+            Some("popup/index.html?tab=1#top")
+        );
         assert_eq!(manifest.options_page.as_deref(), Some("options.html"));
         assert_eq!(manifest.icon.as_deref(), Some("img/128.png"));
         assert_eq!(manifest.key.as_deref(), Some("MIIBIjANBgkqhkiG9w0BAQEF"));
@@ -600,7 +656,6 @@ mod tests {
             "",
             "?only=query",
             "a//b.html",
-            "./a.html",
         ] {
             let manifest = manifest(wrong, wrong);
             assert_eq!(manifest.popup_page, None, "{wrong}");
@@ -608,9 +663,52 @@ mod tests {
             // The icon that leads out is passed over for the one that does not.
             assert_eq!(manifest.icon.as_deref(), Some("ok.png"));
         }
+        let dot_slash = manifest("./ui/popup.html?tab=1", "././options.html#general");
+        assert_eq!(dot_slash.popup_page.as_deref(), Some("ui/popup.html?tab=1"));
+        assert_eq!(
+            dot_slash.options_page.as_deref(),
+            Some("options.html#general")
+        );
+        assert_eq!(manifest("a/./b.html", ".").popup_page, None);
+        assert_eq!(manifest("a/./b.html", ".").options_page, None);
         let fine = manifest("/ui/popup.html", "options.html#general");
         assert_eq!(fine.popup_page.as_deref(), Some("ui/popup.html"));
-        assert_eq!(fine.options_page.as_deref(), Some("options.html"));
+        assert_eq!(fine.options_page.as_deref(), Some("options.html#general"));
+    }
+
+    #[test]
+    fn icon_candidates_order_largest_first_and_fall_back_to_default_icon() {
+        let m = Manifest::parse(
+            serde_json::json!({
+                "manifest_version": 3,
+                "name": "x",
+                "version": "1",
+                "icons": { "16": "./16.png", "512": "512.png", "128": "128.png" },
+                "action": { "default_icon": { "32": "32.png", "16": "16.png" } }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(m.icon.as_deref(), Some("512.png"));
+        assert_eq!(
+            m.icon_candidates(),
+            vec!["512.png", "128.png", "16.png", "32.png"]
+        );
+
+        let fallback = Manifest::parse(
+            serde_json::json!({
+                "manifest_version": 3,
+                "name": "x",
+                "version": "1",
+                "action": { "default_icon": "./action.png" }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(fallback.icon.as_deref(), Some("action.png"));
+        assert_eq!(fallback.icon_candidates(), vec!["action.png"]);
     }
 
     #[test]
