@@ -831,6 +831,10 @@ struct ProxyFixture {
     hits_before_failure: u64,
     /// Requests recorded by the test web server before the failure scenario.
     paths_before_failure: usize,
+    /// Since when the test web server has seen no new connection, and how
+    /// many it had seen then: the proxy goes down only once what the steps
+    /// before asked through it (a page's icon, asked after it loaded) is in.
+    quiet: Option<(Instant, u64)>,
 }
 
 /// A host name that exists nowhere: the page can only load if the request
@@ -7727,6 +7731,7 @@ fn step_tab_proxy(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             id,
             tab,
             hits_before_failure: 0,
+            quiet: None,
             paths_before_failure: 0,
         });
         return Poll::Pending;
@@ -9277,6 +9282,18 @@ fn step_tab_proxy_down(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
         return Poll::Fail("no window".into());
     };
     if first {
+        fixture.quiet = Some((Instant::now(), hits));
+        return Poll::Pending;
+    }
+    if let Some((since, seen)) = fixture.quiet {
+        if seen != hits {
+            fixture.quiet = Some((Instant::now(), hits));
+            return Poll::Pending;
+        }
+        if since.elapsed() < Duration::from_millis(500) {
+            return Poll::Pending;
+        }
+        fixture.quiet = None;
         fixture.mock.set_failing(true);
         fixture.hits_before_failure = hits;
         fixture.paths_before_failure = fixture.server.paths.lock().map(|p| p.len()).unwrap_or(0);
