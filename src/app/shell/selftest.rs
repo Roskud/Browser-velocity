@@ -574,6 +574,14 @@ fn serve(
             "",
             WEBAUTHN_PAGE.as_bytes().to_vec(),
         ),
+        "/ticking" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            // The longest wait between two turns of a timer that asks for
+            // one every 100 ms (a hidden page's timers run once a second).
+            b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Ticking</title></head><body><script>let last = Date.now(); window.__gap = 0; setInterval(() => { const now = Date.now(); window.__gap = Math.max(window.__gap, now - last); last = now; }, 100);</script></body></html>".to_vec(),
+        ),
         "/move-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -653,6 +661,7 @@ pub struct SelfTest {
     /// Progress of `step_tab_move`: phase, the tab, its first window, its
     /// view, the page's answer.
     tab_move: Option<TabMoveCheck>,
+    frozen: Option<FrozenCheck>,
     /// Progress of `step_webauthn`.
     webauthn: Option<WebAuthnCheck>,
     /// Progress of `step_site_switch`.
@@ -1222,6 +1231,11 @@ impl SelfTest {
                     run: step_webauthn,
                 },
                 Step {
+                    name: "frozen_tab_stops_and_runs_on",
+                    timeout: second(40),
+                    run: step_frozen_tab,
+                },
+                Step {
                     name: "tab_moves_to_another_window_as_it_is",
                     timeout: second(40),
                     run: step_tab_move,
@@ -1307,6 +1321,7 @@ impl SelfTest {
             memory_short: None,
             extension_windows: None,
             tab_move: None,
+            frozen: None,
             webauthn: None,
             site_switch: None,
             net_log_dir,
@@ -4128,6 +4143,140 @@ fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 /// Progress of `step_tab_move`.
+/// How long a frozen tab is left so before it is shown again.
+const FROZEN_FOR: Duration = Duration::from_secs(3);
+
+struct FrozenCheck {
+    phase: u8,
+    tab: TabId,
+    /// The tab shown while the other one is frozen.
+    front: TabId,
+    slept_before: u64,
+    since: Instant,
+    gap: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// A background tab put to sleep is frozen by the engine - its timers stop
+/// while it is, not only slow down as a hidden page's do - and runs on as
+/// soon as it is shown again, without loading again.
+fn step_frozen_tab(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !crate::webview::CAN_SUSPEND {
+        return Poll::Skip("this engine cannot freeze a page".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let url = test.server.url("/ticking");
+        let core = &mut app.core;
+        let Some(win) = app.windows.get_mut(&window) else {
+            return Poll::Fail("no window".into());
+        };
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &url,
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.frozen = Some(FrozenCheck {
+            phase: 0,
+            tab,
+            front,
+            slept_before: 0,
+            since: Instant::now(),
+            gap: Arc::new(std::sync::Mutex::new(None)),
+        });
+        return Poll::Pending;
+    }
+    let slept = app.core.metrics.counters().tabs_slept;
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("the window went".into());
+    };
+    let Some(check) = test.frozen.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(state) = win.strip.get(check.tab).map(|tab| (tab.loading, tab.state)) else {
+        return Poll::Fail("the ticking tab went".into());
+    };
+    match check.phase {
+        // Loaded: behind the tab that was in front, then put to sleep.
+        0 => {
+            if state.0 || win.view(check.tab).is_none() {
+                return Poll::Pending;
+            }
+            win.activate_tab(core, check.front);
+            check.slept_before = slept;
+            if !win.sleep_tab(core, check.tab) {
+                return Poll::Fail("the tab could not be put to sleep".into());
+            }
+            check.phase = 1;
+            Poll::Pending
+        }
+        // The engine said it froze the page: left so for a while.
+        1 => {
+            if slept == check.slept_before {
+                if state.1 != TabState::Sleeping {
+                    return Poll::Fail(format!(
+                        "the engine did not freeze the page: {:?}",
+                        state.1
+                    ));
+                }
+                return Poll::Pending;
+            }
+            check.since = Instant::now();
+            check.phase = 2;
+            Poll::Pending
+        }
+        // Shown again: it runs on; then it says its longest wait.
+        2 => {
+            if check.since.elapsed() < FROZEN_FOR {
+                return Poll::Pending;
+            }
+            win.activate_tab(core, check.tab);
+            check.since = Instant::now();
+            check.phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            if check.since.elapsed() < Duration::from_millis(500) {
+                return Poll::Pending;
+            }
+            let answer = check.gap.lock().ok().and_then(|mut slot| slot.take());
+            let Some(answer) = answer else {
+                if let Some(view) = win.view(check.tab) {
+                    let slot = check.gap.clone();
+                    view.eval_with_result("String(window.__gap)", move |gap| {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(gap);
+                        }
+                    });
+                }
+                return Poll::Pending;
+            };
+            let (tab, front) = (check.tab, check.front);
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            let gap: u64 = answer.trim_matches('"').parse().unwrap_or(0);
+            let frozen_ms = FROZEN_FOR.as_millis() as u64;
+            if gap + 500 < frozen_ms {
+                return Poll::Fail(format!(
+                    "the page's timer waited at most {gap} ms while it was to be frozen for {frozen_ms} ms: it ran on"
+                ));
+            }
+            Poll::Pass(format!(
+                "frozen for {frozen_ms} ms, the page's timer waited {gap} ms at the longest, and the page ran on once shown, not loaded again"
+            ))
+        }
+        _ => Poll::Fail("lost track of the step".into()),
+    }
+}
+
 struct TabMoveCheck {
     phase: u8,
     tab: TabId,
