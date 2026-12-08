@@ -2977,7 +2977,7 @@ mod system_input {
         // SAFETY: plain queries.
         let (root, shown) =
             unsafe { (GetAncestor(hwnd, GA_ROOT), IsWindowVisible(hwnd).as_bool()) };
-        let place = if root.0 as isize == win.window.hwnd() as isize {
+        let place = if root.0 as isize == win.window.hwnd() {
             "in the browser's window".to_string()
         } else {
             format!("in a window of its own, {}", class_of(root))
