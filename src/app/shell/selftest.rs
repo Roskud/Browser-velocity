@@ -6974,6 +6974,20 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                     return Poll::Fail(format!("the saved file is not the download: {other:?}"))
                 }
             }
+            if is_non_loopback_url(&url) {
+                let Some(zone) = zone_identifier(&path) else {
+                    return Poll::Fail(format!(
+                        "downloaded executable {} is missing :Zone.Identifier",
+                        path.display()
+                    ));
+                };
+                if !has_internet_zone(&zone) {
+                    return Poll::Fail(format!(
+                        "downloaded executable {} lacks ZoneId=3 in :Zone.Identifier",
+                        path.display()
+                    ));
+                }
+            }
             let files = leftovers();
             if files != [name.to_string()] {
                 return Poll::Fail(format!(
@@ -9426,5 +9440,54 @@ fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     #[cfg(not(windows))]
     {
         Poll::Pass("minimized and restored".into())
+    }
+}
+
+fn zone_identifier(path: &std::path::Path) -> Option<String> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::read_to_string(PathBuf::from(stream)).ok()
+}
+
+fn has_internet_zone(zone_text: &str) -> bool {
+    zone_text.lines().any(|line| line.trim() == "ZoneId=3")
+}
+
+fn is_non_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_internet_zone, is_non_loopback_url, zone_identifier};
+
+    #[test]
+    fn program_download_zone_identifier_checks_non_loopback_urls_and_zone_id_3() {
+        assert!(!is_non_loopback_url("http://127.0.0.1:4321/tool.exe"));
+        assert!(!is_non_loopback_url("http://localhost:4321/tool.exe"));
+        assert!(!is_non_loopback_url("http://[::1]:4321/tool.exe"));
+        assert!(is_non_loopback_url("https://downloads.example/tool.exe"));
+        assert!(has_internet_zone("[ZoneTransfer]\r\nZoneId=3\r\n"));
+        assert!(!has_internet_zone("[ZoneTransfer]\r\nZoneId=1\r\n"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool.exe");
+        std::fs::write(&path, b"exe").unwrap();
+        assert!(zone_identifier(&path).is_none());
     }
 }

@@ -122,6 +122,7 @@ struct Found {
     loaded_status: Option<i32>,
     load_error: Option<String>,
     offers: u32,
+    download_url: Option<String>,
     download_path: Option<PathBuf>,
     download_ms: Option<u128>,
     closed_ms: Option<u128>,
@@ -498,6 +499,7 @@ pub fn run(report: &Path) -> i32 {
                 ViewEvent::FindResult { matches, last, .. } if last && step == Step::Finding => {
                     found.find_matches = Some(matches);
                     step = Step::Download;
+                    found.download_url = Some(format!("http://127.0.0.1:{port}/file"));
                     if let Some(view) = &view {
                         view.find_stop();
                         let answer = devtools_result.clone();
@@ -739,6 +741,39 @@ fn zone_identifier(path: &Path) -> Option<String> {
     std::fs::read_to_string(PathBuf::from(stream)).ok()
 }
 
+/// Whether `zone_text` records the Windows Internet Zone (`ZoneId=3`).
+fn has_internet_zone(zone_text: &str) -> bool {
+    zone_text.lines().any(|line| line.trim() == "ZoneId=3")
+}
+
+/// Whether `url` targets a non-loopback HTTP(S) host where Windows MOTW
+/// (`ZoneId=3`) is expected on downloads.
+fn is_non_loopback_http(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn download_zone_ok(url: Option<&str>, zone: Option<&str>) -> bool {
+    match url {
+        Some(url) if is_non_loopback_http(url) => zone.is_some_and(has_internet_zone),
+        _ => true,
+    }
+}
+
 fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Instant) -> bool {
     let saved = found
         .download_path
@@ -819,6 +854,10 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
             "download_saved_where_the_browser_said",
             report["download_is_the_file"] == true && found.offers == 1,
         ),
+        (
+            "download_zone_identifier_on_non_loopback",
+            download_zone_ok(found.download_url.as_deref(), zone.as_deref()),
+        ),
         ("browser_closed", found.closed_ms.is_some()),
         (
             "ipc_from_the_page_with_its_real_address",
@@ -891,4 +930,54 @@ fn write_report(path: &Path, found: &Found, failure: Option<&str>, started: Inst
     println!("{text}");
     let _ = std::fs::write(path, text);
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{download_zone_ok, has_internet_zone, is_non_loopback_http, zone_identifier};
+
+    #[test]
+    fn zone_identifier_requires_zone_id_3_on_non_loopback_downloads() {
+        assert!(!is_non_loopback_http("http://127.0.0.1:8080/file"));
+        assert!(!is_non_loopback_http("http://localhost:8080/file"));
+        assert!(!is_non_loopback_http("http://[::1]:8080/file"));
+        assert!(is_non_loopback_http("https://example.com/setup.exe"));
+
+        assert!(has_internet_zone("[ZoneTransfer]\r\nZoneId=3\r\n"));
+        assert!(!has_internet_zone("[ZoneTransfer]\r\nZoneId=2\r\n"));
+
+        assert!(download_zone_ok(Some("http://127.0.0.1:8080/file"), None));
+        assert!(!download_zone_ok(
+            Some("https://example.com/setup.exe"),
+            None
+        ));
+        assert!(!download_zone_ok(
+            Some("https://example.com/setup.exe"),
+            Some("[ZoneTransfer]\r\nZoneId=2\r\n")
+        ));
+        assert!(download_zone_ok(
+            Some("https://example.com/setup.exe"),
+            Some("[ZoneTransfer]\r\nZoneId=3\r\n")
+        ));
+    }
+
+    #[test]
+    fn zone_identifier_reads_ads_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.exe");
+        std::fs::write(&file, b"mz").unwrap();
+        assert!(zone_identifier(&file).is_none());
+
+        let mut ads = file.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        if std::fs::write(
+            std::path::PathBuf::from(&ads),
+            "[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .is_ok()
+        {
+            let read = zone_identifier(&file).unwrap();
+            assert!(has_internet_zone(&read));
+        }
+    }
 }

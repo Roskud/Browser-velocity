@@ -1124,37 +1124,30 @@ fn tab_event(
             source_url,
             main_frame,
             body,
-        } => {
-            // The rule of WebView2's tabs: an internal page the browser
-            // itself put into this view, in the main frame, may talk to it.
-            let trusted = main_frame
-                && matches!(
-                    classify_origin(shared.flavor, &source_url),
-                    OriginKind::Internal(Some(_))
-                )
-                && shared.attribution.opened_by_browser(&source_url);
-            if !trusted
-                && crate::passwords::assist::is_login_message(&body)
-                && crate::navigation::is_web_url(&source_url)
-            {
-                if let Some(message) = crate::passwords::assist::parse(&body) {
-                    sink.send(ViewEvent::Login {
-                        source_url,
-                        message,
-                    });
-                }
+        } => match classify_ipc_message(
+            shared.flavor,
+            &shared.attribution,
+            &source_url,
+            main_frame,
+            &body,
+        ) {
+            IpcOutcome::Login(message) => {
+                sink.send(ViewEvent::Login {
+                    source_url,
+                    message,
+                });
                 let mut body = body;
                 zeroize::Zeroize::zeroize(&mut body);
-                return;
             }
-            if !trusted || body.len() > MAX_MESSAGE_BYTES {
+            IpcOutcome::Trusted => {
+                sink.send(ViewEvent::Ipc { source_url, body });
+            }
+            IpcOutcome::Rejected => {
                 shared
                     .rejected_messages
                     .set(shared.rejected_messages.get() + 1);
-                return;
             }
-            sink.send(ViewEvent::Ipc { source_url, body });
-        }
+        },
         // The address is the browser's once a document is there (CEF tells
         // it before, for a navigation that may yet be refused): at a
         // commit, and within a page while nothing loads (its history API).
@@ -1171,21 +1164,24 @@ fn tab_event(
         }
         Cef::FaviconUrls(urls) => {
             let page = state.page.borrow().clone();
-            use super::icons::{icon_data_url, icon_to_fetch, site_of, ICON_PIXELS};
-            if let (Some(page), Some(url)) = (page, icon_to_fetch(&urls)) {
-                let asked_for = site_of(&page.url());
-                let sink = sink.clone();
-                let still = page.clone();
-                page.fetch_icon(&url, ICON_PIXELS, move |png| {
-                    // The page moved on to another site meanwhile: the
-                    // icon is not its.
-                    if site_of(&still.url()) != asked_for {
-                        return;
-                    }
-                    sink.send(ViewEvent::Favicon {
-                        data_url: png.and_then(|png| icon_data_url(&png)),
+            use super::icons::{icon_data_url, site_of, ICON_PIXELS};
+            if let Some(page) = page {
+                let page_url = page.url();
+                if let Some(url) = favicon_url_for_page(&page_url, &urls) {
+                    let asked_for = site_of(&page_url);
+                    let sink = sink.clone();
+                    let still = page.clone();
+                    page.fetch_icon(&url, ICON_PIXELS, move |png| {
+                        // The page moved on to another site meanwhile: the
+                        // icon is not its.
+                        if site_of(&still.url()) != asked_for {
+                            return;
+                        }
+                        sink.send(ViewEvent::Favicon {
+                            data_url: png.and_then(|png| icon_data_url(&png)),
+                        });
                     });
-                });
+                }
             }
             // None the browser can show: the icon it keeps for the site stays.
         }
@@ -2315,9 +2311,70 @@ fn pick_files(
     }
 }
 
+enum IpcOutcome {
+    Login(crate::passwords::assist::LoginMessage),
+    Trusted,
+    Rejected,
+}
+
+/// Classifies an incoming renderer IPC message: internal pages in the main
+/// frame that the browser opened are trusted; web pages in the main frame
+/// may only report password-assist events; subframes cannot send either.
+fn classify_ipc_message(
+    flavor: UrlFlavor,
+    attribution: &crate::security::attribution::Attribution,
+    source_url: &str,
+    main_frame: bool,
+    body: &str,
+) -> IpcOutcome {
+    let trusted = main_frame
+        && matches!(
+            classify_origin(flavor, source_url),
+            OriginKind::Internal(Some(_))
+        )
+        && attribution.opened_by_browser(source_url);
+    if trusted {
+        return if body.len() <= MAX_MESSAGE_BYTES {
+            IpcOutcome::Trusted
+        } else {
+            IpcOutcome::Rejected
+        };
+    }
+    if main_frame
+        && crate::passwords::assist::is_login_message(body)
+        && crate::navigation::is_web_url(source_url)
+    {
+        return match crate::passwords::assist::parse(body) {
+            Some(message) => IpcOutcome::Login(message),
+            None => IpcOutcome::Rejected,
+        };
+    }
+    IpcOutcome::Rejected
+}
+
+/// Picks the favicon URL to fetch for `page_url`, blocking `http://` icon
+/// requests from `https://` pages to avoid mixed-content/tracker leaks.
+fn favicon_url_for_page(page_url: &str, urls: &[String]) -> Option<String> {
+    let page_is_https =
+        url::Url::parse(page_url).is_ok_and(|parsed| parsed.scheme().eq_ignore_ascii_case("https"));
+    if !page_is_https {
+        return super::icons::icon_to_fetch(urls);
+    }
+    let filtered: Vec<String> = urls
+        .iter()
+        .filter(|url| !url.to_ascii_lowercase().starts_with("http://"))
+        .cloned()
+        .collect();
+    super::icons::icon_to_fetch(&filtered)
+}
+
 #[cfg(test)]
 mod policy_tests {
-    use super::context_webrtc_policy;
+    use super::{classify_ipc_message, context_webrtc_policy, favicon_url_for_page, IpcOutcome};
+    use crate::{
+        navigation::internal::UrlFlavor, passwords::assist::LoginMessage,
+        security::attribution::Attribution,
+    };
 
     #[test]
     fn guarded_contexts_keep_native_protection_even_without_a_switch() {
@@ -2342,5 +2399,62 @@ mod policy_tests {
             "default"
         );
         assert!(context_webrtc_policy("--force-webrtc-ip-handling-policy=invalid", false).is_err());
+    }
+
+    #[test]
+    fn https_pages_block_http_favicon_fetches() {
+        let urls = vec![
+            "http://tracker.example/pixel.ico".to_string(),
+            "https://example.com/favicon.png".to_string(),
+        ];
+        assert_eq!(
+            favicon_url_for_page("https://example.com/page", &urls).as_deref(),
+            Some("https://example.com/favicon.png")
+        );
+        assert_eq!(
+            favicon_url_for_page(
+                "https://example.com/page",
+                &["http://tracker.example/pixel.ico".to_string()]
+            ),
+            None
+        );
+        assert_eq!(
+            favicon_url_for_page(
+                "https://example.com/page",
+                &["data:image/png;base64,AA".to_string()]
+            )
+            .as_deref(),
+            Some("data:image/png;base64,AA")
+        );
+        assert_eq!(
+            favicon_url_for_page("http://example.com/page", &urls).as_deref(),
+            Some("http://tracker.example/pixel.ico")
+        );
+    }
+
+    #[test]
+    fn password_assist_ipc_is_ignored_from_subframes() {
+        let attribution = Attribution::new(UrlFlavor::CustomScheme, None);
+        let body = r#"{"velocity_login":{"kind":"form"}}"#;
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://example.com/login",
+                true,
+                body,
+            ),
+            IpcOutcome::Login(LoginMessage::Form)
+        ));
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://evil-frame.example/embed",
+                false,
+                body,
+            ),
+            IpcOutcome::Rejected
+        ));
     }
 }

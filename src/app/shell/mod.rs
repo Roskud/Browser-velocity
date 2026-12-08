@@ -565,8 +565,9 @@ impl App {
     /// Opens the windows the browser starts with.
     fn open_startup_windows(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         let args = self.core.args.clone();
+        let supervisor_restored = crate::app::supervisor::restored();
         let restore_requested = args.restart_of.is_some()
-            || crate::app::supervisor::restored()
+            || supervisor_restored
             || self.core.settings.startup_mode == StartupMode::RestoreSession;
         let last = self.previous_session.clone();
         let crashed = last
@@ -577,7 +578,10 @@ impl App {
             .as_ref()
             .and_then(|s| s.windows.first())
             .and_then(|w| w.placement);
-        self.clear_after_unclean_exit(last.as_ref().is_some_and(|s| !s.clean_exit));
+        self.clear_after_unclean_exit(should_clear_after_unclean_exit(
+            last.as_ref().is_some_and(|s| !s.clean_exit),
+            supervisor_restored,
+        ));
 
         let mut opened = Vec::new();
         if restore_requested && (!args.private || crate::app::supervisor::restored()) {
@@ -2850,9 +2854,13 @@ fn pointer_state() -> Option<(bool, (i32, i32))> {
     None
 }
 
+fn should_clear_after_unclean_exit(unclean: bool, supervisor_restored: bool) -> bool {
+    unclean && !supervisor_restored
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{spare_view_follows, SPARE_SETTINGS};
+    use super::{should_clear_after_unclean_exit, spare_view_follows, SPARE_SETTINGS};
 
     fn follows(key: &str) -> bool {
         spare_view_follows(&[key.to_string()])
@@ -2900,5 +2908,13 @@ mod tests {
         for key in SPARE_SETTINGS {
             assert!(settings.get(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn unclean_exit_data_clear_is_skipped_when_supervisor_restored() {
+        assert!(should_clear_after_unclean_exit(true, false));
+        assert!(!should_clear_after_unclean_exit(true, true));
+        assert!(!should_clear_after_unclean_exit(false, false));
+        assert!(!should_clear_after_unclean_exit(false, true));
     }
 }

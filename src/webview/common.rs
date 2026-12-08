@@ -272,7 +272,19 @@ impl ContentShared {
             NavDecision::External => {
                 // The navigation ends as "aborted"; the browser is told first, so
                 // that it keeps the tab's page instead of showing an error for it.
-                sink.send(ViewEvent::ExternalStarting { url: target });
+                let scheme = external_scheme(&target);
+                sink.send(ViewEvent::ExternalStarting {
+                    url: target.clone(),
+                });
+                if !scheme.is_empty() {
+                    sink.send(ViewEvent::ExternalProtocol {
+                        url: target,
+                        origin: current,
+                        app_name: scheme.clone(),
+                        scheme,
+                        user_initiated: browser_initiated,
+                    });
+                }
                 false
             }
             NavDecision::Deny(_) => {
@@ -283,6 +295,14 @@ impl ContentShared {
             }
         }
     }
+}
+
+fn external_scheme(url: &str) -> String {
+    url.split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug)]
@@ -529,5 +549,47 @@ mod tests {
         // Rounds rather than truncating, and never goes negative.
         assert_eq!(physical_radius_px(10.0, 120), 13);
         assert_eq!(physical_radius_px(0.0, 192), 0);
+    }
+
+    #[test]
+    fn external_protocol_navigation_emits_starting_and_protocol_events() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let recorded = events.clone();
+        let sink = ViewSink::new(move |event| recorded.borrow_mut().push(event));
+        let shared = ContentShared {
+            current_url: RefCell::new("https://example.com/contact".to_string()),
+            pending_url: RefCell::new(String::new()),
+            frame_navigations: crate::privacy::FrameNavigations::default(),
+            filter: std::sync::Arc::new(crate::privacy::FilterShared::default()),
+            attribution: Attribution::new(UrlFlavor::CustomScheme, None),
+            focus_requested: Cell::new(None),
+            file_urls_enabled: Cell::new(false),
+            rejected_messages: Cell::new(0),
+            denied_navigations: Cell::new(0),
+            download_dir: Rc::new(RefCell::new(PathBuf::new())),
+            ask_download_location: Rc::new(Cell::new(false)),
+            active_downloads: Cell::new(0),
+            flavor: UrlFlavor::CustomScheme,
+        };
+
+        assert!(!shared.on_navigation(&sink, "mailto:support@example.com".into()));
+        let events = events.borrow();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            ViewEvent::ExternalStarting {
+                url: "mailto:support@example.com".into()
+            }
+        );
+        assert_eq!(
+            events[1],
+            ViewEvent::ExternalProtocol {
+                url: "mailto:support@example.com".into(),
+                origin: "https://example.com/contact".into(),
+                scheme: "mailto".into(),
+                app_name: "mailto".into(),
+                user_initiated: false,
+            }
+        );
     }
 }
