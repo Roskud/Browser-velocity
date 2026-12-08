@@ -2693,6 +2693,8 @@ struct TypingCheck {
     under: String,
     /// Popups asked for before the click.
     asked_before: u64,
+    /// When the click was made.
+    clicked: Instant,
 }
 
 /// What a user types after a click on the address bar reaches it: the
@@ -2728,6 +2730,7 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
             asked_downs: false,
             under: String::new(),
             asked_before: win.overlay_history().0,
+            clicked: Instant::now(),
         };
         ask(
             win.chrome_view(),
@@ -2752,11 +2755,13 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                     "the toolbar did not say where its address bar is: {answer}"
                 ));
             };
+            system_input::watch_focus();
             if let Err(err) = system_input::click(win, x, y) {
                 return Poll::Fail(err);
             }
             check.phase = 1;
             check.since = Instant::now();
+            check.clicked = check.since;
             Poll::Pending
         }
         // The address bar's popup opened: typed into.
@@ -2781,12 +2786,13 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                 };
                 let (asked, last) = win.overlay_history();
                 return Poll::Fail(format!(
-                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; asked for {} popup(s) since the click, the last closed: {last:?}; the toolbar's document heard [presses, clicks] {downs}; under the pointer: {}; focus: {})",
+                    "a click on the address bar opened no popup to type in (popup: {:?}, shown: {}; asked for {} popup(s) since the click, the last closed: {last:?}; the toolbar's document heard [presses, clicks] {downs}; under the pointer: {}; focus: {}; the focus went: {})",
                     win.overlay_kind(),
                     win.overlay_is_shown(),
                     asked - check.asked_before,
                     check.under,
-                    system_input::focus()
+                    system_input::focus(),
+                    system_input::focus_trail(win, check.clicked),
                 ));
             }
             system_input::type_text(TYPED);
@@ -2816,7 +2822,10 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
             let focus = system_input::focus();
             let open = win.overlay_kind().map(str::to_owned);
             let last = win.overlay_history().1.cloned();
-            let focus = format!("{focus}; popup open: {open:?}, the last closed: {last:?}");
+            let focus = format!(
+                "{focus}; popup open: {open:?}, the last closed: {last:?}; the focus went: {}",
+                system_input::focus_trail(win, check.clicked)
+            );
             win.dismiss_overlay(core, "self-test");
             if answer.contains(TYPED) {
                 Poll::Pass(format!(
@@ -2917,9 +2926,7 @@ mod system_input {
     /// Which of the browser's windows is under the pointer: the toolbar's,
     /// the popup's, the tab's, or another (by its class).
     pub fn window_at_pointer(win: &BrowserWindow) -> String {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetAncestor, GetCursorPos, WindowFromPoint, GA_PARENT,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
         let mut point = POINT::default();
         // SAFETY: plain queries.
         let under = unsafe {
@@ -2928,6 +2935,13 @@ mod system_input {
             }
             WindowFromPoint(point)
         };
+        format!("{} at {},{}", owner(win, under), point.x, point.y)
+    }
+
+    /// Whose window `hwnd` is: the toolbar's, the popup's, the tab's (with
+    /// its class), or another's (by its class alone).
+    fn owner(win: &BrowserWindow, hwnd: HWND) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT};
         let ours = [
             ("the toolbar", win.chrome_view().native_window()),
             (
@@ -2939,24 +2953,86 @@ mod system_input {
                 win.active_view().and_then(|view| view.native_window()),
             ),
         ];
-        // The window under the pointer, or one it is in.
-        let mut hwnd = under;
+        let mut up = hwnd;
         for _ in 0..6 {
-            if hwnd.0.is_null() {
+            if up.0.is_null() {
                 break;
             }
-            if let Some((name, _)) = ours.iter().find(|(_, own)| *own == Some(hwnd.0 as isize)) {
-                return format!("{name} ({} at {},{})", class_of(under), point.x, point.y);
+            if let Some((name, _)) = ours.iter().find(|(_, own)| *own == Some(up.0 as isize)) {
+                return format!("{name} ({})", class_of(hwnd));
             }
             // SAFETY: a plain query.
-            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
+            up = unsafe { GetAncestor(up, GA_PARENT) };
         }
-        format!(
-            "another window: {} at {},{}",
-            class_of(under),
-            point.x,
-            point.y
-        )
+        format!("another window: {}", class_of(hwnd))
+    }
+
+    /// The windows the keyboard's focus went to since [`watch_focus`].
+    static FOCUS_TRAIL: std::sync::Mutex<Vec<(isize, std::time::Instant)>> =
+        std::sync::Mutex::new(Vec::new());
+    static FOCUS_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    unsafe extern "system" fn on_focus(
+        _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        if let Ok(mut trail) = FOCUS_TRAIL.lock() {
+            if trail.len() < 32 {
+                trail.push((hwnd.0 as isize, std::time::Instant::now()));
+            }
+        }
+    }
+
+    /// Starts writing down where the keyboard's focus goes in this process.
+    pub fn watch_focus() {
+        use windows::Win32::UI::{
+            Accessibility::SetWinEventHook,
+            WindowsAndMessaging::{EVENT_OBJECT_FOCUS, WINEVENT_OUTOFCONTEXT},
+        };
+        if let Ok(mut trail) = FOCUS_TRAIL.lock() {
+            trail.clear();
+        }
+        if FOCUS_HOOK.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return;
+        }
+        // SAFETY: the callback only takes a lock and pushes; it lives as
+        // long as the process.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                None,
+                Some(on_focus),
+                std::process::id(),
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        FOCUS_HOOK.store(hook.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where the focus went since [`watch_focus`], `since` the moment given.
+    pub fn focus_trail(win: &BrowserWindow, since: std::time::Instant) -> String {
+        let trail = FOCUS_TRAIL
+            .lock()
+            .map(|trail| trail.clone())
+            .unwrap_or_default();
+        if trail.is_empty() {
+            return "none".into();
+        }
+        trail
+            .iter()
+            .map(|(hwnd, at)| {
+                let ms = at.saturating_duration_since(since).as_millis();
+                format!("+{ms} ms {}", owner(win, HWND(*hwnd as *mut _)))
+            })
+            .collect::<Vec<_>>()
+            .join(" -> ")
     }
 
     fn class_of(hwnd: HWND) -> String {
@@ -3010,6 +3086,12 @@ mod system_input {
     }
 
     pub fn window_at_pointer(_win: &BrowserWindow) -> String {
+        String::new()
+    }
+
+    pub fn watch_focus() {}
+
+    pub fn focus_trail(_win: &BrowserWindow, _since: std::time::Instant) -> String {
         String::new()
     }
 }
