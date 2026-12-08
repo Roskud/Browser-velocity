@@ -240,8 +240,15 @@ pub fn carry_out(
 
 /// Whether `prime` settled with an error or succeeded (pure helper for unit tests).
 fn primer_settled(event: &ViewEvent) -> Option<Result<(), &'static str>> {
+    // The front door answers the primer with `204 No Content`, which the
+    // engine reports as a navigation it aborted (ERR_ABORTED): the
+    // credentials went with the request all the same.
+    const ERR_ABORTED: i32 = -3;
     match event {
-        ViewEvent::Loaded(_) => Some(Ok(())),
+        ViewEvent::Loaded(_)
+        | ViewEvent::LoadFailed {
+            code: ERR_ABORTED, ..
+        } => Some(Ok(())),
         ViewEvent::LoadFailed { .. } => Some(Err("load failed")),
         ViewEvent::CreateFailed(_) => Some(Err("create failed")),
         ViewEvent::Closed => Some(Err("closed")),
@@ -281,11 +288,16 @@ impl Job {
             return;
         };
         let events = Rc::downgrade(self);
+        let settled = Cell::new(false);
         let owner = Owner {
             events: Box::new(move |event| {
                 let Some(outcome) = primer_settled(&event) else {
                     return;
                 };
+                // Once: the page closing after it settled says nothing.
+                if settled.replace(true) {
+                    return;
+                }
                 if let Err(why) = outcome {
                     tracing::warn!(why, "proxy primer page for CEF extensions did not load");
                 }
@@ -775,6 +787,15 @@ mod tests {
         assert_eq!(primer_settled(&ViewEvent::Created), None);
         assert_eq!(primer_settled(&ViewEvent::Address("x".into())), None);
         assert_eq!(primer_settled(&ViewEvent::Loaded(204)), Some(Ok(())));
+        // The front door's 204, as the engine reports it.
+        assert_eq!(
+            primer_settled(&ViewEvent::LoadFailed {
+                code: -3,
+                text: "ERR_ABORTED".into(),
+                url: "http://velocity-front.invalid/".into()
+            }),
+            Some(Ok(()))
+        );
         assert!(matches!(
             primer_settled(&ViewEvent::LoadFailed {
                 code: -1,
