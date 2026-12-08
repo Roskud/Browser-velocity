@@ -779,6 +779,10 @@ pub struct SelfTest {
     /// phase, and the engine's last report.
     users_extensions: Vec<(String, String)>,
     users_extensions_phase: u8,
+    /// The real site opened while the user's extensions run (a tab, when it
+    /// was opened, and what Dark Reader did to it), and what was found.
+    users_site: Option<(TabId, Instant, Arc<std::sync::Mutex<Option<String>>>)>,
+    users_site_note: String,
     users_extensions_report: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>,
     /// Their packages, made apart from the window's thread.
     users_extensions_packages: Arc<std::sync::Mutex<Option<PackagesMade>>>,
@@ -1442,6 +1446,8 @@ impl SelfTest {
             extension_report: Arc::new(std::sync::Mutex::new(None)),
             users_extensions: Vec::new(),
             users_extensions_phase: 0,
+            users_site: None,
+            users_site_note: String::new(),
             users_extensions_report: Arc::new(std::sync::Mutex::new(None)),
             users_extensions_packages: Arc::new(std::sync::Mutex::new(None)),
             extension_since: None,
@@ -7318,6 +7324,8 @@ type PackagesMade = Result<Vec<crate::extensions::package::Package>, String>;
 /// Where `step_users_extensions` takes extensions from: the extensions'
 /// folder of a profile (`<identifier>/<version folder>/manifest.json`).
 const USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_EXTENSIONS_FROM";
+/// Dark Reader, of the Chrome Web Store, by its name.
+const DARK_READER: &str = "Dark Reader";
 
 /// The newest version folder of each extension under `root`, as a package
 /// (a ZIP archive of its files): read only, the folder is left as it is.
@@ -7497,7 +7505,77 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         if let Err(stray) = stray_windows(app) {
             return Poll::Fail(format!("with the user's extensions running: {stray}"));
         }
-        test.users_extensions_phase = 11;
+        let dark_reader = test
+            .users_extensions
+            .iter()
+            .any(|(_, name)| name == DARK_READER);
+        test.users_extensions_phase = if dark_reader && std::env::var_os(REAL_SITES_ENV).is_some() {
+            12
+        } else {
+            11
+        };
+    }
+    // A real site, with the extensions running: Dark Reader darkens it, as
+    // a user sees it do.
+    if test.users_extensions_phase == 12 {
+        let core = &mut app.core;
+        let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        else {
+            return Poll::Fail("no window".into());
+        };
+        match &test.users_site {
+            None => {
+                let tab = win.open_tab(
+                    core,
+                    REAL_SITES[0],
+                    crate::tabs::InsertAt::End,
+                    true,
+                    None,
+                    crate::tabs::DEFAULT_CONTEXT,
+                );
+                test.users_site =
+                    Some((tab, Instant::now(), Arc::new(std::sync::Mutex::new(None))));
+                return Poll::Pending;
+            }
+            Some((tab, since, answer)) => {
+                let found = answer.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(found) = found {
+                    let styles: i64 = found.trim_matches('"').parse().unwrap_or(-1);
+                    if styles <= 0 {
+                        return Poll::Fail(format!(
+                            "Dark Reader, running, did not darken {} (its styles on the page: {found})",
+                            REAL_SITES[0]
+                        ));
+                    }
+                    test.users_site_note = format!(
+                        "; on {} Dark Reader darkened the page ({styles} style(s) of its own)",
+                        REAL_SITES[0]
+                    );
+                    test.users_extensions_phase = 11;
+                } else {
+                    let loading = win.strip.get(*tab).map(|tab| tab.loading);
+                    if loading != Some(false) || since.elapsed() < Duration::from_secs(4) {
+                        if since.elapsed() > Duration::from_secs(40) {
+                            return Poll::Fail(format!("{} did not load", REAL_SITES[0]));
+                        }
+                        return Poll::Pending;
+                    }
+                    if let Some(view) = win.view(*tab) {
+                        let slot = answer.clone();
+                        view.eval_with_result(
+                            "String(document.querySelectorAll('style.darkreader').length)",
+                            move |found| {
+                                if let Ok(mut slot) = slot.lock() {
+                                    *slot = Some(found);
+                                }
+                            },
+                        );
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
     }
     if test.users_extensions_phase == 11 {
         test.users_extensions_phase = 2;
@@ -7607,9 +7685,10 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         win.close_tabs(&mut app.core, &opened);
     }
     Poll::Pass(format!(
-        "installed, the engine ran every one of them, and removed, it had them no more ({} page(s) they opened closed after them): {}",
+        "installed, the engine ran every one of them, and removed, it had them no more ({} page(s) they opened closed after them): {}{}",
         opened.len(),
-        names.join(", ")
+        names.join(", "),
+        test.users_site_note
     ))
 }
 
