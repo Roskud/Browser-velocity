@@ -2841,15 +2841,22 @@ fn pointer_state() -> Option<(bool, (i32, i32))> {
     use windows::Win32::{
         Foundation::POINT,
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
-            WindowsAndMessaging::GetCursorPos,
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_SWAPBUTTON},
         },
     };
     let mut point = POINT::default();
     // SAFETY: plain queries of the pointer's state.
     unsafe {
         GetCursorPos(&mut point).ok()?;
-        let down = GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000 != 0;
+        // The state is of the physical buttons: with them swapped (a
+        // left-handed mouse), the main one is the right.
+        let main = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        let down = GetAsyncKeyState(i32::from(main.0)) as u16 & 0x8000 != 0;
         Some((down, (point.x, point.y)))
     }
 }
