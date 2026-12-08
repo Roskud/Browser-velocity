@@ -2753,12 +2753,18 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
         watchdog::idle();
         *control_flow = app.control_flow();
-        // CEF's work, on this thread, and when it wants to be back.
+        // CEF's work, on this thread, and when it wants to be back. Watched
+        // as the browser's own work is: a turn of the engine's that keeps
+        // the thread busy is a stall the user sees all the same.
         #[cfg(feature = "cef-engine")]
-        if let (Some(engine_due), ControlFlow::WaitUntil(due)) =
-            (crate::webview::cef::pump(), *control_flow)
         {
-            *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
+            watchdog::busy();
+            watchdog::note("the engine's work");
+            let engine_due = crate::webview::cef::pump();
+            watchdog::idle();
+            if let (Some(engine_due), ControlFlow::WaitUntil(due)) = (engine_due, *control_flow) {
+                *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
+            }
         }
         if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
             waker.arm(deadline);
