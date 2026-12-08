@@ -412,50 +412,51 @@ fn close_secondary_later(id: i32) {
     });
 }
 
-fn context_name_from_cache_path(cache_path: &str) -> String {
-    if let Some(name) = Path::new(cache_path).file_name().and_then(|s| s.to_str()) {
-        if let Some(id) = name
-            .strip_prefix("proxy-")
-            .and_then(|s| s.parse::<i64>().ok())
-        {
-            return format!("proxy:{id}");
-        }
+/// The network context a profile folder of CEF's is of: `context-default`
+/// or `context-proxy-<id>` (`host_cef::folder_of`, from the context's own
+/// folder name). Any other folder - none at all, for a profile kept in
+/// memory - is of no context the browser knows: nothing is given to it.
+fn context_name_from_cache_path(cache_path: &str) -> Option<String> {
+    let name = Path::new(cache_path).file_name()?.to_str()?;
+    let name = name.strip_prefix("context-")?;
+    if name == crate::tabs::DEFAULT_CONTEXT {
+        return Some(crate::tabs::DEFAULT_CONTEXT.to_string());
     }
-    crate::tabs::DEFAULT_CONTEXT.to_string()
+    let id = name.strip_prefix("proxy-")?.parse::<i64>().ok()?;
+    Some(format!("proxy:{id}"))
 }
 
-fn browser_context_name(browser: Option<&Browser>) -> String {
+/// The network context of a Chrome window of the engine's own, if known.
+fn browser_context_name(browser: Option<&Browser>) -> Option<String> {
     browser
         .and_then(|browser| browser.host())
         .and_then(|host| host.request_context())
         .map(|rc| CefString::from(&rc.cache_path()).to_string())
-        .map(|path| context_name_from_cache_path(&path))
-        .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string())
+        .and_then(|path| context_name_from_cache_path(&path))
 }
 
 fn should_refuse_secondary_network(
-    context: &str,
+    context: Option<&str>,
     front_started: bool,
     route_exists: bool,
     url: &str,
 ) -> bool {
-    if context == crate::tabs::DEFAULT_CONTEXT {
-        return false;
-    }
-    if front_started && route_exists {
-        return false;
-    }
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("ws://")
-        || lower.starts_with("wss://")
-        || lower.starts_with("ftp://")
+    let networked = ["http://", "https://", "ws://", "wss://", "ftp://"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    match context {
+        // A window of no known context gets no network at all.
+        None => networked,
+        Some(crate::tabs::DEFAULT_CONTEXT) => false,
+        Some(_) if front_started && route_exists => false,
+        Some(_) => networked,
+    }
 }
 
 wrap_resource_request_handler! {
     struct SecondaryResources {
-        context: String,
+        context: Option<String>,
     }
 
     impl ResourceRequestHandler {
@@ -470,10 +471,11 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             };
             let url = CefString::from(&request.url()).to_string();
+            let context = self.context.as_deref();
             if should_refuse_secondary_network(
-                &self.context,
+                context,
                 crate::proxy::front::is_started(),
-                crate::proxy::front::has_route(&self.context),
+                context.is_some_and(crate::proxy::front::has_route),
                 &url,
             ) {
                 return ReturnValue::CANCEL;
@@ -518,7 +520,9 @@ wrap_request_handler! {
             let Some(callback) = callback else {
                 return 0;
             };
-            let context = browser_context_name(browser.as_deref());
+            let Some(context) = browser_context_name(browser.as_deref()) else {
+                return 0;
+            };
             if let Some((user, secret)) = crate::proxy::front::secondary_login(&context) {
                 callback.cont(
                     Some(&CefString::from(user.as_str())),
@@ -1118,47 +1122,62 @@ mod pump_tests {
 
     #[test]
     fn secondary_request_context_mapping_and_fail_closed_policy() {
+        // The folders host_cef::folder_of makes.
         assert_eq!(
-            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\Default"),
-            crate::tabs::DEFAULT_CONTEXT
+            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\cef\context-default")
+                .as_deref(),
+            Some(crate::tabs::DEFAULT_CONTEXT)
         );
         assert_eq!(
-            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\proxy-42"),
-            "proxy:42"
+            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\cef\context-proxy-42")
+                .as_deref(),
+            Some("proxy:42")
         );
-        assert_eq!(
-            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\proxy-bad"),
-            crate::tabs::DEFAULT_CONTEXT
-        );
+        // Anything else is of no context known: in memory, or another folder.
+        for unknown in [
+            "",
+            r"C:\Users\u\AppData\Local\Velocity\cef\context-proxy-bad",
+            r"C:\Users\u\AppData\Local\Velocity\proxy-42",
+            r"C:\Users\u\AppData\Local\Velocity\Default",
+        ] {
+            assert_eq!(context_name_from_cache_path(unknown), None, "{unknown}");
+        }
 
         assert!(should_refuse_secondary_network(
-            "proxy:42",
+            Some("proxy:42"),
             false,
             false,
             "https://example.com/"
         ));
         assert!(should_refuse_secondary_network(
-            "proxy:42",
+            Some("proxy:42"),
             true,
             false,
             "wss://example.com/"
         ));
         assert!(!should_refuse_secondary_network(
-            "proxy:42",
+            Some("proxy:42"),
             true,
             true,
             "https://example.com/"
         ));
         assert!(!should_refuse_secondary_network(
-            "proxy:42",
+            Some("proxy:42"),
             false,
             false,
             "chrome-extension://abcdef/bg.js"
         ));
         assert!(!should_refuse_secondary_network(
-            crate::tabs::DEFAULT_CONTEXT,
+            Some(crate::tabs::DEFAULT_CONTEXT),
             false,
             false,
+            "https://example.com/"
+        ));
+        // No context known: no network.
+        assert!(should_refuse_secondary_network(
+            None,
+            true,
+            true,
             "https://example.com/"
         ));
     }
