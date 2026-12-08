@@ -529,9 +529,12 @@ void main(){
       requestAnimationFrame(step);
       if (document.hidden) return;
       if (!state.pointer || now - state.last > 4000) {
-        // A slow figure of eight across the headline.
+        // A slow figure of eight over the logo beside the headline: the
+        // headline itself stays easy to read; the pointer may bring the
+        // lens over it.
         const s = now / 5200;
-        const copy = hero.querySelector("h1").getBoundingClientRect();
+        const art = hero.querySelector(".hero-art") || hero.querySelector("h1");
+        const copy = art.getBoundingClientRect();
         const box = hero.getBoundingClientRect();
         state.tx = copy.left - box.left + (copy.width - size()) * (0.5 + 0.45 * Math.sin(s));
         state.ty = copy.top - box.top + (copy.height - size()) * (0.5 + 0.4 * Math.sin(s * 2));
