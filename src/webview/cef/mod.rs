@@ -412,10 +412,123 @@ fn close_secondary_later(id: i32) {
     });
 }
 
+fn context_name_from_cache_path(cache_path: &str) -> String {
+    if let Some(name) = Path::new(cache_path).file_name().and_then(|s| s.to_str()) {
+        if let Some(id) = name
+            .strip_prefix("proxy-")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            return format!("proxy:{id}");
+        }
+    }
+    crate::tabs::DEFAULT_CONTEXT.to_string()
+}
+
+fn browser_context_name(browser: Option<&Browser>) -> String {
+    browser
+        .and_then(|browser| browser.host())
+        .and_then(|host| host.request_context())
+        .map(|rc| CefString::from(&rc.cache_path()).to_string())
+        .map(|path| context_name_from_cache_path(&path))
+        .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string())
+}
+
+fn should_refuse_secondary_network(
+    context: &str,
+    front_started: bool,
+    route_exists: bool,
+    url: &str,
+) -> bool {
+    if context == crate::tabs::DEFAULT_CONTEXT {
+        return false;
+    }
+    if front_started && route_exists {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("ftp://")
+}
+
+wrap_resource_request_handler! {
+    struct SecondaryResources {
+        context: String,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(request) = request else {
+                return ReturnValue::CONTINUE;
+            };
+            let url = CefString::from(&request.url()).to_string();
+            if should_refuse_secondary_network(
+                &self.context,
+                crate::proxy::front::is_started(),
+                crate::proxy::front::has_route(&self.context),
+                &url,
+            ) {
+                return ReturnValue::CANCEL;
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
+
 wrap_request_handler! {
     struct SecondaryRequests;
 
     impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            let context = browser_context_name(browser.as_deref());
+            Some(SecondaryResources::new(context))
+        }
+
+        fn auth_credentials(
+            &self,
+            browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            _host: Option<&CefString>,
+            _port: ::std::os::raw::c_int,
+            _realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            if is_proxy != 1 {
+                return 0;
+            }
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let context = browser_context_name(browser.as_deref());
+            if let Some((user, secret)) = crate::proxy::front::secondary_login(&context) {
+                callback.cont(
+                    Some(&CefString::from(user.as_str())),
+                    Some(&CefString::from(secret.as_str())),
+                );
+                return 1;
+            }
+            0
+        }
+
         fn on_before_browse(
             &self,
             browser: Option<&mut Browser>,
@@ -1001,5 +1114,52 @@ mod pump_tests {
         }
         stop_pump_timer();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn secondary_request_context_mapping_and_fail_closed_policy() {
+        assert_eq!(
+            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\Default"),
+            crate::tabs::DEFAULT_CONTEXT
+        );
+        assert_eq!(
+            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\proxy-42"),
+            "proxy:42"
+        );
+        assert_eq!(
+            context_name_from_cache_path(r"C:\Users\u\AppData\Local\Velocity\proxy-bad"),
+            crate::tabs::DEFAULT_CONTEXT
+        );
+
+        assert!(should_refuse_secondary_network(
+            "proxy:42",
+            false,
+            false,
+            "https://example.com/"
+        ));
+        assert!(should_refuse_secondary_network(
+            "proxy:42",
+            true,
+            false,
+            "wss://example.com/"
+        ));
+        assert!(!should_refuse_secondary_network(
+            "proxy:42",
+            true,
+            true,
+            "https://example.com/"
+        ));
+        assert!(!should_refuse_secondary_network(
+            "proxy:42",
+            false,
+            false,
+            "chrome-extension://abcdef/bg.js"
+        ));
+        assert!(!should_refuse_secondary_network(
+            crate::tabs::DEFAULT_CONTEXT,
+            false,
+            false,
+            "https://example.com/"
+        ));
     }
 }

@@ -316,18 +316,14 @@ pub fn clear_at_exit(
     };
     let deadline = Instant::now() + EXIT_CLEAR_BUDGET;
     let left = || deadline.saturating_duration_since(Instant::now());
-    match windows.values().find(|win| !win.private) {
+    // Every window's `chrome_view()` lives in `core.default_context()` (even
+    // private windows), so any remaining window can clear the default store.
+    match pick_default_store_window(windows) {
         Some(win) => win
             .chrome_view()
             .clear_browsing_data_blocking(kinds, left()),
-        // The engine can only clear a store it still has open (see this
-        // module's own doc comment): with every remaining window private,
-        // nothing is bound to the default store any more, so whatever
-        // cookies and cache a regular window left behind earlier in this
-        // run are not cleared here, contrary to the setting. Surfacing
-        // that beats leaving it silent.
         None => tracing::warn!(
-            "clear-on-exit could not reach the default store: no regular window was open to clear it through"
+            "clear-on-exit could not reach the default store: no window was open to clear it through"
         ),
     }
     for view in views_of_open_stores(windows) {
@@ -339,6 +335,24 @@ pub fn clear_at_exit(
         // Whatever cannot be removed now is removed when the browser starts.
         remove_folders(&folders);
     }
+}
+
+fn pick_default_store_window(windows: &HashMap<WindowId, BrowserWindow>) -> Option<&BrowserWindow> {
+    pick_default_store_entry(windows.iter().map(|(id, win)| (*id, win.private)))
+        .and_then(|id| windows.get(&id))
+}
+
+fn pick_default_store_entry<T: Copy>(entries: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
+    let mut fallback = None;
+    for (id, private) in entries {
+        if !private {
+            return Some(id);
+        }
+        if fallback.is_none() {
+            fallback = Some(id);
+        }
+    }
+    fallback
 }
 
 #[cfg(test)]
@@ -407,6 +421,19 @@ mod tests {
         assert_eq!(
             *seen.borrow(),
             vec![vec!["store b".to_string(), "store c".to_string()]]
+        );
+    }
+
+    #[test]
+    fn default_store_clear_falls_back_to_private_window_when_no_regular_window_remains() {
+        assert_eq!(pick_default_store_entry([(2u32, true)]), Some(2));
+        assert_eq!(
+            pick_default_store_entry([(2u32, true), (1u32, false)]),
+            Some(1)
+        );
+        assert_eq!(
+            pick_default_store_entry(std::iter::empty::<(u32, bool)>()),
+            None
         );
     }
 }

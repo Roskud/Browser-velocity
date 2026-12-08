@@ -86,6 +86,25 @@ pub fn login(context: &str) -> Option<(String, String)> {
         .map(|(_, secret, _)| (context.to_string(), secret.clone()))
 }
 
+/// Whether `context` currently has an active gateway route registered on the
+/// front door.
+pub fn has_route(context: &str) -> bool {
+    FRONT
+        .get()
+        .and_then(|(_, _, routes)| routes.read().ok())
+        .is_some_and(|routes| routes.contains_key(context))
+}
+
+/// Credentials for CEF's secondary/default client: only answers when the
+/// front door is active and `context` actually has a registered route
+/// (fail-closed for unrouted proxy contexts).
+pub fn secondary_login(context: &str) -> Option<(String, String)> {
+    if !has_route(context) {
+        return None;
+    }
+    login(context)
+}
+
 /// Is the front door in use (the engine's one proxy)?
 pub fn is_started() -> bool {
     FRONT.get().is_some()
