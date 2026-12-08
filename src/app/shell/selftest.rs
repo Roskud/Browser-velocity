@@ -8852,7 +8852,20 @@ fn step_idle_with_extensions(test: &mut SelfTest, app: &mut App, first: bool) ->
     if first && !app.core.extensions_allowed {
         return Poll::Skip("this run allows no extensions".into());
     }
-    step_idle(test, app, first)
+    // Whether the tabs are Chrome's (an extension runs) or Alloy's: what
+    // the figure is of.
+    let runs = app.core.content_settings().extensions_run;
+    match step_idle(test, app, first) {
+        Poll::Pass(detail) => Poll::Pass(format!(
+            "{detail}; {}",
+            if runs {
+                "an extension runs: the tabs are Chrome's"
+            } else {
+                "no extension runs: the tabs are Alloy's"
+            }
+        )),
+        other => other,
+    }
 }
 
 /// What the Performance page says about the graphics, read on a real
