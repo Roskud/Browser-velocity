@@ -9801,6 +9801,7 @@ fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 /// `tao`'s own event-loop target windows live in the browser process and are
 /// not engine (Chromium/CEF) windows.
+#[cfg(windows)]
 fn is_stray_top_level_window(class: &str, left: i32, top: i32, right: i32, bottom: i32) -> bool {
     if class.starts_with("Tao ") {
         return false;
@@ -9839,9 +9840,9 @@ fn is_non_loopback_url(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        has_internet_zone, is_non_loopback_url, is_stray_top_level_window, zone_identifier,
-    };
+    #[cfg(windows)]
+    use super::is_stray_top_level_window;
+    use super::{has_internet_zone, is_non_loopback_url, zone_identifier};
 
     #[test]
     fn program_download_zone_identifier_checks_non_loopback_urls_and_zone_id_3() {
@@ -9858,6 +9859,7 @@ mod tests {
         assert!(zone_identifier(&path).is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn stray_top_level_window_excludes_tao_event_target_and_offscreen_windows() {
         assert!(!is_stray_top_level_window(
