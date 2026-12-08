@@ -62,6 +62,7 @@
     "b.pass.t": "Password manager",
     "b.pass.d": "Saves, fills in and invents strong passwords.",
     "b.pass.new": "Another",
+    "b.pass.strong": "Strong · 105 bits",
     "b.ads.t": "Ads and trackers",
     "b.ads.d": "requests never reached you",
     "b.import.t": "Move in within a minute",
