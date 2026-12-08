@@ -662,6 +662,8 @@ pub struct SelfTest {
     /// view, the page's answer.
     tab_move: Option<TabMoveCheck>,
     frozen: Option<FrozenCheck>,
+    /// When a step that lets things settle first began to wait.
+    settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
     webauthn: Option<WebAuthnCheck>,
     /// Progress of `step_site_switch`.
@@ -1221,6 +1223,11 @@ impl SelfTest {
                     run: step_extension,
                 },
                 Step {
+                    name: "no_window_of_the_engine_is_left_shown",
+                    timeout: second(20),
+                    run: step_no_stray_windows,
+                },
+                Step {
                     name: "the_users_extensions_run_and_go",
                     timeout: second(120),
                     run: step_users_extensions,
@@ -1322,6 +1329,7 @@ impl SelfTest {
             extension_windows: None,
             tab_move: None,
             frozen: None,
+            settle_since: None,
             webauthn: None,
             site_switch: None,
             net_log_dir,
@@ -4143,6 +4151,174 @@ fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 /// Progress of `step_tab_move`.
+/// With an extension running (after `extension_installed_and_kept_to_websites`),
+/// nothing of the engine's is shown but what the browser shows: no window of
+/// Chrome's own on the screen (an extension's, or a panel of Chrome's), and
+/// over a window's tab no view but the tab's. A view or a window the engine
+/// shows by itself covers the browser - a dark or grey box.
+fn step_no_stray_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    // Chrome shows a window of its own a moment after it is made.
+    if first {
+        test.settle_since = Some(Instant::now());
+        return Poll::Pending;
+    }
+    if test
+        .settle_since
+        .is_some_and(|since| since.elapsed() < Duration::from_secs(3))
+    {
+        return Poll::Pending;
+    }
+    match stray_windows(app) {
+        Ok(seen) => Poll::Pass(seen),
+        Err(stray) => Poll::Fail(stray),
+    }
+}
+
+#[cfg(windows)]
+fn stray_windows(app: &App) -> Result<String, String> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, POINT, RECT},
+        Graphics::Gdi::ScreenToClient,
+        UI::WindowsAndMessaging::{
+            EnumChildWindows, EnumWindows, GetClassNameW, GetParent, GetWindowRect,
+            GetWindowThreadProcessId, IsWindowVisible,
+        },
+    };
+    unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `list` is the vector handed to the enumeration below.
+        unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
+        true.into()
+    }
+    // SAFETY: plain queries of windows; the vector outlives the calls.
+    let describe = |hwnd: HWND| unsafe {
+        let mut name = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut name).max(0) as usize;
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        (String::from_utf16_lossy(&name[..length]), rect)
+    };
+    let known: Vec<isize> = app
+        .windows
+        .values()
+        .map(|win| win.window.hwnd())
+        .chain(app.extension_window_handles())
+        .chain(app.extension_windows_host())
+        .collect();
+    let mut stray = Vec::new();
+    let mut tops = Vec::new();
+    // SAFETY: as above.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut tops as *mut Vec<HWND> as isize));
+    }
+    let own = std::process::id();
+    for hwnd in tops {
+        let mut process = 0u32;
+        // SAFETY: as above.
+        let visible = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process));
+            IsWindowVisible(hwnd).as_bool()
+        };
+        if process != own || !visible || known.contains(&(hwnd.0 as isize)) {
+            continue;
+        }
+        let (class, rect) = describe(hwnd);
+        let on_screen = rect.right > rect.left
+            && rect.bottom > rect.top
+            && rect.right > -10_000
+            && rect.bottom > -10_000;
+        if on_screen {
+            stray.push(format!(
+                "a window of the engine's own ({class}) at ({}, {}) {}x{}",
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top
+            ));
+        }
+    }
+    let mut views_seen = 0;
+    for win in app.windows.values() {
+        let parent = HWND(win.window.hwnd() as _);
+        let top = (win.chrome_height() * win.window.scale_factor()).round() as i32;
+        let mut children = Vec::new();
+        // SAFETY: as above.
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(parent),
+                Some(collect),
+                LPARAM(&mut children as *mut Vec<HWND> as isize),
+            );
+        }
+        let mut over_tab = Vec::new();
+        for child in children {
+            // SAFETY: as above.
+            let (direct, visible) = unsafe {
+                (
+                    GetParent(child).ok() == Some(parent),
+                    IsWindowVisible(child).as_bool(),
+                )
+            };
+            if !direct || !visible {
+                continue;
+            }
+            let (class, rect) = describe(child);
+            if class == "VelocityStatusLine" {
+                continue;
+            }
+            let mut corners = [
+                POINT {
+                    x: rect.left,
+                    y: rect.top,
+                },
+                POINT {
+                    x: rect.right,
+                    y: rect.bottom,
+                },
+            ];
+            // SAFETY: as above.
+            unsafe {
+                let _ = ScreenToClient(parent, &mut corners[0]);
+                let _ = ScreenToClient(parent, &mut corners[1]);
+            }
+            let [from, to] = corners;
+            // Shown on the window's client area, below the toolbar.
+            if to.x > from.x && to.y > top.max(from.y) && from.x > -10_000 && from.y > -10_000 {
+                over_tab.push(format!(
+                    "{class} at ({}, {}) {}x{}",
+                    from.x,
+                    from.y,
+                    to.x - from.x,
+                    to.y - from.y
+                ));
+            }
+        }
+        views_seen += over_tab.len();
+        // A popup that is open (a menu, an extension's window under its
+        // button) is shown over the tab as it should be.
+        let popup_open = win.overlay_kind().is_some() || win.extension_popup_view().is_some();
+        if over_tab.len() > 1 && !popup_open {
+            stray.push(format!(
+                "{} views shown over a window's tab, one expected: {}",
+                over_tab.len(),
+                over_tab.join("; ")
+            ));
+        }
+    }
+    if stray.is_empty() {
+        Ok(format!(
+            "with an extension running, no window of the engine's own is on the screen, and each window shows one view over its tab ({views_seen} in all)"
+        ))
+    } else {
+        Err(stray.join("; "))
+    }
+}
+
+#[cfg(not(windows))]
+fn stray_windows(_app: &App) -> Result<String, String> {
+    Ok("windows of the engine are looked at on Windows only".into())
+}
+
 /// How long a frozen tab is left so before it is shown again.
 const FROZEN_FOR: Duration = Duration::from_secs(3);
 

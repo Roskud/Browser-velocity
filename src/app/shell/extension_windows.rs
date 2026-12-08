@@ -493,6 +493,28 @@ impl App {
         true
     }
 
+    /// The windows of extensions' own that are open (for the self-test's
+    /// look at what is shown).
+    #[cfg(windows)]
+    pub(crate) fn extension_window_handles(&self) -> Vec<isize> {
+        use tao::platform::windows::WindowExtWindows;
+        self.extension_windows
+            .windows
+            .iter()
+            .map(|own| own.window.hwnd())
+            .collect()
+    }
+
+    /// The hidden window the bridge pages are made in, if made.
+    #[cfg(windows)]
+    pub(crate) fn extension_windows_host(&self) -> Option<isize> {
+        use tao::platform::windows::WindowExtWindows;
+        self.extension_windows
+            .host
+            .as_ref()
+            .map(|window| window.hwnd())
+    }
+
     /// Looks again at the bridges (housekeeping): one whose page has not
     /// said it is there is reported, and those of an engine that started
     /// again are opened.
