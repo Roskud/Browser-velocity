@@ -1309,6 +1309,11 @@ impl SelfTest {
                     timeout: second(20),
                     run: step_minimize,
                 },
+                Step {
+                    name: "the_browser_never_stood_still",
+                    timeout: second(5),
+                    run: step_no_stalls,
+                },
                 #[cfg(all(windows, feature = "cef-engine"))]
                 Step {
                     name: "toolbar_recovers_after_renderer_exit",
@@ -9512,6 +9517,21 @@ fn engine_cpu_ms(app: &App) -> u64 {
 /// timer that never rests or a polling thread would show up here. (The
 /// self-test itself polls a few times per second during the measurement,
 /// which is included in the figure.)
+/// Through every step before, the browser never stopped responding: no one
+/// task (of its own or of the engine's) kept its thread busy for long.
+fn step_no_stalls(_test: &mut SelfTest, _app: &mut App, _first: bool) -> Poll {
+    let stalls = super::watchdog::stalls();
+    if stalls.is_empty() {
+        Poll::Pass("no task kept the browser's thread busy for 2 s or more".into())
+    } else {
+        Poll::Fail(format!(
+            "the browser stopped responding {} time(s): {}",
+            stalls.len(),
+            stalls.join("; ")
+        ))
+    }
+}
+
 fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let own = || crate::performance::current_process_usage().map(|usage| usage.cpu_ms);
     if first {

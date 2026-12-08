@@ -265,6 +265,21 @@ impl StallWatch {
     }
 }
 
+/// The stalls of this run so far: what kept the browser busy, and for how
+/// long when it was first seen so (the self-test reports them).
+fn stalls_seen() -> &'static Mutex<Vec<String>> {
+    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The stalls of this run so far (see [`watch_stalls`]).
+pub fn stalls() -> Vec<String> {
+    stalls_seen()
+        .lock()
+        .map(|seen| seen.clone())
+        .unwrap_or_default()
+}
+
 /// Watches the UI thread for the rest of the run (see above): a stall longer
 /// than `limit` is logged as it happens and when it ends.
 pub fn watch_stalls(limit: Duration) {
@@ -289,6 +304,11 @@ pub fn watch_stalls(limit: Duration) {
                             doing = %note,
                             "the browser is not responding: one task has kept it busy"
                         );
+                        if let Ok(mut seen) = stalls_seen().lock() {
+                            if seen.len() < 16 {
+                                seen.push(format!("{note} ({stage}, {ms} ms and more)"));
+                            }
+                        }
                     }
                     // `ms`: how long it did not respond.
                     Some(StallNews::Over { ms: Some(ms), .. }) => {
