@@ -77,15 +77,24 @@ function reportSize() {
 // ------------------------------------------------------------------ menus --
 
 function menuItem(spec) {
-  if (spec === "-") return h("div.menu-sep");
+  if (spec === "-") return h("div.menu-sep", { attrs: { role: "separator" } });
   if (spec.node) return spec.node;
   if (spec.title) return h("div.menu-title", { text: spec.title });
+  const checkable = spec.checked !== undefined;
   const button = h(
     "button.menu-item",
     // `name`: what the row does, for a menu drawn anew to find it again.
-    { class: [spec.danger ? "danger" : "", spec.checked !== undefined ? "checkable" : ""].filter(Boolean).join(" "), disabled: !!spec.disabled, attrs: { "data-action": spec.name || null } },
+    {
+      class: [spec.danger ? "danger" : "", checkable ? "checkable" : ""].filter(Boolean).join(" "),
+      disabled: !!spec.disabled,
+      attrs: {
+        role: checkable ? "menuitemcheckbox" : "menuitem",
+        "aria-checked": checkable ? String(!!spec.checked) : null,
+        "data-action": spec.name || null,
+      },
+    },
     // Rows without an icon of their own keep the column empty.
-    spec.checked !== undefined
+    checkable
       ? spec.checked
         ? icon("check", "check-mark")
         : h("span.icon")
@@ -103,7 +112,7 @@ function menuItem(spec) {
 }
 
 function menu(items) {
-  return h("div.menu", items.filter(Boolean).map(menuItem));
+  return h("div.menu", { attrs: { role: "menu" } }, items.filter(Boolean).map(menuItem));
 }
 
 /** A control of the popup that has the keyboard focus, if one has. */
@@ -134,7 +143,7 @@ function enableRowKeys(container, selector) {
     for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
   };
   const handler = (event) => {
-    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
     const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
     if (list.length === 0) return;
     const lit = list.findIndex((row) => row.classList.contains("selected"));
@@ -147,7 +156,16 @@ function enableRowKeys(container, selector) {
     }
     event.preventDefault();
     const index = lit >= 0 ? lit : control ? list.indexOf(control) : -1;
-    const next = event.key === "ArrowDown" ? (index + 1) % list.length : index <= 0 ? list.length - 1 : index - 1;
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? list.length - 1
+          : event.key === "ArrowDown"
+            ? (index + 1) % list.length
+            : index <= 0
+              ? list.length - 1
+              : index - 1;
     // A button keeps no focus the arrows have moved away from; a field
     // keeps it, for what is typed next.
     if (control && control.matches("button, a[href]")) control.blur();
@@ -614,9 +632,19 @@ const views = {
     const { tabs, active, closed = [] } = await call("tabs.list");
     const box = h("div.menu.tab-search");
     const input = h("input.tab-search-input", {
-      attrs: { type: "search", placeholder: t("tab_search.placeholder"), "aria-label": t("tab_search.placeholder"), spellcheck: "false", autocomplete: "off" },
+      attrs: {
+        type: "search",
+        placeholder: t("tab_search.placeholder"),
+        "aria-label": t("tab_search.placeholder"),
+        role: "combobox",
+        "aria-expanded": "true",
+        "aria-controls": "tab-search-list",
+        "aria-autocomplete": "list",
+        spellcheck: "false",
+        autocomplete: "off",
+      },
     });
-    const list = h("div.tab-search-list", { attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
+    const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
     // The open tabs, then those closed last (opened again when chosen).
     const entries = [
       ...tabs.map((tab) => ({ tab })),
@@ -636,6 +664,7 @@ const views = {
       const button = h(
         "button.menu-item",
         {
+          id: `tab-search-opt-${index}`,
           class: index === selected ? "selected" : "",
           title: tab.url || "",
           attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
@@ -655,6 +684,7 @@ const views = {
       });
       selected = Math.min(selected, Math.max(0, found.length - 1));
       if (!found.length) {
+        input.removeAttribute("aria-activedescendant");
         mount(list, h("div.empty", { text: t("tab_search.none") }));
       } else {
         const rows = [];
@@ -665,6 +695,7 @@ const views = {
           rows.push(row(entry, index));
         });
         mount(list, rows);
+        input.setAttribute("aria-activedescendant", `tab-search-opt-${selected}`);
         const chosen = list.querySelectorAll(".menu-item")[selected];
         if (chosen) chosen.scrollIntoView({ block: "nearest" });
       }
@@ -696,7 +727,7 @@ const views = {
   // row that leads back; `skip` leaves out the first bookmarks (those that
   // fit on the bookmarks bar).
   async bookmark_folder(data) {
-    const box = h("div.menu.bm-menu");
+    const box = h("div.menu.bm-menu", { attrs: { role: "menu" } });
     const trail = []; // the folders entered from the first one
     let shown = false;
     const row = (item) => {
@@ -793,6 +824,7 @@ const views = {
     };
     return h(
       "div.menu",
+      { attrs: { role: "menu" } },
       h(
         "div.menu-zoom",
         h("span.label", icon("zoom-in"), t("menu.zoom")),
@@ -1624,6 +1656,7 @@ const views = {
     draw();
     return h(
       "div.menu.ext-menu",
+      { attrs: { role: "menu" } },
       h("div.menu-title", { text: t("menu.extensions") }),
       notes,
       list,
@@ -1638,7 +1671,7 @@ const views = {
   async extension_menu(data) {
     const mine = current;
     const item = data.item || null;
-    const box = h("div.menu.ext-one");
+    const box = h("div.menu.ext-one", { attrs: { role: "menu" } });
     // After an answer from the host: not a popup opened meanwhile.
     const done = () => {
       if (current === mine) close();
@@ -1689,8 +1722,15 @@ const views = {
       autocomplete: "off",
       placeholder: t("omnibox.placeholder"),
       value: data.text || "",
+      attrs: {
+        "aria-label": t("omnibox.placeholder"),
+        role: "combobox",
+        "aria-expanded": "false",
+        "aria-controls": "omnibox-list",
+        "aria-autocomplete": "both",
+      },
     });
-    const list = h("div.palette-list");
+    const list = h("div.palette-list", { id: "omnibox-list", attrs: { role: "listbox", "aria-label": t("omnibox.placeholder") } });
     let items = [];
     let selected = 0;
     let typed = data.text || "";
@@ -1698,12 +1738,20 @@ const views = {
 
     const ICON = { nav: "globe", search: "search", history: "history", bookmark: "star", tab: "tab", page: "zap" };
     const renderList = () => {
+      input.setAttribute("aria-expanded", String(items.length > 0));
+      if (items.length > 0) input.setAttribute("aria-activedescendant", `omnibox-opt-${selected}`);
+      else input.removeAttribute("aria-activedescendant");
       mount(
         list,
         items.map((item, index) => {
           const row = h(
             "button.suggestion",
-            { class: index === selected ? "selected" : "", tabIndex: -1 },
+            {
+              id: `omnibox-opt-${index}`,
+              class: index === selected ? "selected" : "",
+              tabIndex: -1,
+              attrs: { role: "option", "aria-selected": String(index === selected) },
+            },
             item.favicon ? favicon(item.favicon, item.title) : icon(ICON[item.type] || "globe"),
             h(
               "span.text",

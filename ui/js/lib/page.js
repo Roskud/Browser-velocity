@@ -321,6 +321,7 @@ export function menuButton(title, items) {
 
 // The dialogs that are open, the topmost last: only it answers the keyboard.
 const openDialogs = [];
+let dialogIds = 0;
 
 // What Tab can reach inside a dialog.
 const FOCUSABLE =
@@ -414,10 +415,11 @@ export function dialog({ title, iconName, build, buttons, large }) {
         return node;
       })
     );
+    const titleId = `dialog-title-${++dialogIds}`;
     const box = h(
       "div.dialog",
-      { class: large ? "large" : "", attrs: { role: "dialog", "aria-modal": "true" } },
-      h("div.dialog-head", iconName ? icon(iconName) : null, title),
+      { class: large ? "large" : "", attrs: { role: "dialog", "aria-modal": "true", "aria-labelledby": titleId } },
+      h("div.dialog-head", { id: titleId }, iconName ? icon(iconName) : null, title),
       body,
       foot
     );

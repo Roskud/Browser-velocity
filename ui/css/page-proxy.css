@@ -242,7 +242,7 @@
 .kind.vless,
 .kind.hysteria2 {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-on-accent);
 }
 
 /* ---- VPN keys ----------------------------------------------------------- */
@@ -961,7 +961,7 @@ pre.pac {
   gap: 8px;
   margin: 0 0 16px;
   padding: 12px 14px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: var(--radius-m);
   background: var(--bg-1);
 }
@@ -987,7 +987,7 @@ pre.pac {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 18px;
-  font-size: 12px;
+  font-size: var(--font-size-s);
 }
 .pm-batch-counts .ok {
   color: var(--ok);

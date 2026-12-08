@@ -337,9 +337,9 @@ const defaults = {
     counters: { webviews_created: 5, webview_create_avg_ms: 137.7, webview_create_max_ms: 320.7, prepared_views_used: 2, prepared_view_avg_ms: 3.4, tab_switches: 12, tab_switch_avg_ms: 6.2, tab_switch_max_ms: 14.8, tabs_slept: 2, tabs_discarded: 1, tabs_unloaded_for_memory: 0, blocked_requests: 14, tabs_created: 3 },
     process: { pid: 1380, cpu_ms: 406, private_bytes: 6807552, working_set: 31907840 },
     engine_processes: [
-      { pid: 6964, name: "msedgewebview2.exe", kind: "browser", cpu_ms: 1843, private_bytes: 63889408, working_set: 162148352 },
-      { pid: 1680, name: "msedgewebview2.exe", kind: "renderer", cpu_ms: 171, private_bytes: 27688960, working_set: 67207168 },
-      { pid: 8984, name: "msedgewebview2.exe", kind: "gpu", cpu_ms: 218, private_bytes: 16134144, working_set: 51392512 },
+      { pid: 6964, name: "velocity.exe", kind: "browser", cpu_ms: 1843, private_bytes: 63889408, working_set: 162148352 },
+      { pid: 1680, name: "velocity.exe", kind: "renderer", cpu_ms: 171, private_bytes: 27688960, working_set: 67207168 },
+      { pid: 8984, name: "velocity.exe", kind: "gpu", cpu_ms: 218, private_bytes: 16134144, working_set: 51392512 },
     ],
     database: { jobs: 124, busy_micros: 18430, max_micros: 2927, slow_jobs: 0 },
     tabs: 4,
@@ -387,7 +387,7 @@ const defaults = {
   "passwords.delete": { deleted: true },
   "passwords.clear": { removed: 3 },
   "app.info": {
-    name: "Velocity Browser", version: "0.1.0", engine: "Microsoft Edge WebView2 (Chromium)", engine_version: "157.0.4341.60",
+    name: "Velocity Browser", version: "0.1.0", engine: "Chromium (CEF)", engine_version: "158.0.8127.108",
     os: "Windows 11", os_build: 26100, profile: { id: "default", name: "Personal" }, data_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser",
     profile_dir: "C:\\Users\\me\\AppData\\Local\\Velocity Browser\\profiles\\default",
     vault: "Windows Data Protection API (DPAPI), bound to your Windows account", vault_persistent: true,

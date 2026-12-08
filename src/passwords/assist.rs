@@ -145,11 +145,25 @@ const PAGE_SCRIPT: &str = r#"(() => {
   try {
     if (window !== window.top) return;
     if (location.protocol !== "https:" && location.protocol !== "http:") return;
-    const wv = window.chrome && window.chrome.webview;
-    if (!wv || typeof wv.postMessage !== "function") return;
-    const post = wv.postMessage.bind(wv);
+    // CEF attaches `window.ipc` right after running document_scripts in
+    // `on_context_created`, so resolve the bridge lazily on first event.
+    const transport = () => {
+      if (window.ipc && typeof window.ipc.postMessage === "function") return window.ipc;
+      const wv = window.chrome && window.chrome.webview;
+      return wv && typeof wv.postMessage === "function" ? wv : null;
+    };
     const stringify = JSON.stringify;
-    const send = (m) => { try { post(stringify({ velocity_login: m })); } catch (e) {} };
+    let post = null;
+    const send = (m) => {
+      try {
+        if (!post) {
+          const bridge = transport();
+          if (!bridge) return;
+          post = bridge.postMessage.bind(bridge);
+        }
+        post(stringify({ velocity_login: m }));
+      } catch (e) {}
+    };
     const CAPTURE = __CAPTURE__;
     const shown = (el) => !!el && !el.disabled && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
     const passwords = (root) => Array.prototype.filter.call((root || document).querySelectorAll("input[type=password]"), shown);
@@ -501,5 +515,13 @@ mod tests {
         assert!(page_script(true).contains("const CAPTURE = true;"));
         assert!(page_script(false).contains("const CAPTURE = false;"));
         assert!(!page_script(true).contains("__CAPTURE__"));
+    }
+
+    #[test]
+    fn the_page_script_uses_window_ipc_lazily_with_webview_fallback() {
+        let script = page_script(true);
+        assert!(script.contains("window.ipc"));
+        assert!(script.contains("window.chrome.webview"));
+        assert!(!script.contains("if (!wv || typeof wv.postMessage !== \"function\") return;"));
     }
 }
