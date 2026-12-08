@@ -1509,9 +1509,15 @@ function wire() {
 
   const openOmnibox = () =>
     openPopup("omnibox", els.omnibox, "cover", { text: state ? state.nav.display.full : "" });
+  // The popup is opened once the button is let go: a press gives the
+  // toolbar's window the keyboard (Windows does, whatever the page says),
+  // and a popup given the keyboard before that lost it at once and closed.
   els.omnibox.addEventListener("mousedown", (event) => {
     if (event.button !== 0 || event.target.closest("button")) return;
     event.preventDefault();
+  });
+  els.omnibox.addEventListener("click", (event) => {
+    if (event.button !== 0 || event.target.closest("button")) return;
     openOmnibox();
   });
   els.omnibox.addEventListener("keydown", (event) => {

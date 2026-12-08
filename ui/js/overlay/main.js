@@ -1982,6 +1982,7 @@ function teardown() {
 
 on("overlay.show", async (payload) => {
   teardown();
+  hadFocus = document.hasFocus();
   const mine = ++generation;
   current = {
     kind: payload.kind,
@@ -2023,9 +2024,14 @@ on("overlay.hide", teardown);
 // The user changed the theme, the accent or the density.
 on("ui.config", applyUi);
 
-// Losing focus dismisses the popup.
+// Losing focus dismisses the popup - the focus it had: one the keyboard
+// never reached (it went elsewhere as the popup opened) has none to lose.
+let hadFocus = false;
+window.addEventListener("focus", () => {
+  if (current) hadFocus = true;
+});
 window.addEventListener("blur", () => {
-  if (current) close("blur");
+  if (current && hadFocus) close("blur");
 });
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
