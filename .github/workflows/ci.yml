@@ -450,7 +450,9 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $script = Join-Path $PWD 'scripts\sign-windows.ps1'
             $setup = Join-Path $check 'setup.exe'
-            & $env:MAKENSIS "/DVERSION=$version" "/DBIN_DIR=$check" "/DOUT_FILE=$setup" "/DSIGN_COMMAND=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -AllowUntrusted" installer\velocity.nsi
+            # This copy only checks the signing hooks and signatures. The
+            # release installer has already been compressed above.
+            & $env:MAKENSIS /DUNCOMPRESSED "/DVERSION=$version" "/DBIN_DIR=$check" "/DOUT_FILE=$setup" "/DSIGN_COMMAND=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -AllowUntrusted" installer\velocity.nsi
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::makensis could not sign the uninstaller and the installer (exit code $LASTEXITCODE)"; exit 1 }
             foreach ($file in @((Join-Path $check 'velocity.exe'), $setup)) {
               $signature = Get-AuthenticodeSignature -LiteralPath $file
