@@ -152,8 +152,9 @@ struct Asked {
     focused: bool,
     placement: Placement,
     state: Option<String>,
-    /// The call to answer once it is made.
-    call: u64,
+    /// The call to answer once it is made; none for a window the engine
+    /// was to open itself (`open_stray_extension_page`).
+    call: Option<u64>,
 }
 
 /// What a bridge page sends (`velocity/bridge.js`).
@@ -429,12 +430,14 @@ impl App {
                         .find(|own| own.id == id)
                         .map(OwnWindow::facts);
                     if let Some(facts) = facts {
-                        windows.answer(
-                            &asked.context,
-                            &asked.extension,
-                            asked.call,
-                            Ok(rules::window_json(&facts, true)),
-                        );
+                        if let Some(call) = asked.call {
+                            windows.answer(
+                                &asked.context,
+                                &asked.extension,
+                                call,
+                                Ok(rules::window_json(&facts, true)),
+                            );
+                        }
                         windows.tell(
                             &asked.context,
                             &asked.extension,
@@ -445,10 +448,49 @@ impl App {
                 }
                 Err(err) => {
                     tracing::warn!(extension = %asked.extension, %err, "an extension's window could not be made");
-                    windows.answer(&asked.context, &asked.extension, asked.call, Err(err));
+                    if let Some(call) = asked.call {
+                        windows.answer(&asked.context, &asked.extension, call, Err(err));
+                    }
                 }
             }
         }
+    }
+
+    /// A page of an extension's own that the engine was to show in a window
+    /// of its own (a call that did not reach Velocity: no bridge in the
+    /// tab's context, or not yet): shown in a window of Velocity's, as one
+    /// asked for through the bridge is - Bitwarden's window for a passkey,
+    /// for one. Only a page of an extension that is installed and runs.
+    #[cfg(all(windows, feature = "cef-engine"))]
+    pub(crate) fn open_stray_extension_page(&mut self, url: &str, context: &str) -> bool {
+        let Some(extension) = crate::extensions::id::extension_of_url(url).map(str::to_string)
+        else {
+            return false;
+        };
+        let runs = self.core.extensions_allowed
+            && self
+                .core
+                .extensions_wanted
+                .iter()
+                .any(|wanted| wanted.id == extension && wanted.enabled);
+        if !runs {
+            return false;
+        }
+        let Target::OwnPage(url) = rules::target_of(url, &extension) else {
+            return false;
+        };
+        self.extension_windows.asked.push(Asked {
+            extension,
+            context: context.to_string(),
+            url,
+            kind: Kind::Popup,
+            focused: true,
+            placement: Placement::default(),
+            state: None,
+            call: None,
+        });
+        self.core.queue(AppAction::ExtensionWindows);
+        true
     }
 
     /// Looks again at the bridges (housekeeping): one whose page has not
@@ -1009,7 +1051,7 @@ impl App {
                             focused,
                             placement,
                             state,
-                            call,
+                            call: Some(call),
                         });
                         self.core.queue(AppAction::ExtensionWindows);
                         return None;

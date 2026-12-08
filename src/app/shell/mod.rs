@@ -238,14 +238,19 @@ impl App {
             .chain(self.windows.keys())
             .find(|id| self.windows.get(id).is_some_and(|win| !win.private))
             .copied();
-        let Some(win) = window.and_then(|id| self.windows.get_mut(&id)) else {
-            return;
-        };
         for (url, context) in pages {
             // In the context (and so through the proxy) of the extension's
             // window it was to open in.
-            if crate::navigation::is_web_url(&url) || self.core.is_offered_extension_page(&url) {
-                win.open_tab(&mut self.core, &url, InsertAt::End, true, None, &context);
+            if crate::navigation::is_web_url(&url) {
+                if let Some(win) = window.and_then(|id| self.windows.get_mut(&id)) {
+                    win.open_tab(&mut self.core, &url, InsertAt::End, true, None, &context);
+                }
+            } else if crate::extensions::id::extension_of_url(&url).is_some() {
+                // The extension's own page: in a window of the extension's,
+                // as Velocity opens those it asks for.
+                if !self.open_stray_extension_page(&url, &context) {
+                    tracing::info!("a window of an extension that does not run was dropped");
+                }
             } else {
                 tracing::info!(
                     "an extension's window for an address not opened as a tab was dropped"
