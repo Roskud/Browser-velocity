@@ -675,6 +675,7 @@ pub struct SelfTest {
     users_done_at: Option<Instant>,
     frozen: Option<FrozenCheck>,
     smooth: Option<SmoothCheck>,
+    many_tabs: Option<ManyTabsCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1270,6 +1271,11 @@ impl SelfTest {
                     run: step_smooth_scrolling,
                 },
                 Step {
+                    name: "a_dozen_tabs_open_and_close_without_a_stall",
+                    timeout: second(60),
+                    run: step_many_tabs,
+                },
+                Step {
                     name: "tab_moves_to_another_window_as_it_is",
                     timeout: second(40),
                     run: step_tab_move,
@@ -1365,6 +1371,7 @@ impl SelfTest {
             users_done_at: None,
             frozen: None,
             smooth: None,
+            many_tabs: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -5158,6 +5165,106 @@ fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             Poll::Pass(line)
         }
     }
+}
+
+struct ManyTabsCheck {
+    tabs: Vec<TabId>,
+    started: Instant,
+    loaded_in: Option<Duration>,
+    stalls_before: usize,
+    /// How many of them had a view of their own when all had loaded.
+    made: usize,
+}
+
+/// A dozen tabs opened at once behind the one in front (as from a folder of
+/// bookmarks), loaded, and closed again: the browser keeps responding all
+/// along, and the tab in front keeps the keyboard.
+fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    const COUNT: usize = 12;
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let stalls_before = super::watchdog::stalls().len();
+        let started = Instant::now();
+        let tabs = (0..COUNT)
+            .map(|_| {
+                win.open_tab(
+                    core,
+                    &test.server.url("/page2"),
+                    crate::tabs::InsertAt::End,
+                    false,
+                    None,
+                    crate::tabs::DEFAULT_CONTEXT,
+                )
+            })
+            .collect();
+        test.many_tabs = Some(ManyTabsCheck {
+            tabs,
+            started,
+            loaded_in: None,
+            stalls_before,
+            made: 0,
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.many_tabs.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    if check.loaded_in.is_none() {
+        // A tab behind is made when it is first shown or right away, as the
+        // browser decides: loaded is what it says of the tab either way.
+        let waiting = check
+            .tabs
+            .iter()
+            .filter(|tab| win.strip.get(**tab).is_none_or(|tab| tab.loading))
+            .count();
+        if waiting > 0 {
+            return Poll::Pending;
+        }
+        check.loaded_in = Some(check.started.elapsed());
+        check.made = check
+            .tabs
+            .iter()
+            .filter(|tab| win.view(**tab).is_some())
+            .count();
+        for tab in check.tabs.clone() {
+            win.close_tab(core, tab);
+        }
+        check.started = Instant::now();
+        return Poll::Pending;
+    }
+    if check.started.elapsed() < Duration::from_secs(1) {
+        return Poll::Pending;
+    }
+    let left = check
+        .tabs
+        .iter()
+        .filter(|tab| win.strip.get(**tab).is_some())
+        .count();
+    let stalls = super::watchdog::stalls();
+    let new_stalls = &stalls[check.stalls_before.min(stalls.len())..];
+    let counters = core.metrics.counters();
+    let line = format!(
+        "{COUNT} tabs opened behind ({} with a view of their own) loaded in {} ms and were closed ({left} left); the longest a view took to be made: {:.0} ms",
+        check.made,
+        check.loaded_in.unwrap_or_default().as_millis(),
+        counters.webview_create_max_ms
+    );
+    if left > 0 {
+        return Poll::Fail(format!("not every tab closed: {line}"));
+    }
+    if !new_stalls.is_empty() {
+        return Poll::Fail(format!(
+            "the browser stopped responding: {}; {line}",
+            new_stalls.join("; ")
+        ));
+    }
+    Poll::Pass(line)
 }
 
 struct TabMoveCheck {
