@@ -336,3 +336,23 @@
   font-family: var(--font-mono, monospace);
   resize: vertical;
 }
+
+/* A newer version in the store (Check for updates). */
+.ext-update {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text-1);
+  font-size: var(--font-size-s);
+}
+.ext-update > span {
+  flex: 1;
+}
+.ext-update .icon {
+  color: var(--accent);
+}

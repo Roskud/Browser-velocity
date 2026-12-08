@@ -625,6 +625,67 @@ pub fn handle(
             None
         }
 
+        // ---- updates ---------------------------------------------------------
+        // Asks the Chrome Web Store whether the extensions installed from it
+        // have newer versions, without fetching any package: the answer is
+        // the ids with the version each could be brought to. Updating one
+        // is fetching it again (`extensions.fetch`), as the user would.
+        "extensions.check_updates" => {
+            if matches!(
+                core.settings.proxy_mode,
+                crate::proxy::config::ProxyMode::System | crate::proxy::config::ProxyMode::Pac
+            ) {
+                return Some(Err(error(
+                    "download_route_unknown",
+                    "with the system proxy settings or a PAC script the browser cannot ask the store the way tabs go",
+                )));
+            }
+            let from_store: Vec<(String, String)> = core
+                .extensions_installed
+                .iter()
+                .filter(|extension| extension.source == Store::ChromeWebStore.source())
+                .map(|extension| (extension.id.clone(), extension.version.clone()))
+                .collect();
+            if from_store.is_empty() {
+                return Some(Ok(json!({ "checked": 0, "updates": [] })));
+            }
+            let version = crate::webview::engine_version();
+            let checked = from_store.len();
+            core.proxy.download_with(
+                move |fetcher| async move {
+                    let mut updates = Vec::new();
+                    for (id, current) in from_store {
+                        match webstore::check_chrome_update(
+                            &fetcher,
+                            &id,
+                            Some(&current),
+                            version.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(webstore::ChromeUpdate::Available(package)) => {
+                                updates.push(json!({ "id": id, "version": package.version }));
+                            }
+                            Ok(_) => {}
+                            // One the store no longer has is left as it is.
+                            Err(webstore::FetchError::NotInStore(_)) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok(updates)
+                },
+                move |checked_updates: Result<Vec<Value>, webstore::FetchError>| {
+                    match checked_updates {
+                        Ok(updates) => {
+                            responder.send(Ok(json!({ "checked": checked, "updates": updates })))
+                        }
+                        Err(err) => responder.send(Err(error(err.code(), err))),
+                    }
+                },
+            );
+            None
+        }
+
         // ---- a package from a file the user chose ---------------------------
         "extensions.upload_begin" => {
             #[derive(Deserialize)]

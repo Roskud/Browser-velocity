@@ -139,6 +139,26 @@ test("an extension from the store is shown before it is installed, and only a ye
   expect(errors).toEqual([]);
 });
 
+test("updates are asked of the store on request, and one is fetched and offered like any install", async ({ page }) => {
+  const errors = await open(page, {
+    "extensions.check_updates": { checked: 1, updates: [{ id: "ddkjiahejlhfcafbddmgiahcphecmpfh", version: "2026.1201.0900" }] },
+  });
+  // Nothing is asked of the store until the user asks.
+  expect(await count(page, "extensions.check_updates")).toBe(0);
+  await page.locator('[data-action="check-updates"]').click();
+  await expect(page.locator(".page-toast")).toContainText("Updates: 1");
+  const card = page.locator('.ext-card[data-id="ddkjiahejlhfcafbddmgiahcphecmpfh"]');
+  await expect(card.locator(".ext-update")).toContainText("Version 2026.1201.0900 is available");
+  // An extension from a file has none to offer.
+  await expect(page.locator('.ext-card[data-id="aaaabbbbccccddddeeeeffffgggghhhh"] .ext-update')).toHaveCount(0);
+  // Updating is fetching it again from its store: its permissions are shown first.
+  await card.locator('[data-action="update"]').click();
+  expect(await last(page, "extensions.fetch")).toEqual({ text: "ddkjiahejlhfcafbddmgiahcphecmpfh", store: "chrome_web_store" });
+  await expect(page.locator(".dialog .ext-offer")).toBeVisible();
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("an extension that asks to manage the proxy cannot be installed", async ({ page }) => {
   const offer = clone(extensionOffer);
   offer.assessment.blockers = ["proxy_permission"];

@@ -39,9 +39,14 @@ let importWaiting = false;
 let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
+// The versions of the store the extensions could be brought to (by id), as
+// the last check found; none until the user asks.
+const updates = new Map();
+let checkingUpdates = false;
 
 const content = h("div.ext-body");
 const fromFile = h("button.btn", { attrs: { "data-action": "from-file" }, onclick: () => filePicker.click() }, icon("upload"), t("ext.add.file"));
+const checkUpdates = h("button.btn", { attrs: { "data-action": "check-updates" }, onclick: () => checkForUpdates().catch(showError) }, icon("reload"), t("ext.updates.check"));
 const fromStore = h("button.btn.primary", { attrs: { "data-action": "from-store" }, onclick: () => storeDialog().catch(showError) }, icon("plus"), t("ext.add.store"));
 const filePicker = h("input.hidden", { type: "file", accept: ".crx,.zip,application/zip,application/x-chrome-extension" });
 filePicker.addEventListener("change", () => {
@@ -59,7 +64,7 @@ mount(
       h(
         "div.page-header",
         h("h1", { text: t("page.extensions") }),
-        h("div.actions", fromFile, fromStore)
+        h("div.actions", checkUpdates, fromFile, fromStore)
       ),
       h("p.page-sub", { text: t("ext.intro") }),
       content,
@@ -341,6 +346,7 @@ function card(extension) {
       // The engine's own words are English and go to the browser's log, not
       // to the page.
       extension.problem ? notice("danger", h("span", { text: t("ext.problem") })) : null,
+      updateNotice(extension),
       details,
       h(
         "div.ext-foot",
@@ -359,6 +365,46 @@ function card(extension) {
       "div.ext-actions",
       toggle(extension.enabled, (enabled) => act(() => call("extensions.set_enabled", { id: extension.id, enabled })))
     )
+  );
+}
+
+/** Asks the store which of the extensions installed from it have updates. */
+async function checkForUpdates() {
+  if (checkingUpdates || busy) return;
+  checkingUpdates = true;
+  render();
+  try {
+    const answer = await call("extensions.check_updates");
+    updates.clear();
+    for (const { id, version } of answer.updates || []) updates.set(id, version);
+    if (!answer.checked) toast(t("ext.updates.none_from_store"), "info");
+    else if (!updates.size) toast(t("ext.updates.none"), "ok");
+    else toast(t("ext.updates.found", { n: updates.size }), "info");
+  } catch (error) {
+    toast(errorText(error), "danger");
+  } finally {
+    checkingUpdates = false;
+    render();
+  }
+}
+
+/** The store's newer version of `extension`, fetched and offered as an update. */
+function updateNotice(extension) {
+  const version = updates.get(extension.id);
+  if (!version || version === extension.version) return null;
+  return h(
+    "div.ext-update",
+    icon("download"),
+    h("span", { text: t("ext.update.available", { version }) }),
+    h("button.btn.small.primary", {
+      attrs: { "data-action": "update" },
+      disabled: !!busy || !!data.held,
+      text: t("ext.update"),
+      onclick: async () => {
+        await fetchAndOffer(extension.id, extension.source || "chrome_web_store", true);
+        idle();
+      },
+    })
   );
 }
 
@@ -470,6 +516,10 @@ function render() {
     button.disabled = !!data.held || !!busy;
     button.title = data.held ? t("error.extension_held") : "";
   }
+  // Only for what came from the store, and one check at a time.
+  checkUpdates.hidden = !data.extensions.some((extension) => extension.source === "chrome_web_store");
+  checkUpdates.disabled = checkingUpdates || !!busy;
+  checkUpdates.classList.toggle("busy", checkingUpdates);
   mount(
     content,
     notices,
