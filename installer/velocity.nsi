@@ -140,6 +140,7 @@ Section "Install"
   SetOutPath "$INSTDIR\locales"
   File "${BIN_DIR}\locales\en-US.pak"
   File "${BIN_DIR}\locales\ru.pak"
+  File "${BIN_DIR}\locales\uk.pak"
   !if /FileExists "${BIN_DIR}\locales\en-GB.pak"
     File "${BIN_DIR}\locales\en-GB.pak"
   !endif

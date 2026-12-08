@@ -144,7 +144,9 @@ jobs:
           find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" ! -name "CMakeLists.txt" ! -name "archive.json" -exec cp -f {} target/release/ \;
           rm -rf target/release/locales
           mkdir -p target/release/locales
-          for pak in en-US.pak en-GB.pak ru.pak; do
+          # The languages of Velocity's own interface (ui/i18n), and
+          # en-US, the engine's fallback.
+          for pak in en-US.pak en-GB.pak ru.pak uk.pak; do
             if [ -f "$from/locales/$pak" ]; then
               cp -f "$from/locales/$pak" target/release/locales/
             fi
