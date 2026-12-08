@@ -675,7 +675,7 @@ pub struct SelfTest {
     users_done_at: Option<Instant>,
     frozen: Option<FrozenCheck>,
     smooth: Option<SmoothCheck>,
-    many_tabs: Option<ManyTabsCheck>,
+    dozen_tabs: Option<DozenTabsCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1273,7 +1273,7 @@ impl SelfTest {
                 Step {
                     name: "a_dozen_tabs_open_and_close_without_a_stall",
                     timeout: second(60),
-                    run: step_many_tabs,
+                    run: step_dozen_tabs,
                 },
                 Step {
                     name: "tab_moves_to_another_window_as_it_is",
@@ -1371,7 +1371,7 @@ impl SelfTest {
             users_done_at: None,
             frozen: None,
             smooth: None,
-            many_tabs: None,
+            dozen_tabs: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -5167,7 +5167,7 @@ fn step_smooth_scrolling(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     }
 }
 
-struct ManyTabsCheck {
+struct DozenTabsCheck {
     tabs: Vec<TabId>,
     started: Instant,
     loaded_in: Option<Duration>,
@@ -5179,7 +5179,7 @@ struct ManyTabsCheck {
 /// A dozen tabs opened at once behind the one in front (as from a folder of
 /// bookmarks), loaded, and closed again: the browser keeps responding all
 /// along, and the tab in front keeps the keyboard.
-fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     const COUNT: usize = 12;
     let Some(window) = main_window_id(&app.windows, test.first_tab) else {
         return Poll::Fail("no window".into());
@@ -5203,7 +5203,7 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 )
             })
             .collect();
-        test.many_tabs = Some(ManyTabsCheck {
+        test.dozen_tabs = Some(DozenTabsCheck {
             tabs,
             started,
             loaded_in: None,
@@ -5212,7 +5212,7 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         });
         return Poll::Pending;
     }
-    let Some(check) = test.many_tabs.as_mut() else {
+    let Some(check) = test.dozen_tabs.as_mut() else {
         return Poll::Fail("the step was not started".into());
     };
     if check.loaded_in.is_none() {
