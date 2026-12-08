@@ -337,7 +337,11 @@ pub fn take_stray_urls() -> Vec<(String, Option<RequestContext>)> {
 fn hide_secondary_window(browser: &Browser) {
     use windows::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{GetAncestor, ShowWindow, GA_ROOT, SW_HIDE},
+        UI::WindowsAndMessaging::{
+            GetAncestor, GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOT,
+            GWL_EXSTYLE, HWND_BOTTOM, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        },
     };
     let Some(host) = browser.host() else {
         return;
@@ -347,7 +351,7 @@ fn hide_secondary_window(browser: &Browser) {
         return;
     }
     // SAFETY: the handle is the browser's own window, alive while the
-    // browser is; both calls accept any window handle.
+    // browser is; these calls accept any window handle.
     unsafe {
         let root = GetAncestor(HWND(handle.0.cast()), GA_ROOT);
         let window = if root.0.is_null() {
@@ -355,6 +359,21 @@ fn hide_secondary_window(browser: &Browser) {
         } else {
             root
         };
+        // Chrome shows its window again a moment after it is made (once,
+        // as it opens): off every screen and out of the taskbar, it is not
+        // seen even then, whenever that is.
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        let style = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_BOTTOM),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
         let _ = ShowWindow(window, SW_HIDE);
     }
 }
