@@ -71,6 +71,10 @@ struct Due {
     later: Option<Instant>,
 }
 
+/// Channel to the background timer thread that wakes the UI loop when a
+/// delayed CEF deadline expires.
+static PUMP_TIMER: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
+
 /// Up to this much ahead, a turn asked for counts as one asked for at once.
 const AT_ONCE: Duration = Duration::from_millis(1);
 
