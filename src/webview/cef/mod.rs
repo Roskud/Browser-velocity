@@ -71,16 +71,13 @@ fn take_due() -> Option<Instant> {
 /// Takes the deadline CEF asked for if it has come; one still ahead stays
 /// (the pump timer wakes the loop for it).
 fn take_due_reached(now: Instant) -> bool {
-    NEXT_DUE
-        .lock()
-        .ok()
-        .is_some_and(|mut due| match *due {
-            Some(at) if at <= now => {
-                *due = None;
-                true
-            }
-            _ => false,
-        })
+    NEXT_DUE.lock().ok().is_some_and(|mut due| match *due {
+        Some(at) if at <= now => {
+            *due = None;
+            true
+        }
+        _ => false,
+    })
 }
 
 fn peek_due() -> Option<Instant> {
