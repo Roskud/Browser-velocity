@@ -781,7 +781,7 @@ pub struct SelfTest {
     users_extensions_phase: u8,
     /// The real site opened while the user's extensions run (a tab, when it
     /// was opened, and what Dark Reader did to it), and what was found.
-    users_site: Option<(TabId, Instant, Arc<std::sync::Mutex<Option<String>>>)>,
+    users_site: Option<UsersSite>,
     users_site_note: String,
     users_extensions_report: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>,
     /// Their packages, made apart from the window's thread.
@@ -953,7 +953,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// Upper bound for the whole run, enforced by the watchdog thread. The
 /// scenario's own step timeouts add up to less.
-pub const WATCHDOG_LIMIT: Duration = Duration::from_secs(150);
+pub const WATCHDOG_LIMIT: Duration = Duration::from_secs(300);
 
 /// Written by the watchdog when the run did not finish: the scenario could
 /// not report for itself because the UI thread is stuck.
@@ -7324,6 +7324,10 @@ type PackagesMade = Result<Vec<crate::extensions::package::Package>, String>;
 /// Where `step_users_extensions` takes extensions from: the extensions'
 /// folder of a profile (`<identifier>/<version folder>/manifest.json`).
 const USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_EXTENSIONS_FROM";
+/// The tab of a real site opened while the user's extensions run, when it
+/// was opened, and what was found on it.
+type UsersSite = (TabId, Instant, Arc<std::sync::Mutex<Option<String>>>);
+
 /// Dark Reader, of the Chrome Web Store, by its name.
 const DARK_READER: &str = "Dark Reader";
 

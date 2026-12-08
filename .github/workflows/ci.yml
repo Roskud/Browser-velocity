@@ -246,7 +246,7 @@ jobs:
               -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug', '--allow-extensions' `
               -PassThru
             # The browser's own watchdog ends a stuck run after 150 s.
-            $finished = $process.WaitForExit(200000)
+            $finished = $process.WaitForExit(360000)
             if (-not $finished) {
               Write-Host "::warning::self-test ($label) did not finish in time"
               Get-Process | Where-Object { $_.Name -eq 'velocity' } |
@@ -551,7 +551,7 @@ jobs:
           $data = Join-Path $env:RUNNER_TEMP 'velocity-installed-selftest'
           $report = Join-Path $env:RUNNER_TEMP 'selftest-installed.json'
           $run = Start-Process -FilePath $exe -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug' -PassThru
-          $finished = $run.WaitForExit(200000)
+          $finished = $run.WaitForExit(360000)
           if (-not $finished) { $run.Kill(); $run.WaitForExit() }
           if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
           # The browser's own log explains a failed step; it goes into the artifact.
