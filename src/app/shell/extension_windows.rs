@@ -314,6 +314,18 @@ impl ExtensionWindows {
         ));
     }
 
+    /// Tells every extension with a bridge that the engine may have set its
+    /// APIs again in the extension's pages - it does whenever any extension
+    /// loads or goes, or one's permissions change - so that Velocity's are
+    /// put back in their place (`windows_shim.js`, `reinstall`).
+    pub fn apis_may_have_been_reset(&self) {
+        for bridge in self.bridges.iter().filter(|bridge| bridge.ready) {
+            bridge
+                .view
+                .eval("window.__velocityWindowsEvent(\"__velocityReinstall\", []);");
+        }
+    }
+
     /// Closes a window of an extension's, and tells the extension.
     fn close(&mut self, id: i64, why: &str) -> bool {
         let Some(index) = self.windows.iter().position(|own| own.id == id) else {

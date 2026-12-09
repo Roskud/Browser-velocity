@@ -246,6 +246,9 @@ impl App {
             // What runs there now: the extensions among these that open
             // windows of their own get their bridge pages.
             self.extension_bridges_wanted(&report.present);
+            // What the engine was told to do sets every extension's APIs
+            // again in its pages: Velocity's go back in their place.
+            self.extension_windows.apis_may_have_been_reset();
         }
         if context == DEFAULT_CONTEXT {
             let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();

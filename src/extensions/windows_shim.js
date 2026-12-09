@@ -170,6 +170,12 @@
   api.runtime.onMessage.addListener((message, sender) => {
     if (!message || message[KEY] !== "event") return;
     if (!sender || sender.id !== api.runtime.id || sender.url !== BRIDGE) return;
+    // The engine has set its APIs again (an extension loaded or went, or
+    // permissions changed): this script's go back in their place.
+    if (message.name === "__velocityReinstall") {
+      reinstall();
+      return;
+    }
     if (open && message.name === "onCreated" && message.args && message.args[0]) open.add(message.args[0].id);
     if (open && message.name === "onRemoved") open.delete(message.args && message.args[0]);
     dispatch(message.name, message.args || []);

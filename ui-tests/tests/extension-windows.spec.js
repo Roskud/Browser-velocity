@@ -420,3 +420,15 @@ test("the engine's APIs set again (the extension's permissions changed) are repl
   expect(host.calls.map((call) => call.method)).toEqual(["create", "action.setBadgeText", "action.setBadgeText"]);
   expect(told).toEqual(["7", "8"]);
 });
+
+test("told by Velocity that the engine set its APIs again (an extension loaded or went), Velocity's are put back", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: { id: 1000000001, type: "popup" } }));
+  const background = ext.part(ORIGIN + "velocity/background.js", { chrome: { windows: engineWindows() } });
+  background.run(SHIM);
+  background.chrome.windows = engineWindows();
+  host.tell("__velocityReinstall", []);
+  await tick(20);
+  expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({ id: 1000000001, type: "popup" });
+  expect(host.calls.map((call) => call.method)).toEqual(["create"]);
+});
