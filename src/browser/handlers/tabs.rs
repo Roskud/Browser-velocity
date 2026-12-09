@@ -89,6 +89,11 @@ pub fn handle(
             if caller.role == ViewRole::Overlay {
                 win.dismiss_overlay(core, "the popup opened an address");
             }
+            // A bookmark on the toolbar opened in this tab: the page has the
+            // keyboard, as in Chrome (the click took it to the toolbar).
+            if caller.role == ViewRole::Chrome && open.disposition == Disposition::Current {
+                win.focus_content();
+            }
             done()
         }
         "tabs.close" => {
