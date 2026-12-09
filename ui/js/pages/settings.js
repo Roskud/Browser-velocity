@@ -2589,6 +2589,25 @@ const views = {
         row(t("set.tabs.confirm_close"), "", bool("confirm_close_multiple"))
       )
     ),
+    // Link Peek and Smart Selection: a script of every web page, so a
+    // change applies to the pages opened after it.
+    section(
+      t("set.tools.title"),
+      h(
+        "div.group",
+        row(t("set.tools.peek"), t("set.tools.peek.desc"), bool("link_peek")),
+        row(
+          t("set.tools.peek_key"),
+          t("set.tools.peek_key.desc"),
+          choice("link_peek_key", [
+            ["shift", "Shift"],
+            ["alt", "Alt"],
+          ])
+        ),
+        row(t("set.tools.selection"), t("set.tools.selection.desc"), bool("smart_selection"))
+      ),
+      h("p.section-note", { text: t("set.tools.reload_hint") })
+    ),
     section(
       t("set.memory"),
       h(

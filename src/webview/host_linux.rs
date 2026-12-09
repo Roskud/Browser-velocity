@@ -172,6 +172,8 @@ fn create_view(
 pub struct UiView {
     pub id: ViewId,
     webview: WebView,
+    /// Whether it was last asked to show (the self-test reads it).
+    shown: Cell<bool>,
 }
 
 pub fn create_ui_view(
@@ -212,6 +214,7 @@ pub fn create_ui_view(
     Ok(UiView {
         id: spec.id,
         webview,
+        shown: Cell::new(spec.visible),
     })
 }
 
@@ -285,7 +288,12 @@ impl UiView {
     }
 
     pub fn set_visible(&self, visible: bool) {
+        self.shown.set(visible);
         let _ = self.webview.set_visible(visible);
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.shown.get()
     }
 
     pub fn focus(&self) {
@@ -485,6 +493,9 @@ pub fn create_content_view(
             builder = builder
                 .with_initialization_script(crate::passwords::assist::page_script(!spec.private));
         }
+        if let Some(script) = &spec.settings.page_tools {
+            builder = builder.with_initialization_script(script.clone());
+        }
         if let Some(url) = &spec.url {
             builder = builder.with_url(url.clone());
         }
@@ -510,6 +521,15 @@ pub fn create_content_view(
                 }
                 let mut body = body;
                 zeroize::Zeroize::zeroize(&mut body);
+                return;
+            }
+            if !trusted
+                && crate::browser::page_tools::is_tool_message(&body)
+                && crate::navigation::is_web_url(&source_url)
+            {
+                if let Some(tool) = crate::browser::page_tools::parse(&body) {
+                    ipc_sink.send(ViewEvent::PageTool(tool));
+                }
                 return;
             }
             if !trusted || body.len() > MAX_MESSAGE_BYTES {
@@ -942,4 +962,10 @@ impl ContentView {
         let _ = (key, action);
         false
     }
+}
+
+/// Puts text on the system clipboard (the bar of a selection).
+pub fn copy_text(text: &str) {
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    clipboard.set_text(text);
 }

@@ -18,6 +18,7 @@ pub mod extensions;
 pub mod history;
 pub mod migration;
 pub mod navigation;
+pub mod notes;
 pub mod passwords;
 pub mod performance;
 pub mod privacy;

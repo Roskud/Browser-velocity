@@ -12,6 +12,7 @@ import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
 import { awaitingDecision, awaitingIn, fileBadge, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
+import { evaluate, convert, formatNumber } from "../lib/smart.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
 function shorten(text, limit) {
@@ -72,6 +73,79 @@ function reportSize() {
     height: Math.max(1, Math.min(Math.ceil(rect.height), limits.max_height)),
     generation: current.generation,
   });
+}
+
+// ------------------------------------------------------------------ notes --
+
+/**
+ * The notes kept from selections ("To notes"), in place of the menu that
+ * opened them: the newest first, each with the page it came from; a note
+ * is copied, its page opened, or it is deleted.
+ */
+async function showNotes() {
+  if (!current) return;
+  const list = h("div.notes-list");
+  const panel = h(
+    "div.notes",
+    h("div.notes-head", icon("file"), h("span", { text: t("notes.title") })),
+    h("div.popup-scroll", list)
+  );
+  mount(popup, panel);
+  const draw = (notes) => {
+    if (!notes.length) {
+      mount(list, h("div.notes-empty", { text: t("notes.empty") }));
+      reportSize();
+      return;
+    }
+    mount(
+      list,
+      notes.map((note) => {
+        let site = "";
+        try {
+          site = note.url ? new URL(note.url).host : "";
+        } catch {
+          site = "";
+        }
+        const row = h(
+          "div.note",
+          { dataset: { note: note.id } },
+          h("div.note-text", { text: note.text }),
+          h(
+            "div.note-meta",
+            site
+              ? h("button.note-source", { title: note.url, onclick: () => openPage(note.url) }, favicon(null, site), h("span", { text: note.title || site }))
+              : h("span"),
+            h("span.note-time", { text: relativeTime(note.created_at) }),
+            h(
+              "button.icon-btn",
+              { title: t("sel.copy"), attrs: { "data-action": "note-copy" }, onclick: () => call("selection.copy", { text: note.text }).catch(() => {}) },
+              icon("copy")
+            ),
+            h(
+              "button.icon-btn",
+              {
+                title: t("common.delete"),
+                attrs: { "data-action": "note-delete" },
+                onclick: () =>
+                  call("notes.delete", { id: note.id })
+                    .then(() => draw(notes.filter((other) => other.id !== note.id)))
+                    .catch(() => {}),
+              },
+              icon("trash")
+            )
+          )
+        );
+        return row;
+      })
+    );
+    reportSize();
+  };
+  try {
+    draw(await call("notes.list"));
+  } catch (error) {
+    mount(list, h("div.notes-empty", { text: errorWords(error) }));
+    reportSize();
+  }
 }
 
 // ------------------------------------------------------------------ menus --
@@ -398,7 +472,19 @@ const views = {
       "-",
       { icon: "history", label: t("menu.history"), hint: mod + "H", command: "open_history" },
       { icon: "download", label: t("menu.downloads"), hint: mod + "J", command: "open_downloads" },
-      { icon: "bookmark", label: t("menu.bookmarks"), hint: mod + "Shift+O", command: "open_bookmarks" },
+      // The notes kept from selections sit with the bookmarks: a button of
+      // the row, so the menu is no taller (it must fit a 1366x768 screen).
+      {
+        node: h(
+          "div.menu-split",
+          menuItem({ icon: "bookmark", label: t("menu.bookmarks"), hint: mod + "Shift+O", command: "open_bookmarks" }),
+          h(
+            "button.icon-btn.menu-trail",
+            { title: t("menu.notes"), attrs: { "data-action": "notes", "aria-label": t("menu.notes") }, onclick: () => showNotes() },
+            icon("file")
+          )
+        ),
+      },
       {
         label: t("menu.bookmarks_bar"),
         hint: mod + "Shift+B",
@@ -425,10 +511,134 @@ const views = {
     // Zoom is a group of its own, ahead of the page tools. (The theme is
     // chosen in Settings, as in other browsers: the menu stays short
     // enough for a 1366x768 screen.)
-    const tools = node.children[14];
+    // The zoom row goes before "Find" and its group.
+    const tools = [...node.children].find((child) => child.textContent.includes(t("menu.find")));
     node.insertBefore(zoomRow, tools);
     node.insertBefore(h("div.menu-sep"), tools);
     return node;
+  },
+
+  /**
+   * The header of a link preview (Link Peek), lying over the top of its
+   * page: the page's title and address, "Open in tab" and "Close". It stays
+   * when the keyboard goes into the preview's page.
+   */
+  peek(data) {
+    current.fill = true;
+    current.keepOnBlur = true;
+    const mark = h("span.peek-mark");
+    const title = h("div.peek-title");
+    const address = h("div.peek-url");
+    const draw = (state) => {
+      if (!state || !state.url) return;
+      mount(mark, state.loading ? h("span.spinner") : icon("eye"));
+      title.textContent = state.title || state.url;
+      address.textContent = state.url;
+      address.title = state.url;
+    };
+    draw(data);
+    current.cleanup.push(on("peek.state", draw));
+    return h(
+      "div.peek-head",
+      { attrs: { role: "toolbar", "aria-label": t("peek.title") } },
+      mark,
+      h("div.peek-text", title, address),
+      h(
+        "button.btn.peek-open",
+        { attrs: { "data-action": "peek-open" }, onclick: () => send("peek.open_tab") },
+        icon("external"),
+        h("span", { text: t("peek.open_tab") })
+      ),
+      h("button.icon-btn.peek-close", { title: t("peek.close"), attrs: { "data-action": "peek-close", "aria-label": t("peek.close") }, onclick: () => close("button") }, icon("close"))
+    );
+  },
+
+  /**
+   * The bar of a selection (Smart Selection): copy, search, translate, to
+   * notes - and, when the text is a sum or a quantity, its value or the
+   * quantity in other units, a click copying them.
+   */
+  selection(data) {
+    const text = String(data.text || "").trim();
+    if (!text) return null;
+    const locale = lang;
+    const answer = h("div.sel-answer");
+    const say = (content, kind) => {
+      mount(answer, content);
+      answer.className = "sel-answer" + (kind ? " " + kind : "");
+      reportSize();
+    };
+    const copyValue = (value) => {
+      call("selection.copy", { text: value })
+        .then(() => say(h("span", { text: t("sel.copied") }), "ok"))
+        .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
+    };
+    const chips = [];
+    const value = evaluate(text);
+    if (value !== null) {
+      const shown = formatNumber(value, locale);
+      chips.push(
+        h(
+          "button.sel-chip",
+          { title: t("sel.copy_value"), attrs: { "data-action": "sel-calc" }, onclick: () => copyValue(String(Number(value.toPrecision(12)))) },
+          h("span.sel-eq", { text: "=" }),
+          h("span", { text: shown })
+        )
+      );
+    }
+    for (const result of convert(text, locale).slice(0, 2)) {
+      chips.push(
+        h(
+          "button.sel-chip",
+          { title: t("sel.copy_value"), attrs: { "data-action": "sel-unit" }, onclick: () => copyValue(result.text) },
+          h("span.sel-eq", { text: "≈" }),
+          h("span", { text: result.text })
+        )
+      );
+    }
+    const action = (name, iconName, label, run) =>
+      h("button.sel-btn", { title: label, attrs: { "data-action": name, "aria-label": label }, onclick: run }, icon(iconName), h("span", { text: label }));
+    const bar = h(
+      "div.sel-bar",
+      { attrs: { role: "toolbar", "aria-label": t("sel.title") } },
+      chips,
+      chips.length ? h("span.sel-sep") : null,
+      action("sel-copy", "copy", t("sel.copy"), () => {
+        call("selection.copy", { text })
+          .then(() => close("done"))
+          .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
+      }),
+      action("sel-search", "search", t("sel.search", { engine: data.engine || "" }), () => send("selection.search", { text })),
+      action("sel-translate", "globe", t("sel.translate"), () => {
+        say(h("span.sel-wait", h("span.spinner"), h("span", { text: t("sel.translating") })));
+        call("selection.translate", { text })
+          .then((result) =>
+            say(
+              h(
+                "div.sel-translation",
+                h("div.sel-translation-text", { text: result.text }),
+                h("button.btn.ghost.sel-small", { attrs: { "data-action": "sel-copy-translation" }, onclick: () => copyValue(result.text) }, icon("copy"), h("span", { text: t("sel.copy") }))
+              )
+            )
+          )
+          .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
+      }),
+      action("sel-note", "bookmark", t("sel.note"), () => {
+        call("selection.note", { text })
+          .then(() =>
+            say(
+              h(
+                "span.sel-noted",
+                h("span", { text: t("sel.noted") }),
+                h("button.sel-link", { attrs: { "data-action": "sel-open-notes" }, onclick: () => showNotes() }, t("sel.open_notes"))
+              ),
+              "ok"
+            )
+          )
+          .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
+      })
+    );
+    return h("div.sel", bar, answer);
   },
 
   /** What a tab under the pointer is: its title, its site, and how it is. */
@@ -2016,6 +2226,8 @@ on("overlay.show", async (payload) => {
     return;
   }
   popup.classList.toggle("fill", !!current.fill);
+  popup.classList.toggle("kind-peek", payload.kind === "peek");
+  popup.classList.toggle("kind-selection", payload.kind === "selection");
   mount(popup, node);
   // Played once per popup shown (see .popup.entering in overlay.css), and
   // over then: rows made again while it is open (a search typed into it)
@@ -2039,7 +2251,8 @@ window.addEventListener("focus", () => {
   if (current) hadFocus = true;
 });
 window.addEventListener("blur", () => {
-  if (current && hadFocus) close("blur");
+  // The header of a link preview stays while the keyboard is in its page.
+  if (current && hadFocus && !current.keepOnBlur) close("blur");
 });
 window.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {

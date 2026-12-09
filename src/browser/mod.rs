@@ -6,6 +6,7 @@ pub mod commands;
 pub mod context_menu;
 pub mod infobars;
 pub mod layout;
+pub mod page_tools;
 pub mod shortcuts;
 pub mod volume;
 

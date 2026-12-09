@@ -1081,6 +1081,14 @@ fn create_page_view(
                 if spec.settings.password_assist {
                     scripts.push(crate::passwords::assist::page_script(!spec.private));
                 }
+                // Link Peek and Smart Selection, for an ordinary tab (not an
+                // extension's window): the script checks itself that it
+                // runs once, in a web page's top frame.
+                if extension.is_none() {
+                    if let Some(script) = &spec.settings.page_tools {
+                        scripts.push(script.clone());
+                    }
+                }
                 scripts
             },
         },
@@ -1186,6 +1194,7 @@ fn tab_event(
                 let mut body = body;
                 zeroize::Zeroize::zeroize(&mut body);
             }
+            IpcOutcome::Tool(tool) => sink.send(ViewEvent::PageTool(tool)),
             IpcOutcome::Trusted => {
                 sink.send(ViewEvent::Ipc { source_url, body });
             }
@@ -1596,8 +1605,9 @@ const MENU_COPY_LINK: i32 = 20;
 const MENU_COPY_IMAGE_LINK: i32 = 21;
 const MENU_INSPECT: i32 = 30;
 
-/// Puts text on the system clipboard (the menu's "copy ... address").
-fn copy_text(text: &str) {
+/// Puts text on the system clipboard (the menu's "copy ... address", the
+/// bar of a selection).
+pub fn copy_text(text: &str) {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
@@ -2352,13 +2362,15 @@ fn pick_files(
 
 enum IpcOutcome {
     Login(crate::passwords::assist::LoginMessage),
+    Tool(crate::browser::page_tools::PageTool),
     Trusted,
     Rejected,
 }
 
 /// Classifies an incoming renderer IPC message: internal pages in the main
 /// frame that the browser opened are trusted; web pages in the main frame
-/// may only report password-assist events; subframes cannot send either.
+/// may only report password-assist and page-tools events; subframes cannot
+/// send any.
 fn classify_ipc_message(
     flavor: UrlFlavor,
     attribution: &crate::security::attribution::Attribution,
@@ -2385,6 +2397,15 @@ fn classify_ipc_message(
     {
         return match crate::passwords::assist::parse(body) {
             Some(message) => IpcOutcome::Login(message),
+            None => IpcOutcome::Rejected,
+        };
+    }
+    if main_frame
+        && crate::browser::page_tools::is_tool_message(body)
+        && crate::navigation::is_web_url(source_url)
+    {
+        return match crate::browser::page_tools::parse(body) {
+            Some(tool) => IpcOutcome::Tool(tool),
             None => IpcOutcome::Rejected,
         };
     }

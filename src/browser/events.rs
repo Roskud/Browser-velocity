@@ -150,17 +150,18 @@ impl BrowserWindow {
                     _ => {}
                 }
             }
-            other => {
-                if let ViewRole::Tab(tab) = role {
-                    self.on_tab_event(core, view, tab, other);
-                }
-            }
+            other => match role {
+                ViewRole::Tab(tab) => self.on_tab_event(core, view, tab, other),
+                ViewRole::Peek => self.on_peek_event(core, other),
+                _ => {}
+            },
         }
     }
 
     fn on_tab_event(&mut self, core: &mut Core, view: ViewId, id: TabId, event: ViewEvent) {
         let is_active = self.strip.active_id() == Some(id);
         match event {
+            ViewEvent::PageTool(tool) => self.on_page_tool(core, id, tool),
             ViewEvent::TitleChanged(title) => {
                 let Some(tab) = self.strip.get_mut(id) else {
                     return;
@@ -586,8 +587,15 @@ impl BrowserWindow {
                 if self.overlay_kind().is_none() {
                     return;
                 }
-                if by_browser || own_menu {
-                    tracing::debug!(by_browser, own_menu, "focus report closes no popup");
+                // Nor for the click that selected text the bar is shown for.
+                let own_selection = self.selection_just_opened();
+                if by_browser || own_menu || own_selection {
+                    tracing::debug!(
+                        by_browser,
+                        own_menu,
+                        own_selection,
+                        "focus report closes no popup"
+                    );
                 } else {
                     self.dismiss_overlay(core, "the page got the focus");
                 }

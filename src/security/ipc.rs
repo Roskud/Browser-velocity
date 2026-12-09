@@ -108,6 +108,11 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     ("overlay.", &[Who::Chrome, Who::Overlay]),
     // The theme switch of the main menu: this one setting, nothing else.
     ("ui.set_theme", &[Who::Overlay]),
+    // The link preview's header and a selection's bar, and the notes kept
+    // from selections: popups of the popup document.
+    ("peek.", &[Who::Overlay]),
+    ("selection.", &[Who::Overlay]),
+    ("notes.", &[Who::Overlay]),
     ("command.run", &[Who::Chrome, Who::Overlay]),
     ("find.", &[Who::Chrome]),
     ("infobar.", &[Who::Chrome]),

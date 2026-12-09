@@ -1,0 +1,125 @@
+//! Notes: text the user kept from pages ("To notes" in the bar of a
+//! selection), with the address and title of the page it came from.
+
+use rusqlite::{params, Connection};
+use serde::Serialize;
+
+use crate::storage::Result;
+
+/// The longest note kept, in characters (a selection is cut before this).
+pub const MAX_TEXT: usize = 10_000;
+/// The most notes kept: the oldest go when there are more.
+pub const MAX_NOTES: i64 = 1000;
+/// The most notes listed at once.
+pub const LIST_LIMIT: i64 = 200;
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct Note {
+    pub id: i64,
+    pub text: String,
+    pub url: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+/// Keeps a note; returns its id, or `None` when there is no text.
+pub fn add(
+    conn: &Connection,
+    text: &str,
+    url: &str,
+    title: &str,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let text: String = text.chars().take(MAX_TEXT).collect();
+    let url: String = url.chars().take(4096).collect();
+    let title: String = title.chars().take(500).collect();
+    conn.execute(
+        "INSERT INTO notes (text, url, title, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![text, url, title, now_ms],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1)",
+        [MAX_NOTES],
+    )?;
+    Ok(Some(id))
+}
+
+/// The newest notes first.
+pub fn list(conn: &Connection) -> Result<Vec<Note>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, text, url, title, created_at FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([LIST_LIMIT], |row| {
+        Ok(Note {
+            id: row.get(0)?,
+            text: row.get(1)?,
+            url: row.get(2)?,
+            title: row.get(3)?,
+            created_at: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Removes a note; whether there was one.
+pub fn delete(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.execute("DELETE FROM notes WHERE id = ?1", [id])? > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::storage::migrations::migrate(&mut conn, &crate::storage::migrations::PROFILE_SCHEMA)
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn notes_are_kept_newest_first_and_removed() {
+        let conn = db();
+        let first = add(&conn, "  first  ", "https://a.example/", "A", 1)
+            .unwrap()
+            .unwrap();
+        let second = add(&conn, "second", "", "", 2).unwrap().unwrap();
+        let notes = list(&conn).unwrap();
+        assert_eq!(
+            notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![second, first]
+        );
+        assert_eq!(notes[1].text, "first");
+        assert_eq!(notes[1].url, "https://a.example/");
+        assert!(delete(&conn, first).unwrap());
+        assert!(!delete(&conn, first).unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_text_is_no_note_and_long_text_is_cut() {
+        let conn = db();
+        assert_eq!(add(&conn, "   \n ", "u", "t", 1).unwrap(), None);
+        let long = "ж".repeat(MAX_TEXT + 50);
+        add(&conn, &long, "", "", 1).unwrap().unwrap();
+        assert_eq!(list(&conn).unwrap()[0].text.chars().count(), MAX_TEXT);
+    }
+
+    #[test]
+    fn only_the_newest_notes_are_kept() {
+        let conn = db();
+        for n in 0..(MAX_NOTES + 5) {
+            add(&conn, &format!("n{n}"), "", "", n).unwrap();
+        }
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_NOTES);
+        assert_eq!(list(&conn).unwrap()[0].text, format!("n{}", MAX_NOTES + 4));
+    }
+}

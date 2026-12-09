@@ -1022,3 +1022,259 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   height: 16px;
   margin-top: 2px;
 }
+
+/* ---- Link Peek: the header over a preview's page ------------------------ */
+.popup.kind-peek {
+  border-bottom: none;
+  border-radius: var(--radius-l) var(--radius-l) 0 0;
+  box-shadow: var(--shadow-2);
+}
+.peek-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  height: 44px;
+  padding: 0 6px 0 12px;
+  min-width: 0;
+}
+.peek-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  color: var(--accent);
+}
+.peek-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+.peek-title,
+.peek-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.peek-title {
+  color: var(--text-1);
+  font-weight: 600;
+}
+.peek-url {
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+.peek-open {
+  flex: none;
+  height: 30px;
+}
+.peek-close {
+  flex: none;
+}
+
+/* ---- Smart Selection: the bar next to selected text --------------------- */
+.sel {
+  display: flex;
+  flex-direction: column;
+  max-width: min(560px, var(--max-w, 560px));
+}
+.sel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+}
+.sel-btn,
+.sel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--font-size-s);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sel-btn:hover,
+.sel-chip:hover,
+.sel-btn:focus-visible,
+.sel-chip:focus-visible {
+  background: var(--bg-3);
+}
+.sel-btn .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--text-2);
+}
+.sel-chip {
+  background: var(--accent-softer);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.sel-eq {
+  color: var(--accent);
+}
+.sel-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: var(--line);
+}
+.sel-answer:empty {
+  display: none;
+}
+.sel-answer {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+}
+.sel-answer.ok {
+  color: var(--ok);
+}
+.sel-answer.bad {
+  color: var(--danger);
+}
+.sel-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sel-translation {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.sel-translation-text {
+  max-height: 200px;
+  overflow-y: auto;
+  color: var(--text-1);
+  font-size: var(--font-size);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.sel-small {
+  height: 26px;
+  padding: 0 8px;
+  font-size: var(--font-size-xs);
+}
+
+/* ---- Notes kept from selections ------------------------------------------ */
+.notes {
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-width: var(--max-w, 380px);
+  min-height: 0;
+}
+.notes-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+}
+.notes-list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+}
+.notes-empty {
+  padding: 16px 12px;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+  line-height: 1.5;
+}
+.note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: var(--radius-s);
+}
+.note + .note {
+  border-top: 1px solid var(--line);
+}
+.note-text {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-1);
+  font-size: var(--font-size-s);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+}
+.note-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+}
+.note-source {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.note-source span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.note-time {
+  flex: none;
+}
+
+/* A row of the menu with a button of its own at its end (Bookmarks: notes). */
+.menu-split {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.menu-split > .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+.menu-trail {
+  flex: none;
+  width: 30px;
+  height: 30px;
+}
+.sel-noted {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.sel-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.sel-link:hover {
+  text-decoration: underline;
+}

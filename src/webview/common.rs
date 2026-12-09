@@ -323,6 +323,9 @@ pub struct ContentSettings {
     /// Web pages get the password page script (`passwords::assist`): saved
     /// passwords may be offered to them, or what they sign in with saved.
     pub password_assist: bool,
+    /// The page tools script (Link Peek, Smart Selection) for web pages;
+    /// none when both are turned off.
+    pub page_tools: Option<String>,
     /// An extension is installed in the profile (turned on or not): its
     /// tabs are to be what extensions see (on CEF, pages of Chrome's
     /// runtime), so that turning one on needs no tab made again.

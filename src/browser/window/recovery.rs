@@ -62,6 +62,7 @@ impl BrowserWindow {
         match self.role_of(view)? {
             ViewRole::Chrome | ViewRole::Overlay => Some(DEFAULT_CONTEXT.to_string()),
             ViewRole::Tab(tab) => self.strip.get(tab).map(|tab| tab.context.clone()),
+            ViewRole::Peek => self.peek_context(),
             ViewRole::Detached | ViewRole::ExtensionPopup => None,
         }
     }

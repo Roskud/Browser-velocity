@@ -247,6 +247,7 @@ const defaults = {
   "onboarding.apply": { restart_required: false },
   "settings.get": {
     values: {
+      link_peek: true, link_peek_key: "shift", smart_selection: true,
       onboarding_completed: true, notify_proxy_issues: true, proxy_connect_on_start: true,
       startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", accent: "violet", show_bookmarks_bar: true,

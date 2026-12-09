@@ -14,6 +14,7 @@
 mod data;
 mod system;
 mod tabs;
+mod tools;
 mod ui;
 
 use serde_json::Value;
@@ -53,7 +54,7 @@ pub fn handle_ipc(
         ViewRole::Chrome => ViewKind::Chrome,
         ViewRole::Overlay => ViewKind::Overlay,
         ViewRole::Tab(_) => ViewKind::Content,
-        ViewRole::Detached | ViewRole::ExtensionPopup => return,
+        ViewRole::Detached | ViewRole::ExtensionPopup | ViewRole::Peek => return,
     };
     let principal = principal_for(kind, source_url, core.flavor);
     if principal == Principal::Web {
@@ -100,6 +101,9 @@ pub fn handle_ipc(
         }
         "settings" | "search" | "history" | "bookmarks" | "downloads" | "newtab" | "onboarding" => {
             data::handle(win, core, &caller, &request.cmd, &request.args, responder)
+        }
+        "peek" | "selection" | "notes" => {
+            tools::handle(win, core, &caller, &request.cmd, &request.args, responder)
         }
         _ => system::handle(win, core, &caller, &request.cmd, &request.args, responder),
     };

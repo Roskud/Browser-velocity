@@ -455,6 +455,22 @@ ALTER TABLE downloads ADD COLUMN context TEXT NOT NULL DEFAULT 'default';
 ALTER TABLE extensions ADD COLUMN sites TEXT;
 "#,
     },
+    Migration {
+        version: 15,
+        name: "notes",
+        // Text the user kept from pages ("To notes" of a selection), with
+        // the page it came from.
+        sql: r#"
+CREATE TABLE notes (
+    id         INTEGER PRIMARY KEY,
+    text       TEXT NOT NULL,
+    url        TEXT NOT NULL DEFAULT '',
+    title      TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX notes_created ON notes (created_at DESC);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

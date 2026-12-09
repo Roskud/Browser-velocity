@@ -40,6 +40,7 @@ use crate::{
 pub(crate) mod extension_popup;
 mod held_downloads;
 mod passwords;
+pub(crate) mod peek;
 pub mod recovery;
 #[cfg(windows)]
 mod status_bubble;
@@ -51,6 +52,12 @@ const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
 /// The popup that shows what a tab under the pointer is: it never takes a
 /// menu's place nor the keyboard (see `open_overlay`).
 const TAB_CARD: &str = "tab_card";
+
+/// Popups that only show, and never take the keyboard: a tab's card and a
+/// selection's bar. They never take the place of a popup the user opened.
+fn keeps_keyboard_away(kind: &str) -> bool {
+    kind == TAB_CARD || kind == crate::browser::page_tools::SELECTION_POPUP
+}
 
 /// The toolbar's height as the window follows it: the latest height its
 /// document reported, and the number of the state snapshot it was measured
@@ -256,6 +263,12 @@ pub struct BrowserWindow {
     /// The last popup closed: its kind, whether it had been shown, and why.
     last_overlay_close: Option<(String, bool, &'static str)>,
     overlay_generation: u64,
+    /// The link preview open over a tab (see `peek`).
+    peek: Option<peek::Peek>,
+    /// When the last link preview opened.
+    peek_opened: Option<Instant>,
+    /// When the bar of a selection last opened.
+    selection_opened: Option<Instant>,
     /// An extension's window that is open (see `extension_popup`).
     extension_popup: Option<extension_popup::ExtensionPopup>,
     /// Why the last extension's window closed.
@@ -377,6 +390,8 @@ pub enum ViewRole {
     Detached,
     /// An extension's window (see `extension_popup`).
     ExtensionPopup,
+    /// The page of a link preview (see `peek`).
+    Peek,
 }
 
 impl BrowserWindow {
@@ -507,6 +522,9 @@ impl BrowserWindow {
             overlay_open: None,
             last_overlay_close: None,
             overlay_generation: 0,
+            peek: None,
+            peek_opened: None,
+            selection_opened: None,
             extension_popup: None,
             extension_popup_last_close: None,
             extension_popup_closed: None,
@@ -650,6 +668,8 @@ impl BrowserWindow {
             Some(ViewRole::Detached)
         } else if self.extension_popup_view().map(|popup| popup.id) == Some(view) {
             Some(ViewRole::ExtensionPopup)
+        } else if self.peek_view_id() == Some(view) {
+            Some(ViewRole::Peek)
         } else {
             None
         }
@@ -691,6 +711,7 @@ impl BrowserWindow {
         if let Some(view) = self.active_view() {
             view.place(layout.content(), epoch);
         }
+        self.place_peek();
     }
 
     /// Shows the address of the link under the pointer of the tab in front
@@ -2137,7 +2158,7 @@ impl BrowserWindow {
             ViewRole::Tab(tab) => {
                 self.page_tokens.insert(tab, token.to_string());
             }
-            ViewRole::Detached | ViewRole::ExtensionPopup => {}
+            ViewRole::Detached | ViewRole::ExtensionPopup | ViewRole::Peek => {}
         }
     }
 
@@ -2151,7 +2172,7 @@ impl BrowserWindow {
             ViewRole::Chrome => self.chrome_token.as_deref(),
             ViewRole::Overlay => self.overlay_token.as_deref(),
             ViewRole::Tab(tab) => self.page_tokens.get(&tab).map(String::as_str),
-            ViewRole::Detached | ViewRole::ExtensionPopup => None,
+            ViewRole::Detached | ViewRole::ExtensionPopup | ViewRole::Peek => None,
         }
     }
 
@@ -2169,7 +2190,7 @@ impl BrowserWindow {
                     view.eval(script);
                 }
             }
-            ViewRole::Detached | ViewRole::ExtensionPopup => {}
+            ViewRole::Detached | ViewRole::ExtensionPopup | ViewRole::Peek => {}
         }
     }
 
@@ -2242,11 +2263,11 @@ impl BrowserWindow {
         // The card of a tab under the pointer never takes the place of a
         // popup the user opened, and one card takes another's place.
         let open_kind = self.overlay_open.as_ref().map(|o| o.kind.as_str());
-        if kind == TAB_CARD && open_kind.is_some_and(|open| open != TAB_CARD) {
+        if keeps_keyboard_away(kind) && open_kind.is_some_and(|open| !keeps_keyboard_away(open)) {
             return;
         }
         // Clicking the button of the popup that is already open closes it.
-        if kind != TAB_CARD && open_kind == Some(kind) && request.is_none() {
+        if !keeps_keyboard_away(kind) && open_kind == Some(kind) && request.is_none() {
             self.close_overlay(core, "its button was pressed again");
             return;
         }
@@ -2325,12 +2346,17 @@ impl BrowserWindow {
         if open.generation != generation || !width.is_finite() || !height.is_finite() {
             return;
         }
-        let rect = popup_rect(
-            size,
-            open.anchor,
-            (width.max(1.0), height.max(1.0)),
-            open.align,
-        );
+        // The header of a link preview lies exactly over its page.
+        let rect = if open.kind == crate::browser::page_tools::PEEK_POPUP {
+            open.anchor
+        } else {
+            popup_rect(
+                size,
+                open.anchor,
+                (width.max(1.0), height.max(1.0)),
+                open.align,
+            )
+        };
         let first = !open.shown;
         open.shown = true;
         if first {
@@ -2341,11 +2367,34 @@ impl BrowserWindow {
             if first {
                 overlay.raise();
                 overlay.set_visible(true);
-                // A tab's card only shows: the keyboard stays where it is.
-                if open.kind != TAB_CARD {
+                // A tab's card and a selection's bar only show: the
+                // keyboard stays where it is. A preview takes it in its page.
+                if open.kind == crate::browser::page_tools::PEEK_POPUP {
+                    self.focus_later.set(false);
+                    if let Some(peek) = &self.peek {
+                        peek.focus();
+                    }
+                } else if !keeps_keyboard_away(&open.kind) {
                     self.focus_later.set(false);
                     overlay.focus();
                 }
+            }
+        }
+    }
+
+    /// Moves the popup of `kind`, if it is the one open, to `anchor` (the
+    /// header of a link preview, as the window changes size).
+    fn move_overlay_anchor(&mut self, kind: &str, anchor: Rect) {
+        let Some(open) = self.overlay_open.as_mut() else {
+            return;
+        };
+        if open.kind != kind {
+            return;
+        }
+        open.anchor = anchor;
+        if open.shown {
+            if let Some(overlay) = &self.overlay {
+                overlay.set_bounds(anchor);
             }
         }
     }
@@ -2521,12 +2570,16 @@ impl BrowserWindow {
                 }
             }
         }
+        if open.kind == crate::browser::page_tools::PEEK_POPUP {
+            self.peek_header_closed();
+        }
         if let Some(overlay) = &self.overlay {
             overlay.set_visible(false);
         }
         self.overlay_event("overlay.hide", &json!({}));
-        // A tab's card never had the keyboard to give back.
-        if open.shown && refocus && open.kind != TAB_CARD {
+        // A tab's card and a selection's bar never had the keyboard to give
+        // back.
+        if open.shown && refocus && !keeps_keyboard_away(&open.kind) {
             if let Some(view) = self.active_view() {
                 view.focus();
             }

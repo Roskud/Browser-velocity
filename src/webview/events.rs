@@ -85,6 +85,9 @@ pub enum ViewEvent {
         source_url: String,
         message: crate::passwords::assist::LoginMessage,
     },
+    /// A report of the page tools script (`browser::page_tools`) from a web
+    /// page's top frame: a link to preview, text selected.
+    PageTool(crate::browser::page_tools::PageTool),
     TitleChanged(String),
     /// A top-level navigation was allowed to start.
     NavStarting {

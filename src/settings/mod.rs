@@ -92,6 +92,24 @@ pub enum NewTabBackground {
     Aurora,
 }
 
+/// The key held over a link to preview it (Link Peek).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PeekKey {
+    #[default]
+    Shift,
+    Alt,
+}
+
+impl PeekKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeekKey::Shift => "shift",
+            PeekKey::Alt => "alt",
+        }
+    }
+}
+
 /// WebView2 tracking prevention level (Edge's built-in tracker blocking).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +256,17 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub minimize_to_tray: bool,
 
+    // ---- Page tools ------------------------------------------------------
+    /// A link hovered with `link_peek_key` held opens in a preview over the
+    /// page (Link Peek).
+    #[serde(default = "yes")]
+    pub link_peek: bool,
+    #[serde(default)]
+    pub link_peek_key: PeekKey,
+    /// Text selected in a page gets a bar of actions next to it.
+    #[serde(default = "yes")]
+    pub smart_selection: bool,
+
     // ---- Downloads -------------------------------------------------------
     /// Empty = the system Downloads folder.
     pub download_dir: String,
@@ -383,6 +412,10 @@ impl Default for Settings {
             confirm_close_multiple: false,
             new_tab_next_to_current: false,
             minimize_to_tray: true,
+
+            link_peek: true,
+            link_peek_key: PeekKey::Shift,
+            smart_selection: true,
 
             download_dir: String::new(),
             ask_download_location: false,

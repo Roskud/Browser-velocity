@@ -1,0 +1,160 @@
+// Velocity's page tools, in the top frame of every web page (see
+// src/browser/page_tools.rs, which puts the settings in):
+//
+//  - Link Peek: a link under the pointer while the chosen key (Shift or
+//    Alt) is held is reported, for the browser to preview it over the page;
+//  - Smart Selection: text the user selected is reported with where it is
+//    on the screen, for the browser to show its bar of actions there; the
+//    selection gone (or the page scrolled, or Escape) is reported too.
+//
+// The browser decides what to do with a report: a page that sent one of its
+// own could at most have its own link previewed (the browser checks that the
+// key is really held) or the bar shown over its own text.
+(() => {
+  try {
+    if (window !== window.top) return;
+    if (location.protocol !== "https:" && location.protocol !== "http:") return;
+    if (window.__velocityPageTools) return;
+    window.__velocityPageTools = true;
+    const PEEK = __PEEK__;
+    const PEEK_KEY = __PEEK_KEY__;
+    const SELECT = __SELECT__;
+    const stringify = JSON.stringify;
+    const transport = () => {
+      if (window.ipc && typeof window.ipc.postMessage === "function") return window.ipc;
+      const wv = window.chrome && window.chrome.webview;
+      return wv && typeof wv.postMessage === "function" ? wv : null;
+    };
+    let post = null;
+    const send = (m) => {
+      try {
+        if (!post) {
+          const bridge = transport();
+          if (!bridge) return;
+          post = bridge.postMessage.bind(bridge);
+        }
+        post(stringify({ velocity_tools: m }));
+      } catch (e) {}
+    };
+    const listen = (target, type, fn, options) => EventTarget.prototype.addEventListener.call(target, type, fn, options);
+
+    // ---------------------------------------------------------- Link Peek --
+    if (PEEK) {
+      const KEY = PEEK_KEY === "alt" ? "Alt" : "Shift";
+      const held = (e) => (KEY === "Alt" ? e.altKey : e.shiftKey) && !e.ctrlKey && !e.metaKey && !(KEY === "Shift" ? e.altKey : e.shiftKey);
+      let hovered = null;
+      let timer = 0;
+      let sent = "";
+      const linkOf = (node) => {
+        const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+        const a = el && el.closest ? el.closest("a[href], area[href]") : null;
+        if (!a) return null;
+        const href = a.href;
+        return typeof href === "string" && /^https?:/i.test(href) ? a : null;
+      };
+      const cancel = () => {
+        if (timer) clearTimeout(timer);
+        timer = 0;
+      };
+      // Held for a moment over the same link: not every Shift pressed to
+      // type a capital letter, nor a link merely crossed on the way.
+      const arm = () => {
+        cancel();
+        if (!hovered) return;
+        const link = hovered;
+        timer = setTimeout(() => {
+          timer = 0;
+          if (hovered !== link || !link.isConnected) return;
+          const url = link.href;
+          if (url === sent) return;
+          sent = url;
+          send({ kind: "peek", url });
+        }, 350);
+      };
+      listen(document, "mouseover", (e) => {
+        hovered = linkOf(e.target);
+        if (hovered && held(e)) arm();
+        else cancel();
+      }, true);
+      listen(document, "mouseout", (e) => {
+        if (hovered && !(e.relatedTarget && hovered.contains(e.relatedTarget))) {
+          hovered = null;
+          cancel();
+        }
+      }, true);
+      listen(window, "keydown", (e) => {
+        if (e.key === KEY && !e.repeat && hovered && held(e)) arm();
+        else if (e.key !== KEY) cancel();
+      }, true);
+      listen(window, "keyup", (e) => {
+        if (e.key === KEY) {
+          cancel();
+          sent = "";
+        }
+      }, true);
+      listen(window, "blur", () => {
+        cancel();
+        sent = "";
+      });
+    }
+
+    // ---------------------------------------------------- Smart Selection --
+    if (SELECT) {
+      let shown = false;
+      const editable = (node) => {
+        const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+        return !!(el && el.closest && el.closest("input, textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']"));
+      };
+      const hide = () => {
+        if (!shown) return;
+        shown = false;
+        send({ kind: "unselect" });
+      };
+      const report = () => {
+        const selection = document.getSelection();
+        if (!selection || selection.isCollapsed || !selection.rangeCount) return hide();
+        const text = String(selection).trim();
+        if (!text || text.length > 5000) return hide();
+        if (editable(selection.anchorNode) || editable(selection.focusNode)) return hide();
+        const rects = selection.getRangeAt(0).getClientRects();
+        const box = rects.length ? rects[rects.length - 1] : selection.getRangeAt(0).getBoundingClientRect();
+        const first = rects.length ? rects[0] : box;
+        const left = Math.max(0, Math.min(first.left, box.left));
+        const top = Math.max(0, first.top);
+        const right = Math.min(window.innerWidth, Math.max(first.right, box.right));
+        const bottom = Math.min(window.innerHeight, box.bottom);
+        if (!(right > left) || !(bottom > top)) return hide();
+        shown = true;
+        send({ kind: "select", text: text.slice(0, 2000), rect: [left, top, right - left, bottom - top] });
+      };
+      let pending = 0;
+      const later = () => {
+        if (pending) clearTimeout(pending);
+        pending = setTimeout(() => {
+          pending = 0;
+          report();
+        }, 60);
+      };
+      listen(document, "mouseup", (e) => {
+        if (e.button === 0) later();
+      }, true);
+      listen(document, "keyup", (e) => {
+        if (e.key === "Escape") return;
+        if (e.shiftKey || e.key === "Shift" || ((e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A"))) later();
+      }, true);
+      listen(document, "selectionchange", () => {
+        if (!shown) return;
+        const selection = document.getSelection();
+        if (!selection || selection.isCollapsed || !String(selection).trim()) hide();
+      });
+      listen(window, "scroll", hide, { capture: true, passive: true });
+      listen(window, "resize", hide, { passive: true });
+      listen(window, "keydown", (e) => {
+        if (e.key === "Escape") hide();
+      }, true);
+      listen(document, "mousedown", (e) => {
+        if (e.button === 0) hide();
+      }, true);
+    }
+  } catch (e) {}
+})();
