@@ -6071,6 +6071,16 @@ const WINDOWS_EXTENSION_CONTENT: &str = r#"if (location.pathname === "/windows-t
 }
 "#;
 const WINDOWS_EXTENSION_BACKGROUND: &str = r#"const PAGE = chrome.runtime.getURL("popout.html");
+// When the engine's own create() took Velocity's place, and when Velocity's
+// came back (for the report: what sets the engine's APIs again, and when).
+const STARTED = Date.now();
+const flips = [];
+let wasNative = null;
+setInterval(() => {
+  const native = /native code/.test(String(chrome.windows && chrome.windows.create));
+  if (native !== wasNative && flips.length < 40) flips.push((native ? "engine@" : "velocity@") + (Date.now() - STARTED));
+  wasNative = native;
+}, 100);
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (!message || !message.velocityWindowsTest) return;
@@ -6087,6 +6097,9 @@ async function run(sender) {
     // The engine's own create() in the place of Velocity's (the engine set
     // its APIs again) when it is asked.
     engineCreate: /native code/.test(String(chrome.windows && chrome.windows.create)),
+    flips: flips.slice(),
+    reinstalls: chrome.__velocityReinstalls || 0,
+    alive: Date.now() - STARTED,
   };
   try {
     await steps(sender, result);

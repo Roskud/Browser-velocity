@@ -467,7 +467,12 @@
   // was told to (and after this script may have heard of it): put back
   // then, and again a little later - each time nothing where they still
   // are this script's.
+  let reinstalls = 0;
+  try {
+    Object.defineProperty(api, "__velocityReinstalls", { get: () => reinstalls, configurable: true });
+  } catch (error) {}
   function reinstall() {
+    reinstalls += 1;
     for (const delay of [0, 500, 2000]) {
       setTimeout(() => {
         installWindows();
