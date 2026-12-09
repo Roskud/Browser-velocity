@@ -78,6 +78,16 @@ pub fn handle(
                 Ok(text) => text,
                 Err(err) => return Some(Err(err)),
             };
+            // The text goes in the address of one request: no more than one
+            // batch of a page's translation holds, cut between characters.
+            let mut text = text;
+            if text.len() > crate::translate::MAX_BATCH_BYTES {
+                let mut end = crate::translate::MAX_BATCH_BYTES;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
             let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
             let Some(address) =
                 crate::translate::translate_batch_url(std::slice::from_ref(&text), None, &target)

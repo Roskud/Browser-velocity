@@ -102,6 +102,13 @@ impl BrowserWindow {
         self.peek.is_some()
     }
 
+    /// The preview's address, title and whether its page is loading.
+    pub fn peek_state(&self) -> Option<(String, String, bool)> {
+        self.peek
+            .as_ref()
+            .map(|peek| (peek.url.clone(), peek.title.clone(), peek.loading))
+    }
+
     /// The address shown in the preview, if one is open.
     pub fn peek_url(&self) -> Option<&str> {
         self.peek.as_ref().map(|peek| peek.url.as_str())

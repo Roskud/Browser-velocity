@@ -1167,6 +1167,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "link_peek_previews_and_becomes_a_tab",
+                    timeout: second(30),
+                    run: step_link_peek,
+                },
+                Step {
                     name: "page_dialogs_are_asked_in_a_bar_of_the_tab",
                     timeout: second(20),
                     run: step_page_dialog,
@@ -8869,6 +8874,114 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// Link Peek: a link previewed opens over its tab in a view of its own,
+/// the tab under it unchanged; "Open in tab" makes the same page a tab -
+/// not loaded again - and a preview closed takes its page along.
+fn step_link_peek(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    /// (stage, the tab in front, tabs before, its address, when the stage
+    /// began, requests for the page before it became a tab, the new tab)
+    type Check = (u8, TabId, usize, String, Instant, usize, Option<TabId>);
+    thread_local! {
+        static CHECK: std::cell::RefCell<Option<Check>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    let target = test.server.url("/page2");
+    let requests = || {
+        test.server
+            .paths
+            .lock()
+            .map(|paths| paths.iter().filter(|path| path.as_str() == "/page2").count())
+            .unwrap_or(0)
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let url = win.strip.active().map(|tab| tab.url.clone()).unwrap_or_default();
+        let tabs = win.strip.len();
+        win.open_peek(core, front, &target);
+        if !win.peek_open() {
+            return Poll::Fail("no preview opened".into());
+        }
+        CHECK.with_borrow_mut(|check| {
+            *check = Some((0, front, tabs, url, Instant::now(), 0, None))
+        });
+        return Poll::Pending;
+    }
+    let Some((stage, front, tabs, url, since, before, made)) = CHECK.with_borrow(Clone::clone)
+    else {
+        return Poll::Fail("the check was lost".into());
+    };
+    match stage {
+        0 => {
+            let Some((shown, _title, loading)) = win.peek_state() else {
+                return Poll::Fail("the preview closed by itself".into());
+            };
+            if loading || !shown.contains("/page2") {
+                return Poll::Pending;
+            }
+            if win.strip.active_id() != Some(front)
+                || win.strip.len() != tabs
+                || win.strip.active().map(|tab| tab.url.as_str()) != Some(url.as_str())
+            {
+                return Poll::Fail("the tab under the preview changed".into());
+            }
+            if win.overlay_kind() != Some(crate::browser::page_tools::PEEK_POPUP) {
+                return Poll::Fail(format!(
+                    "the preview's header is not shown (popup: {:?})",
+                    win.overlay_kind()
+                ));
+            }
+            let before = requests();
+            let Some(id) = win.peek_to_tab(core) else {
+                return Poll::Fail("the preview did not become a tab".into());
+            };
+            if win.peek_open() || win.strip.len() != tabs + 1 || win.strip.active_id() != Some(id) {
+                return Poll::Fail("the preview's tab is not the one in front".into());
+            }
+            CHECK.with_borrow_mut(|check| {
+                *check = Some((1, front, tabs, url, Instant::now(), before, Some(id)))
+            });
+            Poll::Pending
+        }
+        1 => {
+            // Time for a page loaded again to have asked for itself.
+            if since.elapsed() < Duration::from_millis(800) {
+                return Poll::Pending;
+            }
+            let again = requests() - before;
+            let Some(id) = made else {
+                return Poll::Fail("the check was lost".into());
+            };
+            let shown = win.strip.get(id).map(|tab| tab.url.clone()).unwrap_or_default();
+            win.close_tab(core, id);
+            win.activate_tab(core, front);
+            if !shown.contains("/page2") {
+                return Poll::Fail(format!("the preview's tab shows {shown}"));
+            }
+            if again > 0 {
+                return Poll::Fail(format!("the page was loaded again {again} time(s) as it became a tab"));
+            }
+            // A preview closed takes its page along.
+            win.open_peek(core, front, &target);
+            let opened = win.peek_open();
+            win.close_peek(core, "the self-test closes it");
+            if !opened || win.peek_open() || win.overlay_kind().is_some() {
+                return Poll::Fail("the second preview did not open and close".into());
+            }
+            CHECK.with_borrow_mut(|check| *check = None);
+            Poll::Pass("previewed over its tab, made a tab without loading again, closed".into())
+        }
+        _ => Poll::Fail("unknown stage".into()),
     }
 }
 
