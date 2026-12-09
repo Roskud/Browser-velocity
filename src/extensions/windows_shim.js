@@ -366,12 +366,17 @@
 
   // Toolbar action (`chrome.action` / `chrome.browserAction`): badges, titles,
   // and `onClicked` for extensions without a popup.
+  //
+  // The engine's own method is taken once, before this one takes its place:
+  // taken at the call, it was this one - which called itself again after
+  // each answer, for ever (an extension that set a badge once kept the
+  // browser and the engine busy from then on).
   const actionMethod = (apiName, rpcName) => {
+    const ownNs = api[apiName];
+    const ownFn = ownNs && typeof ownNs[rpcName] === "function" ? ownNs[rpcName].bind(ownNs) : null;
     return function (details, callback) {
       const cb = typeof callback === "function" ? callback : typeof details === "function" ? details : null;
       const arg = details && typeof details === "object" ? details : {};
-      const ownNs = api[apiName];
-      const ownFn = ownNs && typeof ownNs[rpcName] === "function" ? ownNs[rpcName].bind(ownNs) : null;
       const promise = call(`action.${rpcName}`, [arg], false)
         .catch(() => undefined)
         .then(() => {

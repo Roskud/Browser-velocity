@@ -358,3 +358,31 @@ test("the tab of a window of Velocity's is closed, read and brought forward thro
   expect(host.calls.length).toBe(4);
   expect(host.calls[3]).toMatchObject({ method: "tabs.remove", args: [2000000002] });
 });
+
+test("a badge set once is set once: on the toolbar, and in the engine", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: null }));
+  // The engine's own chrome.action, counting what it is told.
+  const told = [];
+  const engineAction = {
+    setBadgeText: (details, callback) => {
+      told.push(["setBadgeText", details.text]);
+      setTimeout(() => callback && callback());
+    },
+    setBadgeBackgroundColor: (details, callback) => {
+      told.push(["setBadgeBackgroundColor", details.color]);
+      setTimeout(() => callback && callback());
+    },
+  };
+  const background = ext.part(ORIGIN + "velocity/background.js", { chrome: { action: engineAction } });
+  background.run(SHIM);
+  await background.chrome.action.setBadgeText({ text: "3" });
+  await new Promise((resolve) => background.chrome.action.setBadgeBackgroundColor({ color: "#d00" }, resolve));
+  // Given time to call itself again, as it once did for ever.
+  await tick(300);
+  expect(host.calls.map((call) => call.method)).toEqual(["action.setBadgeText", "action.setBadgeBackgroundColor"]);
+  expect(told).toEqual([
+    ["setBadgeText", "3"],
+    ["setBadgeBackgroundColor", "#d00"],
+  ]);
+});
