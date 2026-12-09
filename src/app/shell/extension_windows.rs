@@ -1033,18 +1033,15 @@ impl App {
             .entry(extension.to_string())
             .or_default();
         let before = entry.clone();
-        match method {
-            "action.setBadgeText" => {
-                entry.set_badge_text(details.get("text").and_then(Value::as_str));
-            }
-            "action.setBadgeBackgroundColor" => {
-                let color = details.get("color").unwrap_or(&Value::Null);
-                entry.set_badge_background_color(color);
-            }
-            "action.setTitle" => {
-                entry.set_title(details.get("title").and_then(Value::as_str));
-            }
-            _ => return Err(format!("unknown action method: {method}")),
+        // A tab named (`tabId`): the address of its page, as the
+        // extension's side found it.
+        let page = details
+            .get("__velocityPage")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty() && url.len() <= 4096);
+        let rpc = method.strip_prefix("action.").unwrap_or(method);
+        if !entry.apply(rpc, details, page) {
+            return Err(format!("unknown action method: {method}"));
         }
         // The same badge set again (as extensions do on every event they
         // hear) changes nothing on the toolbar: it is not redrawn for it.

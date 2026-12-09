@@ -895,7 +895,11 @@ function renderExtensions() {
   // Extensions that cannot run now (a restart, a mandatory proxy waiting
   // for one, an engine error) are drawn dimmed, and stay clickable.
   const stopped = !extensions.running || !!extensions.held;
-  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev]);
+  // An extension's badge and title for one tab are its page's: the page in
+  // front, as in Chrome.
+  const activeTab = state.tabs && state.tabs.find((tab) => tab.id === state.active);
+  const page = activeTab && typeof activeTab.url === "string" ? activeTab.url : "";
+  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev, page]);
   if (els.extPins.dataset.sig === signature) return;
   els.extPins.dataset.sig = signature;
   const seen = new Set();
@@ -907,7 +911,13 @@ function renderExtensions() {
       node = createPin(item.id);
       pinNodes.set(item.id, node);
     }
-    const action = extensionActions[item.id] || {};
+    const every = extensionActions[item.id] || {};
+    const own = (every.pages && page && every.pages[page]) || {};
+    const action = {
+      title: typeof own.title === "string" ? own.title : every.title,
+      badge: typeof own.badge === "string" ? own.badge : every.badge,
+      color: typeof own.color === "string" ? own.color : every.color,
+    };
     const name = action.title || item.name || item.id;
     if (node.title !== name) {
       node.title = name;

@@ -392,7 +392,8 @@
     return function (details, callback) {
       const cb = typeof callback === "function" ? callback : typeof details === "function" ? details : null;
       const arg = details && typeof details === "object" ? details : {};
-      const promise = call(`action.${rpcName}`, [arg], false)
+      const promise = pageOf(arg.tabId)
+        .then((page) => call(`action.${rpcName}`, [page ? Object.assign({}, arg, { __velocityPage: page }) : arg], false))
         .catch(() => undefined)
         .then(() => {
           if (!ownFn) return undefined;
@@ -413,6 +414,26 @@
       return undefined;
     };
   };
+  // The address of the page in the engine's tab `tabId`, for values an
+  // extension sets for that tab alone ("" when there is none to tell).
+  function pageOf(tabId) {
+    const engineTabs = api.tabs;
+    if (typeof tabId !== "number" || !engineTabs || typeof engineTabs.get !== "function") return Promise.resolve("");
+    return new Promise((resolve) => {
+      try {
+        const result = engineTabs.get(tabId, (tab) => {
+          void api.runtime.lastError;
+          resolve(tab && typeof tab.url === "string" ? tab.url : "");
+        });
+        if (result && typeof result.then === "function") {
+          result.then((tab) => resolve(tab && typeof tab.url === "string" ? tab.url : ""), () => resolve(""));
+        }
+      } catch (error) {
+        resolve("");
+      }
+    });
+  }
+
   const onActionClicked = event("action.onClicked");
   function installActions() {
   for (const nsName of ["action", "browserAction"]) {

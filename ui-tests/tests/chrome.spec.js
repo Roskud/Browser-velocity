@@ -2173,3 +2173,41 @@ test("a closed tab folds away where it was, and the tabs after it keep their ord
   expect(await page.locator(".tab").count()).toBe(2);
   expect(errors).toEqual([]);
 });
+
+test("an extension's badge set for a tab is shown while its page is in front, the badge for every page elsewhere", async ({ page }) => {
+  const errors = await open(page);
+  const both = [{ id: UBLOCK, name: "uBlock Origin Lite", pinned: true, popup: true, options: true, problem: false }];
+  const state = withExtensions({ items: both });
+  await page.evaluate((next) => window.__mock.emit("state", next), state);
+  const pin = page.locator(`#ext-pins .ext-pin[data-extension="${UBLOCK}"]`);
+  const front = state.tabs.find((tab) => tab.id === state.active);
+  const behind = state.tabs.find((tab) => tab.id !== state.active);
+  await page.evaluate(
+    ({ id, here, there }) =>
+      window.__mock.emit("extension_actions", {
+        [id]: { badge: "", color: null, title: null, pages: { [here]: { badge: "12", color: "#d00000", title: null }, [there]: { badge: "3", color: null, title: null } } },
+      }),
+    { id: UBLOCK, here: front.url, there: behind.url },
+  );
+  await expect(pin.locator(".ext-badge")).toHaveText("12");
+  // The other tab in front: its own count.
+  await page.evaluate(
+    ({ next, id }) => {
+      next.active = id;
+      window.__mock.emit("state", next);
+    },
+    { next: state, id: behind.id },
+  );
+  await expect(pin.locator(".ext-badge")).toHaveText("3");
+  // A page with nothing of its own: the badge for every page (none).
+  await page.evaluate(
+    ({ next, id, url }) => {
+      next.active = id;
+      next.tabs.find((tab) => tab.id === id).url = url;
+      window.__mock.emit("state", next);
+    },
+    { next: state, id: behind.id, url: "https://elsewhere.example/" },
+  );
+  await expect(pin.locator(".ext-badge")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

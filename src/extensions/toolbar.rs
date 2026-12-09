@@ -162,6 +162,28 @@ pub struct ActionState {
     pub badge_text: String,
     pub badge_color: Option<String>,
     pub title: Option<String>,
+    /// What was set for one tab (`tabId`), by the address of its page, the
+    /// latest last: shown over the rest while that page is in front. A tab
+    /// that goes to another page shows the rest again, as in Chrome, where
+    /// a tab's own values end with its page.
+    pub pages: Vec<(String, PageAction)>,
+}
+
+/// An extension's badge and title for one page; `None` is "as for every
+/// page".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageAction {
+    pub badge_text: Option<String>,
+    pub badge_color: Option<String>,
+    pub title: Option<String>,
+}
+
+/// The pages an extension's values are kept for, at the most.
+pub const PAGES_KEPT: usize = 64;
+
+/// What a badge or title for one page is set to: text trimmed and cut.
+fn short(text: Option<&str>, limit: usize) -> Option<String> {
+    text.map(|text| text.trim().chars().take(limit).collect())
 }
 
 impl ActionState {
@@ -189,7 +211,60 @@ impl ActionState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.badge_text.is_empty() && self.badge_color.is_none() && self.title.is_none()
+        self.badge_text.is_empty()
+            && self.badge_color.is_none()
+            && self.title.is_none()
+            && self.pages.is_empty()
+    }
+
+    /// The values of the page at `url`, made if there are none yet (the
+    /// oldest page's go when there are too many).
+    fn page(&mut self, url: &str) -> &mut PageAction {
+        if let Some(at) = self.pages.iter().position(|(page, _)| page == url) {
+            let entry = self.pages.remove(at);
+            self.pages.push(entry);
+        } else {
+            if self.pages.len() >= PAGES_KEPT {
+                self.pages.remove(0);
+            }
+            self.pages.push((url.to_string(), PageAction::default()));
+        }
+        &mut self.pages.last_mut().expect("just pushed").1
+    }
+
+    /// `method` (`setBadgeText`, `setBadgeBackgroundColor`, `setTitle`)
+    /// with its details: for the page at `page` when the extension named a
+    /// tab, else for every page. False for a method it does not know.
+    pub fn apply(&mut self, method: &str, details: &Value, page: Option<&str>) -> bool {
+        match (method, page) {
+            ("setBadgeText", None) => {
+                self.set_badge_text(details.get("text").and_then(Value::as_str))
+            }
+            ("setBadgeBackgroundColor", None) => {
+                self.set_badge_background_color(details.get("color").unwrap_or(&Value::Null))
+            }
+            ("setTitle", None) => self.set_title(details.get("title").and_then(Value::as_str)),
+            ("setBadgeText", Some(url)) => {
+                let text = short(details.get("text").and_then(Value::as_str), 8);
+                self.page(url).badge_text = text;
+            }
+            ("setBadgeBackgroundColor", Some(url)) => {
+                let color = parse_badge_color(details.get("color").unwrap_or(&Value::Null));
+                self.page(url).badge_color = color;
+            }
+            ("setTitle", Some(url)) => {
+                let title = short(details.get("title").and_then(Value::as_str), 200)
+                    .filter(|title| !title.is_empty());
+                self.page(url).title = title;
+            }
+            _ => return false,
+        }
+        if let Some(url) = page {
+            // Nothing of its own left: the page shows the rest again.
+            self.pages
+                .retain(|(page, values)| page != url || *values != PageAction::default());
+        }
+        true
     }
 }
 
@@ -234,6 +309,20 @@ pub fn actions_json(actions: &HashMap<String, ActionState>) -> Value {
                     "badge": state.badge_text,
                     "color": state.badge_color,
                     "title": state.title,
+                    "pages": state
+                        .pages
+                        .iter()
+                        .map(|(url, page)| {
+                            (
+                                url.clone(),
+                                json!({
+                                    "badge": page.badge_text,
+                                    "color": page.badge_color,
+                                    "title": page.title,
+                                }),
+                            )
+                        })
+                        .collect::<Map<String, Value>>(),
                 }),
             )
         })
@@ -244,6 +333,67 @@ pub fn actions_json(actions: &HashMap<String, ActionState>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_badge_set_for_a_tab_is_its_page_s_and_over_the_rest() {
+        let mut state = ActionState::default();
+        assert!(state.apply("setBadgeText", &json!({ "text": "1" }), None));
+        assert!(state.apply(
+            "setBadgeText",
+            &json!({ "text": " 12 " }),
+            Some("https://a.example/")
+        ));
+        assert!(state.apply(
+            "setBadgeBackgroundColor",
+            &json!({ "color": "#ff0000" }),
+            Some("https://a.example/")
+        ));
+        assert_eq!(state.badge_text, "1");
+        assert_eq!(state.pages.len(), 1);
+        assert_eq!(state.pages[0].1.badge_text.as_deref(), Some("12"));
+        assert_eq!(state.pages[0].1.badge_color.as_deref(), Some("#ff0000"));
+        let sent = actions_json(&HashMap::from([("x".to_string(), state.clone())]));
+        assert_eq!(sent["x"]["badge"], "1");
+        assert_eq!(sent["x"]["pages"]["https://a.example/"]["badge"], "12");
+        // Cleared for the tab (text null, color not a color): the page
+        // keeps nothing of its own, and shows the rest again.
+        assert!(state.apply(
+            "setBadgeText",
+            &json!({ "text": null }),
+            Some("https://a.example/")
+        ));
+        assert!(state.apply(
+            "setBadgeBackgroundColor",
+            &json!({ "color": null }),
+            Some("https://a.example/")
+        ));
+        assert!(state.pages.is_empty());
+        assert!(!state.apply("setPopup", &json!({}), None));
+    }
+
+    #[test]
+    fn values_are_kept_for_so_many_pages_the_latest_last() {
+        let mut state = ActionState::default();
+        for n in 0..PAGES_KEPT + 5 {
+            state.apply(
+                "setBadgeText",
+                &json!({ "text": n.to_string() }),
+                Some(&format!("https://p{n}.example/")),
+            );
+        }
+        assert_eq!(state.pages.len(), PAGES_KEPT);
+        assert_eq!(state.pages[0].0, "https://p5.example/");
+        // Set again, a page is the latest.
+        state.apply(
+            "setBadgeText",
+            &json!({ "text": "x" }),
+            Some("https://p5.example/"),
+        );
+        assert_eq!(
+            state.pages.last().map(|(url, _)| url.as_str()),
+            Some("https://p5.example/")
+        );
+    }
 
     fn extension(id: &str, name: &str, enabled: bool, pinned: bool) -> Installed {
         Installed {
