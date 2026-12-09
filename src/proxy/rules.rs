@@ -83,7 +83,23 @@ pub fn rule_patterns(stored: &str) -> impl Iterator<Item = &str> {
 /// pattern is an error.
 pub fn parse_patterns(input: &str) -> Result<Vec<String>, PatternError> {
     let mut out: Vec<String> = Vec::new();
-    for piece in input.split([',', '\n', '\r']) {
+    // Lists pasted from elsewhere are often written with semicolons, or
+    // with spaces between the sites. Words separated by spaces are taken
+    // as several sites only when each looks like one (a dot, a wildcard, an
+    // address): "not a host" stays one entry, and an error.
+    let pieces = input.split([',', ';', '\n', '\r']).flat_map(|piece| {
+        let words: Vec<&str> = piece.split_whitespace().collect();
+        let sites = words.len() > 1
+            && words
+                .iter()
+                .all(|word| word.contains(['.', '*', ':', '/', '<', '[']));
+        if sites {
+            words
+        } else {
+            vec![piece]
+        }
+    });
+    for piece in pieces {
         if piece.trim().is_empty() {
             continue;
         }
@@ -136,7 +152,11 @@ impl Pattern {
         }
         // Users paste URLs; take the host out of them.
         let text = match text.split_once("://") {
-            Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(""),
+            Some((_, rest)) => {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                // `user:password@host`: the host is after the last "@".
+                authority.rsplit('@').next().unwrap_or(authority)
+            }
             None => text,
         };
         if let Some((address, bits)) = text.split_once('/') {
@@ -417,6 +437,25 @@ pub fn site_key(host: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_list_is_split_by_spaces_semicolons_and_tabs_too() {
+        assert_eq!(
+            parse_patterns("youtube.com googlevideo.com;\tytimg.com\r\n,, x.ai").unwrap(),
+            vec!["youtube.com", "googlevideo.com", "ytimg.com", "x.ai"]
+        );
+    }
+
+    #[test]
+    fn a_pasted_address_with_a_login_gives_its_host() {
+        assert_eq!(
+            Pattern::parse("https://user:p@ss@www.example.com:8443/path?q#f")
+                .unwrap()
+                .canonical(),
+            "www.example.com"
+        );
+    }
+
     use super::*;
 
     fn p(text: &str) -> Pattern {

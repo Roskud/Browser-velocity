@@ -117,7 +117,7 @@ function siteKey(site) {
 /** The sites of a rule's text: one per line or separated by commas, blanks dropped. */
 export function splitSites(text) {
   return String(text || "")
-    .split(/[\n,]/)
+    .split(/[\n,;]/)
     .map((site) => site.trim())
     .filter(Boolean);
 }
