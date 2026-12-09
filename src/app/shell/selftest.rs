@@ -8899,22 +8899,30 @@ fn step_link_peek(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         test.server
             .paths
             .lock()
-            .map(|paths| paths.iter().filter(|path| path.as_str() == "/page2").count())
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter(|path| path.as_str() == "/page2")
+                    .count()
+            })
             .unwrap_or(0)
     };
     if first {
         let Some(front) = win.strip.active_id() else {
             return Poll::Fail("no tab in front".into());
         };
-        let url = win.strip.active().map(|tab| tab.url.clone()).unwrap_or_default();
+        let url = win
+            .strip
+            .active()
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default();
         let tabs = win.strip.len();
         win.open_peek(core, front, &target);
         if !win.peek_open() {
             return Poll::Fail("no preview opened".into());
         }
-        CHECK.with_borrow_mut(|check| {
-            *check = Some((0, front, tabs, url, Instant::now(), 0, None))
-        });
+        CHECK
+            .with_borrow_mut(|check| *check = Some((0, front, tabs, url, Instant::now(), 0, None)));
         return Poll::Pending;
     }
     let Some((stage, front, tabs, url, since, before, made)) = CHECK.with_borrow(Clone::clone)
@@ -8962,14 +8970,20 @@ fn step_link_peek(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             let Some(id) = made else {
                 return Poll::Fail("the check was lost".into());
             };
-            let shown = win.strip.get(id).map(|tab| tab.url.clone()).unwrap_or_default();
+            let shown = win
+                .strip
+                .get(id)
+                .map(|tab| tab.url.clone())
+                .unwrap_or_default();
             win.close_tab(core, id);
             win.activate_tab(core, front);
             if !shown.contains("/page2") {
                 return Poll::Fail(format!("the preview's tab shows {shown}"));
             }
             if again > 0 {
-                return Poll::Fail(format!("the page was loaded again {again} time(s) as it became a tab"));
+                return Poll::Fail(format!(
+                    "the page was loaded again {again} time(s) as it became a tab"
+                ));
             }
             // A preview closed takes its page along.
             win.open_peek(core, front, &target);
