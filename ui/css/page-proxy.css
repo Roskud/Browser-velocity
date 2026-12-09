@@ -1001,3 +1001,112 @@ pre.pac {
     display: none;
   }
 }
+
+/* ---- rule notes and presets ---- */
+/* A rule's note names it above its sites (rules added from presets carry
+   the preset's name). */
+.rule-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-bottom: 4px;
+  padding: 1px 8px 1px 6px;
+  border-radius: var(--round);
+  background: var(--accent-softer);
+  color: var(--text-1);
+  font-size: var(--font-size-s);
+  font-weight: 600;
+  line-height: 1.6;
+}
+.rule-note > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rule-note .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+}
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.field-label-row > .field-label {
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  font-weight: 500;
+}
+.field .select.preset-picker {
+  width: auto;
+  min-width: 0;
+  max-width: 60%;
+  height: 28px;
+  padding-top: 0;
+  padding-bottom: 0;
+  font-size: var(--font-size-s);
+}
+.presets .preset-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.preset-group-title {
+  color: var(--text-2);
+  font-size: var(--font-size-s);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+}
+.preset-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+  cursor: pointer;
+  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
+}
+.preset-card:hover {
+  border-color: var(--line-strong);
+}
+.preset-card.chosen {
+  border-color: var(--accent);
+  background: var(--accent-softer);
+}
+.preset-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.preset-name {
+  overflow: hidden;
+  color: var(--text-1);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preset-detail,
+.preset-count {
+  color: var(--text-3);
+  font-size: var(--font-size-xs);
+}
+.preset-count {
+  flex: none;
+}
+.preset-summary.warn {
+  color: var(--warn);
+}

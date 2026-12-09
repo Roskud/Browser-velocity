@@ -29,6 +29,7 @@ import {
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
+import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, rulesForPresets, mergePresets } from "../lib/presets.js";
 
 const info = await initPage("page.proxy");
 
@@ -2170,7 +2171,9 @@ function ruleRow(rule, index, count) {
     "div.list-item.rule",
     { class: rule.enabled ? "" : "disabled", tabIndex: -1 },
     h("span.rule-index", { text: String(index + 1) }),
-    h("div.grow", patternsBox, rule.note ? h("div.sub", { text: rule.note }) : null),
+    // The note names the rule (a preset's rules are told apart by it, even
+    // with their list of sites folded).
+    h("div.grow", rule.note ? h("div.rule-note", { title: rule.note }, icon("bookmark"), h("span", { text: rule.note })) : null, patternsBox),
     target,
     toggle(rule.enabled, (enabled, input) => {
       if (enabled && rule.action === "proxy" && rule.proxy_id === null) {
@@ -2227,17 +2230,13 @@ function ruleRow(rule, index, count) {
   ]);
 }
 
-async function editRule(rule, opts = {}) {
-  const pattern = h("textarea.textarea.mono", {
-    rows: 3,
-    value: rule ? rule.pattern : "",
-    placeholder: "example.com\nyoutube.com\n*.googlevideo.com",
-    spellcheck: false,
-  });
-  const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
+/**
+ * The route of a rule as a form edits it: the action and, for "proxy", the
+ * proxy (the working ones first; the first of them is offered when there is
+ * no choice yet). Shared by the rule editor and the presets.
+ */
+function routeFields(rule) {
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
-  // The proxies and VPN keys with their state, the working ones first: the
-  // first of them is offered for a new rule (or one whose proxy is gone).
   const ranked = rankReplacements([]);
   const firstUsable = ranked.find(({ meta }) => USABLE_STATES.has(meta.state)) || ranked[0];
   const proxySelect = select(
@@ -2248,6 +2247,61 @@ async function editRule(rule, opts = {}) {
   const proxyField = h("label.field", h("span.field-label", { text: t("pm.rule.proxy") }), proxySelect);
   const sync = () => (proxyField.hidden = action !== "proxy");
   sync();
+  const actionField = h(
+    "div.field",
+    h("span.field-label", { text: t("pm.rule.action") }),
+    segmented(ACTIONS(), action, (value) => {
+      action = value;
+      sync();
+    })
+  );
+  return {
+    nodes: [actionField, proxyField],
+    route: () => ({ action, proxy_id: action === "proxy" && proxySelect.value ? Number(proxySelect.value) : null }),
+  };
+}
+
+/** A <select> of the presets by category, to add one's sites to a rule. */
+function presetPicker(onPick) {
+  const node = h(
+    "select.select.preset-picker",
+    { attrs: { "aria-label": t("pm.preset.insert"), "data-action": "preset-insert" } },
+    h("option", { value: "", text: t("pm.preset.insert") }),
+    PRESET_GROUPS.map((group) =>
+      h(
+        "optgroup",
+        { label: t(`pm.preset.cat.${group.id}`) },
+        group.presets.map((preset) => h("option", { value: preset.id, text: `${presetName(preset, t)} · ${preset.domains.length}` }))
+      )
+    )
+  );
+  node.addEventListener("change", () => {
+    const preset = presetById(node.value);
+    node.value = "";
+    if (preset) onPick(preset);
+  });
+  return node;
+}
+
+async function editRule(rule, opts = {}) {
+  const pattern = h("textarea.textarea.mono", {
+    id: "rule-pattern",
+    rows: 3,
+    value: rule ? rule.pattern : "",
+    placeholder: "example.com\nyoutube.com\n*.googlevideo.com",
+    spellcheck: false,
+  });
+  const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
+  const route = routeFields(rule);
+  // A preset's sites go after those written, without repeats; an empty
+  // note takes the preset's name.
+  const picker = presetPicker((preset) => {
+    const { text, added } = appendDomains(pattern.value, preset.domains);
+    pattern.value = text;
+    if (!note.value.trim()) note.value = presetName(preset, t);
+    toast(added ? tn("pm.preset.inserted", added, { name: presetName(preset, t) }) : t("pm.preset.nothing_new"));
+    pattern.focus();
+  });
   await dialog({
     title: t(rule ? "pm.rule.edit" : "pm.rule.add"),
     iconName: "filter",
@@ -2255,20 +2309,12 @@ async function editRule(rule, opts = {}) {
       h(
         "div.form",
         h(
-          "label.field",
-          h("span.field-label", { text: t("pm.rule.pattern") }),
+          "div.field",
+          h("div.field-label-row", h("label.field-label", { text: t("pm.rule.pattern"), attrs: { for: "rule-pattern" } }), picker),
           pattern,
           h("div.hint.pre", { text: t("pm.rule.syntax") })
         ),
-        h(
-          "div.field",
-          h("span.field-label", { text: t("pm.rule.action") }),
-          segmented(ACTIONS(), action, (value) => {
-            action = value;
-            sync();
-          })
-        ),
-        proxyField,
+        route.nodes,
         h("label.field", h("span.field-label", { text: t("pm.rule.note") }), note)
       ),
     buttons: [
@@ -2279,14 +2325,89 @@ async function editRule(rule, opts = {}) {
         onclick: async () => {
           const body = {
             pattern: pattern.value,
-            action,
-            proxy_id: action === "proxy" && proxySelect.value ? Number(proxySelect.value) : null,
+            ...route.route(),
             enabled: opts.enableOnSave ? true : rule ? rule.enabled : true,
             note: note.value,
           };
           await call(rule ? "proxy.rule_update" : "proxy.rule_add", { id: rule ? rule.id : null, rule: body });
         },
       },
+    ],
+  });
+  await reload();
+}
+
+/**
+ * The presets: ready-made lists of sites by category, added as a rule of
+ * each (noted with its name) or as one rule of them all.
+ */
+async function presetsDialog() {
+  const chosen = new Set();
+  const route = routeFields(null);
+  const summary = h("div.hint.preset-summary");
+  const refresh = () => {
+    const presets = allPresets().filter((preset) => chosen.has(preset.id));
+    summary.textContent = presets.length
+      ? t("pm.preset.summary", { presets: presets.length, sites: mergePresets(presets).length })
+      : t("pm.preset.none_chosen");
+  };
+  const card = (preset) => {
+    const box = h("input.check", { type: "checkbox", value: preset.id });
+    box.addEventListener("change", () => {
+      if (box.checked) chosen.add(preset.id);
+      else chosen.delete(preset.id);
+      item.classList.toggle("chosen", box.checked);
+      refresh();
+    });
+    const item = h(
+      "label.preset-card",
+      { title: preset.domains.join("\n"), dataset: { preset: preset.id } },
+      box,
+      h(
+        "span.preset-text",
+        h("span.preset-name", { text: presetName(preset, t) }),
+        preset.detail ? h("span.preset-detail", { text: preset.detail }) : null
+      ),
+      h("span.preset-count", { text: tn("pm.preset.sites", preset.domains.length) })
+    );
+    return item;
+  };
+  refresh();
+  const add = (mode) => async () => {
+    const presets = allPresets().filter((preset) => chosen.has(preset.id));
+    if (!presets.length) {
+      summary.classList.add("warn");
+      return false;
+    }
+    const rules = rulesForPresets(presets, mode, t);
+    for (const rule of rules) {
+      await call("proxy.rule_add", { id: null, rule: { ...rule, ...route.route(), enabled: true } });
+    }
+    toast(tn("pm.preset.added", rules.length));
+  };
+  await dialog({
+    title: t("pm.preset.title"),
+    iconName: "filter",
+    large: true,
+    build: () =>
+      h(
+        "div.form.presets",
+        h("p.hint", { text: t("pm.preset.intro") }),
+        PRESET_GROUPS.map((group) =>
+          h(
+            "div.preset-group",
+            { dataset: { group: group.id } },
+            h("div.preset-group-title", { text: t(`pm.preset.cat.${group.id}`) }),
+            h("div.preset-grid", group.presets.map(card))
+          )
+        ),
+        route.nodes,
+        summary
+      ),
+    buttons: [
+      { label: t("common.cancel"), kind: "ghost", value: false },
+      { label: t("pm.preset.merge"), kind: "", action: "preset-merge", onclick: add("merge") },
+      { label: t("pm.preset.separate"), kind: "primary", action: "preset-separate", onclick: add("separate") },
     ],
   });
   await reload();
@@ -2342,7 +2463,11 @@ function rulesView() {
     h(
       "div.page-header",
       h("h1", { text: t("pm.nav.rules") }),
-      h("div.actions", h("button.btn.primary", { onclick: () => editRule(null) }, icon("plus"), t("pm.rule.add")))
+      h(
+        "div.actions",
+        h("button.btn", { attrs: { "data-action": "presets" }, onclick: () => presetsDialog() }, icon("star"), t("pm.preset.button")),
+        h("button.btn.primary", { onclick: () => editRule(null) }, icon("plus"), t("pm.rule.add"))
+      )
     ),
     h("p.page-sub", { text: t("pm.rule.intro") }),
     native ? notice("warn", t("pm.rule.native_mode")) : null,

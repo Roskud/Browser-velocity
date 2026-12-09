@@ -87,15 +87,18 @@ struct_re = re.compile(r'struct\s+(\w+)\s*\{(.*?)\n\s*\}', re.S)
 field_re = re.compile(r'^\s*(?:pub\s+)?(?:r#)?([a-z_][a-z0-9_]*)\s*:', re.M)
 for path in sorted((root / 'src').rglob('*.rs')):
     text = path.read_text()
-    structs = {}
-    for m in struct_re.finditer(text):
-        body = m.group(2)
-        fields = set(field_re.findall(body))
-        flat = bool(re.search(r'serde\(flatten\)', body))
-        rename = dict(re.findall(r'rename\s*=\s*"(\w+)"\)\]\s*(?:pub\s+)?(\w+)\s*:', body))
-        for new, old in rename.items():
-            fields.discard(old); fields.add(new)
-        structs.setdefault(m.group(1), (fields, flat))
+    def read_structs(source):
+        found = {}
+        for m in struct_re.finditer(source):
+            body = m.group(2)
+            fields = set(field_re.findall(body))
+            flat = bool(re.search(r'serde\(flatten\)', body))
+            rename = dict(re.findall(r'rename\s*=\s*"(\w+)"\)\]\s*(?:pub\s+)?(\w+)\s*:', body))
+            for new, old in rename.items():
+                fields.discard(old); fields.add(new)
+            found.setdefault(m.group(1), (fields, flat))
+        return found
+    structs = read_structs(text)
     # match arms: "cmd" | "cmd2" => ... up to the next arm
     arm_re = re.compile(r'\n\s*((?:"[a-z_.]+"\s*\|?\s*)+)=>')
     arms = list(arm_re.finditer(text))
@@ -105,9 +108,12 @@ for path in sorted((root / 'src').rglob('*.rs')):
         types = re.findall(r'parse!\((\w+)\)|args::<(\w+)>|parse_args::<(\w+)>|from_value::<(\w+)>|let\s+\w+\s*:\s*(\w+)\s*=\s*(?:match\s+)?args\(', body)
         names = [n for group in types for n in group if n]
         fields, opaque = set(), False
+        # A struct declared in the arm itself is the one it parses: several
+        # arms of a file may each declare a `Save` of their own.
+        local = read_structs(body)
         for name in names:
-            if name in structs:
-                f, flat = structs[name]
+            if name in local or name in structs:
+                f, flat = local.get(name) or structs[name]
                 fields |= f; opaque |= flat
             else:
                 opaque = True
