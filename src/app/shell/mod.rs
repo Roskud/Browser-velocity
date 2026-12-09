@@ -2762,6 +2762,10 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             watchdog::note("the engine's work");
             let engine_due = crate::webview::cef::pump();
             watchdog::idle();
+            watchdog::tally_turn(|| {
+                let (requested, fallback) = crate::webview::cef::pump_counts();
+                format!("the engine's turns so far: {requested} asked for, {fallback} fallback")
+            });
             if let (Some(engine_due), ControlFlow::WaitUntil(due)) = (engine_due, *control_flow) {
                 *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
             }

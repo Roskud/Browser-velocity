@@ -208,6 +208,71 @@ pub fn note(what: &str) {
         note.clear();
         note.extend(what.chars().take(64));
     }
+    if let Ok(mut tally) = tally().lock() {
+        if tally.counts.len() < 256 || tally.counts.contains_key(what) {
+            *tally
+                .counts
+                .entry(what.chars().take(64).collect())
+                .or_default() += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tally --
+//
+// What the UI thread does, counted: when it does far more than an idle or
+// browsing user's browser does (a busy loop: something asked again and
+// again), the log says what, every ten seconds while it lasts.
+
+struct Tally {
+    since: Instant,
+    counts: std::collections::HashMap<String, u64>,
+}
+
+fn tally() -> &'static Mutex<Tally> {
+    static TALLY: OnceLock<Mutex<Tally>> = OnceLock::new();
+    TALLY.get_or_init(|| {
+        Mutex::new(Tally {
+            since: Instant::now(),
+            counts: std::collections::HashMap::new(),
+        })
+    })
+}
+
+/// How often over [`TALLY_EVERY`] the UI thread may turn to something
+/// before the log says what: a hundred times a second.
+const TALLY_BUSY: u64 = 1000;
+const TALLY_EVERY: Duration = Duration::from_secs(10);
+
+/// Called once per turn of the UI thread: every [`TALLY_EVERY`], if it was
+/// busy, logs what it turned to most, with `more` (the engine's turns).
+pub fn tally_turn(more: impl FnOnce() -> String) {
+    let Ok(mut tally) = tally().lock() else {
+        return;
+    };
+    if tally.since.elapsed() < TALLY_EVERY {
+        return;
+    }
+    let counts = std::mem::take(&mut tally.counts);
+    tally.since = Instant::now();
+    drop(tally);
+    let total: u64 = counts.values().sum();
+    if total < TALLY_BUSY {
+        return;
+    }
+    let mut top: Vec<(String, u64)> = counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = top
+        .into_iter()
+        .take(8)
+        .map(|(what, count)| format!("{what} x{count}"))
+        .collect();
+    tracing::info!(
+        total,
+        top = %top.join("; "),
+        more = %more(),
+        "the browser's thread was busy over the last 10 s"
+    );
 }
 
 /// What the watch over the UI thread has to say after a look at it.

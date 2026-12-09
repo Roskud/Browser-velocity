@@ -394,6 +394,8 @@ jobs:
           $stalls = if (Test-Path $log) { @(Select-String -Path $log -Pattern 'the browser is not responding') } else { @() }
           $stalls | ForEach-Object { Write-Host "  $($_.Line)" }
           if (Test-Path $log) {
+            Write-Host "the browser's thread, when busy:"
+            Select-String -Path $log -Pattern 'was busy over the last 10 s' | Select-Object -Last 8 | ForEach-Object { Write-Host "  $($_.Line)" }
             Write-Host "the browser's log, its most frequent lines:"
             Get-Content $log | ForEach-Object { ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Substring(0, [Math]::Min(160, ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Length)) } |
               Group-Object | Sort-Object Count -Descending | Select-Object -First 25 | ForEach-Object { Write-Host ("  {0,6} {1}" -f $_.Count, $_.Name) }
