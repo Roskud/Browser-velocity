@@ -6,8 +6,8 @@
 
 ## 0.1.81
 
-<!-- highlight-ru: Предпросмотр ссылок, умное выделение и надёжные иконки сайтов -->
-<!-- highlight-en: Link previews, smart selection and site icons that load -->
+<!-- highlight-ru: Предпросмотр ссылок и умное выделение текста -->
+<!-- highlight-en: Link previews and smart text selection -->
 
 - **Предпросмотр ссылок (Link Peek).** Наведите указатель на ссылку и
   удерживайте Shift (или Alt — в настройках): страница откроется в окне
