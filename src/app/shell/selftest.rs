@@ -582,6 +582,12 @@ fn serve(
             // one every 100 ms (a hidden page's timers run once a second).
             b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Ticking</title></head><body><script>let last = Date.now(); window.__gap = 0; setInterval(() => { const now = Date.now(); window.__gap = Math.max(window.__gap, now - last); last = now; }, 100);</script></body></html>".to_vec(),
         ),
+        "/typing" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            TYPING_PAGE.as_bytes().to_vec(),
+        ),
         "/smooth" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -679,6 +685,7 @@ pub struct SelfTest {
     real_sites: Option<RealSitesCheck>,
     after_idle: Option<AfterIdleCheck>,
     back: Option<BackCheck>,
+    typing_latency: Option<TypingLatencyCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1288,6 +1295,11 @@ impl SelfTest {
                     run: step_dozen_tabs,
                 },
                 Step {
+                    name: "keys_reach_the_page_at_once_after_idling",
+                    timeout: second(30),
+                    run: step_typing_latency,
+                },
+                Step {
                     name: "a_page_loads_at_once_after_idling",
                     timeout: second(40),
                     run: step_load_after_idle,
@@ -1397,6 +1409,7 @@ impl SelfTest {
             real_sites: None,
             after_idle: None,
             back: None,
+            typing_latency: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -5660,6 +5673,143 @@ fn step_back_button_focus(test: &mut SelfTest, app: &mut App, first: bool) -> Po
             Poll::Pass(format!(
                 "a click on Back went back, and the page has the keyboard ({focus})"
             ))
+        }
+    }
+}
+
+/// A field that keeps how late each key reached the page: the time from the
+/// system's event to the page's handler (`event.timeStamp` is when the
+/// system had the key).
+const TYPING_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Typing</title></head>
+<body><input id="field" autofocus style="font-size:20px;width:80%">
+<script>
+window.__late = [];
+document.getElementById("field").addEventListener("keydown", (event) => { window.__late.push(performance.now() - event.timeStamp); });
+window.__report = () => { const late = window.__late.slice().sort((a, b) => a - b); return { keys: late.length, typed: document.getElementById("field").value, median: late.length ? Math.round(late[Math.floor(late.length / 2)]) : -1, max: late.length ? Math.round(late[late.length - 1]) : -1 }; };
+</script></body></html>"#;
+
+/// What `step_typing_latency` types.
+const TYPED_LATE: &str = "smooth typing";
+
+struct TypingLatencyCheck {
+    phase: u8,
+    tab: TabId,
+    front: TabId,
+    since: Instant,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Keys typed into a page after the browser has idled reach it at once: the
+/// system's keys go through the browser's loop to the engine, and none
+/// waits there for a turn of work.
+fn step_typing_latency(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("typed as the system types on Windows only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/typing"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.typing_latency = Some(TypingLatencyCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.typing_latency.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(loading) = win.strip.get(check.tab).map(|tab| tab.loading) else {
+        return Poll::Fail("the page's tab went".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // Loaded: the page has the keyboard; then the browser idles.
+        0 => {
+            if loading || win.view(check.tab).is_none() {
+                return Poll::Pending;
+            }
+            win.focus_content();
+            check.since = Instant::now();
+            check.phase = 1;
+            Poll::Pending
+        }
+        1 => {
+            if check.since.elapsed() < IDLE_BEFORE {
+                return Poll::Pending;
+            }
+            system_input::type_text(TYPED_LATE);
+            check.since = Instant::now();
+            check.phase = 2;
+            Poll::Pending
+        }
+        2 => {
+            if check.since.elapsed() < Duration::from_millis(1500) {
+                return Poll::Pending;
+            }
+            if let Some(view) = win.view(check.tab) {
+                let slot = check.answer.clone();
+                view.eval_with_result("JSON.stringify(window.__report())", move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                });
+            }
+            check.phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            let Some(answer) = answer else {
+                return Poll::Pending;
+            };
+            let (tab, front) = (check.tab, check.front);
+            let focus = system_input::focus_owner(win);
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            let text: String = serde_json::from_str(&answer).unwrap_or(answer);
+            let report: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let number = |key: &str| {
+                report
+                    .get(key)
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(-1)
+            };
+            let typed = report
+                .get("typed")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let line = format!(
+                "after {} s of idling, {} key(s) typed reached the page {} ms late typically, {} ms at the most (the field holds {typed:?}; focus: {focus})",
+                IDLE_BEFORE.as_secs(),
+                number("keys"),
+                number("median"),
+                number("max"),
+            );
+            if typed != TYPED_LATE {
+                return Poll::Fail(format!("not every key reached the field: {line}"));
+            }
+            if number("max") > 150 {
+                return Poll::Fail(format!("a key waited before it reached the page: {line}"));
+            }
+            Poll::Pass(line)
         }
     }
 }
