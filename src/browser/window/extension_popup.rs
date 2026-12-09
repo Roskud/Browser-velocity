@@ -712,6 +712,7 @@ impl BrowserWindow {
             return true;
         };
         tracing::debug!(extension = %open.extension, why, "an extension's window closes");
+        self.extension_popup_last_close = Some(why);
         open.view.set_visible(false);
         if !refocus {
             self.extension_popup_closed = Some((open.extension.clone(), Instant::now()));
@@ -762,6 +763,11 @@ impl BrowserWindow {
     }
 
     /// The view of the open extension's window.
+    /// Why the last extension's window closed (the self-test's report).
+    pub fn extension_popup_last_close(&self) -> Option<&'static str> {
+        self.extension_popup_last_close
+    }
+
     pub fn extension_popup_view(&self) -> Option<&ExtensionPopupView> {
         self.extension_popup.as_ref().map(|open| &open.view)
     }

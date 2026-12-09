@@ -4486,8 +4486,9 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     }
                     if waited(check, 15_000) {
                         return Poll::Fail(format!(
-                            "the extension's window did not say what it did (what its page had last: {seen:?}; the window open: {})",
-                            win.extension_popup_view().is_some()
+                            "the extension's window did not say what it did (what its page had last: {seen:?}; the window open: {}; it closed last because {:?})",
+                            win.extension_popup_view().is_some(),
+                            win.extension_popup_last_close()
                         ));
                     }
                     return Poll::Pending;

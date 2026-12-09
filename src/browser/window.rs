@@ -258,6 +258,8 @@ pub struct BrowserWindow {
     overlay_generation: u64,
     /// An extension's window that is open (see `extension_popup`).
     extension_popup: Option<extension_popup::ExtensionPopup>,
+    /// Why the last extension's window closed.
+    extension_popup_last_close: Option<&'static str>,
     /// The extension whose window closed last because something else was
     /// clicked, and when: a click on its own button right after does not
     /// open it again.
@@ -506,6 +508,7 @@ impl BrowserWindow {
             last_overlay_close: None,
             overlay_generation: 0,
             extension_popup: None,
+            extension_popup_last_close: None,
             extension_popup_closed: None,
             detached_extension_popup: None,
             page_menu: None,
