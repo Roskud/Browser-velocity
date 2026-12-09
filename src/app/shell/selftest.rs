@@ -5619,6 +5619,12 @@ fn step_back_button_focus(test: &mut SelfTest, app: &mut App, first: bool) -> Po
             let Some(answer) = answer else {
                 return Poll::Pending;
             };
+            // Not yet enabled (the toolbar is told a moment later that
+            // there is a page to go back to): asked again, as a user waits.
+            if answer.trim() == "null" {
+                check.phase = 1;
+                return Poll::Pending;
+            }
             let Ok([x, y]) = serde_json::from_str::<[f64; 2]>(&answer) else {
                 return Poll::Fail(format!(
                     "the toolbar did not say where its Back button is: {answer}"
