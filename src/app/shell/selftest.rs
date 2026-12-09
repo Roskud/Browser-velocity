@@ -5605,7 +5605,7 @@ fn step_back_button_focus(test: &mut SelfTest, app: &mut App, first: bool) -> Po
             }
             let slot = check.answer.clone();
             win.chrome_view().eval_with_result(
-                "(() => { const r = document.getElementById('btn-back').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
+                "(() => { const b = document.getElementById('btn-back'); if (b.disabled) return null; const r = b.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
                 move |answer| {
                     if let Ok(mut slot) = slot.lock() {
                         *slot = Some(answer);
