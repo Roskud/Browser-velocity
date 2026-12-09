@@ -461,14 +461,20 @@ impl BrowserWindow {
                 let Some(tab) = self.strip.get_mut(id) else {
                     return;
                 };
-                tab.favicon = data_url.clone();
+                // No icon could be fetched (the site's is gone, the network
+                // failed): the tab keeps the one known for the site, as the
+                // tab strip, history and bookmarks do - it is not wiped.
+                let Some(data) =
+                    crate::webview::icons::icon_after_fetch(tab.favicon.as_deref(), data_url)
+                else {
+                    return;
+                };
+                tab.favicon = Some(data.clone());
                 let host = navigation::host_of(&tab.url);
                 if !self.private {
-                    if let Some(data) = &data_url {
-                        core.remember_favicon(&host, data, true);
-                    }
+                    core.remember_favicon(&host, &data, true);
                 }
-                self.chrome_event("favicon", &json!({ "id": id, "data": data_url }));
+                self.chrome_event("favicon", &json!({ "id": id, "data": data }));
             }
             ViewEvent::Audio { audible } => {
                 if let Some(tab) = self.strip.get_mut(id) {

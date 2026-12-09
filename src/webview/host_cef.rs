@@ -1211,26 +1211,12 @@ fn tab_event(
         }
         Cef::FaviconUrls(urls) => {
             let page = state.page.borrow().clone();
-            use super::icons::{icon_data_url, site_of, ICON_PIXELS};
             if let Some(page) = page {
                 let page_url = page.url();
-                if let Some(url) = favicon_url_for_page(&page_url, &urls) {
-                    let asked_for = site_of(&page_url);
-                    let sink = sink.clone();
-                    let still = page.clone();
-                    page.fetch_icon(&url, ICON_PIXELS, move |png| {
-                        // The page moved on to another site meanwhile: the
-                        // icon is not its.
-                        if site_of(&still.url()) != asked_for {
-                            return;
-                        }
-                        sink.send(ViewEvent::Favicon {
-                            data_url: png.and_then(|png| icon_data_url(&png)),
-                        });
-                    });
-                }
+                let candidates = super::icons::icon_candidates(&page_url, &urls);
+                let asked_for = super::icons::site_of(&page_url);
+                fetch_first_icon(page, candidates, asked_for, sink.clone());
             }
-            // None the browser can show: the icon it keeps for the site stays.
         }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
         Cef::Loading {
@@ -2405,25 +2391,43 @@ fn classify_ipc_message(
     IpcOutcome::Rejected
 }
 
-/// Picks the favicon URL to fetch for `page_url`, blocking `http://` icon
-/// requests from `https://` pages to avoid mixed-content/tracker leaks.
-fn favicon_url_for_page(page_url: &str, urls: &[String]) -> Option<String> {
-    let page_is_https =
-        url::Url::parse(page_url).is_ok_and(|parsed| parsed.scheme().eq_ignore_ascii_case("https"));
-    if !page_is_https {
-        return super::icons::icon_to_fetch(urls);
+/// Fetches the first of `candidates` that gives an icon, one after the
+/// other (an icon the engine cannot draw, or one that is gone, is followed
+/// by the next), and tells the tab. The page moved on to another site
+/// meanwhile: the icon is not its, and nothing is told. None of them gave
+/// one: the tab is told so, and keeps the icon it knows for the site.
+fn fetch_first_icon(
+    page: cef_view::ContentView,
+    mut candidates: Vec<String>,
+    asked_for: Option<(String, String)>,
+    sink: ViewSink,
+) {
+    use super::icons::{icon_data_url, site_of, ICON_PIXELS};
+    if site_of(&page.url()) != asked_for {
+        return;
     }
-    let filtered: Vec<String> = urls
-        .iter()
-        .filter(|url| !url.to_ascii_lowercase().starts_with("http://"))
-        .cloned()
-        .collect();
-    super::icons::icon_to_fetch(&filtered)
+    if candidates.is_empty() {
+        sink.send(ViewEvent::Favicon { data_url: None });
+        return;
+    }
+    let url = candidates.remove(0);
+    let still = page.clone();
+    page.fetch_icon(&url, ICON_PIXELS, move |png| {
+        if site_of(&still.url()) != asked_for {
+            return;
+        }
+        match png.and_then(|png| icon_data_url(&png)) {
+            Some(data_url) => sink.send(ViewEvent::Favicon {
+                data_url: Some(data_url),
+            }),
+            None => fetch_first_icon(still, candidates, asked_for, sink),
+        }
+    });
 }
 
 #[cfg(test)]
 mod policy_tests {
-    use super::{classify_ipc_message, context_webrtc_policy, favicon_url_for_page, IpcOutcome};
+    use super::{classify_ipc_message, context_webrtc_policy, IpcOutcome};
     use crate::{
         navigation::internal::UrlFlavor, passwords::assist::LoginMessage,
         security::attribution::Attribution,
@@ -2452,37 +2456,6 @@ mod policy_tests {
             "default"
         );
         assert!(context_webrtc_policy("--force-webrtc-ip-handling-policy=invalid", false).is_err());
-    }
-
-    #[test]
-    fn https_pages_block_http_favicon_fetches() {
-        let urls = vec![
-            "http://tracker.example/pixel.ico".to_string(),
-            "https://example.com/favicon.png".to_string(),
-        ];
-        assert_eq!(
-            favicon_url_for_page("https://example.com/page", &urls).as_deref(),
-            Some("https://example.com/favicon.png")
-        );
-        assert_eq!(
-            favicon_url_for_page(
-                "https://example.com/page",
-                &["http://tracker.example/pixel.ico".to_string()]
-            ),
-            None
-        );
-        assert_eq!(
-            favicon_url_for_page(
-                "https://example.com/page",
-                &["data:image/png;base64,AA".to_string()]
-            )
-            .as_deref(),
-            Some("data:image/png;base64,AA")
-        );
-        assert_eq!(
-            favicon_url_for_page("http://example.com/page", &urls).as_deref(),
-            Some("http://tracker.example/pixel.ico")
-        );
     }
 
     #[test]

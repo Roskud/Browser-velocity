@@ -135,8 +135,17 @@ export function initial(text) {
  */
 export function favicon(dataUrl, label) {
   if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
-    return h("img.favicon", { src: dataUrl, alt: "", draggable: false });
+    // An icon the engine cannot draw (damaged, of a kind it has no
+    // decoder for) gives way to the letter, never a broken image.
+    const img = h("img.favicon", { src: dataUrl, alt: "", draggable: false });
+    img.addEventListener("error", () => img.replaceWith(letterTile(label)), { once: true });
+    return img;
   }
+  return letterTile(label);
+}
+
+/** The letter tile of a site with no icon: its first letter, a hue of its own. */
+function letterTile(label) {
   const name = (label || "").replace(/^(https?:\/\/)?(www\.)?/, "");
   const letter = initial(name) || "•";
   // A colour of its own for each site, so letters are told apart.
