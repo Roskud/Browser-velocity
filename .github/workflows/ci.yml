@@ -350,10 +350,10 @@ jobs:
           # Extensions start as they do: given a while, then looked at.
           Start-Sleep -Seconds 12
           # Then idle: what the browser's processes use over 5 s.
-          $cpu = { (Get-Process velocity -ErrorAction SilentlyContinue | Measure-Object -Property TotalProcessorTime -Sum).Sum }
+          $cpu = { $ms = 0.0; Get-Process velocity -ErrorAction SilentlyContinue | ForEach-Object { $ms += $_.TotalProcessorTime.TotalMilliseconds }; $ms }
           $before = (& $cpu)
           Start-Sleep -Seconds 5
-          $idle = ((& $cpu) - $before).TotalMilliseconds
+          $idle = (& $cpu) - $before
           Write-Host ("idle: the browser's processes used {0:N0} ms of processor time in 5 s ({1:N1} % of one core)" -f $idle, ($idle / 50))
           $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
           $shown = [Shown]::Of((& $pids), $handles)
