@@ -305,6 +305,11 @@ impl BrowserWindow {
             return;
         };
         let (header, page) = page_tools::peek_bounds(content);
+        // Laid out again for many reasons (the toolbar's height reported
+        // anew): the preview moves only when its place changes.
+        if peek.header == header {
+            return;
+        }
         peek.header = header;
         peek.view.set_bounds(page);
         self.move_overlay_anchor(PEEK_POPUP, header);
