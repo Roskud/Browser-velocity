@@ -970,6 +970,7 @@ impl App {
                 }
                 let (context, extension) = (bridge.context.clone(), bridge.extension.clone());
                 self.extension_windows.calls += 1;
+                super::watchdog::note(&format!("an extension's call: {}", call.method));
                 // Only the extension's own pages and background: the bridge
                 // turns away anything else, and so does the host.
                 if extension_of_url(&call.from) != Some(extension.as_str()) {
@@ -1031,6 +1032,7 @@ impl App {
             .actions
             .entry(extension.to_string())
             .or_default();
+        let before = entry.clone();
         match method {
             "action.setBadgeText" => {
                 entry.set_badge_text(details.get("text").and_then(Value::as_str));
@@ -1043,6 +1045,14 @@ impl App {
                 entry.set_title(details.get("title").and_then(Value::as_str));
             }
             _ => return Err(format!("unknown action method: {method}")),
+        }
+        // The same badge set again (as extensions do on every event they
+        // hear) changes nothing on the toolbar: it is not redrawn for it.
+        if *entry == before {
+            if entry.is_empty() {
+                self.extension_windows.actions.remove(extension);
+            }
+            return Ok(Value::Null);
         }
         if entry.is_empty() {
             self.extension_windows.actions.remove(extension);

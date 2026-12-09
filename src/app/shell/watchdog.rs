@@ -264,7 +264,7 @@ pub fn tally_turn(more: impl FnOnce() -> String) {
     top.sort_by(|a, b| b.1.cmp(&a.1));
     let top: Vec<String> = top
         .into_iter()
-        .take(8)
+        .take(24)
         .map(|(what, count)| format!("{what} x{count}"))
         .collect();
     tracing::info!(
