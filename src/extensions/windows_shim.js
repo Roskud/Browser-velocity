@@ -462,12 +462,19 @@
 
   // The engine has set its own APIs again (see `installWindows`): this
   // script's go back in their place, once the engine is done.
+  //
+  // The engine sets them again on a thread of its own, a moment after it
+  // was told to (and after this script may have heard of it): put back
+  // then, and again a little later - each time nothing where they still
+  // are this script's.
   function reinstall() {
-    setTimeout(() => {
-      installWindows();
-      installTabs();
-      installActions();
-    });
+    for (const delay of [0, 500, 2000]) {
+      setTimeout(() => {
+        installWindows();
+        installTabs();
+        installActions();
+      }, delay);
+    }
   }
   try {
     if (api.permissions && api.permissions.onAdded) api.permissions.onAdded.addListener(reinstall);
