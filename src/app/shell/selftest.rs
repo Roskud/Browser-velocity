@@ -6039,9 +6039,11 @@ fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
                 return Poll::Pending;
             }
             let covers = win.window.fullscreen().is_some();
-            let toolbar = win.chrome_height();
-            check.note = format!("full screen: the window covers the screen: {covers}, the toolbar's height {toolbar}");
-            if !covers || toolbar > 0.5 {
+            let toolbar = win.chrome_view().is_shown();
+            check.note = format!(
+                "full screen: the window covers the screen: {covers}, the toolbar shown: {toolbar}"
+            );
+            if !covers || toolbar {
                 return Poll::Fail(format!(
                     "the page went full screen, but not the window alone with it ({})",
                     check.note
@@ -6059,7 +6061,7 @@ fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
             }
             let back = !win.page_fullscreen
                 && win.window.fullscreen().is_none()
-                && win.chrome_height() > 10.0;
+                && win.chrome_view().is_shown();
             let (tab, front) = (check.tab, check.front);
             let note = check.note.clone();
             win.close_tab(core, tab);
