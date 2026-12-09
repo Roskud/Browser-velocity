@@ -1110,3 +1110,22 @@ pre.pac {
 .preset-summary.warn {
   color: var(--warn);
 }
+
+/* The note of a proxy line pasted into the address. */
+.form .paste-hint {
+  margin-top: -8px;
+  line-height: 1.5;
+  color: var(--text-3);
+  font-size: var(--font-size-s);
+}
+.form .paste-note:empty {
+  display: none;
+}
+.form .paste-note {
+  margin-top: -8px;
+  color: var(--ok);
+  font-size: var(--font-size-s);
+}
+.form .paste-note.warn {
+  color: var(--warn);
+}

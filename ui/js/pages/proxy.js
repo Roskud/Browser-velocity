@@ -29,6 +29,7 @@ import {
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
+import { parseProxyLine } from "../lib/proxy-line.js";
 import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, rulesForPresets, mergePresets } from "../lib/presets.js";
 
 const info = await initPage("page.proxy");
@@ -1747,6 +1748,32 @@ async function editProxy(proxy) {
   username.addEventListener("input", refreshNotes);
   refreshNotes();
 
+  // A whole proxy pasted into the address - "login:password@host:port",
+  // "socks5://…", "host:port:login:password" - fills the fields it names.
+  // A line without a login keeps the login and password typed; anything
+  // else is pasted as text.
+  const pasteNote = h("div.paste-note", { attrs: { "aria-live": "polite" } });
+  host.addEventListener("paste", (event) => {
+    const text = event.clipboardData ? event.clipboardData.getData("text") : "";
+    const parsed = parseProxyLine(text);
+    if (!parsed) return;
+    event.preventDefault();
+    if (parsed.kind && parsed.kind !== kind.value) kind.value = parsed.kind;
+    host.value = parsed.host;
+    port.value = String(parsed.port);
+    if (parsed.username !== null) {
+      username.value = parsed.username;
+      password.value = parsed.password;
+      clearPassword.checked = false;
+    }
+    refreshNotes();
+    pasteNote.textContent =
+      parsed.scheme && !parsed.kind
+        ? t("pm.paste.unsupported", { scheme: parsed.scheme.toUpperCase() })
+        : t(parsed.username !== null ? "pm.paste.filled_auth" : "pm.paste.filled");
+    pasteNote.classList.toggle("warn", !!(parsed.scheme && !parsed.kind));
+  });
+
   const collect = () => {
     const input = {
       name: name.value,
@@ -1778,6 +1805,8 @@ async function editProxy(proxy) {
           h("label.field", h("span.field-label", { text: t("pm.field.host") }), host),
           h("label.field.fixed.port", h("span.field-label", { text: t("pm.field.port") }), port)
         ),
+        h("div.paste-hint", { text: t("pm.paste.hint") }),
+        pasteNote,
         h(
           "div.form-row",
           h("label.field", h("span.field-label", { text: t("pm.field.username") }), username),
