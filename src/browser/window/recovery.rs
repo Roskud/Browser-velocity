@@ -212,6 +212,10 @@ impl BrowserWindow {
             "recovering the window from an engine failure"
         );
         self.close_extension_popup("the engine process ended", false);
+        // A link preview in that context died with it.
+        if self.peek_context().as_deref() == Some(context) {
+            self.close_peek(core, "the engine process ended");
+        }
         if default {
             self.drop_overlay(core, "the engine process ended");
             self.spare = None;

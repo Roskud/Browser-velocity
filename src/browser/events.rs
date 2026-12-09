@@ -2552,6 +2552,8 @@ impl BrowserWindow {
             return;
         }
         self.spare = None;
+        // A link preview's page is made as a tab's was: it goes too.
+        self.close_peek(core, "the tabs' views are made again");
         let active = self.strip.active_id();
         let ids: Vec<TabId> = self.views.keys().copied().collect();
         for id in ids {

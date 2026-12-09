@@ -67,6 +67,18 @@ test.describe("Link Peek in the page", () => {
     expect(await sent(page)).toEqual([]);
   });
 
+  test("Shift+click on a link is a click, not a preview", async ({ page }) => {
+    await webPage(page);
+    await page.route("**/next.html*", (route) => route.fulfill({ contentType: "text/html", body: "next" }));
+    await page.hover("#link");
+    await page.keyboard.down("Shift");
+    await page.mouse.down();
+    await page.waitForTimeout(450);
+    await page.mouse.up();
+    await page.keyboard.up("Shift");
+    expect(await sent(page)).toEqual([]);
+  });
+
   test("with Alt chosen, Alt previews and Shift does not; turned off, nothing does", async ({ page }) => {
     await webPage(page, { key: "alt" });
     await page.hover("#link");

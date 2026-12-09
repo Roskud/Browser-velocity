@@ -96,6 +96,10 @@
         cancel();
         sent = "";
       });
+      // Shift+click (a link in a new window) and Alt+click are clicks, not
+      // a look: a press of the mouse before the preview is asked for
+      // cancels it.
+      listen(document, "mousedown", cancel, true);
     }
 
     // ---------------------------------------------------- Smart Selection --
