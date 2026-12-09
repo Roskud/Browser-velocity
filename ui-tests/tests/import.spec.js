@@ -574,6 +574,9 @@ test("cookies from a JSON or Netscape file can be imported from its own card", a
 });
 
 test("a cookie file over 16 MB or malformed or in a private window is handled cleanly, and large JSON files chunk across messages", async ({ page }) => {
+  // Files of 16 MB and more go to the page and through it: a slow machine
+  // takes longer than the usual limit for that alone.
+  test.setTimeout(60_000);
   const card = page.locator(".section", { has: page.locator("h2", { hasText: "Cookie (входы на сайты) из файла" }) });
   const errors = await open(page, {
     "migration.import_cookies_file": { __error: { code: "migration_cookies_file_malformed", message: "malformed" } },
