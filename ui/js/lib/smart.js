@@ -33,6 +33,8 @@ export function parseNumber(text) {
 /** A value as the bar shows it: at most 10 significant digits, no "1e-7" for small sums. */
 export function formatNumber(value, locale) {
   if (!Number.isFinite(value)) return "";
+  // "-0" (of "-0 * 5") is shown as nought.
+  if (Object.is(value, -0)) value = 0;
   const abs = Math.abs(value);
   if (abs !== 0 && (abs >= 1e15 || abs < 1e-6)) return value.toPrecision(6).replace(/\.?0+e/, "e");
   const rounded = Number(value.toPrecision(10));

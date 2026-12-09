@@ -113,11 +113,12 @@ test("text that is not a quantity converts to nothing", async ({ page }) => {
 });
 
 test("values are shown readably", async ({ page }) => {
-  const results = await smart(page, `(lib) => [lib.formatNumber(0.1 + 0.2, "en"), lib.formatNumber(12345.5, "en"), lib.formatNumber(12345.5, "ru"), lib.formatNumber(1/3, "en"), lib.formatNumber(1e20, "en"), lib.formatNumber(NaN, "en")]`);
+  const results = await smart(page, `(lib) => [lib.formatNumber(0.1 + 0.2, "en"), lib.formatNumber(12345.5, "en"), lib.formatNumber(12345.5, "ru"), lib.formatNumber(1/3, "en"), lib.formatNumber(1e20, "en"), lib.formatNumber(NaN, "en"), lib.formatNumber(-0, "en")]`);
   expect(results[0]).toBe("0.3");
   expect(results[1]).toBe("12,345.5");
   expect(results[2].replace(/\s/g, " ")).toBe("12 345,5");
   expect(results[3]).toBe("0.3333333333");
   expect(results[4]).toBe("1.00000e+20".replace(/\.?0+e/, "e"));
   expect(results[5]).toBe("");
+  expect(results[6]).toBe("0");
 });
