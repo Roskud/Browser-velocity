@@ -1896,8 +1896,11 @@ impl App {
         // process ends, so nothing is left half-way in a write-ahead log.
         self.core.db.close(Duration::from_secs(5));
         self.core.global_db.close(Duration::from_secs(2));
-        // Dropping the windows closes their WebViews.
+        // Dropping the windows closes their WebViews - and the extensions'
+        // bridges and windows theirs: the engine stops only once every page
+        // of its has closed, and waited for these in vain.
         self.windows.clear();
+        self.extension_windows = extension_windows::ExtensionWindows::default();
         self.exit_code = Some(code);
     }
 

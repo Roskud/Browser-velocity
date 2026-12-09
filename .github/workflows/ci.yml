@@ -340,6 +340,9 @@ jobs:
           }
           '@
           $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest-with-extensions'
+          $log = Join-Path $data 'logs\velocity.log'
+          # The log goes on from the self-test's run: only what follows is read.
+          $logFrom = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
           $watch = [Diagnostics.Stopwatch]::StartNew()
           $process = Start-Process -FilePath .\target\release\velocity.exe `
             -ArgumentList '--user-data-dir', $data, '--log-level', 'debug', '--allow-extensions' -PassThru
@@ -388,22 +391,28 @@ jobs:
           $shown = [Shown]::Of((& $pids), $handles)
           Write-Host "first window after $first ms; shown now: $($shown.Count)"
           $shown | ForEach-Object { Write-Host "  $_" }
+          # Closed as a user closes it: it ends soon, and in order.
+          $closing = [Diagnostics.Stopwatch]::StartNew()
           foreach ($hwnd in $handles) { [void][Shown]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
-          if (-not $process.WaitForExit(30000)) { Write-Host "::warning::the browser did not close"; $process.Kill() }
-          $log = Join-Path $data 'logs\velocity.log'
-          $stalls = if (Test-Path $log) { @(Select-String -Path $log -Pattern 'the browser is not responding') } else { @() }
-          $stalls | ForEach-Object { Write-Host "  $($_.Line)" }
-          if (Test-Path $log) {
+          $closed = $process.WaitForExit(30000)
+          if (-not $closed) { $process.Kill() }
+          Write-Host "closed in $($closing.ElapsedMilliseconds) ms, exit code $(if ($closed) { $process.ExitCode } else { 'none: killed' })"
+          $lines = if (Test-Path $log) { @(Get-Content $log | Select-Object -Skip $logFrom) } else { @() }
+          $stalls = @($lines | Where-Object { $_ -match 'the browser is not responding' })
+          $stalls | ForEach-Object { Write-Host "  $_" }
+          if ($lines.Count -gt 0) {
             Write-Host "the browser's thread, when busy:"
-            Select-String -Path $log -Pattern 'was busy over the last 10 s' | Select-Object -Last 8 | ForEach-Object { Write-Host "  $($_.Line)" }
+            $lines | Where-Object { $_ -match 'was busy over the last 10 s' } | Select-Object -Last 8 | ForEach-Object { Write-Host "  $_" }
             Write-Host "the browser's log, its most frequent lines:"
-            Get-Content $log | ForEach-Object { ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Substring(0, [Math]::Min(160, ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Length)) } |
+            $lines | ForEach-Object { ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Substring(0, [Math]::Min(160, ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Length)) } |
               Group-Object | Sort-Object Count -Descending | Select-Object -First 25 | ForEach-Object { Write-Host ("  {0,6} {1}" -f $_.Count, $_.Name) }
           }
           if (-not $first) { Write-Host "::error::no window was shown in 30 s"; exit 1 }
           if ($first -gt 5000) { Write-Host "::error::the first window took $first ms"; exit 1 }
           if ($shown.Count -ne 1) { Write-Host "::error::$($shown.Count) windows are shown, not the browser's one"; exit 1 }
           if ($stalls.Count -gt 0) { Write-Host "::error::the browser stopped responding while it started"; exit 1 }
+          if (-not $closed -or $process.ExitCode -ne 0) { Write-Host "::error::the browser did not close in order"; exit 1 }
+          if ($closing.ElapsedMilliseconds -gt 5000) { Write-Host "::error::the browser took $($closing.ElapsedMilliseconds) ms to close"; exit 1 }
           if ($idle -gt 1000) { Write-Host "::error::idle with the user's extensions, the browser used $([int]$idle) ms of processor time in 5 s"; exit 1 }
 
       # Windows ending its session (shut down, restart, sign out) - or Restart
