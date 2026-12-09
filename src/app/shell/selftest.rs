@@ -4282,6 +4282,9 @@ struct SwitchCheck {
     since: Option<Instant>,
     popup: String,
     seen: Value,
+    /// Its window was opened again once, closed by something else as it
+    /// was (an extension's page opened in a tab in front): why.
+    reopened: Option<&'static str>,
     notes: Vec<String>,
 }
 
@@ -4484,6 +4487,35 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                             check.asked = Some(Instant::now());
                         }
                     }
+                    // Closed by another tab brought to the front (a page an
+                    // extension opens late, as Chrome closes the window
+                    // then too): its tab in front again, opened once more.
+                    let closed_by = win.extension_popup_last_close();
+                    if win.extension_popup_view().is_none()
+                        && check.reopened.is_none()
+                        && matches!(
+                            closed_by,
+                            Some(
+                                "another tab was activated"
+                                    | "the page got the focus"
+                                    | "it opened a tab"
+                            )
+                        )
+                    {
+                        check.reopened = closed_by;
+                        check.phase = 1;
+                        check.since = Some(Instant::now());
+                        check.asked = None;
+                        let core = &mut app.core;
+                        if let Some(win) = app
+                            .windows
+                            .values_mut()
+                            .find(|win| win.strip.get(tab).is_some())
+                        {
+                            win.activate_tab(core, tab);
+                        }
+                        return Poll::Pending;
+                    }
                     if waited(check, 15_000) {
                         return Poll::Fail(format!(
                             "the extension's window did not say what it did (what its page had last: {seen:?}; the window open: {}; it closed last because {:?})",
@@ -4624,6 +4656,11 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         _ => {
             if report.is_none() {
                 return Poll::Pending;
+            }
+            if let Some(why) = check.reopened {
+                check.notes.push(format!(
+                    "its window was opened a second time, the first closed as {why} (another tab came to the front)"
+                ));
             }
             Poll::Pass(check.notes.join("; "))
         }
