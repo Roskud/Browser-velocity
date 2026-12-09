@@ -589,6 +589,12 @@ fn serve(
             "",
             FULLSCREEN_PAGE.as_bytes().to_vec(),
         ),
+        "/media" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            MEDIA_PAGE.as_bytes().to_vec(),
+        ),
         "/typing" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -695,6 +701,7 @@ pub struct SelfTest {
     typing_latency: Option<TypingLatencyCheck>,
     viewer: Option<ViewerCheck>,
     fullscreen: Option<ViewerCheck>,
+    media: Option<ViewerCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1318,6 +1325,11 @@ impl SelfTest {
                     run: step_page_fullscreen,
                 },
                 Step {
+                    name: "a_video_is_recorded_and_played",
+                    timeout: second(30),
+                    run: step_media_plays,
+                },
+                Step {
                     name: "keys_reach_the_page_at_once_after_idling",
                     timeout: second(30),
                     run: step_typing_latency,
@@ -1435,6 +1447,7 @@ impl SelfTest {
             typing_latency: None,
             viewer: None,
             fullscreen: None,
+            media: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -6120,6 +6133,127 @@ fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
             Poll::Pass(format!("a click made the page full screen ({note}); Escape brought the window back with its toolbar"))
         }
     }
+}
+
+/// A page that records two seconds of a drawing as a video (the engine's
+/// encoder), then plays it back muted (its decoder and the screen), and says
+/// how that went in `window.__media`.
+const MEDIA_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Media</title></head>
+<body><canvas id="c" width="320" height="180"></canvas><video id="v" muted playsinline width="320" height="180"></video>
+<script>
+window.__media = { stage: "recording" };
+(async () => {
+  try {
+    const canvas = document.getElementById("c");
+    const g = canvas.getContext("2d");
+    let n = 0;
+    const draw = () => { g.fillStyle = `hsl(${(n * 7) % 360} 70% 50%)`; g.fillRect(0, 0, 320, 180); g.fillStyle = "#fff"; g.fillText(String(n++), 150, 90); };
+    const timer = setInterval(draw, 33);
+    const recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: "video/webm;codecs=vp8" });
+    const parts = [];
+    recorder.ondataavailable = (e) => parts.push(e.data);
+    const stopped = new Promise((resolve) => (recorder.onstop = resolve));
+    recorder.start(250);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    recorder.stop();
+    await stopped;
+    clearInterval(timer);
+    const blob = new Blob(parts, { type: "video/webm" });
+    window.__media = { stage: "playing", bytes: blob.size };
+    const video = document.getElementById("v");
+    video.src = URL.createObjectURL(blob);
+    let painted = 0;
+    const count = () => { painted += 1; video.requestVideoFrameCallback(count); };
+    video.requestVideoFrameCallback(count);
+    await video.play();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const quality = video.getVideoPlaybackQuality();
+    window.__media = { stage: "done", bytes: blob.size, time: Math.round(video.currentTime * 1000), painted, decoded: quality.totalVideoFrames, dropped: quality.droppedVideoFrames, width: video.videoWidth };
+  } catch (error) {
+    window.__media = { stage: "failed", error: String((error && error.message) || error) };
+  }
+})();
+</script></body></html>"##;
+
+/// A video is made and played back in a page: the engine encodes, decodes
+/// and shows it, and the playback moves on.
+fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/media"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.media = Some(ViewerCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            downloads_before: 0,
+            note: String::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.media.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(answer) = answer {
+        let text: String = serde_json::from_str(&answer).unwrap_or(answer);
+        let report: Value = serde_json::from_str(&text).unwrap_or_default();
+        let stage = report["stage"].as_str().unwrap_or("");
+        if stage == "done" || stage == "failed" || check.since.elapsed() > Duration::from_secs(20) {
+            let (tab, front) = (check.tab, check.front);
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            let number = |key: &str| report[key].as_i64().unwrap_or(-1);
+            let line = format!(
+                "a video of {} bytes was recorded and played: {} ms in 1.5 s, {} frame(s) painted, {} decoded, {} dropped, {} px wide",
+                number("bytes"),
+                number("time"),
+                number("painted"),
+                number("decoded"),
+                number("dropped"),
+                number("width")
+            );
+            if stage != "done" {
+                return Poll::Fail(format!("the video did not play: {text}"));
+            }
+            if number("time") < 1000 || number("painted") < 20 || number("width") != 320 {
+                return Poll::Fail(format!("the video did not play on: {line}"));
+            }
+            return Poll::Pass(line);
+        }
+    }
+    if check.since.elapsed() < Duration::from_secs(5)
+        || check.phase == 1 && check.since.elapsed() < Duration::from_millis(5500)
+    {
+        return Poll::Pending;
+    }
+    if let Some(view) = win.view(check.tab) {
+        let slot = check.answer.clone();
+        view.eval_with_result("JSON.stringify(window.__media || {})", move |answer| {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(answer);
+            }
+        });
+    }
+    check.phase = 1;
+    Poll::Pending
 }
 
 struct TabMoveCheck {
