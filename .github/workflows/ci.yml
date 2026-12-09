@@ -406,6 +406,22 @@ jobs:
           $null = & $measure '12 s after the start'
           Start-Sleep -Seconds 20
           $idle = & $measure '37 s after the start'
+          # A while of browsing: real sites, each opened as a link from
+          # another program opens one (the address handed to the browser
+          # that runs). Then: memory, and the processor at rest again.
+          $memory = { [math]::Round(((Get-Process velocity -ErrorAction SilentlyContinue | Measure-Object -Property PrivateMemorySize64 -Sum).Sum) / 1MB) }
+          $memoryBefore = & $memory
+          $sites = @('https://en.wikipedia.org/wiki/Web_browser', 'https://www.youtube.com/', 'https://github.com/', 'https://news.ycombinator.com/', 'https://www.reddit.com/', 'https://developer.mozilla.org/', 'https://www.bbc.com/', 'https://stackoverflow.com/questions')
+          $browsingFrom = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
+          foreach ($site in $sites) {
+            Start-Process -FilePath .\target\release\velocity.exe -ArgumentList '--user-data-dir', $data, '--allow-extensions', $site | Out-Null
+            Start-Sleep -Seconds 8
+          }
+          $handedOver = if (Test-Path $log) { @(Get-Content $log | Select-Object -Skip $browsingFrom | Where-Object { $_ -match 'a tab.s page loaded' -and $_ -match 'https://' }).Count } else { 0 }
+          $memoryAfter = & $memory
+          Start-Sleep -Seconds 10
+          $afterBrowsing = & $measure 'at rest after browsing'
+          Write-Host "browsing: $($sites.Count) sites handed to the browser that runs, $handedOver page loads of them seen; the browser's memory $memoryBefore MB before, $memoryAfter MB after"
           $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
           $shown = [Shown]::Of((& $pids), $handles)
           Write-Host "first window after $first ms; shown now: $($shown.Count)"
@@ -439,6 +455,8 @@ jobs:
           if ($stillShown -ne 0) { Write-Host "::error::its window was closed, yet $stillShown window(s) are shown"; exit 1 }
           if (-not $closed -or $process.ExitCode -ne 0) { Write-Host "::error::the browser did not close in order"; exit 1 }
           if ($closing.ElapsedMilliseconds -gt 5000) { Write-Host "::error::the browser took $($closing.ElapsedMilliseconds) ms to close"; exit 1 }
+          if ($handedOver -lt $sites.Count) { Write-Host "::error::of $($sites.Count) sites handed to the browser, $handedOver loaded"; exit 1 }
+          if ($afterBrowsing -gt 2500) { Write-Host "::error::at rest after browsing, the browser used $([int]$afterBrowsing) ms of processor time in 5 s"; exit 1 }
           if ($idle -gt 1000) { Write-Host "::error::idle with the user's extensions, the browser used $([int]$idle) ms of processor time in 5 s"; exit 1 }
 
       # Windows ending its session (shut down, restart, sign out) - or Restart
