@@ -582,6 +582,13 @@ fn serve(
             // one every 100 ms (a hidden page's timers run once a second).
             b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Ticking</title></head><body><script>let last = Date.now(); window.__gap = 0; setInterval(() => { const now = Date.now(); window.__gap = Math.max(window.__gap, now - last); last = now; }, 100);</script></body></html>".to_vec(),
         ),
+        "/doc.pdf" => ("200 OK", "application/pdf", "", TINY_PDF.to_vec()),
+        "/fullscreen" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            FULLSCREEN_PAGE.as_bytes().to_vec(),
+        ),
         "/typing" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -686,6 +693,8 @@ pub struct SelfTest {
     after_idle: Option<AfterIdleCheck>,
     back: Option<BackCheck>,
     typing_latency: Option<TypingLatencyCheck>,
+    viewer: Option<ViewerCheck>,
+    fullscreen: Option<ViewerCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1299,6 +1308,16 @@ impl SelfTest {
                     run: step_dozen_tabs,
                 },
                 Step {
+                    name: "a_pdf_opens_in_its_tab",
+                    timeout: second(30),
+                    run: step_pdf_in_tab,
+                },
+                Step {
+                    name: "a_page_goes_full_screen_and_escape_brings_it_back",
+                    timeout: second(20),
+                    run: step_page_fullscreen,
+                },
+                Step {
                     name: "keys_reach_the_page_at_once_after_idling",
                     timeout: second(30),
                     run: step_typing_latency,
@@ -1414,6 +1433,8 @@ impl SelfTest {
             after_idle: None,
             back: None,
             typing_latency: None,
+            viewer: None,
+            fullscreen: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -3036,6 +3057,31 @@ mod system_input {
         on.as_bool()
     }
 
+    /// Presses and lets go of the key `vk` of the system's (Escape, ...).
+    pub fn press_key(vk: u16) {
+        let key = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: inputs of the size given.
+        unsafe {
+            SendInput(
+                &[key(false), key(true)],
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
     /// Types `text` as keys of the system's.
     pub fn type_text(text: &str) {
         let mut inputs = Vec::new();
@@ -3261,6 +3307,8 @@ mod system_input {
     }
 
     pub fn type_text(_text: &str) {}
+
+    pub fn press_key(_vk: u16) {}
 
     pub fn animations_on() -> bool {
         false
@@ -5815,6 +5863,211 @@ fn step_typing_latency(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
                 return Poll::Fail(format!("a key waited before it reached the page: {line}"));
             }
             Poll::Pass(line)
+        }
+    }
+}
+
+/// The smallest PDF of one empty page that viewers open.
+const TINY_PDF: &[u8] = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+
+/// A page that goes full screen when clicked anywhere, as a video does.
+const FULLSCREEN_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Full screen</title></head>
+<body style="margin:0"><button id="go" style="position:fixed;inset:0;width:100%;height:100%;font-size:30px">Full screen</button>
+<script>document.getElementById("go").addEventListener("click", () => document.documentElement.requestFullscreen());</script></body></html>"#;
+
+struct ViewerCheck {
+    phase: u8,
+    tab: TabId,
+    front: TabId,
+    since: Instant,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    downloads_before: usize,
+    note: String,
+}
+
+/// A PDF opens in its tab, shown by the engine's viewer, as in Chrome - not
+/// as a download.
+fn step_pdf_in_tab(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let downloads_before = win.downloads.len();
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/doc.pdf"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.viewer = Some(ViewerCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            downloads_before,
+            note: String::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.viewer.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(loading) = win.strip.get(check.tab).map(|tab| tab.loading) else {
+        return Poll::Fail("the PDF's tab went (handed to downloads?)".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(answer) = answer {
+        let (tab, front) = (check.tab, check.front);
+        let downloads = win.downloads.len() - check.downloads_before.min(win.downloads.len());
+        win.close_tab(core, tab);
+        win.activate_tab(core, front);
+        let shown = answer.contains("application/pdf");
+        if downloads > 0 || !shown {
+            return Poll::Fail(format!(
+                "the PDF was not shown in its tab: the page says {answer}; downloads begun: {downloads}"
+            ));
+        }
+        return Poll::Pass(format!(
+            "the PDF was shown in its tab by the engine's viewer ({answer}), not downloaded"
+        ));
+    }
+    if (loading || win.view(check.tab).is_none()) && check.since.elapsed() < Duration::from_secs(15)
+    {
+        return Poll::Pending;
+    }
+    if check.phase == 0 {
+        check.phase = 1;
+        if let Some(view) = win.view(check.tab) {
+            let slot = check.answer.clone();
+            view.eval_with_result(
+                "JSON.stringify([document.contentType, document.querySelectorAll('embed').length])",
+                move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                },
+            );
+        }
+    }
+    if check.since.elapsed() > Duration::from_secs(25) {
+        return Poll::Fail("the PDF's page did not answer".into());
+    }
+    let _ = &check.note;
+    Poll::Pending
+}
+
+/// A page goes full screen when the user clicks it (as a video's button
+/// does): the window covers the screen with the page alone; Escape brings
+/// the window back as it was.
+fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("clicked as the system clicks on Windows only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/fullscreen"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.fullscreen = Some(ViewerCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            downloads_before: 0,
+            note: String::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.fullscreen.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(loading) = win.strip.get(check.tab).map(|tab| tab.loading) else {
+        return Poll::Fail("the page's tab went".into());
+    };
+    match check.phase {
+        0 => {
+            if loading
+                || win.view(check.tab).is_none()
+                || check.since.elapsed() < Duration::from_millis(500)
+            {
+                return Poll::Pending;
+            }
+            let (width, height) = win.logical_size();
+            let top = win.chrome_height();
+            if let Err(err) = system_input::click(win, width / 2.0, top + (height - top) / 2.0) {
+                return Poll::Fail(err);
+            }
+            check.phase = 1;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        1 => {
+            if !win.page_fullscreen && check.since.elapsed() < Duration::from_secs(5) {
+                return Poll::Pending;
+            }
+            if !win.page_fullscreen {
+                return Poll::Fail(
+                    "a click on the page's button did not make it full screen".into(),
+                );
+            }
+            if check.since.elapsed() < Duration::from_millis(800) {
+                return Poll::Pending;
+            }
+            let covers = win.window.fullscreen().is_some();
+            let toolbar = win.chrome_height();
+            check.note = format!("full screen: the window covers the screen: {covers}, the toolbar's height {toolbar}");
+            if !covers || toolbar > 0.5 {
+                return Poll::Fail(format!(
+                    "the page went full screen, but not the window alone with it ({})",
+                    check.note
+                ));
+            }
+            // Escape, as a user leaves it.
+            system_input::press_key(0x1B);
+            check.phase = 2;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        _ => {
+            if win.page_fullscreen && check.since.elapsed() < Duration::from_secs(5) {
+                return Poll::Pending;
+            }
+            let back = !win.page_fullscreen
+                && win.window.fullscreen().is_none()
+                && win.chrome_height() > 10.0;
+            let (tab, front) = (check.tab, check.front);
+            let note = check.note.clone();
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            if !back {
+                return Poll::Fail(format!("Escape did not bring the window back ({note})"));
+            }
+            Poll::Pass(format!("a click made the page full screen ({note}); Escape brought the window back with its toolbar"))
         }
     }
 }
