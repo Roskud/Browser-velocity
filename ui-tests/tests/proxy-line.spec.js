@@ -51,6 +51,11 @@ test.describe("parseProxyLine", () => {
     expect(lines[2]).toEqual(proxy({ host: "203.0.113.5", port: 8080, username: "user", password: "pass" }));
   });
 
+  test("an @ in the password of host:port:login:password", async ({ page }) => {
+    const [line] = await parse(page, ["203.0.113.5:8080:user:p@ss"]);
+    expect(line).toEqual(proxy({ host: "203.0.113.5", port: 8080, username: "user", password: "p@ss" }));
+  });
+
   test("a password of digits is not taken for a port", async ({ page }) => {
     const lines = await parse(page, ["203.0.113.5:8080:user:12345", "user:12345:203.0.113.5:8080", "user:12345@proxy.example:3128", "proxy.example:3128@user:12345"]);
     for (const line of lines) expect(line).toMatchObject({ username: "user", password: "12345", port: expect.any(Number) });

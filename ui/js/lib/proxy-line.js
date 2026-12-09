@@ -122,11 +122,12 @@ export function parseProxyLine(text) {
     const first = before.includes("@") ? null : parseHostPort(before);
     if (first && (!address || (surelyHost(first.host) && !surelyHost(address.host)))) {
       const auth = parseAuth(after);
-      return auth ? result(first, auth) : null;
+      if (auth) return result(first, auth);
+    } else if (address) {
+      const auth = parseAuth(before);
+      if (auth) return result(address, auth);
     }
-    if (!address) return null;
-    const auth = parseAuth(before);
-    return auth ? result(address, auth) : null;
+    // Neither: an "@" of the password of "host:port:login:password".
   }
 
   const plain = parseHostPort(rest);
