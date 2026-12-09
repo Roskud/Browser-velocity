@@ -1320,7 +1320,7 @@ impl SelfTest {
                 },
                 Step {
                     name: "extension_opens_a_window_of_its_own",
-                    timeout: second(60),
+                    timeout: second(120),
                     run: step_extension_windows,
                 },
                 Step {
@@ -6206,6 +6206,10 @@ const WINDOWS_EXTENSION_POPOUT_SCRIPT: &str = r#"(async () => {
 "#;
 /// What the host asks the web page: what the extension answered its
 /// content script, once it has.
+/// How long an extension's background is left alone before the engine is
+/// sure to have stopped it (it stops one idle for half a minute).
+const WORKER_SLEEPS_AFTER: Duration = Duration::from_secs(36);
+
 const WINDOWS_PROBE: &str = "document.documentElement.getAttribute('data-velocity-windows')";
 
 /// Progress of `step_extension_windows`.
@@ -6580,6 +6584,81 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
                 }
                 return Poll::Pending;
             }
+            // Then left alone until the engine stops its idle background,
+            // and asked again: the background, started anew for that,
+            // opens Velocity's window still.
+            check.phase = 5;
+            check.since = Some(Instant::now());
+            check.asked = None;
+            Poll::Pending
+        }
+        5 => {
+            if check
+                .since
+                .is_some_and(|since| since.elapsed() < WORKER_SLEEPS_AFTER)
+            {
+                return Poll::Pending;
+            }
+            let again = format!("{web_page}?again=1");
+            let core = &mut app.core;
+            if let Some(win) =
+                main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+            {
+                win.activate_tab(core, tab);
+                win.navigate_display(core, tab, &again, true, false);
+            }
+            check.opened_before = app.extension_windows.opened;
+            check.phase = 6;
+            check.since = Some(Instant::now());
+            Poll::Pending
+        }
+        6 => {
+            let again = format!("{web_page}?again=1");
+            let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+            let result = answer
+                .as_deref()
+                .and_then(|answer| serde_json::from_str::<Value>(answer).ok())
+                .and_then(|answer| answer.as_str().map(str::to_string))
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            let Some(result) = result else {
+                let Some(win) = main_window_id(&app.windows, test.first_tab)
+                    .and_then(|id| app.windows.get(&id))
+                else {
+                    return Poll::Fail("no window".into());
+                };
+                let ready = win
+                    .strip
+                    .get(tab)
+                    .is_some_and(|state| state.url == again && !state.loading);
+                if ready
+                    && check
+                        .asked
+                        .is_none_or(|asked| asked.elapsed() >= Duration::from_millis(400))
+                {
+                    if let Some(view) = win.view(tab) {
+                        let slot = check.answer.clone();
+                        view.eval_with_result(WINDOWS_PROBE, move |answer| {
+                            if let Ok(mut slot) = slot.lock() {
+                                *slot = Some(answer);
+                            }
+                        });
+                        check.asked = Some(Instant::now());
+                    }
+                }
+                return Poll::Pending;
+            };
+            let window = result["created"]["id"].as_i64().unwrap_or(0);
+            let alive = result["alive"].as_i64().unwrap_or(-1);
+            if window < rules::FIRST_WINDOW_ID {
+                return Poll::Fail(format!(
+                    "{}; but after its background slept, the window it opened is not one of Velocity's: {result}",
+                    check.detail
+                ));
+            }
+            check.detail.push_str(&format!(
+                "; left alone {} s, its background started anew ({alive} ms before it answered) and opened Velocity's window ({window}) still",
+                WORKER_SLEEPS_AFTER.as_secs()
+            ));
             // Removed, the bridge goes.
             check.phase = 3;
             let slot = check.report.clone();
