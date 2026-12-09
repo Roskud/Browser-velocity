@@ -400,6 +400,8 @@ pub type NavigationPolicy = Box<dyn Fn(&NavigationRequest) -> bool>;
 struct Pending {
     url: Option<String>,
     scripts: Vec<String>,
+    /// Scripts for every frame of the page, the embedded ones too.
+    frame_scripts: Vec<String>,
     bounds: Option<Pixels>,
     visible: Option<bool>,
     focus: bool,
@@ -1553,6 +1555,9 @@ fn apply(shared: &Shared, pending: Pending) {
     for script in pending.scripts {
         run_script(&browser, &script);
     }
+    for script in pending.frame_scripts {
+        run_script_in_frames(&browser, &script);
+    }
     if pending.focus {
         if let Some(host) = &host {
             host.set_focus(1);
@@ -1561,6 +1566,24 @@ fn apply(shared: &Shared, pending: Pending) {
     if pending.close {
         if let Some(host) = &host {
             host.close_browser(1);
+        }
+    }
+}
+
+/// Runs a script in each frame of the page: the main one and every frame
+/// embedded in it, whatever its site (each in its own context).
+fn run_script_in_frames(browser: &Browser, script: &str) {
+    let mut ids = CefStringList::new();
+    browser.frame_identifiers(Some(&mut ids));
+    let ids: Vec<String> = ids.into_iter().collect();
+    if ids.is_empty() {
+        run_script(browser, script);
+        return;
+    }
+    let code = CefString::from(script);
+    for id in ids {
+        if let Some(frame) = browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
+            frame.execute_java_script(Some(&code), None, 0);
         }
     }
 }
@@ -1910,6 +1933,12 @@ impl ContentView {
     pub fn eval(&self, script: &str) {
         let script = script.to_string();
         self.ask(|pending| pending.scripts.push(script));
+    }
+
+    /// Runs a script in every frame of the page, the embedded ones too.
+    pub fn eval_in_frames(&self, script: &str) {
+        let script = script.to_string();
+        self.ask(|pending| pending.frame_scripts.push(script));
     }
 
     /// Runs a script in the page's main frame; `done` gets its value as

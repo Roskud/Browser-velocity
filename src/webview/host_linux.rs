@@ -706,6 +706,11 @@ impl ContentView {
         }
     }
 
+    /// The dev shell's engine reaches the main frame only.
+    pub fn eval_in_frames(&self, script: &str) {
+        self.eval(script);
+    }
+
     pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
         if let Err(err) = self.webview.evaluate_script_with_callback(script, done) {
             tracing::debug!(%err, "script evaluation failed");

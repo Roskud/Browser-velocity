@@ -1,0 +1,154 @@
+// The volume of a tab, set by the browser (src/browser/volume.rs puts the
+// level in as `s.gain`). Runs in every frame of the page; running it again
+// only changes the level.
+(() => {
+  const s =
+    window.__velocityVolume ||
+    (window.__velocityVolume = { ctx: null, comp: null, nodes: new WeakMap(), base: new WeakMap(), gain: 1, watching: false, armed: false, waking: 0 });
+  s.gain = __VELOCITY_GAIN__;
+  const ownSource = (el) => {
+    const src = el.currentSrc || el.src;
+    if (!src || /^(blob|data|mediastream):/.test(src)) return true;
+    try {
+      return new URL(src, location.href).origin === location.origin || !!el.crossOrigin;
+    } catch (e) {
+      return false;
+    }
+  };
+  const ensureOut = () => {
+    if (!s.comp && s.ctx) {
+      const c = s.ctx.createDynamicsCompressor();
+      c.threshold.value = -3;
+      c.knee.value = 6;
+      c.ratio.value = 12;
+      c.attack.value = 0.003;
+      c.release.value = 0.15;
+      c.connect(s.ctx.destination);
+      s.comp = c;
+    }
+    return s.comp || s.ctx.destination;
+  };
+  // An audio context starts only after the user has clicked or typed in
+  // the page. A start asked for before that is not kept by the engine: it
+  // is asked again at the user's first click or key, and then the media
+  // is routed - the user does not have to set the volume once more.
+  const wake = () => {
+    if (!s.ctx || s.ctx.state === "running") return;
+    const now = Date.now();
+    if (now - s.waking < 1000) return;
+    s.waking = now;
+    s.ctx.resume().then(
+      () => {
+        s.waking = 0;
+        if (s.ctx.state === "running") all();
+      },
+      () => {
+        s.waking = 0;
+      }
+    );
+  };
+  const ready = () => {
+    if (!s.ctx) {
+      try {
+        s.ctx = new AudioContext();
+      } catch (e) {
+        return false;
+      }
+    }
+    if (!s.armed) {
+      s.armed = true;
+      const onGesture = () => {
+        if (s.gain > 1) {
+          s.waking = 0;
+          wake();
+        }
+      };
+      for (const ev of ["pointerdown", "keydown", "touchend"]) window.addEventListener(ev, onGesture, true);
+    }
+    if (s.ctx.state !== "running") wake();
+    return s.ctx.state === "running";
+  };
+  // Above 100% the sound goes through a limiter, so that a boost never
+  // clips; at 100% and below it does not, and the page sounds as it was
+  // made. A change of level glides over a few milliseconds: a jump
+  // clicks in the speakers.
+  const route = (node) => {
+    const out = s.gain > 1 ? ensureOut() : s.ctx.destination;
+    if (node.out !== out) {
+      try {
+        node.disconnect();
+      } catch (e) {}
+      node.connect(out);
+      node.out = out;
+    }
+    try {
+      node.gain.setTargetAtTime(s.gain, s.ctx.currentTime, 0.015);
+    } catch (e) {
+      node.gain.value = s.gain;
+    }
+  };
+  // Quieter than the page plays it needs no audio context at all: the
+  // element's own volume is lowered (from the level the page had set),
+  // which works for media of any site and before any click.
+  const setOwnVolume = (el, factor) => {
+    if (!s.base.has(el)) s.base.set(el, el.volume);
+    const base = s.base.get(el);
+    const wanted = Math.max(0, Math.min(1, base * factor));
+    if (Math.abs(el.volume - wanted) > 0.001) el.volume = wanted;
+    if (factor === 1) s.base.delete(el);
+  };
+  const hook = (el) => {
+    const known = s.nodes.get(el);
+    if (known) {
+      route(known);
+      return "applied";
+    }
+    if (s.gain <= 1) {
+      setOwnVolume(el, s.gain);
+      return "applied";
+    }
+    // A boost: the element plays at the page's own level until it is routed.
+    if (s.base.has(el)) setOwnVolume(el, 1);
+    if (!ownSource(el)) return "cross";
+    if (!ready()) return "click";
+    try {
+      const gain = s.ctx.createGain();
+      gain.gain.value = s.gain;
+      s.ctx.createMediaElementSource(el).connect(gain);
+      route(gain);
+      s.nodes.set(el, gain);
+      return "applied";
+    } catch (e) {
+      return "applied";
+    }
+  };
+  const all = () => Array.from(document.querySelectorAll("video, audio")).map(hook);
+  if (!s.watching) {
+    s.watching = true;
+    for (const ev of ["play", "playing", "loadedmetadata", "canplay"]) {
+      document.addEventListener(
+        ev,
+        (e) => {
+          if (e.target instanceof HTMLMediaElement && (s.gain !== 1 || s.nodes.has(e.target))) hook(e.target);
+        },
+        true
+      );
+    }
+    // Pages that keep changing (feeds, chats) change the document many
+    // times a second: new media is looked for at most a few times a second,
+    // not after every change.
+    let queued = false;
+    new MutationObserver(() => {
+      if (s.gain === 1 || queued) return;
+      queued = true;
+      setTimeout(() => {
+        queued = false;
+        if (s.gain !== 1) all();
+      }, 200);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+  const results = all();
+  if (results.includes("click")) return "click";
+  if (results.length && results.every((r) => r === "cross")) return "cross";
+  return "applied";
+})()

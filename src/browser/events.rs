@@ -251,7 +251,7 @@ impl BrowserWindow {
                 // A tab made louder stays louder on its next page; the page
                 // starts playing with a click of its own, and is louder then.
                 if let (Some(percent), Some(view)) = (louder, self.views.get(&id)) {
-                    view.eval(&super::volume::script(percent));
+                    view.eval_in_frames(&super::volume::script(percent));
                 }
                 self.refresh_history_buttons(id);
                 self.offer_translation(core, id);
@@ -2414,7 +2414,11 @@ impl BrowserWindow {
         };
         let window = self.id();
         let events = core.events.clone();
-        view.eval_with_result(&super::volume::script(percent), move |answer| {
+        let script = super::volume::script(percent);
+        // Every frame follows (a player embedded from another site too);
+        // the main frame's answer says whether the user must click first.
+        view.eval_in_frames(&script);
+        view.eval_with_result(&script, move |answer| {
             let outcome = super::volume::outcome(&answer);
             let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                 let Some(win) = app.windows.get(&window) else {

@@ -1718,6 +1718,11 @@ impl ContentView {
         self.view.eval(script);
     }
 
+    /// Runs a script in every frame of the page, the embedded ones too.
+    pub fn eval_in_frames(&self, script: &str) {
+        self.view.eval_in_frames(script);
+    }
+
     /// Runs a script and passes its value as JSON to `done`.
     pub fn eval_with_result(&self, script: &str, done: impl Fn(String) + Send + 'static) {
         self.view.eval_with_result(script, done);

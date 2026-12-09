@@ -11,7 +11,12 @@
 //!   `blob:` URLs of the page's own, which are fine);
 //! - a page the user has not yet clicked in: its audio context would start
 //!   suspended, and the sound routed into it would stop until a click.
-//!   Then nothing is routed, and the user is told to click the page first.
+//!   Then nothing is routed, the user is told to click the page, and the
+//!   boost follows by itself at that click.
+//!
+//! A tab made quieter (100% and below) needs neither: the media elements'
+//! own volume is lowered. The script runs in every frame of the page, so a
+//! player embedded from another site (an `<iframe>`) follows it too.
 
 /// Supported volume range in percent (0 = silent, 100 = normal, 300 = 3x boost).
 pub const MIN_PERCENT: u16 = 0;
@@ -30,94 +35,17 @@ pub enum Outcome {
 }
 
 /// The script that sets the tab's volume to `percent` (0..=300; 100 = as the
-/// page plays it). Uses a limiter above 100% only, glides between levels
-/// without a click, and keeps following media
-/// elements as tracks change or new elements appear.
+/// page plays it), in a frame of the page (`volume.js`). At 100% and below
+/// it sets the media elements' own volume, which works for media of any
+/// site and before the page was clicked; above, it routes them through a
+/// gain and a limiter, glides between levels without a click, and keeps
+/// following media elements as tracks change or new elements appear.
 pub fn script(percent: u16) -> String {
     let gain = f64::from(percent.clamp(MIN_PERCENT, MAX_PERCENT)) / 100.0;
-    format!(
-        r#"(() => {{
-  const s = window.__velocityVolume || (window.__velocityVolume = {{ ctx: null, comp: null, nodes: new WeakMap(), gain: 1, skipped: 0, watching: false }});
-  s.gain = {gain};
-  const ownSource = (el) => {{
-    const src = el.currentSrc || el.src;
-    if (!src || /^(blob|data|mediastream):/.test(src)) return true;
-    try {{ return new URL(src, location.href).origin === location.origin || !!el.crossOrigin; }} catch (e) {{ return false; }}
-  }};
-  const ensureOut = () => {{
-    if (!s.comp && s.ctx) {{
-      const c = s.ctx.createDynamicsCompressor();
-      c.threshold.value = -3;
-      c.knee.value = 6;
-      c.ratio.value = 12;
-      c.attack.value = 0.003;
-      c.release.value = 0.15;
-      c.connect(s.ctx.destination);
-      s.comp = c;
-    }}
-    return s.comp || s.ctx.destination;
-  }};
-  const ready = () => {{
-    if (!s.ctx) {{
-      try {{ s.ctx = new AudioContext(); }} catch (e) {{ return false; }}
-    }}
-    if (s.ctx.state !== 'running' && !s.waking) {{
-      s.waking = true;
-      s.ctx.resume().then(() => {{ s.waking = false; if (s.ctx.state === 'running') all(); }}, () => {{ s.waking = false; }});
-    }}
-    return s.ctx.state === 'running';
-  }};
-  // Above 100% the sound goes through a limiter, so that a boost never
-  // clips; at 100% and below it does not, and the page sounds as it was
-  // made. A change of level glides over a few milliseconds: a jump
-  // clicks in the speakers.
-  const route = (node) => {{
-    const out = s.gain > 1 ? ensureOut() : s.ctx.destination;
-    if (node.out !== out) {{
-      try {{ node.disconnect(); }} catch (e) {{}}
-      node.connect(out);
-      node.out = out;
-    }}
-    try {{ node.gain.setTargetAtTime(s.gain, s.ctx.currentTime, 0.015); }} catch (e) {{ node.gain.value = s.gain; }}
-  }};
-  const hook = (el) => {{
-    const known = s.nodes.get(el);
-    if (known) {{ route(known); return 'applied'; }}
-    if (s.gain === 1) return 'applied';
-    if (!ownSource(el)) {{ s.skipped += 1; return 'cross'; }}
-    if (!ready()) return 'click';
-    try {{
-      const gain = s.ctx.createGain();
-      gain.gain.value = s.gain;
-      s.ctx.createMediaElementSource(el).connect(gain);
-      route(gain);
-      s.nodes.set(el, gain);
-      return 'applied';
-    }} catch (e) {{ return 'applied'; }}
-  }};
-  const all = () => Array.from(document.querySelectorAll('video, audio')).map(hook);
-  if (!s.watching) {{
-    s.watching = true;
-    for (const ev of ['play', 'playing', 'loadedmetadata', 'canplay']) {{
-      document.addEventListener(ev, (e) => {{ if (e.target instanceof HTMLMediaElement) hook(e.target); }}, true);
-    }}
-    // Pages that keep changing (feeds, chats) change the document many
-    // times a second: new media is looked for at most a few times a second,
-    // not after every change.
-    let queued = false;
-    new MutationObserver(() => {{
-      if (s.gain === 1 || queued) return;
-      queued = true;
-      setTimeout(() => {{ queued = false; if (s.gain !== 1) all(); }}, 200);
-    }}).observe(document.documentElement, {{ childList: true, subtree: true }});
-  }}
-  const results = all();
-  if (results.includes('click')) return 'click';
-  if (results.length && results.every((r) => r === 'cross')) return 'cross';
-  return 'applied';
-}})()"#
-    )
+    SCRIPT.replace("__VELOCITY_GAIN__", &gain.to_string())
 }
+
+const SCRIPT: &str = include_str!("volume.js");
 
 /// Reads the page's answer to [`script`] (the JSON of a string, as the
 /// engine hands it over, or the string itself).
@@ -156,6 +84,17 @@ mod tests {
         let script = script(200);
         assert!(script.contains("if (s.gain === 1 || queued) return;"));
         assert!(script.contains("}, 200);"));
+    }
+
+    #[test]
+    fn quieter_needs_no_audio_context_and_a_boost_waits_for_a_click() {
+        let script = script(50);
+        assert!(script.contains("if (s.gain <= 1) {"));
+        assert!(script.contains("setOwnVolume(el, s.gain)"));
+        // A start of the audio context the engine refused is asked again
+        // at the user's first click or key.
+        assert!(script.contains(r#"["pointerdown", "keydown", "touchend"]"#));
+        assert!(!script.contains("__VELOCITY_GAIN__"));
     }
 
     #[test]
