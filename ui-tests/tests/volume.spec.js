@@ -56,6 +56,20 @@ test("quieter than the page lowers the element's own volume, from the page's lev
   expect(await page.evaluate(() => window.__velocityVolume.ctx)).toBeNull();
 });
 
+test("the page's own volume control is not undone at the next play", async ({ page }) => {
+  await audioPage(page);
+  await page.evaluate(script(50));
+  expect(await volume(page)).toBeCloseTo(0.5, 5);
+  // The site's player turns itself down to 30% of what is heard...
+  await page.evaluate(() => (document.querySelector("audio").volume = 0.3));
+  // ...and the next track starts: the tab's level is applied to that.
+  await page.evaluate(() => document.querySelector("audio").dispatchEvent(new Event("play")));
+  expect(await volume(page)).toBeCloseTo(0.3, 5);
+  // A change of the tab's level keeps the page's: 50% -> 100% doubles it.
+  await page.evaluate(script(100));
+  expect(await volume(page)).toBeCloseTo(0.6, 5);
+});
+
 test("a media element added later follows the level set", async ({ page }) => {
   await audioPage(page);
   await page.evaluate(script(50));

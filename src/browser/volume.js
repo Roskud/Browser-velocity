@@ -90,11 +90,21 @@
   // Quieter than the page plays it needs no audio context at all: the
   // element's own volume is lowered (from the level the page had set),
   // which works for media of any site and before any click.
+  // The page's own volume control moved meanwhile (the level is not the
+  // one set here): that is the page's level now, and the tab's is taken
+  // from it - the page's slider is not undone at the next "play".
   const setOwnVolume = (el, factor) => {
-    if (!s.base.has(el)) s.base.set(el, el.volume);
-    const base = s.base.get(el);
-    const wanted = Math.max(0, Math.min(1, base * factor));
+    let kept = s.base.get(el);
+    if (!kept) {
+      kept = { base: el.volume, applied: el.volume, factor: 1 };
+      s.base.set(el, kept);
+    } else if (Math.abs(el.volume - kept.applied) > 0.001) {
+      kept.base = kept.factor > 0 ? Math.min(1, el.volume / kept.factor) : el.volume;
+    }
+    const wanted = Math.max(0, Math.min(1, kept.base * factor));
     if (Math.abs(el.volume - wanted) > 0.001) el.volume = wanted;
+    kept.applied = el.volume;
+    kept.factor = factor;
     if (factor === 1) s.base.delete(el);
   };
   const hook = (el) => {
