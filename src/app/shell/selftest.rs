@@ -791,6 +791,10 @@ pub struct SelfTest {
     /// was opened, and what Dark Reader did to it), and what was found.
     users_site: Option<UsersSite>,
     users_site_note: String,
+    /// The windows of the user's extensions, opened one by one from the
+    /// toolbar (`step_users_extensions`): which is open, since when, what
+    /// its page answered, and what each showed.
+    users_popups: Option<UsersPopups>,
     users_extensions_report: Arc<std::sync::Mutex<Option<crate::extensions::EngineReport>>>,
     /// Their packages, made apart from the window's thread.
     users_extensions_packages: Arc<std::sync::Mutex<Option<PackagesMade>>>,
@@ -1468,6 +1472,7 @@ impl SelfTest {
             users_extensions_phase: 0,
             users_site: None,
             users_site_note: String::new(),
+            users_popups: None,
             users_extensions_report: Arc::new(std::sync::Mutex::new(None)),
             users_extensions_packages: Arc::new(std::sync::Mutex::new(None)),
             extension_since: None,
@@ -7667,6 +7672,15 @@ type UsersSite = (TabId, Instant, Arc<std::sync::Mutex<Option<String>>>);
 /// Set (to anything): the user's extensions stay installed after their step.
 const KEEP_USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_KEEP_EXTENSIONS";
 
+/// The windows of the user's extensions, opened from the toolbar in turn.
+struct UsersPopups {
+    left: Vec<(String, String)>,
+    open: Option<(String, String, Instant)>,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    asked: Option<Instant>,
+    shown: Vec<String>,
+}
+
 /// Dark Reader, of the Chrome Web Store, by its name.
 const DARK_READER: &str = "Dark Reader";
 
@@ -7895,7 +7909,7 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                         "; on {} Dark Reader darkened the page ({styles} style(s) of its own)",
                         REAL_SITES[0]
                     );
-                    test.users_extensions_phase = 11;
+                    test.users_extensions_phase = 13;
                 } else {
                     let loading = win.strip.get(*tab).map(|tab| tab.loading);
                     if loading != Some(false) || since.elapsed() < Duration::from_secs(4) {
@@ -7917,6 +7931,97 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                     }
                     return Poll::Pending;
                 }
+            }
+        }
+    }
+    // Each extension's own window, as a click on its button opens it: it
+    // opens, its page draws itself, and it closes again.
+    if test.users_extensions_phase == 13 {
+        let core = &mut app.core;
+        let Some(win) =
+            main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+        else {
+            return Poll::Fail("no window".into());
+        };
+        let popups = test.users_popups.get_or_insert_with(|| UsersPopups {
+            left: core
+                .extensions_installed
+                .iter()
+                .filter(|installed| installed.popup_page.is_some())
+                .filter(|installed| {
+                    test.users_extensions
+                        .iter()
+                        .any(|(id, _)| *id == installed.id)
+                })
+                .map(|installed| (installed.id.clone(), installed.name.clone()))
+                .collect(),
+            open: None,
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            asked: None,
+            shown: Vec::new(),
+        });
+        match popups.open.clone() {
+            None => {
+                let Some((id, name)) = popups.left.pop() else {
+                    test.users_site_note.push_str(&format!(
+                        "; their windows, opened from the toolbar: {}",
+                        popups.shown.join(", ")
+                    ));
+                    test.users_extensions_phase = 11;
+                    return Poll::Pending;
+                };
+                let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                if let Err(err) = win.open_extension_popup(core, &id, anchor) {
+                    return Poll::Fail(format!(
+                        "the window of {name} could not be opened: {err:?}"
+                    ));
+                }
+                popups.open = Some((id, name, Instant::now()));
+                return Poll::Pending;
+            }
+            Some((id, name, since)) => {
+                let found = popups.answer.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(found) = found {
+                    let text: String = serde_json::from_str(&found).unwrap_or(found);
+                    let drawn: i64 = text.trim_matches('"').parse().unwrap_or(-1);
+                    if drawn < 10 && since.elapsed() < Duration::from_secs(10) {
+                        // Still drawing itself: asked again in a moment.
+                        return Poll::Pending;
+                    }
+                    win.close_extension_popup("self-test", false);
+                    if drawn < 10 {
+                        return Poll::Fail(format!(
+                            "the window of {name} ({id}) opened, and its page drew nothing ({drawn} element(s))"
+                        ));
+                    }
+                    popups.shown.push(format!("{name} ({drawn} elements)"));
+                    popups.open = None;
+                    return Poll::Pending;
+                }
+                if since.elapsed() < Duration::from_millis(1500)
+                    || popups
+                        .asked
+                        .is_some_and(|asked| asked.elapsed() < Duration::from_millis(400))
+                {
+                    return Poll::Pending;
+                }
+                let Some(view) = win.extension_popup_view() else {
+                    if since.elapsed() > Duration::from_secs(10) {
+                        return Poll::Fail(format!("the window of {name} ({id}) did not open"));
+                    }
+                    return Poll::Pending;
+                };
+                popups.asked = Some(Instant::now());
+                let slot = popups.answer.clone();
+                view.eval_with_result(
+                    "String(document.body ? document.body.querySelectorAll('*').length : -1)",
+                    move |answer| {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(answer);
+                        }
+                    },
+                );
+                return Poll::Pending;
             }
         }
     }
