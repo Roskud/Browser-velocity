@@ -678,6 +678,7 @@ pub struct SelfTest {
     dozen_tabs: Option<DozenTabsCheck>,
     real_sites: Option<RealSitesCheck>,
     after_idle: Option<AfterIdleCheck>,
+    back: Option<BackCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1107,6 +1108,11 @@ impl SelfTest {
                     run: step_address_bar_typing,
                 },
                 Step {
+                    name: "back_button_gives_the_page_the_keyboard",
+                    timeout: second(30),
+                    run: step_back_button_focus,
+                },
+                Step {
                     name: "toolbar_layout_feedback",
                     timeout: second(15),
                     run: step_layout_feedback,
@@ -1390,6 +1396,7 @@ impl SelfTest {
             dozen_tabs: None,
             real_sites: None,
             after_idle: None,
+            back: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -3183,6 +3190,24 @@ mod system_input {
         String::from_utf16_lossy(&name[..length])
     }
 
+    /// Whose window has the keyboard's focus: the toolbar's, the popup's,
+    /// the tab's, or another's (see `owner`).
+    pub fn focus_owner(win: &BrowserWindow) -> String {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a structure of the size it says.
+        let focused = unsafe {
+            let _ = GetGUIThreadInfo(0, &mut info);
+            info.hwndFocus
+        };
+        if focused.0.is_null() {
+            return "none".into();
+        }
+        owner(win, focused)
+    }
+
     /// Which window has the keyboard's focus, and which is in front, by
     /// their classes.
     pub fn focus() -> String {
@@ -3221,6 +3246,10 @@ mod system_input {
 
     pub fn animations_on() -> bool {
         false
+    }
+
+    pub fn focus_owner(_win: &BrowserWindow) -> String {
+        String::new()
     }
 
     pub fn wheel(
@@ -5506,6 +5535,125 @@ fn step_load_after_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
             check.round += 1;
             check.since = Instant::now();
             Poll::Pending
+        }
+    }
+}
+
+struct BackCheck {
+    phase: u8,
+    tab: TabId,
+    since: Instant,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// A click of the system's on the toolbar's Back button goes back and gives
+/// the page the keyboard, as in Chrome (Space then scrolls the page).
+fn step_back_button_focus(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("clicked as the system clicks on Windows only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/page1"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.back = Some(BackCheck {
+            phase: 0,
+            tab,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.back.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some((loading, url)) = win
+        .strip
+        .get(check.tab)
+        .map(|tab| (tab.loading, tab.url.clone()))
+    else {
+        return Poll::Fail("the tab went".into());
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    match check.phase {
+        // The first page loaded: on to the second.
+        0 => {
+            if loading || win.view(check.tab).is_none() {
+                return Poll::Pending;
+            }
+            let second = test.server.url("/page2");
+            win.navigate_input(core, check.tab, &second, false);
+            check.phase = 1;
+            Poll::Pending
+        }
+        // On the second: where is the toolbar's Back button?
+        1 => {
+            if loading || !url.contains("/page2") {
+                return Poll::Pending;
+            }
+            let slot = check.answer.clone();
+            win.chrome_view().eval_with_result(
+                "(() => { const r = document.getElementById('btn-back').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()",
+                move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                },
+            );
+            check.phase = 2;
+            Poll::Pending
+        }
+        2 => {
+            let Some(answer) = answer else {
+                return Poll::Pending;
+            };
+            let Ok([x, y]) = serde_json::from_str::<[f64; 2]>(&answer) else {
+                return Poll::Fail(format!(
+                    "the toolbar did not say where its Back button is: {answer}"
+                ));
+            };
+            if let Err(err) = system_input::click(win, x, y) {
+                return Poll::Fail(err);
+            }
+            check.since = Instant::now();
+            check.phase = 3;
+            Poll::Pending
+        }
+        _ => {
+            if (loading || !url.contains("/page1"))
+                && check.since.elapsed() < Duration::from_secs(10)
+            {
+                return Poll::Pending;
+            }
+            if check.since.elapsed() < Duration::from_millis(600) {
+                return Poll::Pending;
+            }
+            let focus = system_input::focus_owner(win);
+            let tab = check.tab;
+            win.close_tab(core, tab);
+            if !url.contains("/page1") {
+                return Poll::Fail(format!("a click on Back did not go back: {url}"));
+            }
+            if !focus.starts_with("the tab") {
+                return Poll::Fail(format!(
+                    "a click on Back went back, but the keyboard stayed elsewhere: {focus}"
+                ));
+            }
+            Poll::Pass(format!(
+                "a click on Back went back, and the page has the keyboard ({focus})"
+            ))
         }
     }
 }

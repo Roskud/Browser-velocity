@@ -1632,20 +1632,27 @@ impl BrowserWindow {
                 let on = !self.fullscreen;
                 self.set_fullscreen(on);
             }
+            // As in Chrome, going back, forward, home or loading again gives
+            // the page the keyboard: a click on the toolbar's button took it
+            // there, and the page no longer takes it for a load of its own
+            // (`view::Focus`) - Space or Page Down then scrolls the page.
             Command::Back => {
                 if let Some(view) = self.active_view() {
                     view.go_back();
                 }
+                self.focus_content();
             }
             Command::Forward => {
                 if let Some(view) = self.active_view() {
                     view.go_forward();
                 }
+                self.focus_content();
             }
             Command::Reload | Command::HardReload => {
                 if let Some(id) = active {
                     self.reload_tab(core, id, command == Command::HardReload);
                 }
+                self.focus_content();
             }
             Command::Stop => {
                 if let Some(view) = self.active_view() {
@@ -1665,6 +1672,7 @@ impl BrowserWindow {
                     };
                     self.navigate_input(core, id, &home, false);
                 }
+                self.focus_content();
             }
             Command::FocusAddressBar => {
                 if self.fullscreen {
