@@ -6079,6 +6079,9 @@ async function run(sender) {
     shim: chrome.__velocityWindows === true,
     engine: chrome.__velocityWindowsEngine || null,
     senderTab: !!sender.tab,
+    // The engine's own create() in the place of Velocity's (the engine set
+    // its APIs again) when it is asked.
+    engineCreate: /native code/.test(String(chrome.windows && chrome.windows.create)),
   };
   try {
     await steps(sender, result);

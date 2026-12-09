@@ -203,16 +203,24 @@
   };
   // In the place of the engine's: on the namespace, or member by member
   // where the namespace cannot be replaced.
-  try {
-    Object.defineProperty(api, "windows", { value: windows, configurable: true, enumerable: true, writable: true });
-  } catch (error) {}
-  if (api.windows !== windows && api.windows) {
-    for (const [name, value] of Object.entries(windows)) {
-      try {
-        Object.defineProperty(api.windows, name, { value, configurable: true, enumerable: true, writable: true });
-      } catch (error) {}
+  //
+  // The engine sets its own APIs again in the extension's pages when the
+  // extension's permissions change (its access to sites, say): this one is
+  // put in their place again then (`reinstall`, below).
+  function installWindows() {
+    if (api.windows === windows || (api.windows && api.windows.create === windows.create)) return;
+    try {
+      Object.defineProperty(api, "windows", { value: windows, configurable: true, enumerable: true, writable: true });
+    } catch (error) {}
+    if (api.windows !== windows && api.windows) {
+      for (const [name, value] of Object.entries(windows)) {
+        try {
+          Object.defineProperty(api.windows, name, { value, configurable: true, enumerable: true, writable: true });
+        } catch (error) {}
+      }
     }
   }
+  installWindows();
   const installed = !!api.windows && api.windows.create === windows.create;
   Object.defineProperty(api, KEY, { value: installed });
   // What the engine had of its own (the self-test reports it).
@@ -225,13 +233,17 @@
   // The pages of those windows are tabs to the extension as well: it looks
   // for its own window among the tabs to bring it forward or close it.
   // Queries about the current window are left to the engine alone.
-  const tabs = api.tabs;
   // The address of the page this script runs in (a page of the extension's,
   // or its background).
   let here = "";
   try {
     here = String(globalThis.location && globalThis.location.href ? globalThis.location.href : "");
   } catch (error) {}
+  function installTabs() {
+  const tabs = api.tabs;
+  // Already this script's: its methods are not wrapped again (the engine's
+  // own, taken below, would then be this script's, calling itself).
+  if (tabs && tabs.query && tabs.query.__velocity) return;
   if (tabs && typeof tabs.query === "function") {
     const engineQuery = tabs.query.bind(tabs);
     const query = function (info, callback) {
@@ -364,6 +376,9 @@
     }
   }
 
+  }
+  installTabs();
+
   // Toolbar action (`chrome.action` / `chrome.browserAction`): badges, titles,
   // and `onClicked` for extensions without a popup.
   //
@@ -399,9 +414,11 @@
     };
   };
   const onActionClicked = event("action.onClicked");
+  function installActions() {
   for (const nsName of ["action", "browserAction"]) {
     const existing = api[nsName];
     const target = existing && typeof existing === "object" ? existing : {};
+    if (target.setBadgeText && target.setBadgeText.__velocity) continue;
     define(target, "setBadgeText", actionMethod(nsName, "setBadgeText"));
     define(target, "setBadgeBackgroundColor", actionMethod(nsName, "setBadgeBackgroundColor"));
     define(target, "setTitle", actionMethod(nsName, "setTitle"));
@@ -413,7 +430,30 @@
     }
   }
 
+  }
+  installActions();
+
+  // The engine has set its own APIs again (see `installWindows`): this
+  // script's go back in their place, once the engine is done.
+  function reinstall() {
+    setTimeout(() => {
+      installWindows();
+      installTabs();
+      installActions();
+    });
+  }
+  try {
+    if (api.permissions && api.permissions.onAdded) api.permissions.onAdded.addListener(reinstall);
+    if (api.permissions && api.permissions.onRemoved) api.permissions.onRemoved.addListener(reinstall);
+  } catch (error) {}
+
   function define(target, name, value) {
+    // Marked as this script's, so that it is never wrapped by itself.
+    if (typeof value === "function") {
+      try {
+        Object.defineProperty(value, "__velocity", { value: true });
+      } catch (error) {}
+    }
     try {
       Object.defineProperty(target, name, { value, configurable: true, enumerable: true, writable: true });
     } catch (error) {

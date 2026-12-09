@@ -386,3 +386,37 @@ test("a badge set once is set once: on the toolbar, and in the engine", async ()
     ["setBadgeBackgroundColor", "#d00"],
   ]);
 });
+
+test("the engine's APIs set again (the extension's permissions changed) are replaced again, each once", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: call.method === "create" ? { id: 1000000001, type: "popup" } : null }));
+  const permissions = { onAdded: event(), onRemoved: event() };
+  const told = [];
+  const engineAction = () => ({
+    setBadgeText: (details, callback) => {
+      told.push(details.text);
+      setTimeout(() => callback && callback());
+    },
+  });
+  const background = ext.part(ORIGIN + "velocity/background.js", {
+    chrome: { windows: engineWindows(), action: engineAction(), permissions },
+  });
+  background.run(SHIM);
+  // The engine puts its own back, as it does when permissions change.
+  background.chrome.windows = engineWindows();
+  background.chrome.action = engineAction();
+  permissions.onAdded.listeners.forEach((listener) => listener({ origins: ["https://example.com/*"] }));
+  await tick(10);
+  expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({
+    id: 1000000001,
+    type: "popup",
+  });
+  await background.chrome.action.setBadgeText({ text: "7" });
+  // Told again: nothing is wrapped twice.
+  permissions.onAdded.listeners.forEach((listener) => listener({}));
+  await tick(10);
+  await background.chrome.action.setBadgeText({ text: "8" });
+  await tick(200);
+  expect(host.calls.map((call) => call.method)).toEqual(["create", "action.setBadgeText", "action.setBadgeText"]);
+  expect(told).toEqual(["7", "8"]);
+});
