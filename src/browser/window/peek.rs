@@ -27,6 +27,7 @@ use crate::{
     browser::{
         layout::{PopupAlign, Rect},
         page_tools::{self, PageTool, PEEK_POPUP, SELECTION_POPUP},
+        Command,
     },
     navigation,
     tabs::{InsertAt, Tab, TabId},
@@ -314,6 +315,25 @@ impl BrowserWindow {
         peek.view.set_bounds(page);
         self.move_overlay_anchor(PEEK_POPUP, header);
         self.peek_changed();
+    }
+
+    /// A key of the browser pressed in the preview: true when it was the
+    /// preview's (it reloads, goes back or forward, stops, closes), false
+    /// for the window to run.
+    pub(in crate::browser) fn peek_command(&mut self, core: &mut Core, command: Command) -> bool {
+        let Some(peek) = self.peek.as_ref() else {
+            return false;
+        };
+        match command {
+            Command::Reload => peek.view.reload(false),
+            Command::HardReload => peek.view.reload(true),
+            Command::Back => peek.view.go_back(),
+            Command::Forward => peek.view.go_forward(),
+            Command::Stop => peek.view.stop(),
+            Command::CloseTab | Command::Escape => self.close_peek(core, "closed by a key in it"),
+            _ => return false,
+        }
+        true
     }
 
     /// What the preview's page reports.

@@ -111,6 +111,13 @@ impl BrowserWindow {
             ViewEvent::Ipc { source_url, body } => {
                 handlers::handle_ipc(self, core, view, role, &source_url, &body)
             }
+            // Keys pressed in a link preview act on the preview where they
+            // concern a page (reload, back, close); the rest are the window's.
+            ViewEvent::Command(command) if role == ViewRole::Peek => {
+                if !self.peek_command(core, command) {
+                    self.run_command(core, command);
+                }
+            }
             ViewEvent::Command(command) => self.run_command(core, command),
             ViewEvent::RuntimeUpdated => {
                 self.add_infobar(
