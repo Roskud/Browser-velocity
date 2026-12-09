@@ -432,3 +432,16 @@ test("told by Velocity that the engine set its APIs again (an extension loaded o
   expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({ id: 1000000001, type: "popup" });
   expect(host.calls.map((call) => call.method)).toEqual(["create"]);
 });
+
+test("a background given the engine's APIs again just after it started gets Velocity's back by itself", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: { id: 1000000001, type: "popup" } }));
+  const background = ext.part(ORIGIN + "velocity/background.js", { chrome: { windows: engineWindows() } });
+  background.run(SHIM);
+  // The engine sets its APIs once more a moment after the scripts ran.
+  await tick(30);
+  background.chrome.windows = engineWindows();
+  await tick(150);
+  expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({ id: 1000000001, type: "popup" });
+  expect(host.calls.map((call) => call.method)).toEqual(["create"]);
+});

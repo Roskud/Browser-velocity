@@ -473,7 +473,7 @@
   } catch (error) {}
   function reinstall() {
     reinstalls += 1;
-    for (const delay of [0, 500, 2000]) {
+    for (const delay of [0, 100, 500, 2000, 5000]) {
       setTimeout(() => {
         installWindows();
         installTabs();
@@ -481,6 +481,12 @@
       }, delay);
     }
   }
+  // A background that has just started (the engine starts an extension's
+  // service worker for each event, after it stopped for being idle) is
+  // given the engine's APIs once more a moment after its scripts ran: they
+  // go back in their place then as well.
+  reinstall();
+  reinstalls = 0;
   try {
     if (api.permissions && api.permissions.onAdded) api.permissions.onAdded.addListener(reinstall);
     if (api.permissions && api.permissions.onRemoved) api.permissions.onRemoved.addListener(reinstall);
