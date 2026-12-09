@@ -280,6 +280,83 @@ jobs:
             $null = Invoke-SelfTest 'hidden-startup' $true
             exit 1
           }
+          # The same once more, the user's extensions kept installed: the
+          # next step starts the browser with them, as a user's starts.
+          if ($env:VELOCITY_SELFTEST_EXTENSIONS_FROM) {
+            $env:VELOCITY_SELFTEST_KEEP_EXTENSIONS = '1'
+            $kept = Invoke-SelfTest 'with-extensions' $false
+            Remove-Item Env:VELOCITY_SELFTEST_KEEP_EXTENSIONS
+            if (-not $kept) { exit 1 }
+          }
+
+      # A user's start: the browser opens on a profile where extensions are
+      # installed (and start as they do, a page of welcome or a window of
+      # their own), as a user opens it - not as a self-test. It shows one
+      # window, soon, and nothing of the engine's or the extensions' own.
+      - name: A start with the user's extensions shows one window, soon
+        if: env.VELOCITY_SELFTEST_EXTENSIONS_FROM != ''
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class Shown {
+            delegate bool Each(IntPtr hwnd, IntPtr data);
+            [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr data);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
+            [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+            // Top-level windows of these processes a user sees: shown, on a
+            // screen (not put away at -32000) and larger than a dot.
+            public static List<string> Of(HashSet<uint> pids, List<IntPtr> handles) {
+              var found = new List<string>();
+              EnumWindows((hwnd, _) => {
+                uint pid; GetWindowThreadProcessId(hwnd, out pid);
+                if (!pids.Contains(pid) || !IsWindowVisible(hwnd)) return true;
+                RECT r; GetWindowRect(hwnd, out r);
+                if (r.Right - r.Left <= 2 || r.Bottom - r.Top <= 2 || r.Left <= -30000 || r.Top <= -30000) return true;
+                var title = new StringBuilder(256); GetWindowText(hwnd, title, 256);
+                var cls = new StringBuilder(256); GetClassName(hwnd, cls, 256);
+                found.Add(String.Format("{0} [{1}] {2}x{3} at {4},{5}", title, cls, r.Right - r.Left, r.Bottom - r.Top, r.Left, r.Top));
+                handles.Add(hwnd);
+                return true;
+              }, IntPtr.Zero);
+              return found;
+            }
+          }
+          '@
+          $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest-with-extensions'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          $process = Start-Process -FilePath .\target\release\velocity.exe `
+            -ArgumentList '--user-data-dir', $data, '--log-level', 'debug', '--allow-extensions' -PassThru
+          $pids = { $set = New-Object 'System.Collections.Generic.HashSet[uint32]'; Get-Process velocity -ErrorAction SilentlyContinue | ForEach-Object { [void]$set.Add([uint32]$_.Id) }; ,$set }
+          $first = $null
+          while ($watch.Elapsed.TotalSeconds -lt 30 -and -not $first) {
+            $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
+            if (([Shown]::Of((& $pids), $handles)).Count -gt 0) { $first = $watch.ElapsedMilliseconds }
+            else { Start-Sleep -Milliseconds 50 }
+          }
+          # Extensions start as they do: given a while, then looked at.
+          Start-Sleep -Seconds 12
+          $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
+          $shown = [Shown]::Of((& $pids), $handles)
+          Write-Host "first window after $first ms; shown now: $($shown.Count)"
+          $shown | ForEach-Object { Write-Host "  $_" }
+          foreach ($hwnd in $handles) { [void][Shown]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+          if (-not $process.WaitForExit(30000)) { Write-Host "::warning::the browser did not close"; $process.Kill() }
+          $log = Join-Path $data 'logs\velocity.log'
+          $stalls = if (Test-Path $log) { @(Select-String -Path $log -Pattern 'the browser is not responding') } else { @() }
+          $stalls | ForEach-Object { Write-Host "  $($_.Line)" }
+          if (-not $first) { Write-Host "::error::no window was shown in 30 s"; exit 1 }
+          if ($first -gt 5000) { Write-Host "::error::the first window took $first ms"; exit 1 }
+          if ($shown.Count -ne 1) { Write-Host "::error::$($shown.Count) windows are shown, not the browser's one"; exit 1 }
+          if ($stalls.Count -gt 0) { Write-Host "::error::the browser stopped responding while it started"; exit 1 }
 
       # Windows ending its session (shut down, restart, sign out) - or Restart
       # Manager closing the browser for an update - sends WM_QUERYENDSESSION

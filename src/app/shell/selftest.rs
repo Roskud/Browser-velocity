@@ -7661,6 +7661,9 @@ const USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_EXTENSIONS_FROM";
 /// was opened, and what was found on it.
 type UsersSite = (TabId, Instant, Arc<std::sync::Mutex<Option<String>>>);
 
+/// Set (to anything): the user's extensions stay installed after their step.
+const KEEP_USERS_EXTENSIONS: &str = "VELOCITY_SELFTEST_KEEP_EXTENSIONS";
+
 /// Dark Reader, of the Chrome Web Store, by its name.
 const DARK_READER: &str = "Dark Reader";
 
@@ -7915,6 +7918,20 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         }
     }
     if test.users_extensions_phase == 11 {
+        // Kept for the browser's next start (CI starts it again on this
+        // profile, as a user's browser starts with their extensions).
+        if std::env::var_os(KEEP_USERS_EXTENSIONS).is_some() {
+            let names: Vec<String> = test
+                .users_extensions
+                .iter()
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            return Poll::Pass(format!(
+                "installed, the engine ran every one of them, and they are kept for the next start: {}{}",
+                names.join(", "),
+                test.users_site_note
+            ));
+        }
         test.users_extensions_phase = 2;
         let ids: Vec<String> = test
             .users_extensions
