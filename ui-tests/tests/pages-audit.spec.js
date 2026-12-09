@@ -146,8 +146,17 @@ test("new tab: shortcuts are reordered by dragging or Alt+arrows, and follow cha
   await page.keyboard.press("Shift+F10");
   await expect(page.locator(".page-menu")).toBeVisible();
   await page.keyboard.press("Escape");
-  // Changed in another tab: shown here too.
-  const before = await count(page, "newtab.sites");
+  // Changed in another tab: shown here too. (A move above may still be
+  // reading the list again: counted once the page has done so.)
+  let before = -1;
+  await expect
+    .poll(async () => {
+      const now = await count(page, "newtab.sites");
+      const settled = now === before;
+      before = now;
+      return settled;
+    }, { intervals: [250] })
+    .toBe(true);
   await page.evaluate(() => window.__mock.emit("newtab.changed", {}));
   await expect.poll(() => count(page, "newtab.sites")).toBe(before + 1);
   expect(errors).toEqual([]);
