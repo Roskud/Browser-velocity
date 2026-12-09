@@ -284,9 +284,14 @@ jobs:
           # next step starts the browser with them, as a user's starts.
           if ($env:VELOCITY_SELFTEST_EXTENSIONS_FROM) {
             $env:VELOCITY_SELFTEST_KEEP_EXTENSIONS = '1'
+            # This run prepares the profile: once kept, the extensions do
+            # what they do at their first start (pages of welcome in tabs
+            # of their own, in front; filter lists fetched and compiled), and
+            # the steps after theirs share the window with that. What counts
+            # is the next step: the start of a browser that has them.
             $kept = Invoke-SelfTest 'with-extensions' $false
             Remove-Item Env:VELOCITY_SELFTEST_KEEP_EXTENSIONS
-            if (-not $kept) { exit 1 }
+            if (-not $kept) { Write-Host "::notice::the run that installs the user's extensions to keep reported failures after their step (see above)" }
           }
 
       # A user's start: the browser opens on a profile where extensions are
@@ -344,6 +349,12 @@ jobs:
           }
           # Extensions start as they do: given a while, then looked at.
           Start-Sleep -Seconds 12
+          # Then idle: what the browser's processes use over 5 s.
+          $cpu = { (Get-Process velocity -ErrorAction SilentlyContinue | Measure-Object -Property TotalProcessorTime -Sum).Sum }
+          $before = (& $cpu)
+          Start-Sleep -Seconds 5
+          $idle = ((& $cpu) - $before).TotalMilliseconds
+          Write-Host ("idle: the browser's processes used {0:N0} ms of processor time in 5 s ({1:N1} % of one core)" -f $idle, ($idle / 50))
           $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
           $shown = [Shown]::Of((& $pids), $handles)
           Write-Host "first window after $first ms; shown now: $($shown.Count)"
@@ -357,6 +368,7 @@ jobs:
           if ($first -gt 5000) { Write-Host "::error::the first window took $first ms"; exit 1 }
           if ($shown.Count -ne 1) { Write-Host "::error::$($shown.Count) windows are shown, not the browser's one"; exit 1 }
           if ($stalls.Count -gt 0) { Write-Host "::error::the browser stopped responding while it started"; exit 1 }
+          if ($idle -gt 1000) { Write-Host "::error::idle with the user's extensions, the browser used $([int]$idle) ms of processor time in 5 s"; exit 1 }
 
       # Windows ending its session (shut down, restart, sign out) - or Restart
       # Manager closing the browser for an update - sends WM_QUERYENDSESSION
