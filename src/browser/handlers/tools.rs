@@ -135,11 +135,16 @@ pub fn handle(
                 Ok(text) => text,
                 Err(err) => return Some(Err(err)),
             };
-            let (url, title) = win
-                .strip
-                .active()
-                .map(|tab| (tab.url.clone(), tab.title.clone()))
-                .unwrap_or_default();
+            // A private window leaves no trace of where it went: the text
+            // is kept, the page it came from is not.
+            let (url, title) = if win.private {
+                Default::default()
+            } else {
+                win.strip
+                    .active()
+                    .map(|tab| (tab.url.clone(), tab.title.clone()))
+                    .unwrap_or_default()
+            };
             core.db.spawn(
                 move |conn| crate::notes::add(conn, &text, &url, &title, crate::storage::now_ms()),
                 move |result| {
