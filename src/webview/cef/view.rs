@@ -428,6 +428,9 @@ struct Shared {
     pending: RefCell<Pending>,
     /// Whether the page is to be seen, as last asked (`apply`).
     visible: Cell<bool>,
+    /// Whether the page is loading, as the engine last said: counted while
+    /// so (`cef::page_loading`).
+    loading: Cell<bool>,
 }
 
 impl Shared {
@@ -574,6 +577,10 @@ wrap_load_handler! {
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
+            let loading = is_loading == 1;
+            if self.shared.loading.replace(loading) != loading {
+                super::page_loading(loading);
+            }
             self.shared.send(ViewEvent::Loading {
                 loading: is_loading == 1,
                 can_go_back: can_go_back == 1,
@@ -733,6 +740,9 @@ wrap_life_span_handler! {
             }
             if self.shared.browser.borrow_mut().take().is_some() {
                 super::browser_gone();
+            }
+            if self.shared.loading.replace(false) {
+                super::page_loading(false);
             }
             self.shared.refuse_all();
             self.shared.devtools_observer.borrow_mut().take();
@@ -1516,6 +1526,9 @@ fn cef_rect(rect: Pixels) -> cef::Rect {
 
 /// Does what was asked of a view whose browser is there.
 fn apply(shared: &Shared, pending: Pending) {
+    // The browser asked something of the engine (to load, show, focus, run
+    // a script): work follows that the engine does not always ask a turn for.
+    super::active();
     let browser = shared.browser.borrow().clone();
     let Some(browser) = browser else {
         return;
@@ -1703,6 +1716,7 @@ impl ContentView {
             commands_ready: Cell::new(false),
             pending: RefCell::new(Pending::default()),
             visible: Cell::new(options.visible),
+            loading: Cell::new(false),
         });
         // A page of Chrome's runtime is shown by CEF once it is made, however
         // its window was made: one made hidden is hidden again then (unless

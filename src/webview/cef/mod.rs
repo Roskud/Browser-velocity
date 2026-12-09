@@ -48,6 +48,8 @@ thread_local! {
     /// When CEF last asked for work, or a page of its was made or went:
     /// until a while after that, the loop comes back often (see `pump`).
     static LAST_ACTIVITY: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// How many pages are loading now (`page_loading`).
+    static LOADING: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The turns of work CEF asked for (`on_schedule_message_pump_work` or
@@ -194,8 +196,21 @@ fn schedule_from_cef(wake: &Wake, delay: Duration) {
 }
 
 /// Something of CEF's happened that may need turns it does not ask for.
-fn active() {
+pub(crate) fn active() {
     LAST_ACTIVITY.set(Some(Instant::now()));
+}
+
+/// A page started (`true`) or stopped loading: while one loads, the loop
+/// comes back as often as while CEF is busy (as cefclient's does always) -
+/// a load needs turns CEF does not always ask for, and one left for the
+/// idle fallback waited a second.
+pub(crate) fn page_loading(loading: bool) {
+    active();
+    LOADING.set(if loading {
+        LOADING.get() + 1
+    } else {
+        LOADING.get().saturating_sub(1)
+    });
 }
 
 /// A page of CEF's was made (`on_after_created`).
@@ -279,6 +294,9 @@ pub const BUSY_FOR: Duration = Duration::from_secs(2);
 
 /// The longest wait before the next turn, as busy as CEF is at `now`.
 fn fallback_delay(now: Instant, last_activity: Option<Instant>) -> Duration {
+    if LOADING.get() > 0 {
+        return MAX_PUMP_DELAY;
+    }
     match last_activity {
         Some(at) if now.saturating_duration_since(at) < BUSY_FOR => MAX_PUMP_DELAY,
         // Never told of anything yet: starting, busy.

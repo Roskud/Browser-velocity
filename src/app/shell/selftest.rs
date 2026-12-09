@@ -5464,7 +5464,7 @@ struct AfterIdleCheck {
 }
 
 /// Rounds of `step_load_after_idle`, and how long the browser idles before each.
-const IDLE_ROUNDS: usize = 5;
+const IDLE_ROUNDS: usize = 8;
 const IDLE_BEFORE: Duration = Duration::from_secs(3);
 
 /// A page opened after the browser has idled loads at once: the engine is
