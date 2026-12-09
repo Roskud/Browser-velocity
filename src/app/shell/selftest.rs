@@ -589,6 +589,12 @@ fn serve(
             "",
             FULLSCREEN_PAGE.as_bytes().to_vec(),
         ),
+        "/clipboard" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            CLIPBOARD_PAGE.as_bytes().to_vec(),
+        ),
         "/media" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -702,6 +708,7 @@ pub struct SelfTest {
     viewer: Option<ViewerCheck>,
     fullscreen: Option<ViewerCheck>,
     media: Option<ViewerCheck>,
+    clipboard: Option<ViewerCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
     /// Progress of `step_webauthn`.
@@ -1330,6 +1337,11 @@ impl SelfTest {
                     run: step_media_plays,
                 },
                 Step {
+                    name: "text_is_copied_and_pasted_with_keys",
+                    timeout: second(20),
+                    run: step_clipboard,
+                },
+                Step {
                     name: "keys_reach_the_page_at_once_after_idling",
                     timeout: second(30),
                     run: step_typing_latency,
@@ -1448,6 +1460,7 @@ impl SelfTest {
             viewer: None,
             fullscreen: None,
             media: None,
+            clipboard: None,
             settle_since: None,
             webauthn: None,
             site_switch: None,
@@ -3070,6 +3083,34 @@ mod system_input {
         on.as_bool()
     }
 
+    /// Presses `vk` with Ctrl held, as the system's keys do (Ctrl+C, ...).
+    pub fn press_with_ctrl(vk: u16) {
+        let key = |code: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(code),
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let inputs = [
+            key(0x11, false),
+            key(vk, false),
+            key(vk, true),
+            key(0x11, true),
+        ];
+        // SAFETY: inputs of the size given.
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
     /// Presses and lets go of the key `vk` of the system's (Escape, ...).
     pub fn press_key(vk: u16) {
         let key = |up: bool| INPUT {
@@ -3322,6 +3363,8 @@ mod system_input {
     pub fn type_text(_text: &str) {}
 
     pub fn press_key(_vk: u16) {}
+
+    pub fn press_with_ctrl(_vk: u16) {}
 
     pub fn animations_on() -> bool {
         false
@@ -6254,6 +6297,114 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     check.phase = 1;
     Poll::Pending
+}
+
+/// Two fields: the first has the keyboard.
+const CLIPBOARD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Clipboard</title></head>
+<body><input id="a" autofocus style="font-size:20px"><input id="b" style="font-size:20px"></body></html>"#;
+
+/// What `step_clipboard` copies.
+const COPIED: &str = "copied with keys";
+
+/// Text typed into a page is selected, copied and pasted with the system's
+/// keys (Ctrl+A, Ctrl+C, Ctrl+V), as in any browser: the browser's own
+/// shortcuts take none of them from the page.
+fn step_clipboard(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("typed as the system types on Windows only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/clipboard"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.clipboard = Some(ViewerCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            downloads_before: 0,
+            note: String::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.clipboard.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let Some(loading) = win.strip.get(check.tab).map(|tab| tab.loading) else {
+        return Poll::Fail("the page's tab went".into());
+    };
+    let waited = check.since.elapsed();
+    match check.phase {
+        0 => {
+            if loading || win.view(check.tab).is_none() || waited < Duration::from_millis(500) {
+                return Poll::Pending;
+            }
+            win.focus_content();
+            system_input::type_text(COPIED);
+            check.phase = 1;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        1 if waited >= Duration::from_millis(500) => {
+            // Select all, copy; then the second field (Tab) and paste.
+            system_input::press_with_ctrl(0x41);
+            system_input::press_with_ctrl(0x43);
+            system_input::press_key(0x09);
+            system_input::press_with_ctrl(0x56);
+            check.phase = 2;
+            check.since = Instant::now();
+            Poll::Pending
+        }
+        2 if waited >= Duration::from_millis(800) => {
+            if let Some(view) = win.view(check.tab) {
+                let slot = check.answer.clone();
+                view.eval_with_result(
+                    "JSON.stringify([document.getElementById('a').value, document.getElementById('b').value])",
+                    move |answer| {
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(answer);
+                        }
+                    },
+                );
+            }
+            check.phase = 3;
+            Poll::Pending
+        }
+        3 => {
+            let Some(answer) = check.answer.lock().ok().and_then(|mut slot| slot.take()) else {
+                return Poll::Pending;
+            };
+            let (tab, front) = (check.tab, check.front);
+            win.close_tab(core, tab);
+            win.activate_tab(core, front);
+            let text: String = serde_json::from_str(&answer).unwrap_or(answer);
+            let fields: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+            if fields.len() == 2 && fields[0] == COPIED && fields[1] == COPIED {
+                Poll::Pass(format!("typed, selected, copied and pasted with the system's keys: both fields hold {COPIED:?}"))
+            } else {
+                Poll::Fail(format!(
+                    "the keys did not copy and paste in the page: the fields hold {text}"
+                ))
+            }
+        }
+        _ => Poll::Pending,
+    }
 }
 
 struct TabMoveCheck {
