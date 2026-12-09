@@ -4239,13 +4239,20 @@ chrome.tabs.onUpdated.addListener((id, info) => {
 const SWITCH_POPUP: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Switch</title><script src="popup.js"></script></head><body style="margin:0"><div style="width:240px;height:120px">Site switch</div></body></html>"#;
 const SWITCH_POPUP_SCRIPT: &str = r#"(async () => {
   const out = {};
+  // Where it is, for a report of a window that said nothing.
+  const stage = (name) => document.documentElement.setAttribute("data-switch-stage", name + "@" + Math.round(performance.now()));
   try {
+    stage("active");
     const active = await chrome.tabs.query({ active: true, currentWindow: true });
     out.active = active.map((tab) => tab.url || "");
+    stage("tabs");
     const tabs = await chrome.tabs.query({ url: "*://*/switch-page*" });
     out.found = tabs.length;
+    stage("get");
     const { site } = await chrome.storage.local.get({ site: false });
+    stage("set");
     await chrome.storage.local.set({ site: !site });
+    stage("send");
     out.sent = 0;
     for (const tab of tabs) {
       try {
@@ -4478,7 +4485,10 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                         }
                     }
                     if waited(check, 15_000) {
-                        return Poll::Fail("the extension's window did not say what it did".into());
+                        return Poll::Fail(format!(
+                            "the extension's window did not say what it did (what its page had last: {seen:?}; the window open: {})",
+                            win.extension_popup_view().is_some()
+                        ));
                     }
                     return Poll::Pending;
                 }
