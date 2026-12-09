@@ -328,6 +328,9 @@ jobs:
                 if (r.Right - r.Left <= 2 || r.Bottom - r.Top <= 2 || r.Left <= -30000 || r.Top <= -30000) return true;
                 var title = new StringBuilder(256); GetWindowText(hwnd, title, 256);
                 var cls = new StringBuilder(256); GetClassName(hwnd, cls, 256);
+                // The windowing library's own message window: shown, but
+                // transparent and click-through - nothing a user sees.
+                if (cls.ToString() == "Tao Thread Event Target") return true;
                 found.Add(String.Format("{0} [{1}] {2}x{3} at {4},{5}", title, cls, r.Right - r.Left, r.Bottom - r.Top, r.Left, r.Top));
                 handles.Add(hwnd);
                 return true;
@@ -350,11 +353,37 @@ jobs:
           # Extensions start as they do: given a while, then looked at.
           Start-Sleep -Seconds 12
           # Then idle: what the browser's processes use over 5 s.
-          $cpu = { $ms = 0.0; Get-Process velocity -ErrorAction SilentlyContinue | ForEach-Object { $ms += $_.TotalProcessorTime.TotalMilliseconds }; $ms }
-          $before = (& $cpu)
-          Start-Sleep -Seconds 5
-          $idle = (& $cpu) - $before
-          Write-Host ("idle: the browser's processes used {0:N0} ms of processor time in 5 s ({1:N1} % of one core)" -f $idle, ($idle / 50))
+          # By process: the browser's own, or the engine's of a kind
+          # (--type= of its command line; an extension's has its own flag).
+          $kinds = {
+            $all = @{}
+            Get-CimInstance Win32_Process -Filter "Name = 'velocity.exe'" | ForEach-Object {
+              $kind = if ($_.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'browser' }
+              if ($_.CommandLine -match '--extension-process') { $kind = 'extension' }
+              $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+              if ($p) { $all[[int]$_.ProcessId] = @{ kind = $kind; ms = $p.TotalProcessorTime.TotalMilliseconds } }
+            }
+            $all
+          }
+          $measure = {
+            param($label)
+            $a = & $kinds
+            Start-Sleep -Seconds 5
+            $b = & $kinds
+            $by = @{}
+            $total = 0.0
+            foreach ($id in $b.Keys) {
+              $used = $b[$id].ms - $(if ($a.ContainsKey($id)) { $a[$id].ms } else { 0 })
+              $by[$b[$id].kind] = $by[$b[$id].kind] + $used
+              $total += $used
+            }
+            $parts = ($by.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "{0} {1:N0} ms" -f $_.Key, $_.Value }) -join ', '
+            Write-Host ("idle ({0}): the browser's processes used {1:N0} ms of processor time in 5 s ({2:N1} % of one core): {3}" -f $label, $total, ($total / 50), $parts)
+            $total
+          }
+          $null = & $measure '12 s after the start'
+          Start-Sleep -Seconds 20
+          $idle = & $measure '37 s after the start'
           $handles = New-Object 'System.Collections.Generic.List[IntPtr]'
           $shown = [Shown]::Of((& $pids), $handles)
           Write-Host "first window after $first ms; shown now: $($shown.Count)"
@@ -364,6 +393,11 @@ jobs:
           $log = Join-Path $data 'logs\velocity.log'
           $stalls = if (Test-Path $log) { @(Select-String -Path $log -Pattern 'the browser is not responding') } else { @() }
           $stalls | ForEach-Object { Write-Host "  $($_.Line)" }
+          if (Test-Path $log) {
+            Write-Host "the browser's log, its most frequent lines:"
+            Get-Content $log | ForEach-Object { ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Substring(0, [Math]::Min(160, ($_ -replace '^\S+\s+', '' -replace '[0-9]+', 'N').Length)) } |
+              Group-Object | Sort-Object Count -Descending | Select-Object -First 25 | ForEach-Object { Write-Host ("  {0,6} {1}" -f $_.Count, $_.Name) }
+          }
           if (-not $first) { Write-Host "::error::no window was shown in 30 s"; exit 1 }
           if ($first -gt 5000) { Write-Host "::error::the first window took $first ms"; exit 1 }
           if ($shown.Count -ne 1) { Write-Host "::error::$($shown.Count) windows are shown, not the browser's one"; exit 1 }
