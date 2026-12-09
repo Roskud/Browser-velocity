@@ -101,7 +101,9 @@ export function parseProxyLine(text) {
   }
   // "host:port/" as some lists write it.
   rest = rest.replace(/\/+$/, "");
-  if (!rest || rest.includes("/")) return null;
+  // A "/" may be in a password; in the address it is refused by the
+  // reading of host:port itself.
+  if (!rest) return null;
   const kind = scheme ? SCHEMES[scheme] : null;
   const result = (address, auth) => ({
     scheme,

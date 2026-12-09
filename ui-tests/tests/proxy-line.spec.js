@@ -51,6 +51,11 @@ test.describe("parseProxyLine", () => {
     expect(lines[2]).toEqual(proxy({ host: "203.0.113.5", port: 8080, username: "user", password: "pass" }));
   });
 
+  test("a / in the password", async ({ page }) => {
+    const lines = await parse(page, ["user:pa/ss@proxy.example:3128", "socks5://user:a/b@[::1]:1080", "proxy.example:3128:user:x/y"]);
+    expect(lines.map((line) => line && line.password)).toEqual(["pa/ss", "a/b", "x/y"]);
+  });
+
   test("an @ in the password of host:port:login:password", async ({ page }) => {
     const [line] = await parse(page, ["203.0.113.5:8080:user:p@ss"]);
     expect(line).toEqual(proxy({ host: "203.0.113.5", port: 8080, username: "user", password: "p@ss" }));
