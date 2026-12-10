@@ -278,6 +278,12 @@ pub(crate) fn pump_busy_state() -> (usize, Option<Duration>) {
     (LOADING.get(), LAST_ACTIVITY.get().map(|at| at.elapsed()))
 }
 
+/// How many fallback turns were taken at the busy pace, and the shortest
+/// gap between two turns, since the last call (self-test).
+pub(crate) fn take_pump_pace() -> (u64, Option<Duration>) {
+    PUMP_BUSY.replace((0, None))
+}
+
 /// Requested and fallback turns, for the self-test's idle CPU measurement.
 pub(crate) fn pump_counts() -> (u64, u64) {
     PUMP_COUNTS.get()
