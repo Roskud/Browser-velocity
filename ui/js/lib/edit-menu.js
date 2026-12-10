@@ -44,7 +44,30 @@ function insert(field, text) {
   field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: text }));
 }
 
-function remove(field) {
+function selectionState(field) {
+  if (field.isContentEditable) {
+    const selection = window.getSelection();
+    return [
+      selection?.anchorNode,
+      selection?.anchorOffset,
+      selection?.focusNode,
+      selection?.focusOffset,
+      String(selection ?? ""),
+    ];
+  }
+  return [field.selectionStart, field.selectionEnd, field.value];
+}
+
+async function cut(field) {
+  const text = selected(field);
+  if (!text || !navigator.clipboard) return;
+  const before = selectionState(field);
+  await navigator.clipboard.writeText(text);
+  if (!field.isConnected || field.readOnly || field.disabled) return;
+  const after = selectionState(field);
+  // The write may finish after the user edits the field or moves the selection.
+  if (before.length !== after.length || before.some((value, i) => value !== after[i])) return;
+
   if (field.isContentEditable) {
     document.execCommand("delete");
     return;
@@ -77,10 +100,7 @@ function show(field, x, y) {
   const menu = h(
     "div.edit-menu",
     { attrs: { role: "menu" } },
-    act("cut", () => {
-      navigator.clipboard?.writeText(text).catch(() => {});
-      remove(field);
-    }, !text || readOnly || secret),
+    act("cut", () => cut(field).catch(() => {}), !text || readOnly || secret),
     act("copy", () => navigator.clipboard?.writeText(text).catch(() => {}), !text || secret),
     act("paste", () => {
       navigator.clipboard

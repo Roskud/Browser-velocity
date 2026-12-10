@@ -2353,3 +2353,20 @@ test("a right click on the address bar's field gives cut, copy, paste and select
   await expect(page.locator(".edit-menu")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("cut preserves selected text when the clipboard refuses the write", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "keep this text" });
+  const input = page.locator(".palette-input");
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => {
+      document.body.dataset.clipboardAttempted = "true";
+      return Promise.reject(new Error("clipboard access denied"));
+    };
+  });
+  await input.evaluate((field) => field.select());
+  await input.click({ button: "right" });
+  await page.locator("[data-edit=cut]").click();
+  await expect(page.locator("body")).toHaveAttribute("data-clipboard-attempted", "true");
+  await expect(input).toHaveValue("keep this text");
+  expect(errors).toEqual([]);
+});
