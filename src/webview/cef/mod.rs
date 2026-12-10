@@ -751,15 +751,14 @@ wrap_app! {
                     None => command_line.append_switch(Some(&CefString::from(switch))),
                 }
             }
-            // Chromium 158's actor overlay assumes TabInterface is attached
-            // before WebContentsAttached. CEF creates that association later,
-            // so this Chrome UI feature dereferences a null tab on creation.
+            // Added to whatever was asked for (`DISABLED_FEATURES`).
             let feature_name = CefString::from("disable-features");
             let disabled = CefString::from(&command_line.switch_value(Some(&feature_name))).to_string();
+            let ours = DISABLED_FEATURES.join(",");
             let disabled = if disabled.is_empty() {
-                String::from("GlicActorUi")
+                ours
             } else {
-                format!("{disabled},GlicActorUi")
+                format!("{disabled},{ours}")
             };
             command_line.append_switch_with_value(
                 Some(&feature_name),
@@ -984,6 +983,24 @@ pub fn on_main_thread_after(delay: Duration, work: impl FnOnce() + Send + 'stati
     let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
     post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms);
 }
+
+/// Chromium features turned off in the browser process.
+const DISABLED_FEATURES: &[&str] = &[
+    // Chromium 158's actor overlay assumes TabInterface is attached before
+    // WebContentsAttached; CEF creates that association later, so this
+    // Chrome UI feature dereferences a null tab on creation.
+    "GlicActorUi",
+    // Looking for Cast devices on the local network (mDNS, SSDP) costs CPU
+    // and wakes Windows' firewall prompt; the browser has no Cast menu.
+    "MediaRouter",
+    "DialMediaRouteProvider",
+    // Google's page-load hints and on-device models: downloads (the models
+    // run to gigabytes) and background work for features Velocity lacks.
+    "OptimizationHints",
+    "OptimizationHintsFetching",
+    "OptimizationGuideModelDownloading",
+    "OptimizationGuideOnDeviceModel",
+];
 
 /// Switches of the browser process.
 const SWITCHES: &[&str] = &[

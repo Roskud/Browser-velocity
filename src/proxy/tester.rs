@@ -103,24 +103,80 @@ pub fn parse_ip_report(body: &str) -> IpReport {
 /// be, a size that is not a number. (The sizes are whatever the server
 /// wrote, up to the largest number there is; nothing is computed with them
 /// before they are known to be small.)
-fn decode_chunked(mut data: &[u8], limit: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            return Some(out);
+#[cfg(test)]
+fn decode_chunked(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    ChunkedDecoder::default().feed(data, limit)
+}
+
+/// Decodes a chunked body as it arrives: each call goes on from the chunks
+/// already taken, so a large answer read in many pieces is decoded once,
+/// not again from its start after every piece.
+#[derive(Default)]
+struct ChunkedDecoder {
+    /// How far into the body the chunks taken so far reach.
+    pos: usize,
+    out: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    /// The whole decoded body once its last chunk is in `body` (everything
+    /// received after the head, so far); `None` until then, and for a body
+    /// that is malformed or over `limit`.
+    fn feed(&mut self, body: &[u8], limit: usize) -> Option<Vec<u8>> {
+        loop {
+            let data = body.get(self.pos..)?;
+            let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+            let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+            if size == 0 {
+                return Some(std::mem::take(&mut self.out));
+            }
+            if size > limit || self.out.len() + size > limit {
+                return None;
+            }
+            // The chunk and the line end after it.
+            let rest = &data[line_end + 2..];
+            let chunk = rest.get(..size)?;
+            rest.get(size..size + 2)?;
+            self.out.extend_from_slice(chunk);
+            self.pos += line_end + 2 + size + 2;
         }
-        if size > limit || out.len() + size > limit {
-            return None;
+    }
+}
+
+/// Follows an answer as it arrives, to say when the whole of it is in: its
+/// head is read once, and a chunked body decoded as it comes.
+#[derive(Default)]
+struct AnswerReader {
+    /// Where the body starts, the status, and the declared length (`None`:
+    /// chunked or not declared).
+    head: Option<(usize, u16, Option<usize>, bool)>,
+    chunked: ChunkedDecoder,
+}
+
+impl AnswerReader {
+    fn poll(&mut self, data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
+        if self.head.is_none() {
+            let head_end = find_head_end(data)?;
+            let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
+            let status = parse_status_line(data)?;
+            let chunked = header(&head, "transfer-encoding")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+            let length = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok());
+            self.head = Some((head_end, status, length, chunked));
         }
-        // The chunk and the line end after it.
-        let chunk = data.get(..size)?;
-        let rest = data.get(size + 2..)?;
-        out.extend_from_slice(chunk);
-        data = rest;
+        let (head_end, status, length, chunked) = self.head?;
+        let body = &data[head_end..];
+        if chunked {
+            return self
+                .chunked
+                .feed(body, limit)
+                .map(|decoded| (status, decoded));
+        }
+        match length {
+            Some(length) if body.len() >= length => Some((status, body[..length].to_vec())),
+            _ => None,
+        }
     }
 }
 
@@ -143,20 +199,9 @@ pub(super) fn header_values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 /// The body of a response, if `data` (head included) holds all of it.
+#[cfg(test)]
 fn complete_body(data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
-    let head_end = find_head_end(data)?;
-    let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
-    let status = parse_status_line(data)?;
-    let body = &data[head_end..];
-    let chunked = header(&head, "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    if chunked {
-        return decode_chunked(body, limit).map(|decoded| (status, decoded));
-    }
-    match header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
-        Some(length) if body.len() >= length => Some((status, body[..length].to_vec())),
-        _ => None,
-    }
+    AnswerReader::default().poll(data, limit)
 }
 
 /// What is left when the server closed without a declared length.
@@ -336,8 +381,9 @@ pub(super) async fn fetch(
     stream.flush().await.map_err(exchange)?;
 
     let mut data = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut latency = None;
+    let mut reader = AnswerReader::default();
     let (status, body) = loop {
         let n = stream.read(&mut chunk).await.map_err(exchange)?;
         if latency.is_none() {
@@ -349,7 +395,7 @@ pub(super) async fn fetch(
             })?;
         }
         data.extend_from_slice(&chunk[..n]);
-        if let Some(done) = complete_body(&data, client.limit) {
+        if let Some(done) = reader.poll(&data, client.limit) {
             break done;
         }
         if data.len() > client.limit + super::upstream::MAX_HEAD_BYTES {
@@ -595,6 +641,37 @@ mod tests {
             assert_eq!(report.ip.as_deref(), Some("203.0.113.9"), "{body:?}");
             assert_eq!(report.country, None, "{body:?}");
         }
+    }
+
+    #[test]
+    fn a_chunked_answer_arriving_in_pieces_is_decoded_as_it_comes() {
+        let mut body = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..200u32 {
+            let chunk = format!("piece {i};");
+            body.extend_from_slice(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes());
+            want.extend_from_slice(chunk.as_bytes());
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let mut answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        answer.extend_from_slice(&body);
+        // Fed in uneven pieces, as a network gives them.
+        let mut reader = AnswerReader::default();
+        let mut done = None;
+        for end in (1..=answer.len()).step_by(7).chain([answer.len()]) {
+            if let Some(result) = reader.poll(&answer[..end], MAX_ANSWER) {
+                done = Some((end, result));
+                break;
+            }
+        }
+        let (end, (status, decoded)) = done.expect("the answer completes");
+        // Complete at the last chunk's size line; trailers are not waited for.
+        assert!(end >= answer.len() - 2);
+        assert_eq!(status, 200);
+        assert_eq!(decoded, want);
+        // Over the limit, it never completes.
+        let mut small = AnswerReader::default();
+        assert_eq!(small.poll(&answer, 100), None);
     }
 
     #[test]

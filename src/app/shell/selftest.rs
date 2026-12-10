@@ -6348,6 +6348,14 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 number("dropped"),
                 number("width")
             );
+            // WebKitGTK without GStreamer's encoders records nothing: the
+            // engine of the development shell, not the browser, lacks it.
+            let unsupported = report["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not supported"));
+            if stage != "done" && unsupported && !cfg!(windows) {
+                return Poll::Skip(format!("this engine cannot record video here: {text}"));
+            }
             if stage != "done" {
                 return Poll::Fail(format!("the video did not play: {text}"));
             }
