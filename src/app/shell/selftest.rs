@@ -434,6 +434,12 @@ fn serve(
         return;
     }
     let (status, content_type, extra, body): (&str, &str, &str, Vec<u8>) = match path {
+        "/ad-rules" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            AD_RULES_PAGE.as_bytes().to_vec(),
+        ),
         "/with-tracker" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -745,6 +751,7 @@ pub struct SelfTest {
     viewer: Option<ViewerCheck>,
     fullscreen: Option<ViewerCheck>,
     media: Option<ViewerCheck>,
+    ad_rules: Option<ViewerCheck>,
     clipboard: Option<ViewerCheck>,
     /// When a step that lets things settle first began to wait.
     settle_since: Option<Instant>,
@@ -1289,6 +1296,11 @@ impl SelfTest {
                     run: step_program_download,
                 },
                 Step {
+                    name: "ad_rules_block_paths_and_hide_elements",
+                    timeout: second(30),
+                    run: step_ad_rules,
+                },
+                Step {
                     name: "third_party_tracker_is_blocked",
                     timeout: second(30),
                     run: step_blocking,
@@ -1527,6 +1539,7 @@ impl SelfTest {
             viewer: None,
             fullscreen: None,
             media: None,
+            ad_rules: None,
             clipboard: None,
             settle_since: None,
             webauthn: None,
@@ -10405,6 +10418,107 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     Poll::Pass(format!(
         "the page's callback was called by the stand-in ({blocked} request(s) answered by the filter)"
     ))
+}
+
+/// A page of the site itself with an ad by its path and a box the lists
+/// would hide.
+const AD_RULES_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Ad Rules</title></head>
+<body><div class="velocity-ad-box" id="box">an ad</div><div id="kept">kept</div>
+<img src="/velocity-ad/pixel.png"><img src="/ok"></body></html>"#;
+
+/// The rules of the step: a rule of a path (on the site's own host, which no
+/// host rule could block) and a cosmetic rule of the site.
+const AD_RULES: &str = "/velocity-ad/*\n127.0.0.1##.velocity-ad-box\n";
+
+/// Rules of filter lists in a real engine: a path rule stops the site's own
+/// request, a cosmetic rule hides its box, and the rest of the page stays.
+fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("request blocking is wired for CEF's tabs only".into());
+    }
+    let core = &mut app.core;
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let stats = core.filter.set_custom_rules(AD_RULES);
+        if stats.network != 1 || stats.cosmetic != 1 {
+            return Poll::Fail(format!("the rules were not taken: {stats:?}"));
+        }
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/ad-rules"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        );
+        test.ad_rules = Some(ViewerCheck {
+            phase: 0,
+            tab,
+            front,
+            since: Instant::now(),
+            answer: Arc::new(std::sync::Mutex::new(None)),
+            downloads_before: test.server.requests_for("/ok"),
+            note: String::new(),
+        });
+        return Poll::Pending;
+    }
+    let Some(check) = test.ad_rules.as_mut() else {
+        return Poll::Fail("the step was not started".into());
+    };
+    let (tab, front) = (check.tab, check.front);
+    let done = |win: &mut BrowserWindow, core: &mut super::Core, poll: Poll| {
+        win.close_tab(core, tab);
+        win.activate_tab(core, front);
+        core.filter.set_custom_rules("");
+        poll
+    };
+    let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(answer) = answer {
+        let text: String = serde_json::from_str(&answer).unwrap_or(answer);
+        let seen: Value = serde_json::from_str(&text).unwrap_or_default();
+        let ad = test.server.requests_for("/velocity-ad/pixel.png");
+        let ok = test.server.requests_for("/ok") > check.downloads_before;
+        if seen["box"] == "none" && seen["kept"] != "none" && ad == 0 && ok {
+            return done(
+                win,
+                core,
+                Poll::Pass(format!(
+                    "the site's own ad request was not made, its box was hidden ({text}), the rest of the page stayed"
+                )),
+            );
+        }
+        if check.since.elapsed() > Duration::from_secs(15) {
+            return done(
+                win,
+                core,
+                Poll::Fail(format!(
+                    "the page as it was: {text}; ad requests made: {ad}; the page's own image fetched: {ok}"
+                )),
+            );
+        }
+    }
+    if check.since.elapsed() < Duration::from_millis(1500) {
+        return Poll::Pending;
+    }
+    if let Some(view) = win.view(tab) {
+        let slot = check.answer.clone();
+        view.eval_with_result(
+            "JSON.stringify({ box: getComputedStyle(document.getElementById('box')).display, kept: getComputedStyle(document.getElementById('kept')).display })",
+            move |answer| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(answer);
+                }
+            },
+        );
+    }
+    Poll::Pending
 }
 
 fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
