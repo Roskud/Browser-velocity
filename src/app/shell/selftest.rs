@@ -4410,9 +4410,10 @@ struct SwitchCheck {
     since: Option<Instant>,
     popup: String,
     seen: Value,
-    /// Its window was opened again once, closed by something else as it
-    /// was (an extension's page opened in a tab in front): why.
-    reopened: Option<&'static str>,
+    /// Its window was opened again, closed by something else as it was
+    /// (an extension's page opened in a tab in front, the focus taken by
+    /// another program on the test's desktop): why, each time.
+    reopened: Vec<&'static str>,
     notes: Vec<String>,
 }
 
@@ -4622,7 +4623,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     // front again, opened once more.
                     let closed_by = win.extension_popup_last_close();
                     if win.extension_popup_view().is_none()
-                        && check.reopened.is_none()
+                        && check.reopened.len() < 3
                         && matches!(
                             closed_by,
                             Some(
@@ -4633,7 +4634,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                             )
                         )
                     {
-                        check.reopened = closed_by;
+                        check.reopened.extend(closed_by);
                         check.phase = 1;
                         check.since = Some(Instant::now());
                         check.asked = None;
@@ -4788,9 +4789,11 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if report.is_none() {
                 return Poll::Pending;
             }
-            if let Some(why) = check.reopened {
+            if !check.reopened.is_empty() {
                 check.notes.push(format!(
-                    "its window was opened a second time, the first closed as {why}"
+                    "its window was opened {} more time(s), closed before as: {}",
+                    check.reopened.len(),
+                    check.reopened.join(", ")
                 ));
             }
             Poll::Pass(check.notes.join("; "))
