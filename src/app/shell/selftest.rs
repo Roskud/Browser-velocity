@@ -2479,13 +2479,17 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .then(|| win.page_menu())
             .flatten()
             .map(|menu| {
-                // The browser's entries for a link (the page's screenshot,
-                // offered on the page itself, is not one).
+                // The browser's entries for a link (the page's reader view
+                // and screenshot, offered on the page itself, are not).
                 let links = menu
                     .actions
                     .iter()
                     .filter(|action| {
-                        **action != crate::browser::context_menu::ContextAction::CapturePage
+                        !matches!(
+                            action,
+                            crate::browser::context_menu::ContextAction::CapturePage
+                                | crate::browser::context_menu::ContextAction::ReaderView
+                        )
                     })
                     .count();
                 (links, menu.rows.len())
