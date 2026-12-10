@@ -771,6 +771,25 @@ const views = {
       checked: tab.context === "proxy:" + proxy.id,
       action: act("tabs.set_proxy", { proxy_id: proxy.id }),
     }));
+    // How many tabs show a page another one already shows (as the host
+    // counts them: the "#part" aside; pinned tabs and new tab pages stay).
+    const duplicates = (() => {
+      const groups = new Map();
+      for (const other of tabs) {
+        const url = String(other.url || "").split("#")[0];
+        if (!url || url === "about:blank" || url === "velocity://newtab") continue;
+        if (!groups.has(url)) groups.set(url, []);
+        groups.get(url).push(other);
+      }
+      let count = 0;
+      for (const group of groups.values()) {
+        if (group.length < 2) continue;
+        // One stays (pinned or not); of the rest, the pinned ones stay too.
+        const unpinned = group.filter((other) => !other.pinned).length;
+        count += Math.min(unpinned, group.length - 1);
+      }
+      return count;
+    })();
     return menu([
       { icon: "reload", label: t("tab.reload"), hint: mod + "R", action: act("tabs.reload") },
       { icon: "copy", label: t("tab.duplicate"), action: act("tabs.duplicate") },
@@ -874,6 +893,8 @@ const views = {
       { icon: "close", label: t("tab.close"), hint: mod + "W", action: act("tabs.close") },
       { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: !othersToClose },
       { label: t("tab.close_right"), action: act("tabs.close_right"), disabled: !rightToClose },
+      // Pages open more than once: offered only when there are some.
+      duplicates ? { label: tn("tab.close_duplicates", duplicates), name: "close-duplicates", action: act("tabs.close_duplicates") } : null,
       "-",
       {
         icon: "history",

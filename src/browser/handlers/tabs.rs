@@ -318,6 +318,12 @@ pub fn handle(
             win.close_tabs(core, &ids);
             done()
         }
+        "tabs.close_duplicates" => {
+            let tab: TabArg = parse!(raw);
+            let ids = win.strip.duplicates(tab.id);
+            win.close_tabs(core, &ids);
+            done()
+        }
         "tabs.close_right" => {
             let tab: TabArg = parse!(raw);
             let ids = win.strip.right_of(tab.id);

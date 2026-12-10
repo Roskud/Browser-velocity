@@ -446,6 +446,44 @@ impl TabStrip {
         }
     }
 
+    /// The tabs that show a page another tab already shows (the same
+    /// address, its `#part` aside): of each set, the tab in front, else
+    /// `keep`, else a pinned one, else the first, stays. Pinned tabs and
+    /// new tab pages are never closed this way.
+    pub fn duplicates(&self, keep: TabId) -> Vec<TabId> {
+        let key = |url: &str| url.split('#').next().unwrap_or(url).to_string();
+        let active = self.active_id();
+        let mut out = Vec::new();
+        let mut seen: std::collections::HashMap<String, TabId> = std::collections::HashMap::new();
+        // The ones that stay are chosen first: in front, the one asked for,
+        // pinned ones, then the strip's order.
+        let mut order: Vec<&Tab> = self.tabs.iter().collect();
+        order.sort_by_key(|tab| {
+            (
+                Some(tab.id) != active,
+                tab.id != keep,
+                !tab.pinned,
+                self.index_of(tab.id).unwrap_or(usize::MAX),
+            )
+        });
+        for tab in order {
+            if !is_restorable(&tab.url) {
+                continue;
+            }
+            match seen.entry(key(&tab.url)) {
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    if !tab.pinned {
+                        out.push(tab.id);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(tab.id);
+                }
+            }
+        }
+        out
+    }
+
     /// Most recently used tab other than the active one (Ctrl+Tab target in
     /// MRU order is not used; this is for diagnostics and tests).
     pub fn mru(&self) -> &[TabId] {
@@ -460,6 +498,41 @@ pub fn is_restorable(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn duplicates_are_the_repeats_of_a_page_the_tab_in_front_and_pinned_ones_stay() {
+        let mut strip = TabStrip::new();
+        let mut add = |strip: &mut TabStrip, url: &str, pinned: bool| {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, url);
+            tab.pinned = pinned;
+            strip.insert(tab, InsertAt::End, false);
+            id
+        };
+        let a1 = add(&mut strip, "https://a.example/x", false);
+        let b = add(&mut strip, "https://b.example/", false);
+        let a2 = add(&mut strip, "https://a.example/x#top", false);
+        let a3 = add(&mut strip, "https://a.example/x", true);
+        let n1 = add(&mut strip, "velocity://newtab", false);
+        let n2 = add(&mut strip, "velocity://newtab", false);
+        let a4 = add(&mut strip, "https://a.example/x", false);
+        strip.activate(a2);
+        // The tab in front stays; the pinned one too; the others go.
+        let mut gone = strip.duplicates(b);
+        gone.sort();
+        let mut want = vec![a1, a4];
+        want.sort();
+        assert_eq!(gone, want);
+        let _ = (a3, n1, n2);
+        // Without a tab of the set in front, the one asked for stays.
+        strip.activate(b);
+        let mut gone = strip.duplicates(a4);
+        gone.sort();
+        let mut want = vec![a1, a2];
+        want.sort();
+        assert_eq!(gone, want);
+    }
+
     use super::*;
 
     #[test]

@@ -416,6 +416,24 @@ test("tab menu acts on the tab it was opened for", async ({ page }) => {
   expect(await page.evaluate(() => window.__mock.last("tabs.duplicate"))).toEqual({ id: 2 });
 });
 
+test("tab menu closes duplicate tabs, offered only when there are some", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  await expect(page.locator('[data-action="close-duplicates"]')).toHaveCount(0);
+  const tabs = (await page.evaluate(() => window.__mock.fixtures["tabs.list"])).tabs;
+  const copies = [
+    { ...tabs[1], id: 20, pinned: false, url: tabs[1].url + "#part" },
+    { ...tabs[1], id: 21, pinned: false },
+  ];
+  await installMockHost(page, { "tabs.list": { tabs: [...tabs, ...copies], active: 2, closed_count: 0, views: 3 } });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 9, max_width: 900, max_height: 900, anchor_width: 0 }));
+  const item = page.locator('[data-action="close-duplicates"]');
+  await expect(item).toHaveText("Close 2 duplicate tabs");
+  await item.click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.close_duplicates"))).toEqual({ id: 2 });
+});
+
 test("tab menu puts a web page's video in picture in picture", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator('[data-action="pip"]').click();

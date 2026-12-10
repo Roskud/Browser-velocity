@@ -266,6 +266,10 @@ export default {
   "tab.close": "Закрыть",
   "tab.close_others": "Закрыть другие вкладки",
   "tab.close_right": "Закрыть вкладки справа",
+  "tab.close_duplicates#one": "Закрыть {n} дубликат",
+  "tab.close_duplicates#few": "Закрыть {n} дубликата",
+  "tab.close_duplicates#many": "Закрыть {n} дубликатов",
+  "tab.close_duplicates#other": "Закрыть {n} дубликата",
   "tab.reopen_closed": "Открыть закрытую вкладку",
 
   // ---- Закладки (панель) ----

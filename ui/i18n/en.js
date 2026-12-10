@@ -266,6 +266,8 @@ export default {
   "tab.close": "Close",
   "tab.close_others": "Close other tabs",
   "tab.close_right": "Close tabs to the right",
+  "tab.close_duplicates#one": "Close {n} duplicate tab",
+  "tab.close_duplicates#other": "Close {n} duplicate tabs",
   "tab.reopen_closed": "Reopen closed tab",
 
   // ---- Bookmarks (toolbar) ----
