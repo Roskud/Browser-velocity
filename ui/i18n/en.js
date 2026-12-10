@@ -135,6 +135,7 @@ export default {
   "peek.close": "Close the preview (Esc)",
   "sel.title": "Actions for the selected text",
   "sel.copy": "Copy",
+  "sel.convert_money": "Convert into {currency} at today's rate",
   "sel.open_link": "Open link",
   "sel.copied": "Copied",
   "sel.copy_value": "Click to copy",

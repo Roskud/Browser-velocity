@@ -199,6 +199,17 @@ pub fn parse_rates(base: &str, answer: &[u8]) -> Option<Rates> {
     })
 }
 
+/// How much of `to` one unit of `from` buys, from the service's answer of
+/// the rates of `from` (the bar of a selection: "100 USD" in roubles).
+pub fn parse_rate(from: &str, to: &str, answer: &[u8]) -> Option<f64> {
+    let value: Value = serde_json::from_slice(answer).ok()?;
+    if value["result"] != "success" || value["base_code"] != from {
+        return None;
+    }
+    let rate = value["rates"][to].as_f64()?;
+    (rate > 0.0 && rate.is_finite()).then_some(rate)
+}
+
 static LAST_RATES: Mutex<Option<(Instant, Rates)>> = Mutex::new(None);
 
 /// The rates kept for `base`, while they are fresh.
@@ -227,6 +238,20 @@ pub fn system_load() -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_rate_is_read_for_the_pair_asked() {
+        let answer =
+            br#"{"result":"success","base_code":"USD","rates":{"RUB":92.5,"EUR":0.9,"BAD":-1}}"#;
+        assert_eq!(parse_rate("USD", "RUB", answer), Some(92.5));
+        assert_eq!(parse_rate("USD", "EUR", answer), Some(0.9));
+        assert_eq!(parse_rate("USD", "BAD", answer), None);
+        assert_eq!(parse_rate("USD", "GBP", answer), None);
+        // An answer for another currency is not taken.
+        assert_eq!(parse_rate("EUR", "RUB", answer), None);
+        assert_eq!(parse_rate("USD", "RUB", br#"{"result":"error"}"#), None);
+    }
+
     use super::*;
 
     #[test]

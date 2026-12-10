@@ -12,7 +12,7 @@ import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
 import { awaitingDecision, awaitingIn, fileBadge, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
-import { evaluate, convert, formatNumber, linkOf } from "../lib/smart.js";
+import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
 function shorten(text, limit) {
@@ -602,6 +602,32 @@ const views = {
           h("span", { text: shown })
         )
       );
+    }
+    // A sum of money: converted into the user's currency when asked (the
+    // rates are fetched then, not for every selection).
+    const money = parseMoney(text);
+    if (money && data.currency && money.currency !== data.currency) {
+      const chip = h(
+        "button.sel-chip",
+        { title: t("sel.convert_money", { currency: data.currency }), attrs: { "data-action": "sel-money" } },
+        h("span.sel-eq", { text: "→" }),
+        h("span", { text: data.currency })
+      );
+      chip.addEventListener("click", () => {
+        if (chip.dataset.value) return copyValue(chip.dataset.value);
+        chip.disabled = true;
+        call("selection.currency", { amount: money.amount, currency: money.currency })
+          .then((result) => {
+            const shown = `${formatNumber(Number(result.value.toFixed(2)), locale)} ${result.currency}`;
+            chip.dataset.value = shown;
+            chip.title = t("sel.copy_value");
+            mount(chip, h("span.sel-eq", { text: "≈" }), h("span", { text: shown }));
+            reportSize();
+          })
+          .catch((error) => say(h("span", { text: errorWords(error) }), "bad"))
+          .finally(() => (chip.disabled = false));
+      });
+      chips.push(chip);
     }
     const link = linkOf(text);
     if (link) {

@@ -159,6 +159,52 @@ pub fn handle(
             None
         }
 
+        "selection.currency" => {
+            #[derive(Deserialize)]
+            struct Money {
+                amount: f64,
+                currency: String,
+            }
+            let money: Money = match args(raw) {
+                Ok(value) => value,
+                Err(err) => return Some(Err(err)),
+            };
+            let target = super::data::rates_base(core);
+            let from = money.currency.to_ascii_uppercase();
+            if !money.amount.is_finite() || from == target {
+                return Some(Err(CmdError::invalid("nothing to convert")));
+            }
+            let Some(address) = crate::widgets::rates_url(&from) else {
+                return Some(Err(CmdError::invalid("no such currency")));
+            };
+            // Asked only when the user clicks, by the route of ordinary
+            // tabs, as the rates of the new tab page are.
+            core.proxy.download_in(
+                DEFAULT_CONTEXT,
+                address,
+                "Velocity-Browser",
+                crate::widgets::WEATHER_MAX_ANSWER_BYTES,
+                crate::widgets::WEATHER_TIMEOUT,
+                move |answer| {
+                    let rate = answer
+                        .ok()
+                        .and_then(|bytes| crate::widgets::parse_rate(&from, &target, &bytes));
+                    responder.send(match rate {
+                        Some(rate) => Ok(json!({
+                            "value": money.amount * rate,
+                            "currency": target,
+                            "rate": rate,
+                        })),
+                        None => Err(CmdError::new(
+                            "unreachable",
+                            "the exchange rates could not be had",
+                        )),
+                    });
+                },
+            );
+            None
+        }
+
         // ---- notes ----------------------------------------------------------
         "notes.list" => {
             core.db.spawn(

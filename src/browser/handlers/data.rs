@@ -266,7 +266,7 @@ fn range_start(range: &str) -> Option<i64> {
 
 /// The currency the rates widget shows rates in: the user's choice, or
 /// the one of the interface's language.
-fn rates_base(core: &Core) -> String {
+pub(super) fn rates_base(core: &Core) -> String {
     if core.settings.newtab_currency.is_empty() {
         crate::widgets::currency_for_language(&core.language).to_string()
     } else {

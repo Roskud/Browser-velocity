@@ -136,3 +136,20 @@ test("a selection that is a web address is opened as one; other text is not", as
     null, null, null, null, null, null, null, null, null,
   ]);
 });
+
+test("sums of money are read with their currency, before or after the number", async ({ page }) => {
+  const texts = ["$100", "100 USD", "50 €", "€ 1,234.50", "1 000 руб.", "1 000 ₽", "200 грн", "¥3000", "12.5 Euro", "5 km", "100", "$", "USD", "100 XYZ", "-5 $"];
+  const results = await smart(page, `(lib) => ${JSON.stringify(texts)}.map(lib.parseMoney)`);
+  expect(results).toEqual([
+    { amount: 100, currency: "USD" },
+    { amount: 100, currency: "USD" },
+    { amount: 50, currency: "EUR" },
+    { amount: 1234.5, currency: "EUR" },
+    { amount: 1000, currency: "RUB" },
+    { amount: 1000, currency: "RUB" },
+    { amount: 200, currency: "UAH" },
+    { amount: 3000, currency: "CNY" },
+    { amount: 12.5, currency: "EUR" },
+    null, null, null, null, null, null,
+  ]);
+});

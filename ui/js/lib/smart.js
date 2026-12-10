@@ -402,3 +402,42 @@ export function linkOf(text) {
   if (bare && !/\.(com|org|net|ru|рф|ua|by|kz|io|dev|app|ai|me|co|uk|de|fr|info|edu|gov|tv|xn--p1ai|xn--p1acf)$/i.test(host)) return null;
   return url.href;
 }
+
+// ---------------------------------------------------------------- money --
+
+/** The currencies a sum can be converted from (those the rates service gives). */
+const MONEY = {
+  USD: ["$", "us$", "usd", "доллар", "доллара", "долларов", "dollar", "dollars", "бакс", "баксов"],
+  EUR: ["€", "eur", "euro", "euros", "евро"],
+  GBP: ["£", "gbp", "pound", "pounds", "фунт стерлингов", "фунтов стерлингов"],
+  RUB: ["₽", "rub", "руб", "руб.", "рубль", "рубля", "рублей", "р.", "rouble", "roubles", "ruble", "rubles"],
+  UAH: ["₴", "uah", "грн", "грн.", "гривна", "гривны", "гривен", "гривня", "гривні", "гривень", "hryvnia"],
+  KZT: ["₸", "kzt", "тенге", "tenge"],
+  BYN: ["byn", "бел. руб.", "бел. руб", "белорусских рублей"],
+  CNY: ["¥", "cny", "rmb", "yuan", "юань", "юаня", "юаней"],
+  TRY: ["₺", "try", "лира", "лиры", "лир", "lira"],
+  PLN: ["zł", "pln", "злотый", "злотых", "zloty"],
+};
+const MONEY_BY_NAME = new Map();
+for (const [code, names] of Object.entries(MONEY)) for (const name of names) MONEY_BY_NAME.set(name, code);
+
+/**
+ * A sum of money: "$100", "100 USD", "50 €", "€ 1,234.50", "1 000 руб.",
+ * as `{ amount, currency }`, or null.
+ */
+export function parseMoney(text) {
+  const source = String(text ?? "").trim();
+  if (!source || source.length > 60) return null;
+  const NUMBER = "(\\d[\\d\\s\\u00a0\\u202f.,']*)";
+  const before = new RegExp(`^([^\\d\\s][^\\d]{0,4}?)\\s*${NUMBER}$`).exec(source);
+  const after = new RegExp(`^${NUMBER}\\s*([^\\d].{0,24})$`).exec(source);
+  const tries = [];
+  if (before) tries.push([before[1], before[2]]);
+  if (after) tries.push([after[2], after[1]]);
+  for (const [name, number] of tries) {
+    const code = MONEY_BY_NAME.get(name.trim().toLowerCase());
+    const amount = parseNumber(number.replace(/\s+/g, ""));
+    if (code && amount !== null && amount > 0) return { amount, currency: code };
+  }
+  return null;
+}

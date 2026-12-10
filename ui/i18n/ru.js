@@ -135,6 +135,7 @@ export default {
   "peek.close": "Закрыть предпросмотр (Esc)",
   "sel.title": "Действия с выделенным текстом",
   "sel.copy": "Копировать",
+  "sel.convert_money": "Перевести в {currency} по курсу на сегодня",
   "sel.open_link": "Открыть ссылку",
   "sel.copied": "Скопировано",
   "sel.copy_value": "Нажмите, чтобы скопировать",

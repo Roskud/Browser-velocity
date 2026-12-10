@@ -283,3 +283,22 @@ test("a selected web address is offered to open in a tab", async ({ page }) => {
   await page.locator('[data-action="sel-open-link"]').click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "https://github.com/user/repo" });
 });
+
+test("a sum of money is converted into the user's currency when asked, then copied", async ({ page }) => {
+  const errors = await openPopup(page, "selection", { text: "$100", engine: "Google", currency: "RUB" }, { "selection.currency": { value: 9250.4, currency: "RUB", rate: 92.504 }, "selection.copy": null });
+  const chip = page.locator('[data-action="sel-money"]');
+  await expect(chip).toHaveText("→RUB");
+  // Nothing is asked before the click.
+  expect(await count(page, "selection.currency")).toBe(0);
+  await chip.click();
+  expect(await last(page, "selection.currency")).toEqual({ amount: 100, currency: "USD" });
+  await expect(chip).toHaveText("≈9250.4 RUB");
+  await chip.click();
+  expect(await last(page, "selection.copy")).toEqual({ text: "9250.4 RUB" });
+  expect(errors).toEqual([]);
+});
+
+test("a sum already in the user's currency offers no conversion", async ({ page }) => {
+  await openPopup(page, "selection", { text: "100 ₽", currency: "RUB" });
+  await expect(page.locator('[data-action="sel-money"]')).toHaveCount(0);
+});

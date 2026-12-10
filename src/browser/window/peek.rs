@@ -144,6 +144,12 @@ impl BrowserWindow {
                     "engine": engine.name_in(&core.language),
                     // The language a translation is made into.
                     "language": crate::app::shell::state::translate_target(&core.settings, &core.language),
+                    // The currency a sum is converted into.
+                    "currency": if core.settings.newtab_currency.is_empty() {
+                        crate::widgets::currency_for_language(&core.language).to_string()
+                    } else {
+                        core.settings.newtab_currency.clone()
+                    },
                 });
                 self.selection_opened = Some(Instant::now());
                 self.open_overlay(
