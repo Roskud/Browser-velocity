@@ -1975,6 +1975,7 @@ export default {
 
   // ---- Page & omnibox context menu ----
   "page_menu.open_link": "Open link",
+  "page_menu.peek": "Preview link",
   "page_menu.new_window": "Open link in new window",
   "page_menu.copy_link_text": "Copy link text",
   "page_menu.copy_address": "Copy address",

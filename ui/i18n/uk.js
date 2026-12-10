@@ -1979,6 +1979,7 @@ export default {
 
   // ---- Контекстне меню сторінки та адресного рядка ----
   "page_menu.open_link": "Відкрити посилання",
+  "page_menu.peek": "Попередній перегляд посилання",
   "page_menu.new_window": "Відкрити у новому вікні",
   "page_menu.copy_link_text": "Копіювати текст посилання",
   "page_menu.copy_address": "Копіювати адресу",

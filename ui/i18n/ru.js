@@ -1983,6 +1983,7 @@ export default {
 
   // ---- Контекстное меню страницы и адресной строки ----
   "page_menu.open_link": "Открыть ссылку",
+  "page_menu.peek": "Предпросмотр ссылки",
   "page_menu.new_window": "Открыть в новом окне",
   "page_menu.copy_link_text": "Копировать текст ссылки",
   "page_menu.copy_address": "Копировать адрес",

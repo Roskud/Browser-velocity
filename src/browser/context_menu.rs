@@ -17,6 +17,8 @@ pub enum ContextAction {
     OpenInNewTab(String),
     /// Open the address in the current tab.
     OpenLink(String),
+    /// Preview the address over the current tab (Link Peek).
+    Peek(String),
     /// Open the address in a new normal window.
     OpenInNewWindow(String),
     /// Open the address in a new private window.
@@ -62,6 +64,8 @@ pub struct MenuConfig {
     /// Whether the page is a web page (not one of the browser's own):
     /// only then is its screenshot offered.
     pub web_page: bool,
+    /// Whether a link may be previewed over the tab (Link Peek is on).
+    pub peek: bool,
 }
 
 /// One entry to add to the menu. An entry with children is a submenu.
@@ -121,6 +125,7 @@ fn single_line(text: &str) -> String {
 mod label_key {
     pub const NEW_TAB: &str = "page_menu.new_tab";
     pub const OPEN_LINK: &str = "page_menu.open_link";
+    pub const PEEK: &str = "page_menu.peek";
     pub const NEW_WINDOW: &str = "page_menu.new_window";
     pub const PRIVATE_WINDOW: &str = "page_menu.private_window";
     pub const THROUGH_PROXY: &str = "page_menu.through_proxy";
@@ -154,6 +159,9 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
             label_key::NEW_TAB,
             ContextAction::OpenInNewTab(url.into()),
         ));
+        if config.peek {
+            out.push(entry(label_key::PEEK, ContextAction::Peek(url.into())));
+        }
         if config.new_window {
             out.push(entry(
                 label_key::NEW_WINDOW,
@@ -347,6 +355,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
     match action {
         ContextAction::OpenInNewTab(_) => "tab",
         ContextAction::OpenLink(_) => "external",
+        ContextAction::Peek(_) => "eye",
         ContextAction::OpenInNewWindow(_) => "window",
         ContextAction::OpenInPrivateWindow(_) => "private",
         ContextAction::OpenThroughProxy { .. } => "proxy",
@@ -597,7 +606,38 @@ mod tests {
             private_window: true,
             new_window: true,
             web_page: false,
+            peek: false,
         }
+    }
+
+    #[test]
+    fn a_link_is_offered_for_a_preview_when_link_peek_is_on() {
+        let target = ContextTarget {
+            link_url: Some("https://a.example/x".into()),
+            ..Default::default()
+        };
+        let on = MenuConfig {
+            peek: true,
+            ..config()
+        };
+        let entries_on = entries(&target, &on);
+        let at = entries_on
+            .iter()
+            .position(|entry| {
+                entry.action == Some(ContextAction::Peek("https://a.example/x".into()))
+            })
+            .expect("offered");
+        // Right after "in a new tab".
+        assert_eq!(entries_on[at - 1].label, label_key::NEW_TAB);
+        assert!(!entries(&target, &config())
+            .iter()
+            .any(|entry| matches!(entry.action, Some(ContextAction::Peek(_)))));
+        // Not for a link that is not a web address.
+        let script = ContextTarget {
+            link_url: Some("javascript:alert(1)".into()),
+            ..Default::default()
+        };
+        assert!(entries(&script, &on).is_empty());
     }
 
     #[test]

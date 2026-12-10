@@ -701,6 +701,7 @@ impl Core {
             private_window: true,
             new_window: true,
             web_page: false,
+            peek: self.settings.link_peek,
         }
     }
 

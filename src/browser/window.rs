@@ -2506,6 +2506,11 @@ impl BrowserWindow {
             ContextAction::OpenLink(url) if is_web_url(&url) => {
                 self.open_url(core, &url, Disposition::Current, opener);
             }
+            ContextAction::Peek(url) if is_web_url(&url) => {
+                if let Some(tab) = opener {
+                    self.open_peek(core, tab, &url);
+                }
+            }
             ContextAction::OpenInNewWindow(url) if is_web_url(&url) => {
                 // From a private window, a private one: a link must not
                 // leave private browsing by a click on "new window".
