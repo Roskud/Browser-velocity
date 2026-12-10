@@ -1,6 +1,7 @@
 //! Privacy: site permissions, content blocking, browsing data, diagnostics.
 
 pub mod filter;
+pub mod lists;
 pub mod netrules;
 pub mod permissions;
 pub mod plan;
@@ -70,6 +71,14 @@ impl FilterShared {
             *slot = Arc::new(set);
         }
         stats
+    }
+
+    /// Puts a filter made elsewhere (of the lists, off the window's thread)
+    /// in place.
+    pub fn install(&self, set: FilterSet) {
+        if let Ok(mut slot) = self.set.write() {
+            *slot = Arc::new(set);
+        }
     }
 
     pub fn current(&self) -> Arc<FilterSet> {

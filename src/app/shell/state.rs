@@ -230,6 +230,10 @@ pub struct Core {
     pub filter: Arc<crate::privacy::FilterShared>,
     /// The user's own filter rules, as typed.
     pub custom_rules: String,
+    /// The filter lists switched on, and what is known of them.
+    pub filter_lists: crate::privacy::lists::ListsState,
+    /// Filter lists being fetched now.
+    pub filter_lists_fetching: usize,
     /// The zoom chosen for each site (host) that is not at 100%: a page of
     /// the site opens at it, as in other browsers.
     pub site_zoom: std::collections::HashMap<String, f64>,
@@ -414,6 +418,8 @@ impl Core {
             permissions: HashMap::new(),
             filter: Arc::new(crate::privacy::FilterShared::default()),
             custom_rules: String::new(),
+            filter_lists: Default::default(),
+            filter_lists_fetching: 0,
             site_zoom: std::collections::HashMap::new(),
             site_volume: std::collections::HashMap::new(),
             migration_roots: crate::migration::Roots::of_this_user(),

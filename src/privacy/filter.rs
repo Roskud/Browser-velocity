@@ -305,6 +305,11 @@ impl FilterSet {
         for line in text.lines() {
             match parse_line(line) {
                 Some((domains, exception)) => {
+                    // An exception for a host also lets through what rules of
+                    // addresses would block on it.
+                    if exception {
+                        self.net.add_line(line);
+                    }
                     // The allow list is held to the same bound as the block
                     // list: either one alone could otherwise fill memory.
                     let (set, added) = if exception {

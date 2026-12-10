@@ -109,13 +109,25 @@ impl Core {
             let sites = stmt
                 .query_map([SITE_PROTECTION_KEY], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok((rules.unwrap_or_default(), sites))
+            let lists: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [crate::privacy::lists::LISTS_KEY],
+                |row| row.get(0),
+            ))?;
+            Ok((rules.unwrap_or_default(), sites, lists))
         });
         match loaded {
-            Ok((rules, sites)) => {
+            Ok((rules, sites, lists)) => {
+                // The built-in rules and the user's at once; the lists, which
+                // take a moment to read, follow (`rebuild_filter`).
                 self.filter.set_custom_rules(&rules);
                 self.filter.set_sites_off(sites);
                 self.custom_rules = rules;
+                self.filter_lists = lists
+                    .map(|json| crate::privacy::lists::ListsState::from_json(&json))
+                    .unwrap_or_default();
+                crate::privacy::commands::rebuild_filter(self);
+                crate::privacy::commands::refresh_lists_later(self);
             }
             Err(err) => tracing::error!(%err, "cannot load the content filter settings"),
         }

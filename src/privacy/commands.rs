@@ -55,6 +55,161 @@ fn switch_site_protection(filter: &super::FilterShared, host: &str, protect: boo
     filter.protects(host)
 }
 
+/// Makes the filter anew of the built-in rules, the lists switched on and
+/// the user's rules - read and compiled off the window's thread - and puts
+/// it in place. The count of rules of each list goes into what is known of
+/// it.
+pub fn rebuild_filter(core: &mut Core) {
+    use super::lists;
+    let dir = lists::dir(core.profile_paths.dir());
+    let enabled = core.filter_lists.enabled.clone();
+    let custom = core.custom_rules.clone();
+    let filter = core.filter.clone();
+    let events = core.events.clone();
+    let spawned = std::thread::Builder::new()
+        .name("velocity-filter-lists".into())
+        .spawn(move || {
+            let texts = lists::read(&dir, &enabled);
+            let started = std::time::Instant::now();
+            let (set, counts, _) = lists::compile(&texts, &custom);
+            tracing::info!(
+                lists = texts.len(),
+                rules = set.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "the content filter was made of its lists"
+            );
+            filter.install(set);
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                for (id, rules) in counts {
+                    app.core.filter_lists.meta.entry(id).or_default().rules = rules;
+                }
+            })));
+        });
+    if spawned.is_err() {
+        tracing::warn!("could not spawn the thread that makes the content filter");
+    }
+}
+
+/// Fetches the lists that are due a while after the start (not while the
+/// browser opens its windows), unless this is a self-test, which decides
+/// on its filter itself.
+pub fn refresh_lists_later(core: &mut Core) {
+    if core.args.self_test.is_some() {
+        return;
+    }
+    let events = core.events.clone();
+    let _ = std::thread::Builder::new()
+        .name("velocity-filter-lists-wait".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(|app| {
+                let due = app.core.filter_lists.stale(crate::storage::now_ms());
+                fetch_lists(&mut app.core, due);
+            })));
+        });
+}
+
+/// Stores which lists are on and what is known of them.
+fn store_lists(core: &mut Core) {
+    let json = core.filter_lists.to_json();
+    core.db.execute("store filter lists", move |conn| {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![super::lists::LISTS_KEY, json],
+        )?;
+        Ok(())
+    });
+}
+
+/// Fetches the lists given, keeps each that is one, and makes the filter
+/// anew once they are all in.
+pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
+    use super::lists;
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter(|id| lists::info(id).is_some())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let dir = lists::dir(core.profile_paths.dir());
+    core.filter_lists_fetching += ids.len();
+    for id in ids {
+        let Some(info) = lists::info(&id) else {
+            continue;
+        };
+        let Ok(address) = url::Url::parse(info.url) else {
+            continue;
+        };
+        let events = core.events.clone();
+        let dir = dir.clone();
+        core.proxy.download(
+            address,
+            "Velocity-Browser",
+            super::filter::MAX_LIST_BYTES,
+            std::time::Duration::from_secs(90),
+            move |fetched| {
+                let outcome = match fetched {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if !lists::looks_like_list(&text) {
+                            Err("the answer is not a filter list".to_string())
+                        } else {
+                            lists::store(&dir, &id, &text).map_err(|err| err.to_string())
+                        }
+                    }
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                    let core = &mut app.core;
+                    let meta = core.filter_lists.meta.entry(id.clone()).or_default();
+                    match outcome {
+                        Ok(()) => {
+                            meta.updated_ms = crate::storage::now_ms();
+                            meta.error = None;
+                        }
+                        Err(err) => {
+                            tracing::warn!(list = %id, %err, "a filter list could not be fetched");
+                            meta.error = Some(err);
+                        }
+                    }
+                    core.filter_lists_fetching = core.filter_lists_fetching.saturating_sub(1);
+                    store_lists(core);
+                    if core.filter_lists_fetching == 0 {
+                        rebuild_filter(core);
+                    }
+                })));
+            },
+        );
+    }
+}
+
+/// What the privacy page shows of the lists.
+fn lists_value(core: &Core) -> Value {
+    let lists: Vec<Value> = super::lists::CATALOG
+        .iter()
+        .map(|list| {
+            let meta = core
+                .filter_lists
+                .meta
+                .get(list.id)
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "id": list.id,
+                "name": list.name,
+                "url": list.url,
+                "enabled": core.filter_lists.is_on(list.id),
+                "updated_ms": meta.updated_ms,
+                "rules": meta.rules,
+                "error": meta.error,
+            })
+        })
+        .collect();
+    json!({ "lists": lists, "fetching": core.filter_lists_fetching > 0 })
+}
+
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
@@ -199,6 +354,36 @@ pub fn handle(
             });
             Some(Ok(json!({ "host": host, "protection": protection })))
         }
+        "privacy.lists" => Some(Ok(lists_value(core))),
+        // A list switched on is fetched at once when it is not kept yet.
+        "privacy.set_list" => {
+            #[derive(Deserialize)]
+            struct SetList {
+                id: String,
+                enabled: bool,
+            }
+            let set = parse!(SetList);
+            if !core.filter_lists.set(&set.id, set.enabled) {
+                return Some(Err(CmdError::invalid("no such list")));
+            }
+            store_lists(core);
+            let fetched = core
+                .filter_lists
+                .meta
+                .get(&set.id)
+                .is_some_and(|meta| meta.updated_ms > 0);
+            if set.enabled && !fetched {
+                fetch_lists(core, vec![set.id]);
+            } else {
+                rebuild_filter(core);
+            }
+            Some(Ok(lists_value(core)))
+        }
+        "privacy.update_lists" => {
+            let enabled = core.filter_lists.enabled.clone();
+            fetch_lists(core, enabled);
+            Some(Ok(lists_value(core)))
+        }
         "privacy.set_rules" => {
             #[derive(Deserialize)]
             struct Rules {
@@ -211,6 +396,8 @@ pub fn handle(
             let before = core.filter.current();
             let stats = core.filter.set_custom_rules(&rules.text);
             core.custom_rules = rules.text.clone();
+            // The lists too, which `set_custom_rules` alone leaves out.
+            rebuild_filter(core);
             // Open tabs only watch the hosts that were listed when they were
             // created; show them the new ones.
             let added: Vec<String> = core
