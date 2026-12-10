@@ -85,13 +85,32 @@ function reportSize() {
 async function showNotes() {
   if (!current) return;
   const list = h("div.notes-list");
+  let shownNotes = [];
+  const copyAll = h(
+    "button.icon-btn.notes-copy-all",
+    {
+      title: t("notes.copy_all"),
+      disabled: true,
+      attrs: { "data-action": "notes-copy-all", "aria-label": t("notes.copy_all") },
+      onclick: () => {
+        // Each note with the page it came from, oldest last, as plain text.
+        const text = shownNotes.map((note) => (note.url ? `${note.text}\n— ${note.title || note.url} (${note.url})` : note.text)).join("\n\n");
+        call("selection.copy", { text })
+          .then(() => (copyAll.title = t("sel.copied")))
+          .catch(() => {});
+      },
+    },
+    icon("copy")
+  );
   const panel = h(
     "div.notes",
-    h("div.notes-head", icon("file"), h("span", { text: t("notes.title") })),
+    h("div.notes-head", icon("file"), h("span", { text: t("notes.title") }), copyAll),
     h("div.popup-scroll", list)
   );
   mount(popup, panel);
   const draw = (notes) => {
+    shownNotes = notes;
+    copyAll.disabled = !notes.length;
     if (!notes.length) {
       mount(list, h("div.notes-empty", { text: t("notes.empty") }));
       reportSize();

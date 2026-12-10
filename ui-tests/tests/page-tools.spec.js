@@ -302,3 +302,14 @@ test("a sum already in the user's currency offers no conversion", async ({ page 
   await openPopup(page, "selection", { text: "100 ₽", currency: "RUB" });
   await expect(page.locator('[data-action="sel-money"]')).toHaveCount(0);
 });
+
+test("all the notes are copied at once, each with its page", async ({ page }) => {
+  const notes = [
+    { id: 2, text: "Second", url: "https://b.example/x", title: "B page", created_at: Date.now() },
+    { id: 1, text: "First", url: "", title: "", created_at: Date.now() - 1000 },
+  ];
+  await openPopup(page, "main_menu", { zoom: 1 }, { "notes.list": notes, "selection.copy": null });
+  await page.locator('[data-action="notes"]').click();
+  await page.locator('[data-action="notes-copy-all"]').click();
+  expect(await last(page, "selection.copy")).toEqual({ text: "Second\n— B page (https://b.example/x)\n\nFirst" });
+});

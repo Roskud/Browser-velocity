@@ -1287,3 +1287,6 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   height: 14px;
   color: var(--accent);
 }
+.notes-head .notes-copy-all {
+  margin-left: auto;
+}

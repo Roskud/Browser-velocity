@@ -147,6 +147,7 @@ export default {
   "sel.open_notes": "Open notes",
   "notes.title": "Notes",
   "notes.empty": "No notes yet. Select text on a page and choose “To notes”.",
+  "notes.copy_all": "Copy all notes",
   "error.translate_failed": "The translator's answer could not be read. Try again later.",
   "error.unreachable": "The service could not be reached. Check the connection or the proxy.",
   "error.no_preview": "The preview is already closed.",
