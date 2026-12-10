@@ -1185,6 +1185,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "a_sites_volume_is_kept_for_its_next_tab",
+                    timeout: second(15),
+                    run: step_site_volume,
+                },
+                Step {
                     name: "reader_view_opens_and_closes",
                     timeout: second(20),
                     run: step_reader_view,
@@ -8901,6 +8906,72 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
     }
+}
+
+/// The volume set for a tab is kept for its site: the site's next tab
+/// opens at it, and 100% is forgotten.
+fn step_site_volume(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    thread_local! {
+        static TABS: std::cell::Cell<Option<(TabId, TabId)>> = const { std::cell::Cell::new(None) };
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    let host = crate::navigation::host_of(&test.server.url("/page1"));
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/page1"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        TABS.set(Some((tab, front)));
+        return Poll::Pending;
+    }
+    let Some((tab, front)) = TABS.get() else {
+        return Poll::Fail("the check was lost".into());
+    };
+    if win.strip.get(tab).is_none_or(|t| t.loading) {
+        return Poll::Pending;
+    }
+    win.set_tab_volume(core, tab, 150);
+    let kept = core.site_volume.get(&host).copied();
+    let second = win.open_tab(
+        core,
+        &test.server.url("/page2"),
+        InsertAt::End,
+        true,
+        None,
+        DEFAULT_CONTEXT,
+    );
+    let inherited = win.strip.get(second).map(|t| t.volume);
+    win.set_tab_volume(core, second, 100);
+    let forgotten = !core.site_volume.contains_key(&host);
+    win.close_tab(core, second);
+    win.close_tab(core, tab);
+    win.activate_tab(core, front);
+    TABS.set(None);
+    if kept != Some(150) {
+        return Poll::Fail(format!("150% was not kept for {host}: {kept:?}"));
+    }
+    if inherited != Some(150) {
+        return Poll::Fail(format!(
+            "the site's next tab opened at {inherited:?}, not 150%"
+        ));
+    }
+    if !forgotten {
+        return Poll::Fail("100% was kept for the site instead of forgetting it".into());
+    }
+    Poll::Pass("150% kept for the site, its next tab opened at it, 100% forgotten".into())
 }
 
 /// The reader view (F9): the article of a page opens over it, and the

@@ -1743,11 +1743,15 @@ impl App {
         // history did: it goes with it - and so do the sites found to have
         // no HTTPS.
         self.core.site_zoom.clear();
+        self.core.site_volume.clear();
         self.core.http_only_hosts.clear();
         self.core.db.execute("forget the zoom of sites", |conn| {
             conn.execute(
-                "DELETE FROM site_settings WHERE key = ?1",
-                [crate::browser::SITE_ZOOM_KEY],
+                "DELETE FROM site_settings WHERE key = ?1 OR key = ?2",
+                [
+                    crate::browser::SITE_ZOOM_KEY,
+                    crate::browser::volume::SITE_VOLUME_KEY,
+                ],
             )?;
             Ok(())
         });

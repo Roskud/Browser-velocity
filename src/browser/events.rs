@@ -90,6 +90,32 @@ fn remember_site_zoom(core: &mut Core, host: String, zoom: f64) {
     });
 }
 
+/// Keeps (or, at 100%, forgets) the volume chosen for a site.
+fn remember_site_volume(core: &mut Core, host: String, percent: u16) {
+    let keep = super::volume::valid_site_volume(percent);
+    if keep {
+        core.site_volume.insert(host.clone(), percent);
+    } else {
+        core.site_volume.remove(&host);
+    }
+    core.db
+        .execute("remember the volume of a site", move |conn| {
+            if keep {
+                conn.execute(
+                    "INSERT INTO site_settings (host, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(host, key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![host, super::volume::SITE_VOLUME_KEY, percent.to_string()],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM site_settings WHERE host = ?1 AND key = ?2",
+                    rusqlite::params![host, super::volume::SITE_VOLUME_KEY],
+                )?;
+            }
+            Ok(())
+        });
+}
+
 /// Whether a translation that began as `job_generation` is still the one
 /// of a tab now at `tab_generation` (`None`: the tab is gone).
 fn translate_job_is_live(tab_generation: Option<u64>, job_generation: u64) -> bool {
@@ -256,8 +282,9 @@ impl BrowserWindow {
                     tab.loading = false;
                     louder = (tab.volume != 100).then_some(tab.volume);
                 }
-                // A tab made louder stays louder on its next page; the page
-                // starts playing with a click of its own, and is louder then.
+                // A tab keeps its level on the next page of its site, and
+                // takes the one kept for a site it goes to; the page starts
+                // playing with a click of its own, and is louder then.
                 if let (Some(percent), Some(view)) = (louder, self.views.get(&id)) {
                     view.eval_in_frames(&super::volume::script(percent));
                 }
@@ -1000,6 +1027,13 @@ impl BrowserWindow {
                     view.zoom(zoom);
                 }
             }
+            // And at the volume chosen for it (put in when its page has
+            // loaded, see LoadFinished).
+            tab.volume = super::volume::volume_for_site(
+                core.site_volume
+                    .get(&navigation::host_of(&display))
+                    .copied(),
+            );
             let Some(tab) = self.strip.get_mut(id) else {
                 return;
             };
@@ -2458,6 +2492,11 @@ impl BrowserWindow {
             return;
         };
         tab.volume = percent;
+        // Kept for the site, as its zoom is: its next tab sounds the same.
+        let site = navigation::is_web_url(&tab.url).then(|| navigation::host_of(&tab.url));
+        if let Some(host) = site.filter(|host| !host.is_empty() && !self.private) {
+            remember_site_volume(core, host, percent);
+        }
         self.mark_dirty();
         let Some(view) = self.views.get(&id) else {
             return;

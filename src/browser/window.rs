@@ -1309,6 +1309,13 @@ impl BrowserWindow {
         if let Some(icon) = core.favicon_for_url(display_url) {
             tab.favicon = Some(icon.clone());
         }
+        // A site opens at the zoom and the volume chosen for it - set here:
+        // the tab starts with its address, so no change of site follows.
+        let host = navigation::host_of(display_url);
+        if let Some(zoom) = core.site_zoom.get(&host) {
+            tab.zoom = *zoom;
+        }
+        tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
         self.strip.insert(tab, at, false);
         core.metrics.count_tab_created();
         if activate {

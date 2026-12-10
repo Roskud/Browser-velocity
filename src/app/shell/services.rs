@@ -41,6 +41,33 @@ impl Core {
             .collect();
         self.load_filter();
         self.load_site_zoom();
+        self.load_site_volume();
+    }
+
+    /// Loads the volume chosen for each site.
+    fn load_site_volume(&mut self) {
+        let loaded = self.db.call(|conn| {
+            let mut stmt = conn.prepare("SELECT host, value FROM site_settings WHERE key = ?1")?;
+            let rows = stmt
+                .query_map([crate::browser::volume::SITE_VOLUME_KEY], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        });
+        match loaded {
+            Ok(rows) => {
+                self.site_volume = rows
+                    .into_iter()
+                    .filter_map(|(host, value)| {
+                        let percent = value.parse::<u16>().ok()?;
+                        crate::browser::volume::valid_site_volume(percent)
+                            .then_some((host, percent))
+                    })
+                    .collect();
+            }
+            Err(err) => tracing::error!(%err, "cannot load the volume of sites"),
+        }
     }
 
     /// Loads the zoom chosen for each site.

@@ -23,6 +23,23 @@ pub const MIN_PERCENT: u16 = 0;
 pub const MAX_PERCENT: u16 = 300;
 pub const LEVELS: &[u16] = &[0, 100, 150, 200, 300];
 
+/// The key under which a site's volume is kept (`site_settings`).
+pub const SITE_VOLUME_KEY: &str = "volume";
+
+/// Is `percent` a volume a site is kept at: any level but 100%.
+pub fn valid_site_volume(percent: u16) -> bool {
+    percent != 100 && percent <= MAX_PERCENT
+}
+
+/// The volume a tab takes when it goes to another site: the one kept for
+/// that site, else 100% - the level belongs to the site it was set on (and
+/// stays while the tab is on that site: the next video of the same site
+/// sounds the same).
+pub fn volume_for_site(kept: Option<u16>) -> u16 {
+    kept.filter(|percent| valid_site_volume(*percent))
+        .unwrap_or(100)
+}
+
 /// What the page answered: whether the boost is on, and why not if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -95,6 +112,17 @@ mod tests {
         // at the user's first click or key.
         assert!(script.contains(r#"["pointerdown", "keydown", "touchend"]"#));
         assert!(!script.contains("__VELOCITY_GAIN__"));
+    }
+
+    #[test]
+    fn a_site_opens_at_the_volume_kept_for_it_else_at_100() {
+        assert_eq!(volume_for_site(Some(250)), 250);
+        assert_eq!(volume_for_site(Some(40)), 40);
+        assert_eq!(volume_for_site(None), 100);
+        // 100% and nonsense are not kept, so never given back.
+        assert_eq!(volume_for_site(Some(999)), 100);
+        assert!(valid_site_volume(0));
+        assert!(!valid_site_volume(100));
     }
 
     #[test]
