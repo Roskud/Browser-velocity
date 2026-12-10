@@ -142,11 +142,31 @@ pub const BUILTIN_BLOCKLIST: &[&str] = &[
     "lr-ingest.io",
 ];
 
+/// Rules of addresses on top of the hosts: ads served by sites from their own
+/// hosts, which no host rule can reach without blocking the site.
+pub const BUILTIN_NET_RULES: &[&str] = &[
+    // YouTube: its ads' own requests (impressions, the ad of the middle of
+    // a video, conversions), never the video's.
+    "||youtube.com/pagead/",
+    "||youtube.com/api/stats/ads^",
+    "||youtube.com/get_midroll_info^",
+    "||youtube.com/ptracking^",
+    "||youtube.com/pcs/activeview^",
+    "||youtube.com/get_video_info?*&adformat=",
+    "||googlevideo.com/initplayback?*&oad=",
+    // Yandex's and Mail.ru's ads on other sites, by their paths.
+    "||yandex.ru/ads/$third-party",
+    "||yandex.ru/an/$third-party",
+    "||mail.ru/ad/$third-party",
+];
+
 /// A compiled block list.
 #[derive(Clone, Debug, Default)]
 pub struct FilterSet {
     blocked: HashSet<String>,
     allowed: HashSet<String>,
+    /// The rules of the lists that decide on more than a host.
+    net: crate::privacy::netrules::NetRules,
 }
 
 /// What kind of request is being made.
@@ -163,6 +183,8 @@ pub enum RequestKind {
 pub struct ListStats {
     pub blocked: usize,
     pub allowed: usize,
+    /// Rules of addresses (paths, options), beyond hosts.
+    pub network: usize,
     /// Lines that are not host rules (cosmetic rules, path rules, garbage).
     pub ignored: usize,
 }
@@ -256,9 +278,14 @@ fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
 impl FilterSet {
     /// The built-in list only.
     pub fn builtin() -> FilterSet {
+        let mut net = crate::privacy::netrules::NetRules::default();
+        for rule in BUILTIN_NET_RULES {
+            net.add_line(rule);
+        }
         FilterSet {
             blocked: BUILTIN_BLOCKLIST.iter().map(|d| d.to_string()).collect(),
             allowed: HashSet::new(),
+            net,
         }
     }
 
@@ -301,10 +328,14 @@ impl FilterSet {
                     let trimmed = line.trim();
                     let comment = trimmed.is_empty()
                         || trimmed.starts_with('!')
-                        || trimmed.starts_with('#')
+                        || (trimmed.starts_with('#') && !trimmed.starts_with("##"))
                         || trimmed.starts_with('[');
-                    if !comment {
-                        stats.ignored += 1;
+                    if comment {
+                        continue;
+                    }
+                    match self.net.add_line(trimmed) {
+                        crate::privacy::netrules::Parsed::Rule => stats.network += 1,
+                        _ => stats.ignored += 1,
                     }
                 }
             }
@@ -313,7 +344,7 @@ impl FilterSet {
     }
 
     pub fn len(&self) -> usize {
-        self.blocked.len()
+        self.blocked.len() + self.net.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -347,6 +378,37 @@ impl FilterSet {
     pub fn is_listed(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         Self::listed(&self.blocked, &host) && !Self::listed(&self.allowed, &host)
+    }
+
+    /// Should this request be blocked, by its whole address: the hosts of
+    /// the lists (for other sites' requests only, as [`Self::should_block`])
+    /// and their rules of addresses, with their exceptions. `page_url` is
+    /// the page's address, for exceptions that turn a whole page off.
+    pub fn should_block_url(
+        &self,
+        url: &str,
+        request_host: &str,
+        page_url: &str,
+        page_host: &str,
+        kind: crate::privacy::netrules::Kind,
+    ) -> bool {
+        use crate::privacy::netrules::Kind;
+        if kind == Kind::Document || request_host.is_empty() {
+            return false;
+        }
+        let request_host = request_host.trim_end_matches('.').to_ascii_lowercase();
+        let page_host = page_host.trim_end_matches('.').to_ascii_lowercase();
+        let by_host = self.should_block(&request_host, &page_host, RequestKind::Subresource);
+        let by_rule = !by_host && self.net.blocks(url, &request_host, &page_host, kind);
+        if !(by_host || by_rule) {
+            return false;
+        }
+        if self.net.page_allowed(page_url, &page_host) {
+            return false;
+        }
+        // A rule's own exceptions were weighed in `blocks`; a host of a
+        // list may still be let through by an exception of an address.
+        !(by_host && self.net.excepts(url, &request_host, &page_host, kind))
     }
 
     /// Should a request from a page on `page_host` to `request_host` be
@@ -428,6 +490,42 @@ mod tests {
     }
 
     #[test]
+    fn builtin_rules_take_youtubes_ads_and_leave_its_videos() {
+        use crate::privacy::netrules::Kind;
+        let filter = FilterSet::builtin();
+        let blocks = |url: &str| {
+            let host = url::Url::parse(url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            filter.should_block_url(
+                url,
+                &host,
+                "https://www.youtube.com/watch?v=x",
+                "www.youtube.com",
+                Kind::Xhr,
+            )
+        };
+        assert!(blocks("https://www.youtube.com/pagead/adview?ai=1"));
+        assert!(blocks("https://www.youtube.com/api/stats/ads?ver=2"));
+        assert!(blocks("https://www.youtube.com/get_midroll_info?ei=1"));
+        assert!(!blocks("https://www.youtube.com/youtubei/v1/player?key=1"));
+        assert!(!blocks(
+            "https://rr3---sn-a.googlevideo.com/videoplayback?id=1"
+        ));
+        assert!(!blocks("https://www.youtube.com/api/stats/watchtime?x=1"));
+        for rule in BUILTIN_NET_RULES {
+            let mut set = crate::privacy::netrules::NetRules::default();
+            assert_eq!(
+                set.add_line(rule),
+                crate::privacy::netrules::Parsed::Rule,
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
     fn lists_in_three_formats() {
         let mut filter = FilterSet::default();
         let stats = filter.add_list(
@@ -453,9 +551,10 @@ mod tests {
             ListStats {
                 blocked: 5,
                 allowed: 1,
-                // localhost, a path rule, a rule with options, a cosmetic
-                // rule, a pattern, free text and an address.
-                ignored: 7
+                // A path rule, a rule with options and a pattern.
+                network: 3,
+                // localhost, a cosmetic rule, free text and an address.
+                ignored: 4
             }
         );
         for host in [
@@ -470,10 +569,56 @@ mod tests {
         // The exception wins, for the host and below it.
         assert!(!filter.should_block("good.tracker-four.example", "page.test", SUB));
         assert!(!filter.should_block("cdn.good.tracker-four.example", "page.test", SUB));
-        // Rules that a host filter cannot express are ignored, not widened.
+        // Rules that a host filter cannot express are not widened to hosts...
         assert!(!filter.should_block("example.org", "page.test", SUB));
         assert!(!filter.should_block("tracker-six.example", "page.test", SUB));
         assert!(!filter.should_block("localhost", "page.test", SUB));
+        // ... but block what they name, by the whole address.
+        use crate::privacy::netrules::Kind;
+        let url_blocked = |url: &str, page: &str, kind: Kind| {
+            let host = url::Url::parse(url)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string();
+            filter.should_block_url(url, &host, &format!("https://{page}/"), page, kind)
+        };
+        assert!(url_blocked(
+            "https://example.org/path/to/ad.js",
+            "page.test",
+            Kind::Script
+        ));
+        assert!(!url_blocked(
+            "https://example.org/other.js",
+            "page.test",
+            Kind::Script
+        ));
+        assert!(url_blocked(
+            "https://tracker-six.example/t.js",
+            "a.example",
+            Kind::Script
+        ));
+        assert!(!url_blocked(
+            "https://tracker-six.example/t.js",
+            "b.example",
+            Kind::Script
+        ));
+        assert!(url_blocked(
+            "https://cdn.test/banner/x/img",
+            "page.test",
+            Kind::Image
+        ));
+        assert!(url_blocked(
+            "https://tracker-one.example/x",
+            "page.test",
+            Kind::Image
+        ));
+        // The page itself, never.
+        assert!(!url_blocked(
+            "https://example.org/path/to/ad.js",
+            "page.test",
+            Kind::Document
+        ));
     }
 
     #[test]

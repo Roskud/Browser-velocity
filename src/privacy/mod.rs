@@ -1,6 +1,7 @@
 //! Privacy: site permissions, content blocking, browsing data, diagnostics.
 
 pub mod filter;
+pub mod netrules;
 pub mod permissions;
 pub mod plan;
 pub mod surrogate;

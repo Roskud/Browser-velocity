@@ -353,29 +353,23 @@ impl NetPolicy {
         self.filter.as_ref().is_some_and(|f| f.is_enabled())
     }
 
-    fn check_block(&self, url: &str, page_url: &str, main_frame: bool) -> Option<String> {
-        use crate::privacy::filter::RequestKind;
+    fn check_block(&self, url: &str, page_url: &str, kind: Kind) -> Option<String> {
         let filter = self.filter.as_ref().filter(|f| f.is_enabled())?;
         let host = host_of(url)?;
         let page_host = host_of(page_url).unwrap_or_else(|| host.clone());
         if !filter.protects(&page_host) {
             return None;
         }
-        let kind = if main_frame {
-            RequestKind::MainFrame
-        } else {
-            RequestKind::Subresource
-        };
         filter
             .current()
-            .should_block(&host, &page_host, kind)
+            .should_block_url(url, &host, page_url, &page_host, kind)
             .then_some(page_host)
     }
 
-    /// Whether a request is stopped. A page the user opens is checked as
-    /// such (the filter blocks it only when it is on the list itself).
-    pub fn blocks(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
-        let Some(page_host) = self.check_block(url, page_url, main_frame) else {
+    /// Whether a request is stopped. The page a tab opens never is: the user
+    /// asked for it.
+    pub fn blocks(&self, url: &str, page_url: &str, kind: Kind) -> bool {
+        let Some(page_host) = self.check_block(url, page_url, kind) else {
             return false;
         };
         if let Some(report) = &self.blocked {
@@ -388,8 +382,43 @@ impl NetPolicy {
     }
 
     /// [`NetPolicy::blocks`] without telling anyone.
-    pub fn would_block(&self, url: &str, page_url: &str, main_frame: bool) -> bool {
-        self.check_block(url, page_url, main_frame).is_some()
+    #[allow(dead_code)]
+    pub fn would_block(&self, url: &str, page_url: &str, kind: Kind) -> bool {
+        self.check_block(url, page_url, kind).is_some()
+    }
+}
+
+use crate::privacy::netrules::Kind;
+
+/// What the filter lists call a kind of request CEF makes.
+fn kind_of_resource(kind: ResourceType) -> Kind {
+    if kind == ResourceType::MAIN_FRAME || kind == ResourceType::NAVIGATION_PRELOAD_MAIN_FRAME {
+        Kind::Document
+    } else if kind == ResourceType::SUB_FRAME || kind == ResourceType::NAVIGATION_PRELOAD_SUB_FRAME
+    {
+        Kind::Subdocument
+    } else if kind == ResourceType::STYLESHEET {
+        Kind::Stylesheet
+    } else if kind == ResourceType::SCRIPT
+        || kind == ResourceType::WORKER
+        || kind == ResourceType::SHARED_WORKER
+        || kind == ResourceType::SERVICE_WORKER
+    {
+        Kind::Script
+    } else if kind == ResourceType::IMAGE || kind == ResourceType::FAVICON {
+        Kind::Image
+    } else if kind == ResourceType::FONT_RESOURCE {
+        Kind::Font
+    } else if kind == ResourceType::OBJECT || kind == ResourceType::PLUGIN_RESOURCE {
+        Kind::Object
+    } else if kind == ResourceType::MEDIA {
+        Kind::Media
+    } else if kind == ResourceType::XHR {
+        Kind::Xhr
+    } else if kind == ResourceType::PING || kind == ResourceType::CSP_REPORT {
+        Kind::Ping
+    } else {
+        Kind::Other
     }
 }
 
@@ -1128,7 +1157,8 @@ wrap_resource_request_handler! {
                 return ReturnValue::CONTINUE;
             };
             let url = CefString::from(&request.url()).to_string();
-            let main_frame = request.resource_type() == ResourceType::MAIN_FRAME;
+            let kind = kind_of_resource(request.resource_type());
+            let main_frame = kind == Kind::Document;
             let networked = ["http:", "https:", "ws:", "wss:", "ftp:"]
                 .iter()
                 .any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
@@ -1140,7 +1170,7 @@ wrap_resource_request_handler! {
             }
             // The top-level site, as the request itself carries it.
             let page = CefString::from(&request.first_party_for_cookies()).to_string();
-            if !self.net.blocks(&url, &page, main_frame) {
+            if !self.net.blocks(&url, &page, kind) {
                 return ReturnValue::CONTINUE;
             }
             // A script the page waits on gets its harmless stand-in (see
