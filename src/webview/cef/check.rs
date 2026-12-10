@@ -11,7 +11,7 @@
 use std::{
     cell::RefCell,
     io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -54,52 +54,55 @@ fn serve() -> u16 {
     let port = listener.local_addr().expect("its address").port();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let Ok(clone) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(clone);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            loop {
-                let mut header = String::new();
-                match reader.read_line(&mut header) {
-                    Ok(n) if n > 2 => continue,
-                    _ => break,
-                }
-            }
-            let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-            // A proxy's request names the whole address.
-            if path.starts_with("http://") {
-                PROXIED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let (kind, extra, body): (&str, &str, Vec<u8>) = if path.starts_with("/file") {
-                (
-                    "application/octet-stream",
-                    "Content-Disposition: attachment; filename=\"velocity-cef-check.bin\"\r\n",
-                    FILE.to_vec(),
-                )
-            } else {
-                (
-                    "text/html; charset=utf-8",
-                    "",
-                    format!(
-                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p><img src=\"http://ad.doubleclick.net/velocity-check.gif\" alt=\"\"><script>window.ipc.postMessage('velocity: hello from the page')</script></body></html>"
-                    )
-                    .into_bytes(),
-                )
-            };
-            let mut stream = stream;
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&body);
+            // Chromium can open an idle connection before sending a request.
+            std::thread::spawn(move || serve_request(stream));
         }
     });
     port
+}
+
+fn serve_request(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+        return;
+    }
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(n) if n > 2 => continue,
+            Ok(1 | 2) => break,
+            _ => return,
+        }
+    }
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    // A proxy's request names the whole address.
+    if path.starts_with("http://") {
+        PROXIED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let (kind, extra, body): (&str, &str, Vec<u8>) = if path.starts_with("/file") {
+        (
+            "application/octet-stream",
+            "Content-Disposition: attachment; filename=\"velocity-cef-check.bin\"\r\n",
+            FILE.to_vec(),
+        )
+    } else {
+        (
+            "text/html; charset=utf-8",
+            "",
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{TITLE}</title></head><body><p>CEF</p><img src=\"http://ad.doubleclick.net/velocity-check.gif\" alt=\"\"><script>window.ipc.postMessage('velocity: hello from the page')</script></body></html>"
+            )
+            .into_bytes(),
+        )
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&body);
 }
 
 /// Steps of the check, in order.
@@ -635,7 +638,11 @@ pub fn run(report: &Path) -> i32 {
             private_view.take();
             let mut failure = timed_out.then(|| format!("timed out in step {step:?}"));
             if !super::stop() {
-                failure = Some("CEF windows did not close before shutdown".into());
+                let shutdown = "CEF windows did not close before shutdown";
+                failure = Some(match failure {
+                    Some(reason) => format!("{reason}; {shutdown}"),
+                    None => shutdown.into(),
+                });
             }
             let ok = write_report(&report, &found.borrow(), failure.as_deref(), started);
             std::process::exit(if ok { 0 } else { 1 });
