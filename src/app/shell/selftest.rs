@@ -72,6 +72,19 @@ for (let i = 0; i < 3; i++) {
 }
 </script></body></html>"#;
 
+/// A page with a video that plays (a canvas drawn over and over), for
+/// picture in picture.
+const PIP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Video</title></head>
+<body><canvas id="c" width="160" height="90"></canvas><video id="v" muted autoplay playsinline width="320" height="180"></video>
+<script>
+const c = document.getElementById("c"), ctx = c.getContext("2d");
+let n = 0;
+setInterval(() => { n = (n + 1) % 360; ctx.fillStyle = "hsl(" + n + ",70%,50%)"; ctx.fillRect(0, 0, 160, 90); }, 50);
+const v = document.getElementById("v");
+v.srcObject = c.captureStream(20);
+v.play();
+</script></body></html>"#;
+
 /// An article between a menu, a sidebar and an ad, for the reader view.
 const ARTICLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Article</title></head>
 <body><nav><a href="/page1">one</a> <a href="/page2">two</a></nav>
@@ -463,6 +476,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             PAGE1.as_bytes().to_vec(),
+        ),
+        "/pip" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            PIP_PAGE.as_bytes().to_vec(),
         ),
         "/article" => (
             "200 OK",
@@ -1188,6 +1207,11 @@ impl SelfTest {
                     name: "picture_in_picture_is_reported",
                     timeout: second(10),
                     run: step_picture_in_picture,
+                },
+                Step {
+                    name: "a_video_goes_into_picture_in_picture_and_back",
+                    timeout: second(25),
+                    run: step_pip_video,
                 },
                 Step {
                     name: "a_sites_volume_is_kept_for_its_next_tab",
@@ -8914,6 +8938,126 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// The tab menu's "Picture in picture": a playing video goes into a floating
+/// window of the engine's without a click in the page, and back again.
+fn step_pip_video(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    type Check = (
+        u8,
+        TabId,
+        TabId,
+        Arc<std::sync::Mutex<Option<String>>>,
+        Instant,
+    );
+    thread_local! {
+        static CHECK: std::cell::RefCell<Option<Check>> = const { std::cell::RefCell::new(None) };
+    }
+    const PROBE: &str =
+        "String(!!document.pictureInPictureElement) + ',' + String(!document.getElementById('v').paused)";
+    if !cfg!(windows) {
+        return Poll::Skip("asked of the engine through DevTools, on Windows (CEF) only".into());
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/pip"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        let answer = Arc::new(std::sync::Mutex::new(None));
+        CHECK.with_borrow_mut(|check| *check = Some((0, tab, front, answer, Instant::now())));
+        return Poll::Pending;
+    }
+    let Some((stage, tab, front, answer, since)) = CHECK.with_borrow(Clone::clone) else {
+        return Poll::Fail("the check was lost".into());
+    };
+    let reply = answer.lock().ok().and_then(|mut slot| slot.take());
+    let ask = |win: &BrowserWindow| {
+        if let Some(view) = win.view(tab) {
+            let slot = answer.clone();
+            view.eval_with_result(PROBE, move |reply| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(reply);
+                }
+            });
+        }
+    };
+    let next = |stage: u8| {
+        CHECK.with_borrow_mut(|check| {
+            *check = Some((stage, tab, front, answer.clone(), Instant::now()))
+        })
+    };
+    let finish = |win: &mut BrowserWindow, core: &mut super::state::Core| {
+        win.close_tab(core, tab);
+        win.activate_tab(core, front);
+        CHECK.with_borrow_mut(|check| *check = None);
+    };
+    match stage {
+        // The page loaded, and its video plays: picture in picture.
+        0 => {
+            if win.strip.get(tab).is_none_or(|t| t.loading) {
+                return Poll::Pending;
+            }
+            match reply.as_deref() {
+                Some(reply) if reply.contains("false,true") => {
+                    win.picture_in_picture(core, tab);
+                    next(1);
+                }
+                _ if since.elapsed() > Duration::from_secs(8) => {
+                    finish(win, core);
+                    return Poll::Fail(format!("the video did not play: {reply:?}"));
+                }
+                _ => ask(win),
+            }
+            Poll::Pending
+        }
+        1 | 2 => {
+            let shown = reply
+                .as_deref()
+                .map(|reply| reply.starts_with("\"true") || reply.starts_with("true"));
+            match shown {
+                Some(true) if stage == 1 => {
+                    win.picture_in_picture(core, tab);
+                    next(2);
+                    return Poll::Pending;
+                }
+                Some(false) if stage == 2 => {
+                    finish(win, core);
+                    return Poll::Pass(
+                        "the tab menu's picture in picture opened the video's window without a click, and closed it".into(),
+                    );
+                }
+                _ => {}
+            }
+            if since.elapsed() > Duration::from_secs(8) {
+                finish(win, core);
+                return Poll::Fail(format!(
+                    "the video's window was {} (page: {reply:?})",
+                    if stage == 1 {
+                        "not opened"
+                    } else {
+                        "not closed"
+                    }
+                ));
+            }
+            ask(win);
+            Poll::Pending
+        }
+        _ => Poll::Fail("unknown stage".into()),
     }
 }
 

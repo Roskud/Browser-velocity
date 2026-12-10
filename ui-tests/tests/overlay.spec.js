@@ -416,6 +416,12 @@ test("tab menu acts on the tab it was opened for", async ({ page }) => {
   expect(await page.evaluate(() => window.__mock.last("tabs.duplicate"))).toEqual({ id: 2 });
 });
 
+test("tab menu puts a web page's video in picture in picture", async ({ page }) => {
+  await openPopup(page, "tab_menu", { id: 2 });
+  await page.locator('[data-action="pip"]').click();
+  expect(await page.evaluate(() => window.__mock.last("tabs.pip"))).toEqual({ id: 2 });
+});
+
 test("tab menu moves a tab to a new window, when the window has another tab", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.getByText("Move to new window").click();

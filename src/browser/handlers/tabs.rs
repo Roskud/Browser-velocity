@@ -140,6 +140,15 @@ pub fn handle(
             win.set_tab_muted(mute.id, mute.muted);
             done()
         }
+        "tabs.pip" => {
+            #[derive(Deserialize)]
+            struct Pip {
+                id: TabId,
+            }
+            let pip: Pip = parse!(raw);
+            win.picture_in_picture(core, pip.id);
+            done()
+        }
         "tabs.volume" => {
             #[derive(Deserialize)]
             struct Volume {

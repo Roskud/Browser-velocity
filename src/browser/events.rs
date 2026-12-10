@@ -1849,6 +1849,44 @@ impl BrowserWindow {
         }
     }
 
+    /// The video of tab `id` in a floating window of the engine's (or that
+    /// window closed): run as the user's own action, so the page needs no
+    /// click first. A page with no video, or one that forbids it, says so.
+    pub fn picture_in_picture(&mut self, core: &mut Core, id: TabId) {
+        let web = self
+            .strip
+            .get(id)
+            .is_some_and(|tab| navigation::is_web_url(&tab.url));
+        let Some(view) = self.views.get(&id).filter(|_| web) else {
+            self.toast("info", "toast.pip_no_video", json!({}));
+            return;
+        };
+        let window = self.id();
+        let events = core.events.clone();
+        view.devtools_call(
+            "Runtime.evaluate",
+            &super::pip::evaluate_params(),
+            move |answer| {
+                let outcome = match answer {
+                    Ok(answer) => super::pip::outcome(&answer),
+                    Err(err) => {
+                        tracing::debug!(%err, "picture in picture could not be asked for");
+                        super::pip::Outcome::Failed
+                    }
+                };
+                let Some(key) = super::pip::toast_key(outcome) else {
+                    return;
+                };
+                let _ =
+                    events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                        if let Some(win) = app.windows.get(&window) {
+                            win.toast("info", key, json!({}));
+                        }
+                    })));
+            },
+        );
+    }
+
     /// Opens the reader view of the active tab's article, or closes it. A
     /// page with no article to show says so.
     fn toggle_reader(&mut self, core: &mut Core) {

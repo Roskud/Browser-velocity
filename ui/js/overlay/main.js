@@ -792,6 +792,8 @@ const views = {
         label: t(tab.muted ? "tab.unmute" : "tab.mute"),
         action: act("tabs.mute", { muted: !tab.muted }),
       },
+      // A video of a web page in a floating window.
+      /^https?:/.test(tab.url || "") ? { icon: "window", label: t("tab.pip"), name: "pip", action: act("tabs.pip") } : null,
       // Louder than the page plays it - what volume boosters do elsewhere
       // (they cannot here: the engine gives extensions no tab's sound).
       "-",
