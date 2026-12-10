@@ -33,6 +33,8 @@ pub enum ContextAction {
     CapturePage,
     /// The page's article in the reader view (F9).
     ReaderView,
+    /// The page as a PDF document in the downloads folder.
+    SavePdf,
 }
 
 /// What was right-clicked, as the engine reports it.
@@ -136,6 +138,7 @@ mod label_key {
     pub const SEARCH: &str = "page_menu.search";
     pub const CAPTURE_PAGE: &str = "page_menu.capture_page";
     pub const READER_VIEW: &str = "page_menu.reader_view";
+    pub const SAVE_PDF: &str = "page_menu.save_pdf";
 }
 
 fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
@@ -366,6 +369,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::Search(_) => "search",
         ContextAction::CapturePage => "monitor",
         ContextAction::ReaderView => "book",
+        ContextAction::SavePdf => "file",
     }
 }
 
@@ -485,6 +489,12 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
         if let Some(row) = menu.rows.last_mut() {
             row.hint = "Ctrl+Shift+S".into();
         }
+        add_action(
+            &mut menu,
+            label_key::SAVE_PDF.into(),
+            None,
+            ContextAction::SavePdf,
+        );
     }
     menu
 }
@@ -663,9 +673,10 @@ mod tests {
         let menu = build(&page, &web, &[]);
         assert_eq!(
             menu.rows.last().map(|row| row.label.as_str()),
-            Some(label_key::CAPTURE_PAGE)
+            Some(label_key::SAVE_PDF)
         );
-        assert_eq!(menu.actions.last(), Some(&ContextAction::CapturePage));
+        assert_eq!(menu.actions.last(), Some(&ContextAction::SavePdf));
+        assert!(menu.actions.contains(&ContextAction::CapturePage));
         // The reader view just before it.
         assert!(menu.actions.contains(&ContextAction::ReaderView));
         // Not over a link, nor on one of the browser's own pages.

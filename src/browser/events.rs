@@ -2744,6 +2744,18 @@ impl BrowserWindow {
     /// A picture of the page as it is shown, saved as PNG in the downloads
     /// folder under a name of its own; a notice says where.
     pub fn capture_page(&mut self, core: &mut Core) {
+        self.save_page(core, false);
+    }
+
+    /// Saves the page of the active tab as a PDF document into the
+    /// downloads folder.
+    pub fn save_page_pdf(&mut self, core: &mut Core) {
+        self.save_page(core, true);
+    }
+
+    /// The active tab's page into the downloads folder: its picture (PNG)
+    /// as it is shown, or a PDF document of it as it would be printed.
+    fn save_page(&mut self, core: &mut Core, pdf: bool) {
         let Some(view) = self.active_view() else {
             return;
         };
@@ -2773,19 +2785,25 @@ impl BrowserWindow {
         let dir = core.download_dir();
         let events = core.events.clone();
         let window = self.id();
-        view.capture_png(move |picture| {
+        let (file_name, saved_key, failed_key) = if pdf {
+            (format!("{site}.pdf"), "toast.pdf_saved", "toast.pdf_failed")
+        } else {
+            (
+                format!("Screenshot {site}.png"),
+                "toast.capture_saved",
+                "toast.capture_failed",
+            )
+        };
+        let done = move |picture: std::result::Result<Vec<u8>, String>| {
             // The file is written on a thread of its own: a large picture on
             // a slow or network disk would hold the window still.
             std::thread::spawn(move || {
                 let saved = picture.and_then(|bytes| {
                     if bytes.is_empty() {
-                        return Err("the engine gave an empty picture".to_string());
+                        return Err("the engine gave nothing".to_string());
                     }
                     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-                    let path = crate::downloads::reserve_unique_path(
-                        &dir,
-                        &format!("Screenshot {site}.png"),
-                    );
+                    let path = crate::downloads::reserve_unique_path(&dir, &file_name);
                     let written = std::fs::write(&path, &bytes).map_err(|err| err.to_string());
                     crate::downloads::release_path(&path);
                     written.map(|()| path)
@@ -2801,20 +2819,21 @@ impl BrowserWindow {
                                     .file_name()
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_default();
-                                win.toast(
-                                    "info",
-                                    "toast.capture_saved",
-                                    serde_json::json!({ "name": name }),
-                                );
+                                win.toast("info", saved_key, serde_json::json!({ "name": name }));
                             }
                             Err(err) => {
-                                tracing::warn!(%err, "the page's picture could not be saved");
-                                win.toast("danger", "toast.capture_failed", serde_json::json!({}));
+                                tracing::warn!(%err, pdf, "the page could not be saved");
+                                win.toast("danger", failed_key, serde_json::json!({}));
                             }
                         }
                     })));
             });
-        });
+        };
+        if pdf {
+            view.print_pdf(done);
+        } else {
+            view.capture_png(done);
+        }
     }
 }
 

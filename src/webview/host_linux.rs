@@ -942,6 +942,12 @@ impl ContentView {
         done(Err("only CEF is asked".into()));
     }
 
+    pub fn print_pdf(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+        done(Err(
+            "PDF documents of a page are made on Windows (CEF) only".into(),
+        ));
+    }
+
     pub fn capture_png(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
         done(Err(
             "pictures of a page are taken on Windows (CEF) only".into()

@@ -2135,6 +2135,26 @@ impl ContentView {
         );
     }
 
+    /// The page as a PDF document, as it would be printed (with its
+    /// backgrounds, on the page size its style asks for).
+    pub fn print_pdf(&self, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+        self.view.devtools_call(
+            "Page.printToPDF",
+            r#"{"printBackground":true,"preferCSSPageSize":true}"#,
+            move |answer| {
+                done(answer.and_then(|text| {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|err| err.to_string())?;
+                    let data = value["data"].as_str().ok_or("no document")?;
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|err| err.to_string())
+                }))
+            },
+        );
+    }
+
     /// CEF has no downloads window of its own: the browser's list is it.
     pub fn open_download_dialog(&self) -> bool {
         false

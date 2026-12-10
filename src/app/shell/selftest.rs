@@ -1204,6 +1204,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "a_page_is_saved_as_a_pdf",
+                    timeout: second(20),
+                    run: step_save_pdf,
+                },
+                Step {
                     name: "picture_in_picture_is_reported",
                     timeout: second(10),
                     run: step_picture_in_picture,
@@ -2513,6 +2518,7 @@ fn step_page_menu(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                             action,
                             crate::browser::context_menu::ContextAction::CapturePage
                                 | crate::browser::context_menu::ContextAction::ReaderView
+                                | crate::browser::context_menu::ContextAction::SavePdf
                         )
                     })
                     .count();
@@ -8939,6 +8945,73 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
     }
+}
+
+/// "Save as PDF" of the page menu: a PDF document of the page appears in
+/// the downloads folder.
+fn step_save_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    thread_local! {
+        static BEFORE: std::cell::RefCell<Option<(Vec<PathBuf>, Instant)>> = const { std::cell::RefCell::new(None) };
+    }
+    if !cfg!(windows) {
+        return Poll::Skip("made by the engine through DevTools, on Windows (CEF) only".into());
+    }
+    let pdfs = |dir: &std::path::Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "pdf"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let dir = app.core.download_dir();
+    if first {
+        let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+            return Poll::Fail("no window".into());
+        };
+        let core = &mut app.core;
+        let Some(win) = app.windows.get_mut(&window) else {
+            return Poll::Fail("no window".into());
+        };
+        if !win
+            .strip
+            .active()
+            .is_some_and(|tab| crate::navigation::is_web_url(&tab.url))
+        {
+            return Poll::Skip("no web page in front".into());
+        }
+        BEFORE.with_borrow_mut(|before| *before = Some((pdfs(&dir), Instant::now())));
+        win.save_page_pdf(core);
+        return Poll::Pending;
+    }
+    let Some((before, since)) = BEFORE.with_borrow(Clone::clone) else {
+        return Poll::Fail("the check was lost".into());
+    };
+    let new: Vec<PathBuf> = pdfs(&dir)
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    if let Some(path) = new.first() {
+        let head = std::fs::read(path)
+            .ok()
+            .map(|bytes| bytes.starts_with(b"%PDF"));
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(path);
+        BEFORE.with_borrow_mut(|before| *before = None);
+        return if head == Some(true) && size > 200 {
+            Poll::Pass(format!(
+                "a PDF of {size} bytes was saved into the downloads folder"
+            ))
+        } else {
+            Poll::Fail(format!("the file saved is not a PDF ({size} bytes)"))
+        };
+    }
+    if since.elapsed() > Duration::from_secs(15) {
+        return Poll::Fail("no PDF appeared in the downloads folder".into());
+    }
+    Poll::Pending
 }
 
 /// The tab menu's "Picture in picture": a playing video goes into a floating

@@ -2539,6 +2539,7 @@ impl BrowserWindow {
                 self.open_tab(core, &url, at, false, opener, &format!("proxy:{proxy}"));
             }
             ContextAction::CapturePage => self.capture_page(core),
+            ContextAction::SavePdf => self.save_page_pdf(core),
             ContextAction::ReaderView => self.run_command(core, super::Command::ReaderMode),
             ContextAction::Search(query) => {
                 let url = core.search_engine().search_url(&query);
