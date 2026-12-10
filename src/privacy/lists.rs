@@ -202,7 +202,10 @@ pub fn compile(
     let mut counts = Vec::new();
     for (id, text) in lists {
         let stats = set.add_list(text);
-        counts.push((id.clone(), stats.blocked + stats.allowed + stats.network));
+        counts.push((
+            id.clone(),
+            stats.blocked + stats.allowed + stats.network + stats.cosmetic,
+        ));
     }
     let stats = set.add_list(custom);
     (set, counts, stats)
@@ -320,7 +323,7 @@ mod tests {
             .collect();
         let started = std::time::Instant::now();
         let (set, counts, _) = compile(&[("easylist".into(), text)], "");
-        assert_eq!(counts[0].1, 40_000);
+        assert_eq!(counts[0].1, 60_000);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "{:?}",

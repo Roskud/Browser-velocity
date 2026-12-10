@@ -381,6 +381,21 @@ impl NetPolicy {
         true
     }
 
+    /// The script that hides what the filter lists hide on the page at
+    /// `url`, if there is anything to hide and blocking applies there.
+    pub fn cosmetic_script(&self, url: &str) -> Option<String> {
+        let filter = self.filter.as_ref().filter(|f| f.is_enabled())?;
+        if !url.starts_with("http") {
+            return None;
+        }
+        let host = host_of(url)?;
+        if !filter.protects(&host) {
+            return None;
+        }
+        let css = filter.current().cosmetic_style(&host);
+        (!css.is_empty()).then(|| crate::privacy::cosmetic::style_script(&css))
+    }
+
     /// [`NetPolicy::blocks`] without telling anyone.
     #[allow(dead_code)]
     pub fn would_block(&self, url: &str, page_url: &str, kind: Kind) -> bool {
@@ -625,6 +640,14 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
+            // What the filter lists hide of this site's pages, in every
+            // frame, as its document starts.
+            if let Some(frame) = frame.as_deref() {
+                let url = CefString::from(&frame.url()).to_string();
+                if let Some(script) = self.shared.owner.net.cosmetic_script(&url) {
+                    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+                }
+            }
             let Some(frame) = frame.filter(|frame| frame.is_main() == 1) else {
                 return;
             };

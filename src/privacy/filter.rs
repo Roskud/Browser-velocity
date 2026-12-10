@@ -167,6 +167,8 @@ pub struct FilterSet {
     allowed: HashSet<String>,
     /// The rules of the lists that decide on more than a host.
     net: crate::privacy::netrules::NetRules,
+    /// What the lists hide of sites' pages.
+    cosmetic: crate::privacy::cosmetic::Cosmetic,
 }
 
 /// What kind of request is being made.
@@ -185,6 +187,8 @@ pub struct ListStats {
     pub allowed: usize,
     /// Rules of addresses (paths, options), beyond hosts.
     pub network: usize,
+    /// Rules of what is hidden on sites' pages.
+    pub cosmetic: usize,
     /// Lines that are not host rules (cosmetic rules, path rules, garbage).
     pub ignored: usize,
 }
@@ -286,6 +290,7 @@ impl FilterSet {
             blocked: BUILTIN_BLOCKLIST.iter().map(|d| d.to_string()).collect(),
             allowed: HashSet::new(),
             net,
+            cosmetic: Default::default(),
         }
     }
 
@@ -338,6 +343,14 @@ impl FilterSet {
                     if comment {
                         continue;
                     }
+                    if trimmed.contains("##") || trimmed.contains("#@#") {
+                        if self.cosmetic.add_line(trimmed) {
+                            stats.cosmetic += 1;
+                        } else {
+                            stats.ignored += 1;
+                        }
+                        continue;
+                    }
                     match self.net.add_line(trimmed) {
                         crate::privacy::netrules::Parsed::Rule => stats.network += 1,
                         _ => stats.ignored += 1,
@@ -349,7 +362,13 @@ impl FilterSet {
     }
 
     pub fn len(&self) -> usize {
-        self.blocked.len() + self.net.len()
+        self.blocked.len() + self.net.len() + self.cosmetic.len()
+    }
+
+    /// The style sheet that hides what the lists hide on pages of `host`;
+    /// empty when there is nothing to hide.
+    pub fn cosmetic_style(&self, host: &str) -> String {
+        self.cosmetic.style_for(host)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -558,8 +577,9 @@ mod tests {
                 allowed: 1,
                 // A path rule, a rule with options and a pattern.
                 network: 3,
-                // localhost, a cosmetic rule, free text and an address.
-                ignored: 4
+                cosmetic: 1,
+                // localhost, free text and an address.
+                ignored: 3
             }
         );
         for host in [
