@@ -122,6 +122,24 @@ jobs:
           python -m pip install --quiet --upgrade cmake ninja
           python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $env:GITHUB_PATH
 
+      # The engine with H.264 and AAC, once cef-codecs.yml has built it and
+      # cef-build/DISTRIB.json names it (cef-build/README.md): the official
+      # build that cef-dll-sys downloads otherwise lacks them, and the video
+      # of most Russian sites does not play without them.
+      - name: CEF with codecs
+        shell: bash
+        run: |
+          if [ ! -f cef-build/DISTRIB.json ]; then
+            echo "the official CEF build: no H.264 and AAC"
+            exit 0
+          fi
+          read -r name url sum < <(python -c "import json; d = json.load(open('cef-build/DISTRIB.json')); print(d['name'], d['url'], d['sha256'])" | tr -d '\r')
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$name" "$url"
+          dir="$(python cef-build/use-distrib.py "$RUNNER_TEMP/$name" "$sum" "$RUNNER_TEMP/cef-codecs" | tail -n 1 | tr -d '\r')"
+          echo "CEF with codecs in $dir"
+          echo "CEF_PATH=$dir" >> "$GITHUB_ENV"
+          echo "VELOCITY_CEF_CODECS=1" >> "$GITHUB_ENV"
+
       - name: Release build
         shell: bash
         run: cargo build --release --bin velocity
@@ -137,7 +155,11 @@ jobs:
       - name: CEF's files next to the program
         shell: bash
         run: |
-          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          if [ -n "${CEF_PATH:-}" ]; then
+            dll="$(cygpath -u "$CEF_PATH")/libcef.dll"
+          else
+            dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          fi
           echo "CEF from: $dll"
           test -n "$dll"
           from=$(dirname "$dll")
@@ -293,6 +315,18 @@ jobs:
             Remove-Item Env:VELOCITY_SELFTEST_KEEP_EXTENSIONS
             if (-not $kept) { Write-Host "::notice::the run that installs the user's extensions to keep reported failures after their step (see above)" }
           }
+
+
+      # Built with the codecs, the engine must play them: the step of the
+      # self-test with video says which formats it plays through Media Source.
+      - name: The engine plays H.264 and AAC
+        if: env.VELOCITY_CEF_CODECS == '1'
+        shell: pwsh
+        run: |
+          $report = Get-Content dist\selftest-report-default.json -Raw | ConvertFrom-Json
+          $step = $report.steps | Where-Object { $_.name -eq 'a_video_is_recorded_and_played' }
+          Write-Host $step.detail
+          if ($step.detail -notmatch 'h264\+ aac\+') { Write-Host "::error::the engine built with codecs does not play H.264 and AAC"; exit 1 }
 
       # A user's start: the browser opens on a profile where extensions are
       # installed (and start as they do, a page of welcome or a window of
