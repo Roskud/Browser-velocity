@@ -135,6 +135,7 @@ export default {
   "peek.close": "Закрыть предпросмотр (Esc)",
   "sel.title": "Действия с выделенным текстом",
   "sel.copy": "Копировать",
+  "sel.open_link": "Открыть ссылку",
   "sel.copied": "Скопировано",
   "sel.copy_value": "Нажмите, чтобы скопировать",
   "sel.search": "Найти в {engine}",

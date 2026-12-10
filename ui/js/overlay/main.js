@@ -12,7 +12,7 @@ import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
 import { awaitingDecision, awaitingIn, fileBadge, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
-import { evaluate, convert, formatNumber } from "../lib/smart.js";
+import { evaluate, convert, formatNumber, linkOf } from "../lib/smart.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
 function shorten(text, limit) {
@@ -600,6 +600,17 @@ const views = {
           { title: t("sel.copy_value"), attrs: { "data-action": "sel-calc" }, onclick: () => copyValue(String(Number(value.toPrecision(12)))) },
           h("span.sel-eq", { text: "=" }),
           h("span", { text: shown })
+        )
+      );
+    }
+    const link = linkOf(text);
+    if (link) {
+      chips.push(
+        h(
+          "button.sel-chip.sel-open",
+          { title: link, attrs: { "data-action": "sel-open-link" }, onclick: () => openPage(link) },
+          icon("external"),
+          h("span", { text: t("sel.open_link") })
         )
       );
     }

@@ -1278,3 +1278,12 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
 .sel-link:hover {
   text-decoration: underline;
 }
+.sel-chip.sel-open {
+  font-family: var(--font-ui);
+  font-weight: 500;
+}
+.sel-chip.sel-open .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}

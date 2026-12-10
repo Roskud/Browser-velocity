@@ -277,3 +277,9 @@ test("no notes yet says how to make one", async ({ page }) => {
   await page.locator('[data-action="notes"]').click();
   await expect(page.locator(".notes-empty")).toContainText("To notes");
 });
+
+test("a selected web address is offered to open in a tab", async ({ page }) => {
+  await openPopup(page, "selection", { text: "github.com/user/repo", engine: "Google" });
+  await page.locator('[data-action="sel-open-link"]').click();
+  expect(await last(page, "tabs.open")).toMatchObject({ url: "https://github.com/user/repo" });
+});

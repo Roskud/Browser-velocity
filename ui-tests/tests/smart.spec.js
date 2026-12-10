@@ -122,3 +122,17 @@ test("values are shown readably", async ({ page }) => {
   expect(results[5]).toBe("");
   expect(results[6]).toBe("0");
 });
+
+test("a selection that is a web address is opened as one; other text is not", async ({ page }) => {
+  const texts = ["https://a.example/x", "www.example.com", "example.com/path?q=1", "github.com", "пример.рф", "example.com.", "e.g", "file.txt", "1.5", "v2.0", "hello world", "javascript:alert(1)", "mailto:a@b.c", "(see example.com)", ""];
+  const results = await smart(page, `(lib) => ${JSON.stringify(texts)}.map(lib.linkOf)`);
+  expect(results).toEqual([
+    "https://a.example/x",
+    "https://www.example.com/",
+    "https://example.com/path?q=1",
+    "https://github.com/",
+    "https://xn--e1afmkfd.xn--p1ai/",
+    "https://example.com/",
+    null, null, null, null, null, null, null, null, null,
+  ]);
+});

@@ -133,6 +133,7 @@ export default {
   "peek.close": "Закрити перегляд (Esc)",
   "sel.title": "Дії з виділеним текстом",
   "sel.copy": "Копіювати",
+  "sel.open_link": "Відкрити посилання",
   "sel.copied": "Скопійовано",
   "sel.copy_value": "Натисніть, щоб скопіювати",
   "sel.search": "Знайти в {engine}",

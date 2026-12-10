@@ -373,3 +373,32 @@ export function convert(text, locale) {
   const readable = results.filter((result) => Math.abs(result.value) >= 1);
   return readable.length ? readable : results;
 }
+
+// ---------------------------------------------------------------- links --
+
+/**
+ * The web address a selection is, if it is one: "https://a.example/x",
+ * "www.example.com", "example.com/path?q=1" (with https:// added). Text
+ * around it, spaces inside it, or a name without a dot is not an address.
+ */
+export function linkOf(text) {
+  const value = String(text ?? "").trim().replace(/[.,;:!?)\]»"']+$/, "");
+  if (!value || value.length > 2048 || /\s/.test(value)) return null;
+  const withScheme = /^https?:\/\//i.test(value) ? value : /^[a-z][a-z0-9+.-]*:/i.test(value) ? null : `https://${value}`;
+  if (!withScheme) return null;
+  let url;
+  try {
+    url = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  const host = url.hostname;
+  // A name with a dot and a top-level domain of letters (not "1.5" or "v2.0").
+  if (!/^([a-z0-9-]+\.)+([a-z]{2,}|xn--[a-z0-9-]+)$/i.test(host)) return null;
+  if (/^\d+(\.\d+)*$/.test(host)) return null;
+  // A bare "word.word" with no path and no www is too often not an address
+  // ("e.g", "file.txt"): only known endings then.
+  const bare = !/^https?:\/\//i.test(value) && !/^www\./i.test(value) && url.pathname === "/" && !url.search;
+  if (bare && !/\.(com|org|net|ru|рф|ua|by|kz|io|dev|app|ai|me|co|uk|de|fr|info|edu|gov|tv|xn--p1ai|xn--p1acf)$/i.test(host)) return null;
+  return url.href;
+}
