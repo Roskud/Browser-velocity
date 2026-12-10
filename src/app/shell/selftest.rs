@@ -6684,6 +6684,29 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                             check.first_answer
                         ));
                     }
+                    // Model a system surface taking focus before mouse-up.
+                    // The drag target must lose its marker and the tab must
+                    // still belong to the separate window.
+                    let Ok(home_position) = app.windows[&check.home].window.inner_position() else {
+                        return Poll::Fail("could not locate the original window".into());
+                    };
+                    app.torn_off = Some(window);
+                    app.show_tab_drop_hint(
+                        window,
+                        Some((home_position.x + 10, home_position.y + 10)),
+                    );
+                    if app.windows[&check.home].drop_hint.is_none() {
+                        return Poll::Fail(
+                            "interrupted drag had no insertion marker to clear".into(),
+                        );
+                    }
+                    app.on_window_event(window, tao::event::WindowEvent::Focused(false));
+                    if app.torn_off.is_some()
+                        || app.windows[&check.home].drop_hint.is_some()
+                        || app.windows[&window].strip.get(check.tab).is_none()
+                    {
+                        return Poll::Fail("focus loss did not cancel the pending tab drop".into());
+                    }
                     app.core.queue(AppAction::MoveTab {
                         from: window,
                         tab: check.tab,
