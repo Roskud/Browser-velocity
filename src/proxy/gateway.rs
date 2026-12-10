@@ -529,7 +529,7 @@ async fn pump<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; 32 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut lingering = false;
     loop {
         let read = if lingering {

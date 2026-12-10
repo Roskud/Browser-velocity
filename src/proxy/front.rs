@@ -116,6 +116,9 @@ fn new_secret() -> std::io::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// The size of each direction's buffer of a connection let through.
+const RELAY_BUFFER: usize = 64 * 1024;
+
 async fn serve(listener: TcpListener, secret: String, routes: Routes) {
     loop {
         let Ok((client, peer)) = listener.accept().await else {
@@ -124,6 +127,10 @@ async fn serve(listener: TcpListener, secret: String, routes: Routes) {
         if !peer.ip().is_loopback() {
             continue;
         }
+        // Small writes (a request's head, then its body) go at once, as on
+        // the gateway's sockets: Nagle's algorithm would hold the second
+        // until the first is acknowledged.
+        let _ = client.set_nodelay(true);
         let secret = secret.clone();
         let routes = routes.clone();
         tokio::spawn(async move {
@@ -273,9 +280,18 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
         Door::Through { context, head } => {
             let port = table[&context];
             let mut gateway = TcpStream::connect(("127.0.0.1", port)).await?;
+            let _ = gateway.set_nodelay(true);
             gateway.write_all(&head).await?;
             gateway.write_all(rest).await?;
-            tokio::io::copy_bidirectional(&mut client, &mut gateway).await?;
+            // Every byte of the pages passes here: in 64 KiB pieces, as the
+            // gateway copies, not tokio's default 8 KiB.
+            tokio::io::copy_bidirectional_with_sizes(
+                &mut client,
+                &mut gateway,
+                RELAY_BUFFER,
+                RELAY_BUFFER,
+            )
+            .await?;
             Ok(())
         }
     }
