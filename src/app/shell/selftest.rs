@@ -11442,8 +11442,11 @@ fn step_clear_data(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 /// How long the closed tab from the preceding step is left to settle before
-/// the idle window begins.
-const IDLE_SETTLE: Duration = Duration::from_secs(1);
+/// the idle window begins: longer than the engine counts as busy after its
+/// last work (`webview::cef::BUSY_FOR`, 2 s), during which its turns come
+/// every 33 ms by design - measured from 1 s, the first second of the
+/// window was that, not the browser at rest.
+const IDLE_SETTLE: Duration = Duration::from_millis(2500);
 /// How long the idle measurement lasts.
 const IDLE_WINDOW: Duration = Duration::from_secs(3);
 
