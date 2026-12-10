@@ -269,6 +269,12 @@ pub fn pump() -> Option<Instant> {
     RUNTIME.with_borrow(|runtime| runtime.as_ref().map(Runtime::pump))
 }
 
+/// What keeps the fallback turns frequent: how many pages count as loading,
+/// and how long since CEF last counted as busy (self-test).
+pub(crate) fn pump_busy_state() -> (usize, Option<Duration>) {
+    (LOADING.get(), LAST_ACTIVITY.get().map(|at| at.elapsed()))
+}
+
 /// Requested and fallback turns, for the self-test's idle CPU measurement.
 pub(crate) fn pump_counts() -> (u64, u64) {
     PUMP_COUNTS.get()

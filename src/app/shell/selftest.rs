@@ -11773,10 +11773,12 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let detail = {
         let (regular, fallback) = crate::webview::cef::pump_counts();
         let (start_regular, start_fallback) = test.idle_cef_pumps;
+        let (loading, quiet) = crate::webview::cef::pump_busy_state();
         format!(
-            "{detail}; CEF pump turns: {} requested, {} fallback",
+            "{detail}; CEF pump turns: {} requested, {} fallback (pages loading: {loading}, quiet for: {})",
             regular - start_regular,
-            fallback - start_fallback
+            fallback - start_fallback,
+            quiet.map_or("never told".into(), |quiet| format!("{} ms", quiet.as_millis()))
         )
     };
     // Which of the engine's processes used it, by kind (a process made
