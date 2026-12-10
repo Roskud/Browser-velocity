@@ -498,7 +498,24 @@ const views = {
       { icon: "puzzle", label: t("menu.extensions"), command: "open_extensions" },
       "-",
       { icon: "search", label: t("menu.find"), hint: mod + "F", command: "find" },
-      { icon: "globe", label: t("menu.translate"), command: "translate_page", disabled: !data.web_page },
+      // The reader view sits with the translation: a button of the row,
+      // so the menu is no taller.
+      {
+        node: h(
+          "div.menu-split",
+          menuItem({ icon: "globe", label: t("menu.translate"), command: "translate_page", disabled: !data.web_page }),
+          h(
+            "button.icon-btn.menu-trail",
+            {
+              title: t("menu.reader") + " (F9)",
+              disabled: !data.web_page,
+              attrs: { "data-action": "reader", "aria-label": t("menu.reader") },
+              onclick: () => runCommand("reader_mode"),
+            },
+            icon("book")
+          )
+        ),
+      },
       { icon: "printer", label: t("menu.print"), hint: mod + "P", command: "print" },
       { icon: "code", label: t("menu.devtools"), hint: "F12", command: "devtools", disabled: !data.devtools },
       { icon: "trash", label: t("menu.clear_data"), hint: mod + "Shift+Del", command: "clear_browsing_data" },

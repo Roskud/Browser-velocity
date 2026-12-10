@@ -166,6 +166,8 @@ export default {
   "menu.fullscreen": "Full screen",
   "menu.find": "Find on page…",
   "menu.translate": "Translate page",
+  "menu.reader": "Reader view",
+  "toast.reader_none": "No article to show in the reader view on this page.",
   "toast.capture_saved": "The screenshot is saved in Downloads: {name}",
   "toast.capture_failed": "The screenshot could not be saved",
   "menu.print": "Print…",

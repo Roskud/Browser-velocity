@@ -166,6 +166,8 @@ export default {
   "menu.fullscreen": "Во весь экран",
   "menu.find": "Найти на странице…",
   "menu.translate": "Перевести страницу",
+  "menu.reader": "Режим чтения",
+  "toast.reader_none": "На этой странице нет статьи для режима чтения.",
   "toast.capture_saved": "Снимок сохранён в «Загрузки»: {name}",
   "toast.capture_failed": "Не удалось сохранить снимок страницы",
   "menu.print": "Печать…",

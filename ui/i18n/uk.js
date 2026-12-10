@@ -164,6 +164,8 @@ export default {
   "menu.fullscreen": "На весь екран",
   "menu.find": "Знайти на сторінці…",
   "menu.translate": "Перекласти сторінку",
+  "menu.reader": "Режим читання",
+  "toast.reader_none": "На цій сторінці немає статті для режиму читання.",
   "toast.capture_saved": "Знімок збережено в «Завантаження»: {name}",
   "toast.capture_failed": "Не вдалося зберегти знімок сторінки",
   "menu.print": "Друк…",

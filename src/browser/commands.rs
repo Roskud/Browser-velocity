@@ -65,6 +65,8 @@ pub enum Command {
     ClearBrowsingData,
     /// Open the page of the active tab translated into the user's language.
     TranslatePage,
+    /// Show the article of the active tab in the reader view (or close it).
+    ReaderMode,
     // Proxy
     ProxySwitcher,
     RotateProxy,
@@ -122,6 +124,7 @@ const NAMED: &[(Command, &str)] = &[
     (Command::OpenAbout, "open_about"),
     (Command::ClearBrowsingData, "clear_browsing_data"),
     (Command::TranslatePage, "translate_page"),
+    (Command::ReaderMode, "reader_mode"),
     (Command::ProxySwitcher, "proxy_switcher"),
     (Command::RotateProxy, "rotate_proxy"),
     (Command::Escape, "escape"),

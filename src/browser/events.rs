@@ -1782,6 +1782,7 @@ impl BrowserWindow {
                     }
                 }
             }
+            Command::ReaderMode => self.toggle_reader(core),
             Command::OpenAbout => self.open_display_or_focus(
                 core,
                 &format!(
@@ -1812,6 +1813,34 @@ impl BrowserWindow {
                 }
             }
         }
+    }
+
+    /// Opens the reader view of the active tab's article, or closes it. A
+    /// page with no article to show says so.
+    fn toggle_reader(&mut self, core: &mut Core) {
+        let Some(id) = self.strip.active_id() else {
+            return;
+        };
+        let web = self
+            .strip
+            .get(id)
+            .is_some_and(|tab| navigation::is_web_url(&tab.url));
+        let Some(view) = self.views.get(&id).filter(|_| web) else {
+            self.toast("info", "toast.reader_none", json!({}));
+            return;
+        };
+        let window = self.id();
+        let events = core.events.clone();
+        view.eval_with_result(&super::reader::script(&core.language), move |answer| {
+            if super::reader::outcome(&answer) != super::reader::Outcome::NoArticle {
+                return;
+            }
+            let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                if let Some(win) = app.windows.get(&window) {
+                    win.toast("info", "toast.reader_none", json!({}));
+                }
+            })));
+        });
     }
 
     // ----------------------------------------------------------- translation --
