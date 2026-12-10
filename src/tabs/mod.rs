@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn duplicates_are_the_repeats_of_a_page_the_tab_in_front_and_pinned_ones_stay() {
         let mut strip = TabStrip::new();
-        let mut add = |strip: &mut TabStrip, url: &str, pinned: bool| {
+        let add = |strip: &mut TabStrip, url: &str, pinned: bool| {
             let id = strip.allocate_id();
             let mut tab = Tab::new(id, url);
             tab.pinned = pinned;
