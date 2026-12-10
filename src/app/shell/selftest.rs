@@ -4389,15 +4389,15 @@ const SWITCH_POPUP_SCRIPT: &str = r#"(async () => {
     stage("tabs");
     const tabs = await chrome.tabs.query({ url: "*://*/switch-page*" });
     out.found = tabs.length;
-    stage("get");
-    const { site } = await chrome.storage.local.get({ site: false });
+    // The test can reopen the popup after focus moves away. Opening it
+    // again must keep the same target state even if the first write finished.
     stage("set");
-    await chrome.storage.local.set({ site: !site });
+    await chrome.storage.local.set({ site: true });
     stage("send");
     out.sent = 0;
     for (const tab of tabs) {
       try {
-        await chrome.tabs.sendMessage(tab.id, { site: !site });
+        await chrome.tabs.sendMessage(tab.id, { site: true });
         out.sent += 1;
       } catch (error) {
         out.sendError = String((error && error.message) || error);
