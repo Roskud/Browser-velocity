@@ -31,6 +31,8 @@ pub enum ContextAction {
     Search(String),
     /// A screenshot of the page as it is shown (Ctrl+Shift+S).
     CapturePage,
+    /// The page's article in the reader view (F9).
+    ReaderView,
 }
 
 /// What was right-clicked, as the engine reports it.
@@ -133,6 +135,7 @@ mod label_key {
     pub const IMAGE_NEW_TAB: &str = "page_menu.image_new_tab";
     pub const SEARCH: &str = "page_menu.search";
     pub const CAPTURE_PAGE: &str = "page_menu.capture_page";
+    pub const READER_VIEW: &str = "page_menu.reader_view";
 }
 
 fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
@@ -362,6 +365,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::CopyText(_) => "copy",
         ContextAction::Search(_) => "search",
         ContextAction::CapturePage => "monitor",
+        ContextAction::ReaderView => "book",
     }
 }
 
@@ -456,12 +460,21 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
             _ => {}
         }
     }
-    // The page itself (not a link, an image or a selection): its
-    // screenshot, last, as other browsers have it.
+    // The page itself (not a link, an image or a selection): its reader
+    // view and its screenshot, last, as other browsers have them.
     let on_page = target.link_url.is_none() && !target.is_image && target.selection.is_none();
     if on_page && config.web_page {
         if !menu.rows.is_empty() {
             menu.rows.push(MenuRow::separator());
+        }
+        add_action(
+            &mut menu,
+            label_key::READER_VIEW.into(),
+            None,
+            ContextAction::ReaderView,
+        );
+        if let Some(row) = menu.rows.last_mut() {
+            row.hint = "F9".into();
         }
         add_action(
             &mut menu,
@@ -653,6 +666,8 @@ mod tests {
             Some(label_key::CAPTURE_PAGE)
         );
         assert_eq!(menu.actions.last(), Some(&ContextAction::CapturePage));
+        // The reader view just before it.
+        assert!(menu.actions.contains(&ContextAction::ReaderView));
         // Not over a link, nor on one of the browser's own pages.
         let link = ContextTarget {
             link_url: Some("https://example.com/".into()),

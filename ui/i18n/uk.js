@@ -197,6 +197,7 @@ export default {
   "page_menu.through_proxy": "Відкрити посилання через проксі",
   "page_menu.image_new_tab": "Відкрити зображення в новій вкладці",
   "page_menu.capture_page": "Знімок сторінки",
+  "page_menu.reader_view": "Режим читання",
   "page_menu.search": "Шукати в {engine}: «{text}»",
   "zoom.reset": "Скинути",
   "tab.reload": "Оновити",
