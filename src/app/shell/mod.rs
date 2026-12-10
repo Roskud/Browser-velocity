@@ -914,7 +914,7 @@ impl App {
             // stay blank. Restarting the browser (the session is saved and
             // brought back) is what the user would have to do anyway.
             tracing::error!("the engine did not start again: restarting the browser");
-            self.restart();
+            self.restart(&[]);
         }
     }
 
@@ -1006,7 +1006,8 @@ impl App {
                     tracing::error!(%err, "cannot start another profile");
                 }
             }
-            AppAction::Restart => self.restart(),
+            AppAction::Restart => self.restart(&[]),
+            AppAction::RestartToUpdate => self.restart(&["--apply-update"]),
             AppAction::Quit => self.quit_with_confirmation(),
             AppAction::ForceQuit => self.begin_exit(0),
             AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
@@ -1908,13 +1909,14 @@ impl App {
         self.exit_code = Some(code);
     }
 
-    fn restart(&mut self) {
-        let mut args = vec![
+    fn restart(&mut self, extra: &[&str]) {
+        let mut args: Vec<String> = extra.iter().map(|arg| arg.to_string()).collect();
+        args.extend([
             "--restart-of".to_string(),
             std::process::id().to_string(),
             "--profile".to_string(),
             self.core.profile.id.clone(),
-        ];
+        ]);
         if let Some(dir) = &self.core.args.user_data_dir {
             args.push("--user-data-dir".into());
             args.push(dir.to_string_lossy().into_owned());
@@ -2528,6 +2530,19 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
 
     if let Some(pid) = args.restart_of {
         platform::wait_for_process_exit(pid, Duration::from_secs(10));
+    }
+    // What an update by changed files left behind: the old files, once
+    // nothing uses them any more.
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        let _ = std::thread::Builder::new()
+            .name("velocity-update-cleanup".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(30));
+                crate::update::delta::cleanup(&dir);
+            });
     }
 
     let global_db = match Db::open(&paths.global_db(), &GLOBAL_SCHEMA) {

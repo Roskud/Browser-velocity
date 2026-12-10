@@ -2036,9 +2036,13 @@ async function installUpdate() {
   updater.failure = null;
   render();
   try {
-    // On success the browser quits to let the installer run; this call does
-    // not return in that case.
-    await call("update.install");
+    // On success the browser quits - to let the installer run, or (only the
+    // changed files fetched) to put them in place and start again.
+    const answer = await call("update.install");
+    if (answer && answer.delta) {
+      updater.restarting = true;
+      render();
+    }
   } catch (error) {
     updater.failure = error;
     updater.failed = "install";
@@ -2051,6 +2055,7 @@ const REPO = "https://github.com/Roskud/Browser-velocity";
 
 function updateStatus() {
   const s = updater.status || {};
+  if (updater.restarting) return ["busy", h("span.spinner"), t("about.update.restarting")];
   if (updater.installing) return ["busy", h("span.spinner"), t("about.update.installing")];
   if (updater.checking) return ["busy", h("span.spinner"), t("about.update.checking")];
   if (updater.failure && updater.failed === "install") return ["warn", icon("alert"), t("about.update.install_failed")];

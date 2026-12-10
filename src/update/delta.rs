@@ -1,0 +1,786 @@
+//! Updating by the files that changed - not by the whole installer.
+//!
+//! Every release carries `update-manifest.json`: each file of the installed
+//! browser, with its size and SHA-256. The browser compares that list with
+//! its own folder and fetches only the files that differ - usually just
+//! `velocity.exe`, a few MB, instead of an installer of over 100 MB - out of
+//! the release's portable ZIP, one HTTP `Range` request per file. Each file
+//! fetched is unpacked and checked against the manifest, and the manifest
+//! itself against the release's `SHA256SUMS.txt`, so nothing unchecked is
+//! ever put in place.
+//!
+//! Putting the files in place happens in a fresh start of the browser, before
+//! anything else of it runs ([`apply_pending`]): files in use are renamed out
+//! of the way (Windows allows that, where it refuses to overwrite them), the
+//! new ones moved in, and if any step fails everything done so far is undone.
+//! The renamed old files are removed at a later start ([`cleanup`]).
+//!
+//! This module is the pure part, file system aside: reading the manifest and
+//! the ZIP's directory, planning, staging and applying. The fetching is in
+//! [`super::fetch_delta`].
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+/// The manifest's file name among a release's files.
+pub const MANIFEST_FILE: &str = "update-manifest.json";
+/// The folder, inside the browser's own, that holds an update being put in
+/// place.
+pub const STAGING_DIR: &str = ".velocity-update";
+/// What a file replaced by an update is renamed to, until it can be removed.
+pub const OLD_SUFFIX: &str = ".velocity-old";
+/// The file, in the staging folder, that says what is to be put in place.
+const PENDING_FILE: &str = "pending.json";
+/// Left behind when putting an update in place failed: the next update of
+/// that version is made with the installer instead.
+pub const FAILED_MARKER: &str = ".velocity-update-failed";
+
+/// The most files a manifest may list.
+const MAX_FILES: usize = 512;
+/// The largest single file (CEF's library is about 200 MB).
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeltaError {
+    #[error("the update manifest could not be read: {0}")]
+    Manifest(String),
+    #[error("the release archive could not be read: {0}")]
+    Archive(String),
+    #[error("a file of the update does not match its checksum: {0}")]
+    Mismatch(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<io::Error> for DeltaError {
+    fn from(err: io::Error) -> Self {
+        DeltaError::Io(err.to_string())
+    }
+}
+
+/// One file of the installed browser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    /// Relative to the browser's folder, with `/` between folders.
+    pub path: String,
+    pub size: u64,
+    /// Lower-case hex.
+    pub sha256: String,
+}
+
+/// What `update-manifest.json` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    /// The release file the files are taken from (the portable ZIP).
+    pub archive: String,
+    pub files: Vec<FileEntry>,
+}
+
+/// Is `path` a plain relative path inside the browser's folder - nothing
+/// that could lead out of it or name something odd?
+pub fn safe_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 200 || path.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.len() <= 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(OLD_SUFFIX)
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+fn is_hex_digest(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+/// Reads and checks a manifest: every path safe and listed once, every
+/// digest well-formed, sizes within bounds.
+pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, DeltaError> {
+    let manifest: Manifest =
+        serde_json::from_slice(bytes).map_err(|err| DeltaError::Manifest(err.to_string()))?;
+    if manifest.files.is_empty() || manifest.files.len() > MAX_FILES {
+        return Err(DeltaError::Manifest(
+            "it lists no files, or too many".into(),
+        ));
+    }
+    if manifest.version.is_empty() || manifest.archive.is_empty() {
+        return Err(DeltaError::Manifest(
+            "it names no version or archive".into(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for file in &manifest.files {
+        if !safe_path(&file.path) {
+            return Err(DeltaError::Manifest(format!("unsafe path {:?}", file.path)));
+        }
+        if !seen.insert(file.path.to_ascii_lowercase()) {
+            return Err(DeltaError::Manifest(format!(
+                "{} is listed twice",
+                file.path
+            )));
+        }
+        if !is_hex_digest(&file.sha256) || file.size > MAX_FILE_BYTES {
+            return Err(DeltaError::Manifest(format!("bad entry for {}", file.path)));
+        }
+    }
+    if !manifest
+        .files
+        .iter()
+        .any(|file| file.path.eq_ignore_ascii_case(exe_name()))
+    {
+        return Err(DeltaError::Manifest("it does not list the browser".into()));
+    }
+    Ok(manifest)
+}
+
+/// The browser's own executable, as the manifest names it.
+pub fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "velocity.exe"
+    } else {
+        "velocity"
+    }
+}
+
+/// The path of a manifest entry inside `dir`.
+pub fn local_path(dir: &Path, path: &str) -> PathBuf {
+    path.split('/')
+        .fold(dir.to_path_buf(), |at, part| at.join(part))
+}
+
+/// SHA-256 of a file, streamed.
+pub fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    super::sha256_reader(&mut file)
+}
+
+/// The files of `manifest` that `dir` does not already hold as they should
+/// be. A file of the right size is hashed; one of another size is not.
+pub fn plan<'a>(manifest: &'a Manifest, dir: &Path) -> Vec<&'a FileEntry> {
+    manifest
+        .files
+        .iter()
+        .filter(|file| {
+            let path = local_path(dir, &file.path);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() == file.size => {
+                    file_sha256(&path).map_or(true, |digest| digest != file.sha256)
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+// ---- the ZIP the files come from ------------------------------------------
+
+/// A file inside the release's ZIP, as its central directory describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipItem {
+    pub name: String,
+    /// 0 stored, 8 deflate: nothing else is read.
+    pub method: u16,
+    pub compressed_size: u64,
+    pub size: u64,
+    pub local_offset: u64,
+}
+
+/// How much of the end of the ZIP is fetched to find its directory: the
+/// end record (22 bytes) and the longest comment a ZIP may have.
+pub const TAIL_BYTES: u64 = 22 + 0xFFFF;
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Where the central directory is - offset and size - found in the last
+/// bytes of a ZIP of `total` bytes. ZIP64 archives are not read.
+pub fn central_directory(tail: &[u8], total: u64) -> Result<(u64, u64), DeltaError> {
+    let bad = |why: &str| DeltaError::Archive(why.to_string());
+    if tail.len() < 22 {
+        return Err(bad("it is too short"));
+    }
+    let at = (0..=tail.len() - 22)
+        .rev()
+        .find(|&at| tail[at..at + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or_else(|| bad("its end record is missing"))?;
+    let size = u64::from(u32_at(tail, at + 12).ok_or_else(|| bad("short end record"))?);
+    let offset = u64::from(u32_at(tail, at + 16).ok_or_else(|| bad("short end record"))?);
+    if size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
+        return Err(bad("ZIP64 archives are not read"));
+    }
+    if offset.checked_add(size).is_none_or(|end| end > total) {
+        return Err(bad("its directory lies outside it"));
+    }
+    Ok((offset, size))
+}
+
+/// The files the central directory lists.
+pub fn central_items(directory: &[u8]) -> Result<Vec<ZipItem>, DeltaError> {
+    let bad = |why: &str| DeltaError::Archive(why.to_string());
+    let mut items = Vec::new();
+    let mut at = 0;
+    while at + 46 <= directory.len() {
+        if directory[at..at + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(bad("a directory entry is damaged"));
+        }
+        let field = |offset: usize| u16_at(directory, at + offset).ok_or_else(|| bad("short"));
+        let long = |offset: usize| u32_at(directory, at + offset).ok_or_else(|| bad("short"));
+        let flags = field(8)?;
+        let method = field(10)?;
+        let compressed_size = u64::from(long(20)?);
+        let size = u64::from(long(24)?);
+        let name_len = usize::from(field(28)?);
+        let extra_len = usize::from(field(30)?);
+        let comment_len = usize::from(field(32)?);
+        let local_offset = u64::from(long(42)?);
+        let name = directory
+            .get(at + 46..at + 46 + name_len)
+            .ok_or_else(|| bad("a name runs past the directory"))?;
+        let name = String::from_utf8_lossy(name).replace('\\', "/");
+        if flags & 1 != 0 {
+            return Err(bad("encrypted entries are not read"));
+        }
+        if compressed_size == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+            return Err(bad("ZIP64 entries are not read"));
+        }
+        items.push(ZipItem {
+            name,
+            method,
+            compressed_size,
+            size,
+            local_offset,
+        });
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(items)
+}
+
+/// How far into the bytes fetched from an entry's local header its data
+/// begins.
+pub fn local_data_start(header: &[u8]) -> Result<usize, DeltaError> {
+    let bad = |why: &str| DeltaError::Archive(why.to_string());
+    if header.get(..4) != Some(&[0x50, 0x4b, 0x03, 0x04][..]) {
+        return Err(bad("a local header is missing"));
+    }
+    let name_len = usize::from(u16_at(header, 26).ok_or_else(|| bad("short local header"))?);
+    let extra_len = usize::from(u16_at(header, 28).ok_or_else(|| bad("short local header"))?);
+    Ok(30 + name_len + extra_len)
+}
+
+/// How many bytes to fetch for an entry: its local header (with room for
+/// a name and an extra field) and its data.
+pub fn entry_fetch_len(item: &ZipItem) -> u64 {
+    30 + item.name.len() as u64 + 1024 + item.compressed_size
+}
+
+/// Unpacks one entry from the bytes fetched for it (starting at its local
+/// header) and checks it against the manifest.
+pub fn unpack_entry(
+    item: &ZipItem,
+    fetched: &[u8],
+    want: &FileEntry,
+) -> Result<Vec<u8>, DeltaError> {
+    let start = local_data_start(fetched)?;
+    let end = start as u64 + item.compressed_size;
+    let data = fetched
+        .get(start..usize::try_from(end).map_err(|_| DeltaError::Archive("too large".into()))?)
+        .ok_or_else(|| DeltaError::Archive(format!("{} was cut short", item.name)))?;
+    let limit = usize::try_from(want.size).unwrap_or(usize::MAX);
+    let bytes = match item.method {
+        0 => data.to_vec(),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, limit)
+            .map_err(|_| DeltaError::Archive(format!("{} could not be unpacked", item.name)))?,
+        other => {
+            return Err(DeltaError::Archive(format!(
+                "{} is packed in a way not read ({other})",
+                item.name
+            )))
+        }
+    };
+    if bytes.len() as u64 != want.size || super::sha256_hex(&bytes) != want.sha256 {
+        return Err(DeltaError::Mismatch(want.path.clone()));
+    }
+    Ok(bytes)
+}
+
+// ---- staging and putting in place -----------------------------------------
+
+/// What the staging folder holds, as `pending.json` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub version: String,
+    pub files: Vec<FileEntry>,
+}
+
+/// Writes the fetched files into `dir`'s staging folder, with the list of
+/// them, ready for [`apply_pending`]. Anything staged before is replaced.
+pub fn stage(
+    dir: &Path,
+    version: &str,
+    files: &[(FileEntry, Vec<u8>)],
+) -> Result<PathBuf, DeltaError> {
+    let staging = dir.join(STAGING_DIR);
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(staging.join("files"))?;
+    let written = (|| -> Result<(), DeltaError> {
+        for (entry, bytes) in files {
+            if !safe_path(&entry.path) {
+                return Err(DeltaError::Manifest(format!(
+                    "unsafe path {:?}",
+                    entry.path
+                )));
+            }
+            let path = local_path(&staging.join("files"), &entry.path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, bytes)?;
+            // What is on disk, not what was meant to be.
+            if file_sha256(&path)? != entry.sha256 {
+                return Err(DeltaError::Mismatch(entry.path.clone()));
+            }
+        }
+        let pending = Pending {
+            version: version.to_string(),
+            files: files.iter().map(|(entry, _)| entry.clone()).collect(),
+        };
+        let json =
+            serde_json::to_vec_pretty(&pending).map_err(|err| DeltaError::Io(err.to_string()))?;
+        fs::write(staging.join(PENDING_FILE), json)?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    Ok(staging)
+}
+
+/// The update waiting in `dir`'s staging folder, if there is a complete one.
+pub fn pending(dir: &Path) -> Option<Pending> {
+    let bytes = fs::read(dir.join(STAGING_DIR).join(PENDING_FILE)).ok()?;
+    let pending: Pending = serde_json::from_slice(&bytes).ok()?;
+    pending
+        .files
+        .iter()
+        .all(|file| safe_path(&file.path))
+        .then_some(pending)
+}
+
+/// A name, next to `path`, that nothing has yet.
+fn free_old_name(path: &Path) -> PathBuf {
+    let base = path.as_os_str().to_os_string();
+    let mut candidate = PathBuf::from({
+        let mut name = base.clone();
+        name.push(OLD_SUFFIX);
+        name
+    });
+    let mut n = 1;
+    while candidate.exists() {
+        // An old copy still in use from an earlier update: try to remove it,
+        // and if it cannot be, take another name.
+        if fs::remove_file(&candidate).is_ok() {
+            break;
+        }
+        let mut name = base.clone();
+        name.push(format!(".{n}{OLD_SUFFIX}"));
+        candidate = PathBuf::from(name);
+        n += 1;
+    }
+    candidate
+}
+
+/// One step done while putting files in place, to undo it if a later one
+/// fails.
+enum Done {
+    /// The old file was moved from `.0` to `.1`.
+    MovedAside(PathBuf, PathBuf),
+    /// A new file was moved in at this path.
+    Placed(PathBuf),
+}
+
+fn undo(done: Vec<Done>) {
+    for step in done.into_iter().rev() {
+        match step {
+            Done::Placed(path) => {
+                let _ = fs::remove_file(&path);
+            }
+            Done::MovedAside(from, to) => {
+                let _ = fs::rename(&to, &from);
+            }
+        }
+    }
+}
+
+/// Puts the staged files of `dir` in place: each one checked once more,
+/// the file it replaces renamed aside, the new one moved in. If any step
+/// fails, all of them are undone and the error returned. The staging folder
+/// is removed either way. Returns the version put in place.
+pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
+    let staging = dir.join(STAGING_DIR);
+    let Some(pending) = pending(dir) else {
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        return Ok(None);
+    };
+    let result = apply_files(dir, &staging, &pending);
+    let _ = fs::remove_dir_all(&staging);
+    result.map(|()| Some(pending.version))
+}
+
+fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), DeltaError> {
+    // Everything is checked before anything is touched.
+    for file in &pending.files {
+        let staged = local_path(&staging.join("files"), &file.path);
+        let meta = fs::metadata(&staged)?;
+        if meta.len() != file.size || file_sha256(&staged)? != file.sha256 {
+            return Err(DeltaError::Mismatch(file.path.clone()));
+        }
+    }
+    let mut done = Vec::new();
+    for file in &pending.files {
+        let staged = local_path(&staging.join("files"), &file.path);
+        let target = local_path(dir, &file.path);
+        let step = (|| -> io::Result<()> {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if target.exists() {
+                let aside = free_old_name(&target);
+                fs::rename(&target, &aside)?;
+                done.push(Done::MovedAside(target.clone(), aside));
+            }
+            fs::rename(&staged, &target)?;
+            done.push(Done::Placed(target.clone()));
+            Ok(())
+        })();
+        if let Err(err) = step {
+            undo(done);
+            return Err(DeltaError::Io(format!("{}: {err}", file.path)));
+        }
+    }
+    Ok(())
+}
+
+/// Removes what earlier updates left: old files renamed aside (those still
+/// in use stay for another time) and a staging folder never completed.
+pub fn cleanup(dir: &Path) {
+    let mut folders = vec![dir.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !entry.file_name().to_string_lossy().starts_with('.')
+            {
+                folders.push(entry.path());
+            }
+        }
+    }
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(OLD_SUFFIX) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Records that putting `version` in place failed here.
+pub fn mark_failed(dir: &Path, version: &str) {
+    let _ = fs::write(dir.join(FAILED_MARKER), version);
+}
+
+/// Did putting `version` in place fail here before? Then it is installed
+/// with the installer instead.
+pub fn failed_before(dir: &Path, version: &str) -> bool {
+    let mut text = String::new();
+    fs::File::open(dir.join(FAILED_MARKER))
+        .and_then(|mut file| file.read_to_string(&mut text))
+        .is_ok()
+        && text.trim() == version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extensions::zip::testkit::{archive, File};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!(
+                "velocity-delta-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn entry(path: &str, bytes: &[u8]) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            size: bytes.len() as u64,
+            sha256: crate::update::sha256_hex(bytes),
+        }
+    }
+
+    fn manifest(files: Vec<FileEntry>) -> Manifest {
+        Manifest {
+            version: "9.9.9".into(),
+            archive: "VelocityBrowser-9.9.9-windows-x64.zip".into(),
+            files,
+        }
+    }
+
+    #[test]
+    fn only_plain_relative_paths_are_safe() {
+        for good in ["velocity.exe", "locales/ru.pak", "LICENSES-THIRD-PARTY.txt"] {
+            assert!(safe_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../velocity.exe",
+            "locales/../../x",
+            "a//b",
+            "C:\\Windows\\x.dll",
+            "c:/x",
+            ".velocity-update/x",
+            "velocity.exe.velocity-old",
+            "a/b/c/d",
+            "con.",
+            "name with space.dll",
+        ] {
+            assert!(!safe_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_is_checked_before_it_is_used() {
+        let good = manifest(vec![
+            entry(exe_name(), b"exe"),
+            entry("locales/ru.pak", b"ru"),
+        ]);
+        let json = serde_json::to_vec(&good).unwrap();
+        assert_eq!(parse_manifest(&json).unwrap(), good);
+
+        let mut twice = good.clone();
+        twice.files.push(entry("LOCALES/ru.pak", b"x"));
+        assert!(parse_manifest(&serde_json::to_vec(&twice).unwrap()).is_err());
+
+        let mut escaping = good.clone();
+        escaping.files.push(entry("../evil.dll", b"x"));
+        assert!(parse_manifest(&serde_json::to_vec(&escaping).unwrap()).is_err());
+
+        let mut bad_digest = good.clone();
+        bad_digest.files[1].sha256 = "ABC".into();
+        assert!(parse_manifest(&serde_json::to_vec(&bad_digest).unwrap()).is_err());
+
+        let no_browser = manifest(vec![entry("locales/ru.pak", b"ru")]);
+        assert!(parse_manifest(&serde_json::to_vec(&no_browser).unwrap()).is_err());
+        assert!(parse_manifest(b"not json").is_err());
+    }
+
+    #[test]
+    fn only_the_files_that_differ_are_planned() {
+        let dir = TempDir::new("plan");
+        fs::write(dir.0.join(exe_name()), b"old exe").unwrap();
+        fs::create_dir_all(dir.0.join("locales")).unwrap();
+        fs::write(dir.0.join("locales/ru.pak"), b"ru").unwrap();
+        // The same size, other bytes.
+        fs::write(dir.0.join("libcef.dll"), b"CEF!").unwrap();
+        let wanted = manifest(vec![
+            entry(exe_name(), b"new exe"),
+            entry("locales/ru.pak", b"ru"),
+            entry("libcef.dll", b"cef!"),
+            entry("locales/uk.pak", b"uk"),
+        ]);
+        let planned: Vec<&str> = plan(&wanted, &dir.0)
+            .into_iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(planned, vec![exe_name(), "libcef.dll", "locales/uk.pak"]);
+    }
+
+    /// The bytes of `zip` that a client would fetch for `item`.
+    fn fetched_for<'a>(zip: &'a [u8], item: &ZipItem) -> &'a [u8] {
+        let start = item.local_offset as usize;
+        let end = (start as u64 + entry_fetch_len(item)).min(zip.len() as u64) as usize;
+        &zip[start..end]
+    }
+
+    #[test]
+    fn files_are_found_and_unpacked_from_the_zip_by_its_directory() {
+        let exe = b"the new browser, the new browser, the new browser".repeat(50);
+        let zip = archive(&[
+            File::new("velocity.exe", &exe),
+            File::stored("locales/ru.pak", b"ru pak"),
+        ]);
+        let total = zip.len() as u64;
+        let tail_start = total.saturating_sub(TAIL_BYTES) as usize;
+        let (offset, size) = central_directory(&zip[tail_start..], total).unwrap();
+        let items = central_items(&zip[offset as usize..(offset + size) as usize]).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "velocity.exe");
+        assert_eq!(items[0].method, 8);
+        assert_eq!(items[1].method, 0);
+
+        let want = entry("velocity.exe", &exe);
+        let bytes = unpack_entry(&items[0], fetched_for(&zip, &items[0]), &want).unwrap();
+        assert_eq!(bytes, exe);
+        let want_ru = entry("locales/ru.pak", b"ru pak");
+        let ru = unpack_entry(&items[1], fetched_for(&zip, &items[1]), &want_ru).unwrap();
+        assert_eq!(ru, b"ru pak");
+
+        // Other bytes than the manifest's are refused.
+        let wrong = entry("velocity.exe", &vec![b'x'; exe.len()]);
+        assert!(matches!(
+            unpack_entry(&items[0], fetched_for(&zip, &items[0]), &wrong),
+            Err(DeltaError::Mismatch(_))
+        ));
+        // And other sizes: unpacking stops at the size the manifest gives.
+        let shorter = entry("velocity.exe", b"something else");
+        assert!(unpack_entry(&items[0], fetched_for(&zip, &items[0]), &shorter).is_err());
+        // As is a fetch cut short.
+        let cut = &fetched_for(&zip, &items[0])[..40];
+        assert!(unpack_entry(&items[0], cut, &want).is_err());
+    }
+
+    #[test]
+    fn a_damaged_zip_end_is_refused() {
+        assert!(central_directory(b"short", 5).is_err());
+        assert!(central_directory(&[0u8; 100], 100).is_err());
+        // An end record pointing past the file.
+        let mut end = vec![0x50, 0x4b, 0x05, 0x06];
+        end.extend_from_slice(&[0; 8]);
+        end.extend_from_slice(&100u32.to_le_bytes());
+        end.extend_from_slice(&50u32.to_le_bytes());
+        end.extend_from_slice(&[0; 2]);
+        assert!(central_directory(&end, 120).is_err());
+        assert!(central_directory(&end, 200).is_ok());
+        assert!(
+            central_items(b"PK\x01\x03 garbage that is long enough to be read as an entry")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn staged_files_are_put_in_place_and_the_old_ones_set_aside() {
+        let dir = TempDir::new("apply");
+        fs::write(dir.0.join(exe_name()), b"old exe").unwrap();
+        fs::write(dir.0.join("keep.dll"), b"untouched").unwrap();
+        let files = vec![
+            (entry(exe_name(), b"new exe"), b"new exe".to_vec()),
+            (entry("locales/uk.pak", b"uk"), b"uk".to_vec()),
+        ];
+        stage(&dir.0, "9.9.9", &files).unwrap();
+        assert!(pending(&dir.0).is_some());
+
+        assert_eq!(apply_pending(&dir.0).unwrap(), Some("9.9.9".into()));
+        assert_eq!(fs::read(dir.0.join(exe_name())).unwrap(), b"new exe");
+        assert_eq!(fs::read(dir.0.join("locales/uk.pak")).unwrap(), b"uk");
+        assert_eq!(fs::read(dir.0.join("keep.dll")).unwrap(), b"untouched");
+        let aside = dir.0.join(format!("{}{OLD_SUFFIX}", exe_name()));
+        assert_eq!(fs::read(&aside).unwrap(), b"old exe");
+        assert!(!dir.0.join(STAGING_DIR).exists());
+
+        // Nothing waiting: nothing done.
+        assert_eq!(apply_pending(&dir.0).unwrap(), None);
+        cleanup(&dir.0);
+        assert!(!aside.exists());
+        assert_eq!(fs::read(dir.0.join(exe_name())).unwrap(), b"new exe");
+    }
+
+    #[test]
+    fn a_staged_file_changed_since_is_not_put_in_place() {
+        let dir = TempDir::new("tampered");
+        fs::write(dir.0.join(exe_name()), b"old exe").unwrap();
+        fs::write(dir.0.join("a.dll"), b"old a").unwrap();
+        let files = vec![
+            (entry("a.dll", b"new a"), b"new a".to_vec()),
+            (entry(exe_name(), b"new exe"), b"new exe".to_vec()),
+        ];
+        let staging = stage(&dir.0, "9.9.9", &files).unwrap();
+        fs::write(staging.join("files").join(exe_name()), b"NEW EXE").unwrap();
+        assert!(matches!(
+            apply_pending(&dir.0),
+            Err(DeltaError::Mismatch(_))
+        ));
+        // Nothing was touched, and the staging folder is gone.
+        assert_eq!(fs::read(dir.0.join(exe_name())).unwrap(), b"old exe");
+        assert_eq!(fs::read(dir.0.join("a.dll")).unwrap(), b"old a");
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn a_failure_halfway_undoes_every_step() {
+        let dir = TempDir::new("undo");
+        fs::write(dir.0.join(exe_name()), b"old exe").unwrap();
+        fs::write(dir.0.join("a.dll"), b"old a").unwrap();
+        let files = vec![
+            (entry("a.dll", b"new a"), b"new a".to_vec()),
+            (entry("sub/b.dll", b"new b"), b"new b".to_vec()),
+        ];
+        stage(&dir.0, "9.9.9", &files).unwrap();
+        // A file where the folder for the second one must be: its step fails.
+        fs::write(dir.0.join("sub"), b"in the way").unwrap();
+        assert!(apply_pending(&dir.0).is_err());
+        assert_eq!(fs::read(dir.0.join("a.dll")).unwrap(), b"old a");
+        assert!(!dir.0.join(format!("a.dll{OLD_SUFFIX}")).exists());
+        assert_eq!(fs::read(dir.0.join("sub")).unwrap(), b"in the way");
+    }
+
+    #[test]
+    fn an_old_copy_left_from_before_does_not_stop_the_next_update() {
+        let dir = TempDir::new("again");
+        fs::write(dir.0.join("a.dll"), b"v2").unwrap();
+        fs::write(dir.0.join(format!("a.dll{OLD_SUFFIX}")), b"v1").unwrap();
+        stage(&dir.0, "3", &[(entry("a.dll", b"v3"), b"v3".to_vec())]).unwrap();
+        apply_pending(&dir.0).unwrap();
+        assert_eq!(fs::read(dir.0.join("a.dll")).unwrap(), b"v3");
+    }
+
+    #[test]
+    fn a_failed_version_is_remembered() {
+        let dir = TempDir::new("failed");
+        assert!(!failed_before(&dir.0, "1.2.3"));
+        mark_failed(&dir.0, "1.2.3");
+        assert!(failed_before(&dir.0, "1.2.3"));
+        assert!(!failed_before(&dir.0, "1.2.4"));
+    }
+}

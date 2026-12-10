@@ -43,6 +43,9 @@ pub struct Args {
     /// Set by the browser when it relaunches itself: wait for this process id
     /// to exit before starting, then restore the previous session.
     pub restart_of: Option<u32>,
+    /// Set by the browser when it relaunches itself to update: put the
+    /// staged update of its own folder in place, then start the browser.
+    pub apply_update: bool,
     /// Internal browser fixture used to verify CEF process recovery.
     pub cef_recovery_probe: bool,
 }
@@ -103,6 +106,7 @@ impl Args {
                             .map_err(|_| ArgsError::InvalidValue(key.clone()))?,
                     )
                 }
+                "--apply-update" => out.apply_update = true,
                 "--private" => out.private = true,
                 "--new-window" => out.new_window = true,
                 "--native-frame" => out.native_frame = true,
@@ -196,6 +200,8 @@ mod tests {
     fn restart_and_self_test() {
         let args = Args::parse(["--restart-of", "4242", "--self-test", "out.json"]).unwrap();
         assert_eq!(args.restart_of, Some(4242));
+        assert!(!args.apply_update);
+        assert!(Args::parse(["--apply-update"]).unwrap().apply_update);
         assert_eq!(args.self_test, Some(PathBuf::from("out.json")));
     }
 }

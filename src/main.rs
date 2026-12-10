@@ -60,6 +60,15 @@ fn main() {
         return;
     }
 
+    // Relaunched to update: the staged files are put in place before any
+    // part of the browser runs, and the browser is started anew.
+    #[cfg(shell)]
+    if args.apply_update {
+        std::process::exit(velocity_browser::update::commands::apply_and_relaunch(
+            &args,
+        ));
+    }
+
     #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
     if let Some(code) = velocity_browser::app::supervisor::bootstrap(&args) {
         std::process::exit(code);

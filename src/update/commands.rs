@@ -64,8 +64,9 @@ pub fn handle(
             });
             None
         }
-        // Fetch the installer of the latest release, check it against the
-        // published checksum, run it, and quit so it can replace the files.
+        // Fetch only the files that changed (see `update::delta`) and
+        // relaunch to put them in place; whenever that cannot be done, the
+        // installer of the latest release instead.
         "update.install" => {
             if !cfg!(windows) {
                 return Some(Err(error(
@@ -73,51 +74,10 @@ pub fn handle(
                     UpdateError::NotWindows,
                 )));
             }
-            let events = core.events.clone();
-            core.proxy
-                .fetch_update(super::INSTALL_TIMEOUT, move |result| match result {
-                    Ok((name, bytes)) => {
-                        // Stream to disk off both the UI loop and the async runtime.
-                        let stage = move || {
-                            let staged = stage_installer(&name, &bytes);
-                            drop(bytes);
-                            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-                                let staged = match staged {
-                                    Ok(staged) => staged,
-                                    Err(err) => {
-                                        responder.send(Err(error("update_launch_failed", err)));
-                                        return;
-                                    }
-                                };
-                                if !app.core.downloads_live.is_empty() {
-                                    drop(staged);
-                                    responder.send(Err(error(
-                                        "downloads_active",
-                                        "finish active downloads before installing an update",
-                                    )));
-                                    return;
-                                }
-                                match launch_staged_installer(staged) {
-                                    Ok(()) => {
-                                        responder.send(Ok(json!({ "launched": true })));
-                                        app.core.queue(crate::app::shell::state::AppAction::Quit);
-                                    }
-                                    Err(err) => {
-                                        responder.send(Err(error("update_launch_failed", err)));
-                                    }
-                                }
-                            })));
-                        };
-                        if std::thread::Builder::new()
-                            .name("velocity-update-stage".into())
-                            .spawn(stage)
-                            .is_err()
-                        {
-                            tracing::warn!("could not spawn update staging thread");
-                        }
-                    }
-                    Err(err) => responder.send(Err(error(err.code(), err))),
-                });
+            match install_dir() {
+                Some(dir) => install_by_delta(core, dir, responder),
+                None => install_with_installer(core, responder),
+            }
             None
         }
         _ => Some(Err(CmdError::new(
@@ -126,6 +86,198 @@ pub fn handle(
         ))),
     }
 }
+
+/// The folder the running browser was started from.
+fn install_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(std::path::Path::to_path_buf)
+}
+
+/// Fetches the changed files, stages them in the browser's folder and
+/// relaunches to put them in place; falls back to the installer if any of
+/// it fails.
+fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Responder) {
+    let events = core.events.clone();
+    core.proxy
+        .fetch_update_delta(super::INSTALL_TIMEOUT, dir.clone(), move |result| {
+            let fetched = match result {
+                Ok(fetched) => fetched,
+                // Nothing newer: the installer would say the same.
+                Err(UpdateError::NotNewer) => {
+                    responder.send(Err(error(
+                        UpdateError::NotNewer.code(),
+                        UpdateError::NotNewer,
+                    )));
+                    return;
+                }
+                Err(err) => return fallback(&events, responder, err.to_string()),
+            };
+            let stage = move || {
+                let staged = super::delta::stage(&dir, &fetched.version, &fetched.files);
+                let files = fetched.files.len();
+                let bytes = fetched.fetched_bytes;
+                drop(fetched);
+                match staged {
+                    Ok(_) => {
+                        tracing::info!(files, bytes, "update staged from its changed files");
+                        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                            if !app.core.downloads_live.is_empty() {
+                                responder.send(Err(error(
+                                    "downloads_active",
+                                    "finish active downloads before installing an update",
+                                )));
+                                return;
+                            }
+                            responder.send(Ok(json!({
+                                "launched": true,
+                                "delta": true,
+                                "files": files,
+                                "bytes": bytes,
+                            })));
+                            app.core
+                                .queue(crate::app::shell::state::AppAction::RestartToUpdate);
+                        })));
+                    }
+                    Err(err) => fallback(&events, responder, err.to_string()),
+                }
+            };
+            if std::thread::Builder::new()
+                .name("velocity-update-stage".into())
+                .spawn(stage)
+                .is_err()
+            {
+                tracing::warn!("could not spawn update staging thread");
+            }
+        });
+}
+
+/// Goes on with the installer, on the UI thread.
+fn fallback(
+    events: &tao::event_loop::EventLoopProxy<UserEvent>,
+    responder: Responder,
+    why: String,
+) {
+    tracing::info!(%why, "updating with the installer instead of the changed files");
+    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+        install_with_installer(&mut app.core, responder);
+    })));
+}
+
+/// Fetches the installer of the latest release, checks it against the
+/// published checksum, runs it, and quits so it can replace the files.
+fn install_with_installer(core: &mut Core, responder: Responder) {
+    let events = core.events.clone();
+    core.proxy
+        .fetch_update(super::INSTALL_TIMEOUT, move |result| match result {
+            Ok((name, bytes)) => {
+                // Stream to disk off both the UI loop and the async runtime.
+                let stage = move || {
+                    let staged = stage_installer(&name, &bytes);
+                    drop(bytes);
+                    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                        let staged = match staged {
+                            Ok(staged) => staged,
+                            Err(err) => {
+                                responder.send(Err(error("update_launch_failed", err)));
+                                return;
+                            }
+                        };
+                        if !app.core.downloads_live.is_empty() {
+                            drop(staged);
+                            responder.send(Err(error(
+                                "downloads_active",
+                                "finish active downloads before installing an update",
+                            )));
+                            return;
+                        }
+                        match launch_staged_installer(staged) {
+                            Ok(()) => {
+                                responder.send(Ok(json!({ "launched": true })));
+                                app.core.queue(crate::app::shell::state::AppAction::Quit);
+                            }
+                            Err(err) => {
+                                responder.send(Err(error("update_launch_failed", err)));
+                            }
+                        }
+                    })));
+                };
+                if std::thread::Builder::new()
+                    .name("velocity-update-stage".into())
+                    .spawn(stage)
+                    .is_err()
+                {
+                    tracing::warn!("could not spawn update staging thread");
+                }
+            }
+            Err(err) => responder.send(Err(error(err.code(), err))),
+        });
+}
+
+/// Runs in place of the browser when it was started with `--apply-update`:
+/// waits for the instance it replaces to end, puts the staged update of its
+/// folder in place (or, failing that, leaves everything as it was and
+/// remembers not to try that version this way again), and starts the
+/// browser from its folder - the new version, or the old one.
+pub fn apply_and_relaunch(args: &crate::app::args::Args) -> i32 {
+    use super::delta;
+    if let Some(pid) = args.restart_of {
+        crate::app::shell::platform::wait_for_process_exit(pid, std::time::Duration::from_secs(20));
+    }
+    let Some(dir) = install_dir() else {
+        return 1;
+    };
+    let version = delta::pending(&dir).map(|pending| pending.version);
+    match delta::apply_pending(&dir) {
+        Ok(Some(version)) => installed_version(&dir, &version),
+        Ok(None) => {}
+        Err(_) => {
+            if let Some(version) = version {
+                delta::mark_failed(&dir, &version);
+            }
+        }
+    }
+    let mut relaunch: Vec<std::ffi::OsString> =
+        vec!["--restart-of".into(), std::process::id().to_string().into()];
+    if let Some(profile) = &args.profile {
+        relaunch.extend(["--profile".into(), profile.into()]);
+    }
+    if let Some(data) = &args.user_data_dir {
+        relaunch.extend(["--user-data-dir".into(), data.as_os_str().into()]);
+    }
+    if args.native_frame {
+        relaunch.push("--native-frame".into());
+    }
+    match std::process::Command::new(dir.join(delta::exe_name()))
+        .args(relaunch)
+        .spawn()
+    {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Tells Windows' list of installed programs the version now in `dir` - if
+/// `dir` is where the installer put the browser (a portable copy is not
+/// listed there).
+#[cfg(windows)]
+fn installed_version(dir: &std::path::Path, version: &str) {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VelocityBrowser";
+    let Some(location) = crate::app::default_browser::read_string(KEY, "InstallLocation") else {
+        return;
+    };
+    let same = |a: &str, b: &str| {
+        a.trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+    };
+    if same(&location, &dir.to_string_lossy()) {
+        let _ = crate::app::default_browser::write_string(KEY, "DisplayVersion", version);
+    }
+}
+
+#[cfg(not(windows))]
+fn installed_version(_dir: &std::path::Path, _version: &str) {}
 
 /// A safe-to-use file name for the installer, derived from the release
 /// asset's own name, that still ends in `.exe` (by the time this is called

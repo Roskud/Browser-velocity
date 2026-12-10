@@ -1974,6 +1974,7 @@ export default {
   "about.update.checking": "Проверка обновлений…",
   "about.update.available": "Доступна новая версия: {version}",
   "about.update.installing": "Загрузка обновления…",
+  "about.update.restarting": "Перезапуск для обновления…",
   "about.update.failed": "Не удалось проверить обновления",
   "about.update.install_failed": "Не удалось установить обновление",
   "about.update.unknown": "Обновления ещё не проверялись",

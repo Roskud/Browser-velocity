@@ -1193,6 +1193,34 @@ impl ProxyService {
         });
     }
 
+    /// Fetches only the changed files of the latest release (see
+    /// [`crate::update::fetch_delta`]) the way the browser's own traffic
+    /// goes; `done` runs on the network runtime.
+    pub fn fetch_update_delta(
+        &mut self,
+        timeout: Duration,
+        dir: std::path::PathBuf,
+        done: impl FnOnce(Result<crate::update::DeltaFiles, crate::update::UpdateError>)
+            + Send
+            + 'static,
+    ) {
+        let Some(handle) = self.runtime_handle() else {
+            return done(Err(crate::update::UpdateError::Network));
+        };
+        let shared = self.shared.clone();
+        handle.spawn(async move {
+            let route_for = |host: &str| {
+                let host = rules::normalize_destination(host);
+                match shared.router.peek(Scope::Default, &host) {
+                    Decision::Direct { .. } => Ok(None),
+                    Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
+                    Decision::Block { why } => Err(why.message().to_string()),
+                }
+            };
+            done(crate::update::fetch_delta(&route_for, &shared.tls, timeout, dir).await);
+        });
+    }
+
     fn gateway_running(&self) -> bool {
         self.default_gateway_port().is_some()
     }

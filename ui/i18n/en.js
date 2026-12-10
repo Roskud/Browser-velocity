@@ -1964,6 +1964,7 @@ export default {
   "about.update.checking": "Checking for updates…",
   "about.update.available": "A new version is available: {version}",
   "about.update.installing": "Downloading the update…",
+  "about.update.restarting": "Restarting to update…",
   "about.update.failed": "Could not check for updates",
   "about.update.install_failed": "Could not install the update",
   "about.update.unknown": "Updates have not been checked yet",

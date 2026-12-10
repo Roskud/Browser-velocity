@@ -749,6 +749,39 @@ jobs:
           $result = Get-Content $report -Raw | ConvertFrom-Json
           Write-Host "installed copy: self-test ok=$($result.ok) passed=$($result.passed) failed=$($result.failed) skipped=$($result.skipped)"
 
+          # An update by changed files (src/update/delta.rs) is put in place by
+          # the installed browser itself: the staged file replaces its own, the
+          # old one is set aside, the list of installed programs shows the new
+          # version, and the browser starts again from its folder.
+          $staging = Join-Path $target '.velocity-update'
+          $stagedFiles = Join-Path $staging 'files'
+          New-Item -ItemType Directory -Force $stagedFiles | Out-Null
+          $licenses = Join-Path $target 'LICENSES-THIRD-PARTY.txt'
+          $staged = Join-Path $stagedFiles 'LICENSES-THIRD-PARTY.txt'
+          [IO.File]::WriteAllText($staged, "updated by changed files`n")
+          $pending = @{ version = '99.0.0'; files = @(@{ path = 'LICENSES-THIRD-PARTY.txt'; size = (Get-Item $staged).Length; sha256 = (Get-FileHash $staged -Algorithm SHA256).Hash.ToLowerInvariant() }) }
+          [IO.File]::WriteAllText((Join-Path $staging 'pending.json'), ($pending | ConvertTo-Json -Depth 4))
+          $updateData = Join-Path $env:RUNNER_TEMP 'velocity-installed-update'
+          $applyStarted = Get-Date
+          $apply = Start-Process -FilePath $exe -ArgumentList '--apply-update', '--user-data-dir', $updateData -PassThru
+          if (-not $apply.WaitForExit(60000)) { $apply.Kill(); Fail 'putting the update in place did not finish' }
+          if ($apply.ExitCode -ne 0) { Fail "putting the update in place exited with code $($apply.ExitCode)" }
+          if ((Get-Content $licenses -Raw) -ne "updated by changed files`n") { Fail 'the staged file was not put in place' }
+          if (-not (Test-Path "$licenses.velocity-old")) { Fail 'the replaced file was not set aside' }
+          if (Test-Path $staging) { Fail 'the staging folder is still there' }
+          if ((Get-ItemProperty $key).DisplayVersion -ne '99.0.0') { Fail 'the list of installed programs does not show the new version' }
+          $deadline = (Get-Date).AddSeconds(60)
+          $relaunched = $null
+          while (-not $relaunched -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+            $relaunched = Get-Process velocity -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.StartTime -gt $applyStarted -and $_.Id -ne $apply.Id }
+          }
+          if (-not $relaunched) { Fail 'the browser was not started again after the update' }
+          Start-Sleep -Seconds 5
+          Get-Process velocity -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$target*" } | Stop-Process -Force
+          Start-Sleep -Seconds 2
+          Write-Host 'an update by changed files was put in place and the browser started again'
+
           # Browsing data must survive an uninstall that was not asked to remove it.
           $userData = Join-Path $env:LOCALAPPDATA 'Velocity Browser'
           New-Item -ItemType Directory -Force $userData | Out-Null

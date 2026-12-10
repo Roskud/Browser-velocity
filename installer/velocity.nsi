@@ -202,6 +202,13 @@ Section "Uninstall"
   RMDir "$INSTDIR\locales"
   Delete "$INSTDIR\LICENSES-THIRD-PARTY.txt"
   Delete "$INSTDIR\uninstall.exe"
+  ; What an update by changed files left: files set aside, an unfinished
+  ; staging folder, the note of a failed one (src/update/delta.rs).
+  Delete "$INSTDIR\*.velocity-old"
+  Delete "$INSTDIR\locales\*.velocity-old"
+  RMDir "$INSTDIR\locales"
+  RMDir /r "$INSTDIR\.velocity-update"
+  Delete "$INSTDIR\.velocity-update-failed"
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\${PRODUCT}\${PRODUCT}.lnk"

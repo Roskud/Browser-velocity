@@ -1970,6 +1970,7 @@ export default {
   "about.update.checking": "Перевірка оновлень…",
   "about.update.available": "Доступна нова версія: {version}",
   "about.update.installing": "Завантаження оновлення…",
+  "about.update.restarting": "Перезапуск для оновлення…",
   "about.update.failed": "Не вдалося перевірити оновлення",
   "about.update.install_failed": "Не вдалося встановити оновлення",
   "about.update.unknown": "Оновлення ще не перевірялися",

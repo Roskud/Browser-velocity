@@ -111,10 +111,64 @@ pub async fn download(
     limit: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, DownloadError> {
-    tokio::time::timeout(timeout, follow(address, route_for, tls, agent, limit, None))
-        .await
-        .unwrap_or(Err(DownloadError::Timeout))
-        .map(|downloaded| downloaded.body)
+    tokio::time::timeout(
+        timeout,
+        follow(address, route_for, tls, agent, limit, None, None),
+    )
+    .await
+    .unwrap_or(Err(DownloadError::Timeout))
+    .map(|downloaded| downloaded.body)
+}
+
+/// Fetches bytes `start..start + len` of what is behind `address` (an HTTP
+/// `Range` request): exactly that many bytes, or an error - a server that
+/// answers with the whole file instead, or with another part of it, is not
+/// taken at its word.
+pub async fn download_range(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    start: u64,
+    len: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, DownloadError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    tokio::time::timeout(
+        timeout,
+        follow(
+            address,
+            route_for,
+            tls,
+            agent,
+            len,
+            None,
+            Some((start, len)),
+        ),
+    )
+    .await
+    .unwrap_or(Err(DownloadError::Timeout))
+    .map(|downloaded| downloaded.body)
+}
+
+/// Does a `Content-Range` value (`bytes 100-199/1000`) name exactly the part
+/// asked for?
+fn content_range_is(value: &str, start: u64, len: usize) -> bool {
+    let Some(rest) = value.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range, _total)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((first, last)) = range.split_once('-') else {
+        return false;
+    };
+    let (Ok(first), Ok(last)) = (first.trim().parse::<u64>(), last.trim().parse::<u64>()) else {
+        return false;
+    };
+    first == start && last.checked_sub(first).map(|n| n + 1) == Some(len as u64)
 }
 
 /// Like [`download`], for a file that must have the hash `pin` names - and
@@ -130,7 +184,7 @@ pub async fn download_pinned(
 ) -> Result<Downloaded, DownloadError> {
     tokio::time::timeout(
         timeout,
-        follow(address, route_for, tls, agent, limit, Some(pin)),
+        follow(address, route_for, tls, agent, limit, Some(pin), None),
     )
     .await
     .unwrap_or(Err(DownloadError::Timeout))
@@ -227,15 +281,21 @@ async fn follow(
     agent: &str,
     limit: usize,
     pin: Option<&Pin>,
+    range: Option<(u64, usize)>,
 ) -> Result<Downloaded, DownloadError> {
     let options = ConnectOptions {
         connect_timeout: Duration::from_secs(15),
         handshake_timeout: Duration::from_secs(20),
     };
+    let range_value =
+        range.map(|(start, len)| format!("bytes={start}-{}", start + len.saturating_sub(1) as u64));
+    let extra_headers = range_value.as_deref().map(|value| [("Range", value)]);
     let client = Client {
         agent,
         limit,
-        extra: &[],
+        extra: extra_headers
+            .as_ref()
+            .map_or(&[][..], |headers| &headers[..]),
         body: None,
     };
     let mut url = address.clone();
@@ -259,6 +319,34 @@ async fn follow(
             .await
             .map_err(from_fetch)?;
         match fetched.status {
+            206 if range.is_some() => {
+                let (start, len) = range.expect("checked above");
+                let named = tester::header(&fetched.head, "content-range")
+                    .is_some_and(|value| content_range_is(value, start, len));
+                if !named || fetched.body.len() != len {
+                    return Err(DownloadError::Exchange(
+                        "the server sent another part of the file than the one asked for".into(),
+                    ));
+                }
+                return Ok(Downloaded {
+                    body: fetched.body,
+                    plain,
+                });
+            }
+            // A server that ignores the range sends the whole file: taken
+            // only when that is exactly what was asked for.
+            200 if range.is_some() => {
+                let (start, len) = range.expect("checked above");
+                if start != 0 || fetched.body.len() != len {
+                    return Err(DownloadError::Exchange(
+                        "the server does not send parts of a file".into(),
+                    ));
+                }
+                return Ok(Downloaded {
+                    body: fetched.body,
+                    plain,
+                });
+            }
             200 => {
                 if let Some(pin) = pin {
                     let digest = ring::digest::digest(&ring::digest::SHA256, &fetched.body);
@@ -367,6 +455,52 @@ mod tests {
             .header("user-agent")
             .unwrap()
             .starts_with("Velocity-Test/"));
+    }
+
+    #[test]
+    fn a_content_range_must_name_the_part_asked_for() {
+        assert!(content_range_is("bytes 100-199/1000", 100, 100));
+        assert!(content_range_is("bytes 0-0/*", 0, 1));
+        assert!(!content_range_is("bytes 100-199/1000", 0, 100));
+        assert!(!content_range_is("bytes 100-198/1000", 100, 100));
+        assert!(!content_range_is("bytes */1000", 100, 100));
+        assert!(!content_range_is("items 100-199/1000", 100, 100));
+        assert!(!content_range_is("bytes 199-100/1000", 199, 1));
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_file_is_fetched_with_a_range() {
+        let (origin, roots) = HttpOrigin::start_tls(
+            OriginBehavior {
+                status: 206,
+                headers: vec![("Content-Range".into(), "bytes 4-7/20".into())],
+                ..OriginBehavior::text("PART")
+            },
+            "localhost",
+        )
+        .await;
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let address =
+            url::Url::parse(&format!("https://localhost:{}/files.zip", origin.port())).unwrap();
+        let part = download_range(&address, &direct, &tls, "T", 4, 4, SECOND)
+            .await
+            .unwrap();
+        assert_eq!(part, b"PART");
+        assert_eq!(origin.requests()[0].header("range"), Some("bytes=4-7"));
+
+        // Another part than the one asked for is refused.
+        let wrong = download_range(&address, &direct, &tls, "T", 8, 4, SECOND).await;
+        assert!(matches!(wrong, Err(DownloadError::Exchange(_))));
+
+        // So is the whole file from a server that ignores ranges - unless
+        // the whole file is what was asked for.
+        origin.set_behavior(OriginBehavior::text("WHOLE"));
+        let whole = download_range(&address, &direct, &tls, "T", 1, 4, SECOND).await;
+        assert!(whole.is_err());
+        let whole = download_range(&address, &direct, &tls, "T", 0, 5, SECOND)
+            .await
+            .unwrap();
+        assert_eq!(whole, b"WHOLE");
     }
 
     #[tokio::test]

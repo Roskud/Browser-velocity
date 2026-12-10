@@ -165,6 +165,18 @@ pub const fn supported() -> bool {
     cfg!(windows)
 }
 
+/// A string value under `HKEY_CURRENT_USER`, if there is one.
+#[cfg(windows)]
+pub fn read_string(key: &str, name: &str) -> Option<String> {
+    win::get_string(key, name)
+}
+
+/// Writes a string value under `HKEY_CURRENT_USER`, creating its key.
+#[cfg(windows)]
+pub fn write_string(key: &str, name: &str, data: &str) -> std::io::Result<()> {
+    win::set_string(key, name, data)
+}
+
 #[cfg(windows)]
 mod win {
     use std::io;
@@ -173,8 +185,8 @@ mod win {
         core::{HSTRING, PCWSTR, PWSTR},
         Win32::{
             System::Registry::{
-                RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-                KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+                RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY,
+                HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
             },
             UI::Shell::{
                 AssocQueryStringW, SHChangeNotify, ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID,
@@ -182,6 +194,36 @@ mod win {
             },
         },
     };
+
+    /// Reads one string value under `HKEY_CURRENT_USER`.
+    pub fn get_string(key: &str, name: &str) -> Option<String> {
+        let key = HSTRING::from(key);
+        let name = HSTRING::from(name);
+        let mut buffer = vec![0u16; 1024];
+        let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: the names are NUL-terminated wide strings that outlive the
+        // call; the buffer and its length in bytes describe the same memory.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                &key,
+                &name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+        let chars = (bytes as usize / 2).min(buffer.len());
+        let end = buffer[..chars]
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(chars);
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
 
     /// Writes one string value under `HKEY_CURRENT_USER`, creating its key.
     pub fn set_string(key: &str, name: &str, data: &str) -> io::Result<()> {

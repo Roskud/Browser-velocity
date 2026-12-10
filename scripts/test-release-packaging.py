@@ -67,6 +67,29 @@ class ReleaseGates(unittest.TestCase):
         self.assertIn("Chromium/CEF", notes)
         self.assertNotIn("Нужен Microsoft Edge WebView2 Runtime", notes)
 
+    def test_an_update_manifest_lists_every_file_of_the_zip(self):
+        import hashlib
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        manifest = json.loads((self.out / "update-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], VERSION)
+        self.assertEqual(manifest["archive"], f"VelocityBrowser-{VERSION}-windows-x64.zip")
+        paths = {entry["path"]: entry for entry in manifest["files"]}
+        self.assertEqual(set(paths), RUNTIME | {"velocity.exe"})
+        exe = paths["velocity.exe"]
+        self.assertEqual(exe["size"], len(b"the tested executable"))
+        self.assertEqual(exe["sha256"], hashlib.sha256(b"the tested executable").hexdigest())
+        sums = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        self.assertIn("  update-manifest.json", sums)
+
+    def test_a_zip_the_browser_cannot_read_by_parts_gets_no_manifest(self):
+        with zipfile.ZipFile(self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip", "a") as archive:
+            archive.writestr("odd name.txt", b"x")
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.out / "update-manifest.json").exists())
+        self.assertIn("no update manifest", result.stdout)
+
     def test_non_cef_engine_is_refused(self):
         self.report("WebView2")
         self.assert_refused("did not run on Chromium/CEF")

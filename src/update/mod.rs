@@ -18,6 +18,7 @@ use serde::Serialize;
 
 #[cfg(shell)]
 pub mod commands;
+pub mod delta;
 
 /// The repository releases are published to.
 pub const REPO: &str = "Roskud/Browser-velocity";
@@ -50,6 +51,10 @@ pub enum UpdateError {
     ChecksumMismatch,
     #[error("updating is only done on Windows")]
     NotWindows,
+    /// The release cannot be installed by its changed files alone: the
+    /// installer is used.
+    #[error("this release cannot be installed by its changed files")]
+    NoDelta,
 }
 
 impl UpdateError {
@@ -61,6 +66,7 @@ impl UpdateError {
             UpdateError::NotNewer => "update_not_newer",
             UpdateError::ChecksumMismatch => "update_checksum",
             UpdateError::NotWindows => "update_not_windows",
+            UpdateError::NoDelta => "update_no_delta",
         }
     }
 }
@@ -99,6 +105,138 @@ pub async fn fetch_and_verify_installer(
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
     verify_installer_bytes(&sums_txt, installer, &bytes)?;
     Ok((installer.name.clone(), bytes))
+}
+
+/// The files of a newer release that differ from those in the browser's
+/// folder, fetched and checked, ready to be staged ([`delta::stage`]).
+#[derive(Debug)]
+pub struct DeltaFiles {
+    pub version: String,
+    pub files: Vec<(delta::FileEntry, Vec<u8>)>,
+    /// How much was downloaded for them.
+    pub fetched_bytes: u64,
+}
+
+/// Updating by changed files is not worth it when they come to more than
+/// this share of the installer: the installer is then fetched instead.
+const DELTA_WORTH_PERCENT: u64 = 80;
+
+/// Fetches, from the latest release, only the files that differ from those
+/// in `dir` (see [`delta`]). Any failure - an older release without a
+/// manifest, a server that does not send parts of files, a mismatch - is
+/// returned, and the caller falls back to the installer.
+pub async fn fetch_delta(
+    route_for: crate::proxy::download::RouteFor<'_>,
+    tls: &crate::proxy::upstream::TlsSettings,
+    timeout: Duration,
+    dir: std::path::PathBuf,
+) -> Result<DeltaFiles, UpdateError> {
+    use crate::proxy::download::{download, download_range};
+    const AGENT: &str = "Velocity-Browser";
+    let started = std::time::Instant::now();
+    let left = || timeout.saturating_sub(started.elapsed());
+    let fetch = |address: url::Url, limit: usize| async move {
+        download(&address, route_for, tls, AGENT, limit, left())
+            .await
+            .map_err(|_| UpdateError::Network)
+    };
+    let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
+    let release = parse_latest(&json)?;
+    let (installer, sums) = validate_release_for_install(&release)?;
+    if delta::failed_before(&dir, &release.version) {
+        return Err(UpdateError::NoDelta);
+    }
+    let manifest_asset = release
+        .files
+        .iter()
+        .find(|asset| asset.name == delta::MANIFEST_FILE)
+        .ok_or(UpdateError::NoDelta)?;
+    let parse = |asset: &Asset| url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer);
+    let sums_txt =
+        String::from_utf8_lossy(&fetch(parse(sums)?, MAX_METADATA_BYTES).await?).into_owned();
+    let manifest_bytes = fetch(parse(manifest_asset)?, MAX_METADATA_BYTES).await?;
+    if !checksum_matches(&sums_txt, delta::MANIFEST_FILE, &manifest_bytes) {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    let manifest = delta::parse_manifest(&manifest_bytes).map_err(|_| UpdateError::BadAnswer)?;
+    if manifest.version != release.version {
+        return Err(UpdateError::BadAnswer);
+    }
+    let archive = release
+        .files
+        .iter()
+        .find(|asset| asset.name == manifest.archive)
+        .ok_or(UpdateError::NoDelta)?;
+    if archive.size == 0 || archive.size > MAX_INSTALLER_BYTES as u64 {
+        return Err(UpdateError::NoDelta);
+    }
+    let archive_url = parse(archive)?;
+
+    // What differs: hashing the folder's files is disk work, off the
+    // network threads.
+    let planned: Vec<delta::FileEntry> = {
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            delta::plan(&manifest, &dir)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| UpdateError::NoDelta)?
+    };
+
+    let range = |start: u64, len: u64| {
+        let archive_url = archive_url.clone();
+        async move {
+            let len = usize::try_from(len).map_err(|_| UpdateError::BadAnswer)?;
+            download_range(&archive_url, route_for, tls, AGENT, start, len, left())
+                .await
+                .map_err(|_| UpdateError::NoDelta)
+        }
+    };
+    let tail_len = archive.size.min(delta::TAIL_BYTES);
+    let tail = range(archive.size - tail_len, tail_len).await?;
+    let (offset, size) =
+        delta::central_directory(&tail, archive.size).map_err(|_| UpdateError::NoDelta)?;
+    let tail_start = archive.size - tail_len;
+    let directory = if offset >= tail_start {
+        let from = (offset - tail_start) as usize;
+        tail[from..from + size as usize].to_vec()
+    } else {
+        range(offset, size).await?
+    };
+    let items = delta::central_items(&directory).map_err(|_| UpdateError::NoDelta)?;
+    let mut wanted = Vec::new();
+    for file in &planned {
+        let item = items
+            .iter()
+            .find(|item| item.name == file.path)
+            .ok_or(UpdateError::NoDelta)?;
+        wanted.push((file, item));
+    }
+    let to_fetch: u64 = wanted
+        .iter()
+        .map(|(_, item)| delta::entry_fetch_len(item))
+        .sum();
+    if installer.size > 0 && to_fetch * 100 > installer.size * DELTA_WORTH_PERCENT {
+        return Err(UpdateError::NoDelta);
+    }
+    let mut files = Vec::new();
+    let mut fetched_bytes = tail.len() as u64;
+    for (file, item) in wanted {
+        let len = delta::entry_fetch_len(item).min(archive.size - item.local_offset);
+        let bytes = range(item.local_offset, len).await?;
+        fetched_bytes += bytes.len() as u64;
+        let unpacked =
+            delta::unpack_entry(item, &bytes, file).map_err(|_| UpdateError::ChecksumMismatch)?;
+        files.push((file.clone(), unpacked));
+    }
+    Ok(DeltaFiles {
+        version: release.version,
+        files,
+        fetched_bytes,
+    })
 }
 
 /// Ensures a parsed GitHub release is a newer, non-prerelease Windows build
@@ -159,6 +297,8 @@ pub struct Release {
     pub installer: Option<Asset>,
     /// The checksums file, if the release has one.
     pub sums: Option<Asset>,
+    /// The release's other files (the portable ZIP, the update manifest).
+    pub files: Vec<Asset>,
 }
 
 /// The version part of a tag such as `v0.1.7` - the leading `v` removed.
@@ -186,6 +326,7 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
     }
     let mut installer = None;
     let mut sums = None;
+    let mut files = Vec::new();
     if let Some(assets) = value.get("assets").and_then(serde_json::Value::as_array) {
         for asset in assets {
             let name = asset
@@ -213,6 +354,8 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
                 installer = Some(asset);
             } else if name == SUMS_FILE {
                 sums = Some(asset);
+            } else {
+                files.push(asset);
             }
         }
     }
@@ -236,6 +379,7 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
         html_url,
         installer,
         sums,
+        files,
     })
 }
 
@@ -604,6 +748,7 @@ mod tests {
             html_url: "https://github.com/x/v99.0.0".to_string(),
             installer: Some(installer.clone()),
             sums: Some(sums.clone()),
+            files: Vec::new(),
         };
         assert!(validate_release_for_install(&base).is_ok());
 

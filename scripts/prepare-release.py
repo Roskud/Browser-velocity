@@ -73,6 +73,44 @@ def signing_note(signed: dict) -> str:
     )
 
 
+SAFE_PART = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+
+
+def update_manifest(version: str, portable: pathlib.Path) -> dict | None:
+    """The manifest of an update by changed files (`src/update/delta.rs`).
+
+    Lists every file of the portable ZIP with its size and SHA-256; the
+    browser fetches only the files that differ from its own, out of the ZIP,
+    by their place in it. A ZIP the browser could not read that way - ZIP64,
+    another packing than stored or deflate, a name it would refuse - gets no
+    manifest: the update is then made with the installer, as before.
+    """
+    files = []
+    with zipfile.ZipFile(portable) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            parts = entry.filename.split("/")
+            if (
+                len(parts) > 3
+                or not all(SAFE_PART.match(part) and not part.endswith(".") for part in parts)
+                or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or entry.flag_bits & 1
+                or max(entry.file_size, entry.compress_size, entry.header_offset) >= 0xFFFFFFFF
+            ):
+                print(f"::warning::no update manifest: {entry.filename} cannot be fetched on its own")
+                return None
+            digest = hashlib.sha256()
+            with archive.open(entry) as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+            files.append({"path": entry.filename, "size": entry.file_size, "sha256": digest.hexdigest()})
+    if portable.stat().st_size >= 0xFFFFFFFF or not any(f["path"] == "velocity.exe" for f in files):
+        print("::warning::no update manifest: the ZIP is too large or lacks the browser")
+        return None
+    return {"version": version, "archive": portable.name, "files": files}
+
+
 def changelog_section(text: str, version: str) -> str:
     """The body of the `## <version>` section of the changelog, or nothing."""
     lines, inside = [], False
@@ -172,6 +210,12 @@ def main() -> None:
     shutil.copyfile(root / "THIRD-PARTY-NOTICES.md", out / "LICENSES-THIRD-PARTY.txt")
 
     names = [setup, portable, "LICENSES-THIRD-PARTY.txt"]
+    manifest = update_manifest(version, out / portable)
+    if manifest is not None:
+        (out / "update-manifest.json").write_text(
+            json.dumps(manifest, indent=1) + "\n", encoding="utf-8"
+        )
+        names.append("update-manifest.json")
     sums = []
     for name in names:
         digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
@@ -216,12 +260,13 @@ def main() -> None:
 | `{portable}` ({exe_size}) | {portable_description} |
 | `LICENSES-THIRD-PARTY.txt` | Лицензии сторонних компонентов. |
 | `SHA256SUMS.txt` | Контрольные суммы файлов. |
+| `update-manifest.json` | Список файлов версии для обновления по изменившимся файлам: браузер скачивает только то, что изменилось (обычно несколько МБ вместо всего установщика). |
 
 ## Перед запуском
 
 - {runtime_note}
 {signature}
-- Обновление: начиная с 0.1.7 браузер сам сообщает о новой версии и ставит её по кнопке «Обновить» (Настройки → «Основные» → «Обновления»). Можно и вручную — запустить установщик поверх прежней версии; данные сохраняются.
+- Обновление: браузер сам сообщает о новой версии и ставит её по кнопке «Обновить» (Настройки → «Основные» → «Обновления»). Начиная с 0.1.94 он скачивает только изменившиеся файлы (обычно несколько МБ) и перезапускается; если так нельзя — скачивает установщик целиком. Можно и вручную — запустить установщик поверх прежней версии; данные сохраняются.
 - Установка, обновление и удаление: [docs/INSTALL.md]({blob}/docs/INSTALL.md).
 
 {changes}## Чем проверена эта сборка

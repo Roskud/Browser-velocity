@@ -70,6 +70,9 @@ pub enum AppAction {
     OpenProfile(String),
     /// Relaunch the browser (restoring the session).
     Restart,
+    /// Relaunch the browser, putting the staged update in place first
+    /// (`update::delta`).
+    RestartToUpdate,
     /// A setting changed: refresh every window.
     SettingsChanged {
         keys: Vec<String>,
