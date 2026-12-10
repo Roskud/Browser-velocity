@@ -6340,13 +6340,14 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             win.activate_tab(core, front);
             let number = |key: &str| report[key].as_i64().unwrap_or(-1);
             let line = format!(
-                "a video of {} bytes was recorded and played: {} ms in 1.5 s, {} frame(s) painted, {} decoded, {} dropped, {} px wide",
+                "a video of {} bytes was recorded and played: {} ms in 1.5 s, {} frame(s) painted, {} decoded, {} dropped, {} px wide; formats through Media Source: {}",
                 number("bytes"),
                 number("time"),
                 number("painted"),
                 number("decoded"),
                 number("dropped"),
-                number("width")
+                number("width"),
+                report["codecs"].as_str().unwrap_or("?")
             );
             // WebKitGTK without GStreamer's encoders records nothing: the
             // engine of the development shell, not the browser, lacks it.
@@ -6372,7 +6373,7 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     if let Some(view) = win.view(check.tab) {
         let slot = check.answer.clone();
-        view.eval_with_result("JSON.stringify(window.__media || {})", move |answer| {
+        view.eval_with_result(MEDIA_REPORT, move |answer| {
             if let Ok(mut slot) = slot.lock() {
                 *slot = Some(answer);
             }
@@ -6381,6 +6382,14 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     check.phase = 1;
     Poll::Pending
 }
+
+/// The media page's report, with which formats of video the engine plays
+/// through Media Source - what sites' players (HLS, DASH) ask before they
+/// play: H.264 and AAC above all, which Russian video sites serve alone.
+const MEDIA_REPORT: &str = r#"JSON.stringify(Object.assign({}, window.__media || {}, { codecs: Object.entries({
+  h264: 'video/mp4; codecs="avc1.42E01E"', aac: 'audio/mp4; codecs="mp4a.40.2"', hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+  vp9: 'video/webm; codecs="vp9"', av1: 'video/mp4; codecs="av01.0.05M.08"', opus: 'audio/webm; codecs="opus"'
+}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") }))"#;
 
 /// Two fields: the first has the keyboard.
 const CLIPBOARD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Clipboard</title></head>
