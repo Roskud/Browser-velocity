@@ -35,10 +35,15 @@ pub const SITE_PROTECTION_KEY: &str = "protection";
 /// The content filter as the web views see it: shared, read on every
 /// request to a listed host, replaced as a whole when rules change.
 pub struct FilterShared {
-    set: RwLock<Arc<FilterSet>>,
+    rules: RwLock<FilterRules>,
     enabled: AtomicBool,
     /// Hosts (and their subdomains) where the user switched blocking off.
     sites_off: RwLock<HashSet<String>>,
+}
+
+struct FilterRules {
+    set: Arc<FilterSet>,
+    revision: u64,
 }
 
 impl std::fmt::Debug for FilterShared {
@@ -53,7 +58,10 @@ impl std::fmt::Debug for FilterShared {
 impl Default for FilterShared {
     fn default() -> Self {
         FilterShared {
-            set: RwLock::new(Arc::new(FilterSet::builtin())),
+            rules: RwLock::new(FilterRules {
+                set: Arc::new(FilterSet::builtin()),
+                revision: 0,
+            }),
             enabled: AtomicBool::new(true),
             sites_off: RwLock::new(HashSet::new()),
         }
@@ -73,25 +81,46 @@ impl FilterShared {
     pub fn set_custom_rules(&self, rules: &str) -> filter::ListStats {
         let mut set = FilterSet::builtin();
         let stats = set.add_list(rules);
-        if let Ok(mut slot) = self.set.write() {
-            *slot = Arc::new(set);
+        if let Ok(mut slot) = self.rules.write() {
+            slot.revision = slot.revision.wrapping_add(1);
+            slot.set = Arc::new(set);
         }
         stats
     }
 
-    /// Puts a filter made elsewhere (of the lists, off the window's thread)
-    /// in place.
-    pub fn install(&self, set: FilterSet) {
-        if let Ok(mut slot) = self.set.write() {
-            *slot = Arc::new(set);
+    /// Marks the snapshot about to be compiled off the window's thread.
+    pub fn begin_rebuild(&self) -> u64 {
+        let mut slot = self.rules.write().unwrap_or_else(|err| err.into_inner());
+        slot.revision = slot.revision.wrapping_add(1);
+        slot.revision
+    }
+
+    pub fn is_latest_rebuild(&self, revision: u64) -> bool {
+        self.rules
+            .read()
+            .is_ok_and(|slot| slot.revision == revision)
+    }
+
+    /// A slow rebuild must not replace a more recent filter configuration.
+    pub fn install_rebuild(&self, revision: u64, set: FilterSet) -> bool {
+        let Ok(mut slot) = self.rules.write() else {
+            return false;
+        };
+        if slot.revision != revision {
+            return false;
         }
+        let previous = std::mem::replace(&mut slot.set, Arc::new(set));
+        drop(slot);
+        drop(previous);
+        true
     }
 
     pub fn current(&self) -> Arc<FilterSet> {
-        self.set
+        self.rules
             .read()
-            .map(|set| set.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+            .unwrap_or_else(|err| err.into_inner())
+            .set
+            .clone()
     }
 
     pub fn set_sites_off(&self, hosts: impl IntoIterator<Item = String>) {
@@ -203,6 +232,20 @@ mod tests {
     use super::*;
 
     const SUB: RequestKind = RequestKind::Subresource;
+
+    #[test]
+    fn a_slow_list_rebuild_cannot_replace_newer_custom_rules() {
+        let filter = FilterShared::default();
+        let revision = filter.begin_rebuild();
+        let mut old = FilterSet::builtin();
+        old.add_list("||old-filter.example^");
+
+        filter.set_custom_rules("||new-filter.example^");
+        assert!(!filter.install_rebuild(revision, old));
+
+        assert!(filter.current().is_listed("new-filter.example"));
+        assert!(!filter.current().is_listed("old-filter.example"));
+    }
 
     #[test]
     fn frame_navigations_are_matched_without_fragments_and_bounded() {

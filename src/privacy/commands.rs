@@ -65,6 +65,7 @@ pub fn rebuild_filter(core: &mut Core) {
     let enabled = core.filter_lists.enabled.clone();
     let custom = core.custom_rules.clone();
     let filter = core.filter.clone();
+    let revision = filter.begin_rebuild();
     let events = core.events.clone();
     let spawned = std::thread::Builder::new()
         .name("velocity-filter-lists".into())
@@ -78,8 +79,13 @@ pub fn rebuild_filter(core: &mut Core) {
                 ms = started.elapsed().as_millis() as u64,
                 "the content filter was made of its lists"
             );
-            filter.install(set);
+            if !filter.install_rebuild(revision, set) {
+                return;
+            }
             let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
+                if !app.core.filter.is_latest_rebuild(revision) {
+                    return;
+                }
                 for (id, rules) in counts {
                     app.core.filter_lists.meta.entry(id).or_default().rules = rules;
                 }
