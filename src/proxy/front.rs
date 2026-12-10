@@ -143,7 +143,11 @@ async fn serve(listener: TcpListener, secret: String, routes: Routes) {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Door {
     /// To this context's gateway, with this head (credentials taken out).
-    Through { context: String, head: Vec<u8> },
+    Through {
+        context: String,
+        port: u16,
+        head: Vec<u8>,
+    },
     /// Ask for credentials.
     Challenge,
     /// A known context asked for [`PRIMER_HOST`]: answered here, nothing
@@ -166,18 +170,23 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
         }
         kept.push_str(line);
     }
-    match credentials {
-        Some((context, key)) if key == secret && routes.contains_key(&context) => {
-            if asks_for_primer(text) {
-                Door::Primed { context }
-            } else {
-                Door::Through {
-                    context,
-                    head: kept.into_bytes(),
-                }
-            }
+    let Some((context, key)) = credentials else {
+        return Door::Challenge;
+    };
+    if key != secret {
+        return Door::Challenge;
+    }
+    let Some(&port) = routes.get(&context) else {
+        return Door::Challenge;
+    };
+    if asks_for_primer(text) {
+        Door::Primed { context }
+    } else {
+        Door::Through {
+            context,
+            port,
+            head: kept.into_bytes(),
         }
-        _ => Door::Challenge,
     }
 }
 
@@ -248,11 +257,11 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
         .map(|at| at + 4)
         .unwrap_or(head.len());
     let (head_part, rest) = head.split_at(end);
-    let table = routes
+    // Keep only the selected port and release the routing lock before I/O.
+    let (decided, route_count) = routes
         .read()
-        .map(|routes| routes.clone())
-        .unwrap_or_default();
-    let decided = decide(head_part, secret, &table);
+        .map(|routes| (decide(head_part, secret, &routes), routes.len()))
+        .unwrap_or((Door::Challenge, 0));
     match &decided {
         Door::Through { context, .. } => {
             tracing::debug!(context, "the front door lets a connection through")
@@ -264,7 +273,7 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
             credentials = head_part
                 .windows(20)
                 .any(|window| window.eq_ignore_ascii_case(b"proxy-authorization:")),
-            contexts = ?table.keys().collect::<Vec<_>>(),
+            route_count,
             "the front door asks a connection for credentials"
         ),
     }
@@ -277,8 +286,7 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
             client.write_all(PRIMED).await?;
             client.shutdown().await
         }
-        Door::Through { context, head } => {
-            let port = table[&context];
+        Door::Through { port, head, .. } => {
             let mut gateway = TcpStream::connect(("127.0.0.1", port)).await?;
             let _ = gateway.set_nodelay(true);
             gateway.write_all(&head).await?;
@@ -372,8 +380,13 @@ mod tests {
     #[test]
     fn the_context_and_secret_open_that_contexts_gateway_without_the_credentials() {
         match decide(&head(Some("proxy:7:s3cret")), "s3cret", &routes()) {
-            Door::Through { context, head } => {
+            Door::Through {
+                context,
+                port,
+                head,
+            } => {
                 assert_eq!(context, "proxy:7");
+                assert_eq!(port, 1007);
                 let text = String::from_utf8(head).unwrap();
                 assert!(!text.to_ascii_lowercase().contains("proxy-authorization"));
                 assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
