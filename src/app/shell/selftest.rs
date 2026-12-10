@@ -8998,6 +8998,10 @@ fn step_save_pdf(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             .ok()
             .map(|bytes| bytes.starts_with(b"%PDF"));
         let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        // Still being written: asked again.
+        if (head != Some(true) || size <= 200) && since.elapsed() < Duration::from_secs(15) {
+            return Poll::Pending;
+        }
         let _ = std::fs::remove_file(path);
         BEFORE.with_borrow_mut(|before| *before = None);
         return if head == Some(true) && size > 200 {
