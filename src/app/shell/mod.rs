@@ -488,6 +488,7 @@ impl App {
         };
         let Some((down, point)) = pointer_state() else {
             self.torn_off = None;
+            self.show_tab_drop_hint(id, None);
             return;
         };
         if down {
@@ -676,6 +677,13 @@ impl App {
         }
         match event {
             WindowEvent::CloseRequested => self.close_window(id, false),
+            WindowEvent::Focused(false) if self.torn_off == Some(id) => {
+                // A system surface can interrupt the native window move
+                // before we observe a mouse release. Keep the detached tab
+                // in its window and discard the pending drop.
+                self.torn_off = None;
+                self.show_tab_drop_hint(id, None);
+            }
             WindowEvent::Focused(true) => {
                 // Made active again after an extension's window closed: the
                 // system gives the focus to the window itself, so the page
