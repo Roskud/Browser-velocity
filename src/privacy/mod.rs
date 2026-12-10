@@ -21,6 +21,11 @@ use std::{
 
 use filter::{FilterSet, RequestKind};
 
+/// The script that takes YouTube's ads out of what its player plays (see
+/// `youtube.js`): given to a tab's documents while blocking is on and
+/// YouTube is not excepted.
+pub const YOUTUBE_SCRIPT: &str = include_str!("youtube.js");
+
 /// Database key (in `settings`) of the user's own filter rules.
 pub const CUSTOM_RULES_KEY: &str = "privacy.custom_rules";
 /// `site_settings` key marking a site where blocking is switched off.
