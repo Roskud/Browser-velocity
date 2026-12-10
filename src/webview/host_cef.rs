@@ -1811,6 +1811,20 @@ impl ContentView {
     /// (Chromium's page lifecycle, through DevTools). `answered` hears
     /// whether the engine froze it.
     pub fn suspend(&self, answered: impl FnOnce(bool) + 'static) -> bool {
+        // First, while it still runs, the page's process is told memory is
+        // short, as Chromium tells it when the system is: it drops what it
+        // can make again (decoded images, font and style caches) and
+        // collects its garbage. Unlike a forced purge of its JavaScript
+        // memory, nothing the page holds is taken from it.
+        self.view.devtools_call(
+            "Memory.simulatePressureNotification",
+            r#"{"level":"critical"}"#,
+            |result| {
+                if let Err(err) = result {
+                    tracing::debug!(%err, "the engine was not told of short memory");
+                }
+            },
+        );
         self.view.devtools_call(
             "Page.setWebLifecycleState",
             r#"{"state":"frozen"}"#,
