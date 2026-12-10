@@ -154,23 +154,28 @@ pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
         };
         let events = core.events.clone();
         let dir = dir.clone();
-        core.proxy.download(
-            address,
-            "Velocity-Browser",
-            super::filter::MAX_LIST_BYTES,
-            std::time::Duration::from_secs(90),
-            move |fetched| {
-                let outcome = match fetched {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        if !lists::looks_like_list(&text) {
-                            Err("the answer is not a filter list".to_string())
-                        } else {
-                            lists::store(&dir, id, &text).map_err(|err| err.to_string())
-                        }
+        core.proxy.download_with(
+            move |fetcher| async move {
+                let bytes = fetcher
+                    .get(
+                        &address,
+                        "Velocity-Browser",
+                        super::filter::MAX_LIST_BYTES,
+                        std::time::Duration::from_secs(90),
+                    )
+                    .await?;
+                // Cache writes can block while the same runtime relays tabs.
+                tokio::task::spawn_blocking(move || {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if !lists::looks_like_list(&text) {
+                        return Err("the answer is not a filter list".into());
                     }
-                    Err(err) => Err(err.to_string()),
-                };
+                    lists::store(&dir, id, &text)?;
+                    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                })
+                .await?
+            },
+            move |outcome| {
                 let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                     let core = &mut app.core;
                     let meta = core.filter_lists.meta.entry(id.to_owned()).or_default();
@@ -181,7 +186,7 @@ pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
                         }
                         Err(err) => {
                             tracing::warn!(list = %id, %err, "a filter list could not be fetched");
-                            meta.error = Some(err);
+                            meta.error = Some(err.to_string());
                         }
                     }
                     core.filter_lists_fetching.remove(id);
