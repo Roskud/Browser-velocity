@@ -6260,6 +6260,13 @@ const MEDIA_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><t
 <body><canvas id="c" width="320" height="180"></canvas><video id="v" muted playsinline width="320" height="180"></video>
 <script>
 window.__media = { stage: "recording" };
+window.__drm = "widevine?";
+if (navigator.requestMediaKeySystemAccess) {
+  navigator.requestMediaKeySystemAccess("com.widevine.alpha", [
+    { videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }] },
+    { videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] },
+  ]).then(() => { window.__drm = "widevine+"; }, (error) => { window.__drm = "widevine- (" + error.name + ")"; });
+}
 (async () => {
   try {
     const canvas = document.getElementById("c");
@@ -6389,7 +6396,7 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 const MEDIA_REPORT: &str = r#"JSON.stringify(Object.assign({}, window.__media || {}, { codecs: Object.entries({
   h264: 'video/mp4; codecs="avc1.42E01E"', aac: 'audio/mp4; codecs="mp4a.40.2"', hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
   vp9: 'video/webm; codecs="vp9"', av1: 'video/mp4; codecs="av01.0.05M.08"', opus: 'audio/webm; codecs="opus"'
-}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") }))"#;
+}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") + " " + window.__drm }))"#;
 
 /// Two fields: the first has the keyboard.
 const CLIPBOARD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Clipboard</title></head>
