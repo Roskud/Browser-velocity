@@ -372,8 +372,11 @@ jobs:
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
             // Top-level windows of these processes a user sees: shown, on a
             // screen (not put away at -32000) and larger than a dot.
+            // Chromium's status bubble ("Waiting for ...", a link's address)
+            // is a strip of a window of its own, untitled, at the bottom of
+            // the browser's: part of that window, not another one.
             public static List<string> Of(HashSet<uint> pids, List<IntPtr> handles) {
-              var found = new List<string>();
+              var all = new List<Tuple<IntPtr, RECT, string, string>>();
               EnumWindows((hwnd, _) => {
                 uint pid; GetWindowThreadProcessId(hwnd, out pid);
                 if (!pids.Contains(pid) || !IsWindowVisible(hwnd)) return true;
@@ -384,10 +387,19 @@ jobs:
                 // The windowing library's own message window: shown, but
                 // transparent and click-through - nothing a user sees.
                 if (cls.ToString() == "Tao Thread Event Target") return true;
-                found.Add(String.Format("{0} [{1}] {2}x{3} at {4},{5}", title, cls, r.Right - r.Left, r.Bottom - r.Top, r.Left, r.Top));
-                handles.Add(hwnd);
+                all.Add(Tuple.Create(hwnd, r, title.ToString(), cls.ToString()));
                 return true;
               }, IntPtr.Zero);
+              var found = new List<string>();
+              foreach (var w in all) {
+                var r = w.Item2;
+                bool strip = w.Item3.Length == 0 && w.Item4 == "Chrome_WidgetWin_1" && r.Bottom - r.Top <= 40;
+                bool inside = all.Exists(o => o.Item1 != w.Item1 && o.Item3.Length > 0
+                  && o.Item2.Left <= r.Left && o.Item2.Top <= r.Top && o.Item2.Right >= r.Right && o.Item2.Bottom >= r.Bottom);
+                if (strip && inside) continue;
+                found.Add(String.Format("{0} [{1}] {2}x{3} at {4},{5}", w.Item3, w.Item4, r.Right - r.Left, r.Bottom - r.Top, r.Left, r.Top));
+                handles.Add(w.Item1);
+              }
               return found;
             }
           }
