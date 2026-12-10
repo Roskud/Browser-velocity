@@ -1084,9 +1084,7 @@ fn create_page_view(
                 // YouTube's ads, while blocking is on and YouTube is not one
                 // of the sites it is switched off for (the script itself does
                 // nothing on any other site).
-                if extension.is_none()
-                    && spec.settings.filter.protects("www.youtube.com")
-                {
+                if extension.is_none() && spec.settings.filter.protects("www.youtube.com") {
                     scripts.push(crate::privacy::YOUTUBE_SCRIPT.to_string());
                 }
                 // Link Peek and Smart Selection, for an ordinary tab (not an
