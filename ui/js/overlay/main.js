@@ -567,7 +567,13 @@ const views = {
     const address = h("div.peek-url");
     const draw = (state) => {
       if (!state || !state.url) return;
-      mount(mark, state.loading ? h("span.spinner") : icon("eye"));
+      let site = "";
+      try {
+        site = new URL(state.url).host;
+      } catch {
+        site = state.url;
+      }
+      mount(mark, state.loading ? h("span.spinner") : state.favicon ? favicon(state.favicon, site) : icon("eye"));
       title.textContent = state.title || state.url;
       address.textContent = state.url;
       address.title = state.url;

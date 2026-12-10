@@ -313,3 +313,9 @@ test("all the notes are copied at once, each with its page", async ({ page }) =>
   await page.locator('[data-action="notes-copy-all"]').click();
   expect(await last(page, "selection.copy")).toEqual({ text: "Second\n— B page (https://b.example/x)\n\nFirst" });
 });
+
+test("the preview's header shows the site's icon once its page has loaded", async ({ page }) => {
+  const icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  await openPopup(page, "peek", { url: "https://a.example/", title: "A", loading: false, favicon: icon, width: 720 });
+  await expect(page.locator(".peek-mark img.favicon")).toHaveAttribute("src", icon);
+});

@@ -47,6 +47,8 @@ pub struct Peek {
     url: String,
     title: String,
     loading: bool,
+    /// The site's icon, as the browser keeps it (`data:`), if known.
+    favicon: Option<String>,
     /// The header and the page, where they were last placed.
     header: Rect,
 }
@@ -223,6 +225,7 @@ impl BrowserWindow {
             opener,
             context,
             title: navigation::fallback_title(&display),
+            favicon: core.favicon_for_url(&display).cloned(),
             url: display,
             loading: true,
             header,
@@ -243,6 +246,7 @@ impl BrowserWindow {
                 "url": peek.url,
                 "title": peek.title,
                 "loading": peek.loading,
+                "favicon": peek.favicon,
                 "width": peek.header.width,
             }),
             None => Value::Null,
@@ -362,8 +366,20 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::UrlChanged { url } | ViewEvent::LoadStarted { url } => {
-                peek.url = core.to_display_url(&url);
+                let display = core.to_display_url(&url);
+                if navigation::host_of(&display) != navigation::host_of(&peek.url) {
+                    peek.favicon = core.favicon_for_url(&display).cloned();
+                }
+                peek.url = display;
                 peek.loading = true;
+                self.peek_changed();
+            }
+            // The page's own icon, fetched as a tab's is (not kept: the
+            // preview is only a look).
+            ViewEvent::Favicon {
+                data_url: Some(data),
+            } => {
+                peek.favicon = Some(data);
                 self.peek_changed();
             }
             ViewEvent::LoadFinished { url } => {
