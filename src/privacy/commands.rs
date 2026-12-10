@@ -1,5 +1,7 @@
 //! IPC commands of the privacy features.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -128,24 +130,26 @@ fn store_lists(core: &mut Core) {
     });
 }
 
+fn reserve_list_fetch(
+    fetching: &mut HashSet<&'static str>,
+    id: &str,
+) -> Option<(&'static str, url::Url)> {
+    let list = super::lists::info(id)?;
+    let address = url::Url::parse(list.url).ok()?;
+    fetching.insert(list.id).then_some((list.id, address))
+}
+
 /// Fetches the lists given, keeps each that is one, and makes the filter
 /// anew once they are all in.
 pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
     use super::lists;
-    let ids: Vec<String> = ids
-        .into_iter()
-        .filter(|id| lists::info(id).is_some())
-        .collect();
     if ids.is_empty() {
         return;
     }
     let dir = lists::dir(core.profile_paths.dir());
-    core.filter_lists_fetching += ids.len();
-    for id in ids {
-        let Some(info) = lists::info(&id) else {
-            continue;
-        };
-        let Ok(address) = url::Url::parse(info.url) else {
+    for requested in ids {
+        let Some((id, address)) = reserve_list_fetch(&mut core.filter_lists_fetching, &requested)
+        else {
             continue;
         };
         let events = core.events.clone();
@@ -162,14 +166,14 @@ pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
                         if !lists::looks_like_list(&text) {
                             Err("the answer is not a filter list".to_string())
                         } else {
-                            lists::store(&dir, &id, &text).map_err(|err| err.to_string())
+                            lists::store(&dir, id, &text).map_err(|err| err.to_string())
                         }
                     }
                     Err(err) => Err(err.to_string()),
                 };
                 let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(move |app| {
                     let core = &mut app.core;
-                    let meta = core.filter_lists.meta.entry(id.clone()).or_default();
+                    let meta = core.filter_lists.meta.entry(id.to_owned()).or_default();
                     match outcome {
                         Ok(()) => {
                             meta.updated_ms = crate::storage::now_ms();
@@ -180,9 +184,9 @@ pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
                             meta.error = Some(err);
                         }
                     }
-                    core.filter_lists_fetching = core.filter_lists_fetching.saturating_sub(1);
+                    core.filter_lists_fetching.remove(id);
                     store_lists(core);
-                    if core.filter_lists_fetching == 0 {
+                    if core.filter_lists_fetching.is_empty() {
                         rebuild_filter(core);
                     }
                 })));
@@ -213,7 +217,7 @@ fn lists_value(core: &Core) -> Value {
             })
         })
         .collect();
-    json!({ "lists": lists, "fetching": core.filter_lists_fetching > 0 })
+    json!({ "lists": lists, "fetching": !core.filter_lists_fetching.is_empty() })
 }
 
 pub fn handle(
@@ -567,8 +571,21 @@ pub fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::{dns_path, switch_site_protection, valid_host};
+    use super::{dns_path, reserve_list_fetch, switch_site_protection, valid_host, HashSet};
     use crate::{privacy::FilterShared, proxy::config::ProxyMode};
+
+    #[test]
+    fn overlapping_refreshes_schedule_each_list_once() {
+        let mut fetching = HashSet::new();
+        assert!(reserve_list_fetch(&mut fetching, "easylist").is_some());
+        assert!(reserve_list_fetch(&mut fetching, "easylist").is_none());
+        assert!(reserve_list_fetch(&mut fetching, "ruadlist").is_some());
+        assert!(reserve_list_fetch(&mut fetching, "unknown").is_none());
+        assert_eq!(fetching.len(), 2);
+
+        assert!(fetching.remove("easylist"));
+        assert!(reserve_list_fetch(&mut fetching, "easylist").is_some());
+    }
 
     #[test]
     fn dns_path_follows_the_route_names_use_match() {

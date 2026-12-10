@@ -1,7 +1,7 @@
 //! Application state shared by every window of the running profile.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Instant,
@@ -233,7 +233,7 @@ pub struct Core {
     /// The filter lists switched on, and what is known of them.
     pub filter_lists: crate::privacy::lists::ListsState,
     /// Filter lists being fetched now.
-    pub filter_lists_fetching: usize,
+    pub filter_lists_fetching: HashSet<&'static str>,
     /// The zoom chosen for each site (host) that is not at 100%: a page of
     /// the site opens at it, as in other browsers.
     pub site_zoom: std::collections::HashMap<String, f64>,
@@ -419,7 +419,7 @@ impl Core {
             filter: Arc::new(crate::privacy::FilterShared::default()),
             custom_rules: String::new(),
             filter_lists: Default::default(),
-            filter_lists_fetching: 0,
+            filter_lists_fetching: HashSet::new(),
             site_zoom: std::collections::HashMap::new(),
             site_volume: std::collections::HashMap::new(),
             migration_roots: crate::migration::Roots::of_this_user(),
