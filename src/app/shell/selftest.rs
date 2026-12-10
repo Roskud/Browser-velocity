@@ -72,6 +72,18 @@ for (let i = 0; i < 3; i++) {
 }
 </script></body></html>"#;
 
+/// An article between a menu, a sidebar and an ad, for the reader view.
+const ARTICLE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Article</title></head>
+<body><nav><a href="/page1">one</a> <a href="/page2">two</a></nav>
+<div class="sidebar"><a href="/page1">Popular</a></div>
+<div class="post-content"><h1>Velocity Article</h1>
+<p>The first paragraph of the article, long enough, with commas, clauses, and words to weigh as a text of its own.</p>
+<p>The second paragraph of the article, long enough, with commas, clauses, and words to weigh as a text of its own.</p>
+<p>The third paragraph of the article, long enough, with commas, clauses, and words to weigh as a text of its own.</p>
+<p>The fourth paragraph of the article, long enough, with commas, clauses, and words to weigh as a text of its own.</p>
+<p>The fifth paragraph of the article, long enough, with commas, clauses, and words to weigh as a text of its own.</p>
+<div class="ad-banner">AN AD</div></div></body></html>"#;
+
 const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Test Page 2</title></head>
 <body><p>page two</p></body></html>"#;
 
@@ -451,6 +463,12 @@ fn serve(
             "text/html; charset=utf-8",
             "",
             PAGE1.as_bytes().to_vec(),
+        ),
+        "/article" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            ARTICLE_PAGE.as_bytes().to_vec(),
         ),
         "/page2" | "/private-history-check" => (
             "200 OK",
@@ -1165,6 +1183,11 @@ impl SelfTest {
                     name: "zoom",
                     timeout: second(10),
                     run: step_zoom,
+                },
+                Step {
+                    name: "reader_view_opens_and_closes",
+                    timeout: second(20),
+                    run: step_reader_view,
                 },
                 Step {
                     name: "link_peek_previews_and_becomes_a_tab",
@@ -4550,7 +4573,9 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                     }
                     // Closed by another tab brought to the front (a page an
                     // extension opens late, as Chrome closes the window
-                    // then too): its tab in front again, opened once more.
+                    // then too), or by the focus going elsewhere on the
+                    // desktop of the machine that runs the test: its tab in
+                    // front again, opened once more.
                     let closed_by = win.extension_popup_last_close();
                     if win.extension_popup_view().is_none()
                         && check.reopened.is_none()
@@ -4560,6 +4585,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                                 "another tab was activated"
                                     | "the page got the focus"
                                     | "it opened a tab"
+                                    | "something else got the focus"
                             )
                         )
                     {
@@ -4720,7 +4746,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             if let Some(why) = check.reopened {
                 check.notes.push(format!(
-                    "its window was opened a second time, the first closed as {why} (another tab came to the front)"
+                    "its window was opened a second time, the first closed as {why}"
                 ));
             }
             Poll::Pass(check.notes.join("; "))
@@ -8874,6 +8900,112 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// The reader view (F9): the article of a page opens over it, and the
+/// same command closes it.
+fn step_reader_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    /// (stage, the tab of the article, the tab to come back to, the
+    /// page's answer, when the stage began)
+    type Check = (
+        u8,
+        TabId,
+        TabId,
+        Arc<std::sync::Mutex<Option<String>>>,
+        Instant,
+    );
+    thread_local! {
+        static CHECK: std::cell::RefCell<Option<Check>> = const { std::cell::RefCell::new(None) };
+    }
+    const PROBE: &str = "String(!!document.querySelector('velocity-reader'))";
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let core = &mut app.core;
+    let Some(win) = app.windows.get_mut(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        let Some(front) = win.strip.active_id() else {
+            return Poll::Fail("no tab in front".into());
+        };
+        let tab = win.open_tab(
+            core,
+            &test.server.url("/article"),
+            InsertAt::End,
+            true,
+            None,
+            DEFAULT_CONTEXT,
+        );
+        let answer = Arc::new(std::sync::Mutex::new(None));
+        CHECK.with_borrow_mut(|check| *check = Some((0, tab, front, answer, Instant::now())));
+        return Poll::Pending;
+    }
+    let Some((stage, tab, front, answer, since)) = CHECK.with_borrow(Clone::clone) else {
+        return Poll::Fail("the check was lost".into());
+    };
+    let ask = |win: &BrowserWindow| {
+        if let Some(view) = win.view(tab) {
+            let slot = answer.clone();
+            view.eval_with_result(PROBE, move |reply| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(reply);
+                }
+            });
+        }
+    };
+    let reply = answer.lock().ok().and_then(|mut slot| slot.take());
+    let shown = reply.map(|reply| reply.contains("true"));
+    let next = |stage: u8| {
+        CHECK.with_borrow_mut(|check| {
+            *check = Some((stage, tab, front, answer.clone(), Instant::now()))
+        })
+    };
+    match stage {
+        // The article has loaded: F9.
+        0 => {
+            if win.strip.get(tab).is_none_or(|t| t.loading) {
+                return Poll::Pending;
+            }
+            win.run_command(core, Command::ReaderMode);
+            next(1);
+            Poll::Pending
+        }
+        // Shown? Asked until it is (the script runs as the page's turn comes).
+        1 | 2 => {
+            match shown {
+                Some(true) if stage == 1 => {
+                    win.run_command(core, Command::ReaderMode);
+                    next(2);
+                    return Poll::Pending;
+                }
+                Some(false) if stage == 2 => {
+                    win.close_tab(core, tab);
+                    win.activate_tab(core, front);
+                    CHECK.with_borrow_mut(|check| *check = None);
+                    return Poll::Pass(
+                        "F9 opened the article over its page and closed it again".into(),
+                    );
+                }
+                _ => {}
+            }
+            if since.elapsed() > Duration::from_secs(8) {
+                win.close_tab(core, tab);
+                win.activate_tab(core, front);
+                return Poll::Fail(format!(
+                    "the reader view was {} after F9",
+                    if stage == 1 {
+                        "not shown"
+                    } else {
+                        "still shown"
+                    }
+                ));
+            }
+            ask(win);
+            Poll::Pending
+        }
+        _ => Poll::Fail("unknown stage".into()),
     }
 }
 
