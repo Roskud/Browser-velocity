@@ -1185,6 +1185,11 @@ impl SelfTest {
                     run: step_zoom,
                 },
                 Step {
+                    name: "picture_in_picture_is_reported",
+                    timeout: second(10),
+                    run: step_picture_in_picture,
+                },
+                Step {
                     name: "a_sites_volume_is_kept_for_its_next_tab",
                     timeout: second(15),
                     run: step_site_volume,
@@ -8905,6 +8910,50 @@ fn step_zoom(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         Poll::Pass("zoom in and reset".into())
     } else {
         Poll::Fail(format!("zoom is {zoom} after reset"))
+    }
+}
+
+/// Whether the engine offers pages "picture in picture" (a floating window
+/// for a video): told in the report, for the browser's own button to come.
+/// It passes either way; what it says is the finding.
+fn step_picture_in_picture(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    thread_local! {
+        static ANSWER: std::cell::RefCell<Option<Arc<std::sync::Mutex<Option<String>>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no window".into());
+    };
+    let Some(win) = app.windows.get(&window) else {
+        return Poll::Fail("no window".into());
+    };
+    let Some(view) = win.active_view() else {
+        return Poll::Fail("no page in front".into());
+    };
+    if first {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let answer = slot.clone();
+        view.eval_with_result(
+            "JSON.stringify({ enabled: !!document.pictureInPictureEnabled, api: typeof HTMLVideoElement.prototype.requestPictureInPicture, documentPip: typeof window.documentPictureInPicture })",
+            move |reply| {
+                if let Ok(mut slot) = answer.lock() {
+                    *slot = Some(reply);
+                }
+            },
+        );
+        ANSWER.with_borrow_mut(|kept| *kept = Some(slot));
+        return Poll::Pending;
+    }
+    let reply = ANSWER.with_borrow(|kept| {
+        kept.as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|mut answer| answer.take()))
+    });
+    match reply {
+        Some(reply) => {
+            ANSWER.with_borrow_mut(|kept| *kept = None);
+            Poll::Pass(format!("the engine says: {reply}"))
+        }
+        None => Poll::Pending,
     }
 }
 
