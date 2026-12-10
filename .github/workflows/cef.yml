@@ -82,19 +82,15 @@ jobs:
           if-no-files-found: ignore
 
   engine:
-    name: Velocity on CEF - engine check (self-hosted Windows)
-    # A machine of the project's own: its build and CEF stay on its disk.
-    runs-on: [self-hosted, Windows, X64]
+    name: Velocity on CEF - engine check (windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 90
     defaults:
       run:
-        # Git's bash: a plain `bash` on this machine is WSL's.
-        shell: C:\PROGRA~1\Git\bin\bash.exe --noprofile --norc -e -o pipefail {0}
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The build and CEF stay between runs (target/ is not cleaned).
-          clean: false
+      - uses: Swatinem/rust-cache@v2
       - name: Tools
         run: |
           rustc --version
