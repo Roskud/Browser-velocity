@@ -1016,9 +1016,10 @@ const SWITCHES: &[&str] = &[
     // this CEF on Chrome's base shows a login prompt of its own instead
     // (chromiumembedded/cef#3603) - for the gateway's front door too.
     "disable-chrome-login-prompt",
-    // Velocity ships Chromium updates with the browser; stop background
-    // component-updater lookups to clients2.google.com / update.googleapis.com.
-    "disable-component-update",
+    // No "disable-component-update": Chromium's component updater is what
+    // installs Widevine, without which no site plays protected video
+    // (online cinemas, licensed series), and it keeps the certificate
+    // revocation lists current. Chrome does the same.
     // Nor does the engine reach out on its own otherwise: field trials,
     // extension update checks (Velocity installs and updates extensions
     // itself), Google's reports on how its domains load.
