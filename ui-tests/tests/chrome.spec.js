@@ -689,6 +689,19 @@ test("dragging a tab reorders it", async ({ page }) => {
   expect(move).toEqual({ id: 2, index: 3 });
 });
 
+test("a tab dragged from another window shows where it will be inserted", async ({ page }) => {
+  await open(page);
+  const second = await page.locator(".tab").nth(1).boundingBox();
+  await page.evaluate(() => window.__mock.emit("tabs.drop_hint", { index: 1 }));
+  const marker = page.locator(".tab-drop-mark");
+  await expect(marker).toBeVisible();
+  const position = await marker.boundingBox();
+  expect(Math.abs(position.x + position.width / 2 - second.x)).toBeLessThan(2);
+
+  await page.evaluate(() => window.__mock.emit("tabs.drop_hint", { index: null }));
+  await expect(marker).toHaveCount(0);
+});
+
 test.describe("on Windows", () => {
   test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" });
 
