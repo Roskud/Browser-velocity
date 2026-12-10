@@ -5,6 +5,7 @@
 // the host then places the WebView under its anchor and reveals it.
 
 import { call, send, on } from "../lib/bridge.js";
+import { installEditMenu } from "../lib/edit-menu.js";
 import { h, icon, mount, favicon } from "../lib/dom.js";
 import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
@@ -2385,6 +2386,7 @@ window.addEventListener("keydown", (event) => {
     if (/^F(5|7)$/.test(event.key) || (event.ctrlKey && /^[rpso]$/i.test(event.key))) event.preventDefault();
   }
 });
+installEditMenu();
 window.addEventListener("contextmenu", (event) => {
   if (!event.target.closest("input, textarea, [contenteditable='true']")) event.preventDefault();
 });

@@ -5,6 +5,7 @@
 // commands. Nothing here talks to the network.
 
 import { call, send, on } from "../lib/bridge.js";
+import { installEditMenu } from "../lib/edit-menu.js";
 import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
 import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
@@ -1637,6 +1638,7 @@ function wire() {
     }
   });
 
+  installEditMenu();
   window.addEventListener("contextmenu", (event) => {
     if (!event.target.closest("input, textarea, [contenteditable='true']")) event.preventDefault();
   });

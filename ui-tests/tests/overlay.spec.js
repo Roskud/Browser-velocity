@@ -2321,3 +2321,35 @@ test("a tab's card of a tab the host no longer has closes", async ({ page }) => 
   await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_card", data: {}, generation: 8, max_width: 900, max_height: 600, anchor_width: 640 }));
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
 });
+
+test("a right click on the address bar's field gives cut, copy, paste and select all", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const errors = await openPopup(page, "omnibox", { text: "не могу скопировать" });
+  const input = page.locator(".palette-input");
+  await expect(input).toHaveValue("не могу скопировать");
+  await input.click({ button: "right" });
+  const menu = page.locator(".edit-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator(".edit-menu-item")).toHaveText(["Cut", "Copy", "Paste", "Select all"]);
+  // Select all, then copy: the text is on the clipboard.
+  await menu.locator("[data-edit=select_all]").click();
+  await expect(menu).toHaveCount(0);
+  expect(await input.evaluate((el) => el.selectionEnd - el.selectionStart)).toBe("не могу скопировать".length);
+  await input.click({ button: "right" });
+  await page.locator("[data-edit=copy]").click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe("не могу скопировать");
+  // Paste puts it in place of the selection, as typing it would.
+  await page.evaluate(() => navigator.clipboard.writeText("вставлено"));
+  await input.evaluate((el) => el.select());
+  await input.click({ button: "right" });
+  await page.locator("[data-edit=paste]").click();
+  await expect(input).toHaveValue("вставлено");
+  // The menu stays inside the popup, and Escape closes it.
+  await input.click({ button: "right" });
+  const box = await page.locator(".edit-menu").boundingBox();
+  const size = page.viewportSize();
+  expect(box.x + box.width).toBeLessThanOrEqual(size.width);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".edit-menu")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
