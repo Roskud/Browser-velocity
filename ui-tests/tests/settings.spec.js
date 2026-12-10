@@ -848,3 +848,16 @@ test("the new tab's widgets are switched on and off in the appearance settings, 
   await expect.poll(() => last(page, "settings.set")).toEqual({ key: "newtab_widgets", value: ["note"] });
   expect(errors).toEqual([]);
 });
+
+test("the tabs of the last session are switched on and off where the tabs are set", async ({ page }) => {
+  const settings = clone(defaults["settings.get"]);
+  Object.assign(settings.values, { minimize_to_tray: true, startup_mode: "new_tab" });
+  const errors = await open(page, { "settings.get": settings }, { section: "tabs" });
+  const row = page.locator(".row", { hasText: "Открывать вкладки прошлого сеанса" });
+  await expect(row).toBeVisible();
+  // Closing the window to the tray keeps the tabs anyway: the row says so.
+  await expect(row).toContainText("трей");
+  await row.locator("input[type=checkbox], .toggle, [role=switch]").first().click();
+  expect(await last(page, "settings.set")).toEqual({ key: "startup_mode", value: "restore_session" });
+  expect(errors).toEqual([]);
+});

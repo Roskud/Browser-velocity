@@ -2607,7 +2607,14 @@ const views = {
       h(
         "div.group",
         row(t("set.tabs.next_to_current"), "", bool("new_tab_next_to_current")),
-        row(t("set.tabs.confirm_close"), "", bool("confirm_close_multiple"))
+        row(t("set.tabs.confirm_close"), "", bool("confirm_close_multiple")),
+        // The same setting as "On start-up" (General): a switch here, where
+        // one looks for what becomes of the tabs.
+        row(
+          t("set.tabs.restore"),
+          t(value("minimize_to_tray") ? "set.tabs.restore.desc_tray" : "set.tabs.restore.desc"),
+          toggle(value("startup_mode") === "restore_session", (on) => set("startup_mode", on ? "restore_session" : "new_tab"))
+        )
       )
     ),
     // Link Peek and Smart Selection: a script of every web page, so a
