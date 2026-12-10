@@ -47,6 +47,10 @@ pub fn handle(
             Some(_) => done(),
             None => Some(Err(CmdError::new("no_preview", "no preview is open"))),
         },
+        "peek.toggle_size" => {
+            win.toggle_peek_size();
+            done()
+        }
         "peek.close" => {
             win.close_peek(core, "closed from its header");
             done()

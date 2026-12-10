@@ -135,8 +135,19 @@ pub fn selection_anchor(content: Rect, zoom: f64, rect: [f64; 4]) -> Rect {
 /// page below it, centered, most of the area but never all of it, so that
 /// the page behind shows around it and a click there closes the preview.
 pub fn peek_bounds(content: Rect) -> (Rect, Rect) {
-    let width = (content.width * 0.72).clamp(content.width.min(320.0), 1100.0);
-    let height = (content.height * 0.82).clamp(content.height.min(240.0), 900.0);
+    peek_bounds_sized(content, false)
+}
+
+/// The preview's place, normal or expanded (most of the tab: a margin
+/// around it still shows the page behind, which a click closes it by).
+pub fn peek_bounds_sized(content: Rect, expanded: bool) -> (Rect, Rect) {
+    let (share_w, share_h, max_w, max_h) = if expanded {
+        (0.94, 0.94, f64::MAX, f64::MAX)
+    } else {
+        (0.72, 0.82, 1100.0, 900.0)
+    };
+    let width = (content.width * share_w).clamp(content.width.min(320.0), max_w);
+    let height = (content.height * share_h).clamp(content.height.min(240.0), max_h);
     let x = content.x + ((content.width - width) / 2.0).max(0.0);
     let y = content.y + ((content.height - height) / 2.0).max(0.0);
     let header = Rect::new(x, y, width, PEEK_HEADER.min(height));
@@ -269,6 +280,16 @@ mod tests {
             selection_anchor(content, f64::NAN, [1.0, 1.0, 1.0, 1.0]),
             Rect::new(1.0, 81.0, 1.0, 1.0)
         );
+    }
+
+    #[test]
+    fn an_expanded_preview_takes_most_of_the_tab_and_still_leaves_a_margin() {
+        let content = Rect::new(0.0, 80.0, 4000.0, 2000.0);
+        let (header, page) = peek_bounds_sized(content, true);
+        assert_eq!(header.width, 3760.0);
+        assert!(header.x > 0.0 && header.y > content.y);
+        assert!(page.y + page.height < content.y + content.height);
+        assert!(header.width > peek_bounds(content).0.width);
     }
 
     #[test]

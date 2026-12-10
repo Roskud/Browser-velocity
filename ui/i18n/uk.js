@@ -131,6 +131,8 @@ export default {
   "peek.title": "Попередній перегляд посилання",
   "peek.open_tab": "Відкрити у вкладці",
   "peek.close": "Закрити перегляд (Esc)",
+  "peek.expand": "Розгорнути перегляд",
+  "peek.shrink": "Повернути розмір перегляду",
   "sel.title": "Дії з виділеним текстом",
   "sel.copy": "Копіювати",
   "sel.convert_money": "Перевести в {currency} за курсом на сьогодні",

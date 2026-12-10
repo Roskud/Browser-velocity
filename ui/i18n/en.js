@@ -133,6 +133,8 @@ export default {
   "peek.title": "Link preview",
   "peek.open_tab": "Open in tab",
   "peek.close": "Close the preview (Esc)",
+  "peek.expand": "Make the preview larger",
+  "peek.shrink": "Back to the preview's size",
   "sel.title": "Actions for the selected text",
   "sel.copy": "Copy",
   "sel.convert_money": "Convert into {currency} at today's rate",

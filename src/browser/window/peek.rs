@@ -51,6 +51,8 @@ pub struct Peek {
     favicon: Option<String>,
     /// The header and the page, where they were last placed.
     header: Rect,
+    /// Made larger from its header.
+    expanded: bool,
 }
 
 impl Peek {
@@ -229,6 +231,7 @@ impl BrowserWindow {
             url: display,
             loading: true,
             header,
+            expanded: false,
         });
         self.peek_opened = Some(Instant::now());
         tracing::debug!("a link preview opened");
@@ -247,6 +250,7 @@ impl BrowserWindow {
                 "title": peek.title,
                 "loading": peek.loading,
                 "favicon": peek.favicon,
+                "expanded": peek.expanded,
                 "width": peek.header.width,
             }),
             None => Value::Null,
@@ -316,13 +320,21 @@ impl BrowserWindow {
         Some(id)
     }
 
+    /// Makes the preview larger, or back to its size.
+    pub fn toggle_peek_size(&mut self) {
+        if let Some(peek) = self.peek.as_mut() {
+            peek.expanded = !peek.expanded;
+            self.place_peek();
+        }
+    }
+
     /// The window was laid out again: the preview follows its tab's area.
     pub(super) fn place_peek(&mut self) {
         let content = self.layout_now().content();
         let Some(peek) = self.peek.as_mut() else {
             return;
         };
-        let (header, page) = page_tools::peek_bounds(content);
+        let (header, page) = page_tools::peek_bounds_sized(content, peek.expanded);
         // Laid out again for many reasons (the toolbar's height reported
         // anew): the preview moves only when its place changes.
         if peek.header == header {

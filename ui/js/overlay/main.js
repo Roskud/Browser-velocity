@@ -585,6 +585,18 @@ const views = {
       { attrs: { role: "toolbar", "aria-label": t("peek.title") } },
       mark,
       h("div.peek-text", title, address),
+      (() => {
+        const size = h("button.icon-btn.peek-size", { attrs: { "data-action": "peek-size" }, onclick: () => send("peek.toggle_size") });
+        const drawSize = (state) => {
+          const big = !!(state && state.expanded);
+          size.title = t(big ? "peek.shrink" : "peek.expand");
+          size.setAttribute("aria-label", size.title);
+          mount(size, icon(big ? "win-restore" : "win-maximize"));
+        };
+        drawSize(data);
+        current.cleanup.push(on("peek.state", drawSize));
+        return size;
+      })(),
       h(
         "button.btn.peek-open",
         { attrs: { "data-action": "peek-open" }, onclick: () => send("peek.open_tab") },

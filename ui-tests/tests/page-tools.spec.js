@@ -319,3 +319,13 @@ test("the preview's header shows the site's icon once its page has loaded", asyn
   await openPopup(page, "peek", { url: "https://a.example/", title: "A", loading: false, favicon: icon, width: 720 });
   await expect(page.locator(".peek-mark img.favicon")).toHaveAttribute("src", icon);
 });
+
+test("the preview is made larger from its header, and back", async ({ page }) => {
+  await openPopup(page, "peek", { url: "https://a.example/", title: "A", loading: false, expanded: false, width: 720 });
+  const size = page.locator('[data-action="peek-size"]');
+  await expect(size).toHaveAttribute("title", "Make the preview larger");
+  await size.click();
+  expect(await count(page, "peek.toggle_size")).toBe(1);
+  await page.evaluate(() => window.__mock.emit("peek.state", { url: "https://a.example/", title: "A", loading: false, expanded: true, width: 1200 }));
+  await expect(size).toHaveAttribute("title", "Back to the preview's size");
+});
