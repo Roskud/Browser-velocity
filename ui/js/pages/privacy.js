@@ -7,7 +7,7 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t, tn, has } from "../lib/i18n.js";
-import { formatNumber } from "../lib/format.js";
+import { formatNumber, relativeTime } from "../lib/format.js";
 import {
   initPage,
   sidebar,
@@ -56,6 +56,64 @@ async function setSetting(key, value) {
     showError(error);
   }
   await reload();
+}
+
+// ------------------------------------------------------------ filter lists --
+
+/** What is known of one list, in words. */
+function listNote(list) {
+  if (!list.enabled) return t("pv.lists.off");
+  if (list.error) return t("pv.lists.failed");
+  if (!list.updated_ms) return t("pv.lists.pending");
+  return t("pv.lists.state", { rules: formatNumber(list.rules), when: relativeTime(list.updated_ms) });
+}
+
+function listsSection() {
+  const lists = state.lists;
+  if (!lists) return null;
+  // What the host answers is the lists as they are now; an answer without
+  // them changes nothing shown.
+  const apply = (answer) => {
+    if (answer && Array.isArray(answer.lists)) state.lists = answer;
+    render();
+  };
+  return section(
+    t("pv.lists"),
+    h("p.section-note", { text: t("pv.lists.note") }),
+    h(
+      "div.group",
+      lists.lists.map((list) =>
+        row(
+          list.name,
+          listNote(list),
+          toggle(list.enabled, async (enabled) => {
+            try {
+              apply(await call("privacy.set_list", { id: list.id, enabled }));
+            } catch (error) {
+              showError(error);
+            }
+          })
+        )
+      )
+    ),
+    h(
+      "div.tools",
+      h("button.btn", {
+        text: lists.fetching ? t("pv.lists.updating") : t("pv.lists.update"),
+        disabled: lists.fetching,
+        attrs: { "data-action": "update-lists" },
+        onclick: async () => {
+          try {
+            apply(await call("privacy.update_lists"));
+            // The fetch goes on in the host: its outcome is read again.
+            setTimeout(async () => apply(await call("privacy.lists")), 4000);
+          } catch (error) {
+            showError(error);
+          }
+        },
+      })
+    )
+  );
 }
 
 // ------------------------------------------------------------- protection --
@@ -113,6 +171,7 @@ function protectionView() {
         row(t("set.notifications"), "", toggle(state.block_notification_requests, (value) => setSetting("block_notification_requests", value)))
       )
     ),
+    listsSection(),
     section(
       t("pv.rules"),
       h("p.section-note", { text: t("pv.rules.note") }),
@@ -498,7 +557,9 @@ function render() {
 
 async function reload() {
   try {
-    state = await call("privacy.state");
+    const [privacy, lists] = await Promise.all([call("privacy.state"), call("privacy.lists").catch(() => null)]);
+    state = privacy;
+    state.lists = lists;
     render();
   } catch (error) {
     showError(error);

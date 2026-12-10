@@ -189,6 +189,14 @@ const defaults = {
     { id: 1, url: "https://example.com/setup.exe", path: "C:\\Users\\me\\Downloads\\setup.exe", mime: "", total_bytes: 1048576, received_bytes: 524288, state: "in_progress", danger: "executable", error: null, started_at: 1, ended_at: null },
     { id: 2, url: "https://example.com/report.pdf", path: "C:\\Users\\me\\Downloads\\report.pdf", mime: "application/pdf", total_bytes: 20480, received_bytes: 20480, state: "completed", danger: "safe", error: null, started_at: 1, ended_at: 2 },
   ],
+  "privacy.lists": {
+    fetching: false,
+    lists: [
+      { id: "easylist", name: "EasyList", url: "https://easylist.to/easylist/easylist.txt", enabled: true, updated_ms: Date.now() - 3600000, rules: 71234, error: null },
+      { id: "ruadlist", name: "RuAdList", url: "https://easylist-downloads.adblockplus.org/advblock.txt", enabled: true, updated_ms: 0, rules: 0, error: "the server answered with status 503" },
+      { id: "easyprivacy", name: "EasyPrivacy", url: "https://easylist.to/easylist/easyprivacy.txt", enabled: false, updated_ms: 0, rules: 0, error: null },
+    ],
+  },
   "privacy.state": {
     adblock_enabled: true,
     tracking_prevention: "balanced",

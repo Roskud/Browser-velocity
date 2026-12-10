@@ -328,3 +328,18 @@ test("russian: the page is fully translated", async ({ page }) => {
   }
   expect(errors).toEqual([]);
 });
+
+test("the filter lists are shown with what is known of them and are switched", async ({ page }) => {
+  const errors = await open(page);
+  const lists = page.locator(".section", { hasText: "Filter lists" });
+  await expect(lists).toContainText("EasyList");
+  await expect(lists).toContainText("71,234 rules, updated");
+  await expect(lists).toContainText("Could not be fetched");
+  await expect(lists).toContainText("Off");
+  const row = lists.locator(".row", { hasText: "EasyPrivacy" });
+  await row.locator("input[type=checkbox], .toggle, [role=switch]").first().click();
+  expect(await last(page, "privacy.set_list")).toEqual({ id: "easyprivacy", enabled: true });
+  await lists.locator("[data-action=update-lists]").click();
+  expect(await count(page, "privacy.update_lists")).toBe(1);
+  expect(errors).toEqual([]);
+});
