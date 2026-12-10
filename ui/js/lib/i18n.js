@@ -1,14 +1,18 @@
 // Localization. The language is fixed for the lifetime of a document (set on
 // <html lang> by boot.js from the URL the host navigated to).
 
-import en from "../../i18n/en.js";
-import ru from "../../i18n/ru.js";
-import uk from "../../i18n/uk.js";
+// Only the document's own language is loaded: each dictionary is some
+// 145 KB of script, and every page of the browser (the toolbar, popups,
+// internal pages) would otherwise parse all three. The languages have the
+// same keys (the UI tests check it), so none falls back to another.
+const loaders = {
+  en: () => import("../../i18n/en.js"),
+  ru: () => import("../../i18n/ru.js"),
+  uk: () => import("../../i18n/uk.js"),
+};
 
-const dictionaries = { en, ru, uk };
-
-export const lang = Object.hasOwn(dictionaries, document.documentElement.lang) ? document.documentElement.lang : "en";
-const dict = dictionaries[lang];
+export const lang = Object.hasOwn(loaders, document.documentElement.lang) ? document.documentElement.lang : "en";
+const dict = (await loaders[lang]()).default;
 const pluralRules = new Intl.PluralRules(lang);
 
 function interpolate(text, params) {
@@ -20,14 +24,14 @@ function interpolate(text, params) {
 
 /** Translates `key`, replacing `{name}` placeholders from `params`. */
 export function t(key, params) {
-  const text = dict[key] ?? en[key];
+  const text = dict[key];
   if (text === undefined) return key;
   return interpolate(text, params);
 }
 
 /** True if a translation exists for `key`. */
 export function has(key) {
-  return dict[key] !== undefined || en[key] !== undefined;
+  return dict[key] !== undefined;
 }
 
 /**
@@ -36,7 +40,7 @@ export function has(key) {
  */
 export function tn(key, count, params) {
   const category = pluralRules.select(count);
-  const text = dict[`${key}#${category}`] ?? dict[`${key}#other`] ?? en[`${key}#${category}`] ?? en[`${key}#other`];
+  const text = dict[`${key}#${category}`] ?? dict[`${key}#other`];
   if (text === undefined) return `${count} ${key}`;
   return interpolate(text, { n: count, ...params });
 }
