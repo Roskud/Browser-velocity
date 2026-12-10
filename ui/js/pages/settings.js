@@ -188,6 +188,22 @@ async function resetLook() {
 }
 
 const value = (key) => data.values[key];
+/** The browser's keys, as the reference in "Tabs" lists them. */
+const KEYS = [
+  [["Ctrl+T", "Ctrl+W", "Ctrl+Shift+T"], "set.keys.tabs"],
+  [["Ctrl+Shift+A"], "set.keys.search_tabs"],
+  [["Ctrl+L", "F6"], "set.keys.address"],
+  [["Ctrl+F", "F3"], "set.keys.find"],
+  [["F9"], "set.keys.reader"],
+  [["Shift"], "set.keys.peek"],
+  [["Ctrl++", "Ctrl+−", "Ctrl+0"], "set.keys.zoom"],
+  [["Ctrl+Shift+S"], "set.keys.capture"],
+  [["Ctrl+Shift+M"], "set.keys.mute"],
+  [["Alt+P", "Alt+R"], "set.keys.proxy"],
+  [["Ctrl+Shift+Delete"], "set.keys.clear"],
+  [["F11"], "set.keys.fullscreen"],
+];
+
 const bool = (key) => toggle(value(key), (checked) => set(key, checked));
 const choice = (key, options) => select(options, value(key), (chosen) => set(key, chosen));
 
@@ -2607,6 +2623,20 @@ const views = {
         row(t("set.tools.selection"), t("set.tools.selection.desc"), bool("smart_selection"))
       ),
       h("p.section-note", { text: t("set.tools.reload_hint") })
+    ),
+    // What the keys do, to look up (they are not changed here).
+    section(
+      t("set.keys.title"),
+      h(
+        "div.group.keys",
+        KEYS.map(([keys, label]) =>
+          h(
+            "div.row.key-row",
+            h("div.text", h("div.label", { text: t(label) })),
+            h("div.control", keys.map((key) => h("kbd.key", { text: key })))
+          )
+        )
+      )
     ),
     section(
       t("set.memory"),
