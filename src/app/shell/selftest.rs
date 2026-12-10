@@ -11746,6 +11746,7 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         #[cfg(all(windows, feature = "cef-engine"))]
         {
             test.idle_cef_pumps = crate::webview::cef::pump_counts();
+            let _ = crate::webview::cef::take_pump_pace();
         }
         test.idle_engine_start = app
             .core
@@ -11777,10 +11778,12 @@ fn step_idle(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let (regular, fallback) = crate::webview::cef::pump_counts();
         let (start_regular, start_fallback) = test.idle_cef_pumps;
         let (loading, quiet) = crate::webview::cef::pump_busy_state();
+        let (busy, shortest) = crate::webview::cef::take_pump_pace();
         format!(
-            "{detail}; CEF pump turns: {} requested, {} fallback (pages loading: {loading}, quiet for: {})",
+            "{detail}; CEF pump turns: {} requested, {} fallback, {busy} of them at the busy pace, {} ms apart at the least (pages loading: {loading}, quiet for: {})",
             regular - start_regular,
             fallback - start_fallback,
+            shortest.map_or(0, |gap| gap.as_millis()),
             quiet.map_or("never told".into(), |quiet| format!("{} ms", quiet.as_millis()))
         )
     };

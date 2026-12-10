@@ -34,6 +34,9 @@ thread_local! {
     /// Pages of CEF's that live now (made, not yet closed).
     static LIVE_BROWSERS: Cell<usize> = const { Cell::new(0) };
     static PUMP_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Of the fallback turns, those taken at the busy pace
+    /// ([`MAX_PUMP_DELAY`]), and the shortest gap between two of any kind.
+    static PUMP_BUSY: Cell<(u64, Option<Duration>)> = const { Cell::new((0, None)) };
     /// Chrome windows created internally, including an extension's tabs.
     static SECONDARY_BROWSERS: std::cell::RefCell<BTreeMap<i32, Browser>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
@@ -1129,6 +1132,12 @@ impl Runtime {
         let requested = take_due_reached(now);
         let fallback = fallback_delay(now, LAST_ACTIVITY.get());
         if requested || now >= self.last_pump.get() + fallback {
+            let (busy, shortest) = PUMP_BUSY.get();
+            let gap = now.saturating_duration_since(self.last_pump.get());
+            PUMP_BUSY.set((
+                busy + u64::from(!requested && fallback == MAX_PUMP_DELAY),
+                Some(shortest.map_or(gap, |shortest| shortest.min(gap))),
+            ));
             self.last_pump.set(now);
             let (regular, fallback) = PUMP_COUNTS.get();
             PUMP_COUNTS.set((
