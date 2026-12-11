@@ -29,4 +29,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SOURCE_RUN_ID: ${{ inputs.run_id }}
+          GH_DEBUG: api
         run: cef-build/scripts/cef-build.sh publish
