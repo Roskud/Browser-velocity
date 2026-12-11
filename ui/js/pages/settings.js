@@ -2427,7 +2427,7 @@ function adblockListsSection() {
           })
         )
       ),
-      linkRow(t("pv.rules"), t("set.open_privacy.desc"), "velocity://privacy", t("set.privacy.keywords"))
+      linkRow(t("pv.rules"), t("pv.rules.note"), "velocity://privacy", t("set.privacy.keywords"))
     ),
     h(
       "div.tools",
