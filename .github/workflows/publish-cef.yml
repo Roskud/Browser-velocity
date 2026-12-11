@@ -1,0 +1,32 @@
+name: Publish CEF codecs
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID of CEF with codecs that built cef-distrib-windows64
+        required: true
+        type: string
+
+jobs:
+  publish:
+    name: Publish CEF release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download cef-distrib-windows64
+        uses: actions/download-artifact@v4
+        with:
+          name: cef-distrib-windows64
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/cef-distrib/windows64
+      - name: Publish cef-<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_RUN_ID: ${{ inputs.run_id }}
+        run: cef-build/scripts/cef-build.sh publish
