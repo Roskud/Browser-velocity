@@ -2383,6 +2383,74 @@ function downloadFolderRow() {
   return node;
 }
 
+let adblockLists = null;
+
+async function loadAdblockLists() {
+  try {
+    adblockLists = await call("privacy.lists");
+  } catch {
+    adblockLists = null;
+  }
+}
+
+function adblockListNote(list) {
+  if (!list.enabled) return t("pv.lists.off");
+  if (list.error) return t("pv.lists.failed");
+  if (!list.updated_ms) return t("pv.lists.pending");
+  return t("pv.lists.state", {
+    rules: String(list.rules),
+    when: list.updated_ms ? new Date(list.updated_ms).toLocaleDateString() : "",
+  });
+}
+
+function adblockListsSection() {
+  if (!adblockLists || !Array.isArray(adblockLists.lists)) return null;
+  const apply = (answer) => {
+    if (answer && Array.isArray(answer.lists)) adblockLists = answer;
+    render();
+  };
+  return section(
+    t("pv.lists"),
+    h("p.section-note", { text: t("pv.lists.note") }),
+    h(
+      "div.group",
+      adblockLists.lists.map((list) =>
+        row(
+          list.name,
+          adblockListNote(list),
+          toggle(list.enabled, async (enabled) => {
+            try {
+              apply(await call("privacy.set_list", { id: list.id, enabled }));
+            } catch (error) {
+              showError(error);
+            }
+          })
+        )
+      ),
+      linkRow(t("pv.rules"), t("set.open_privacy.desc"), "velocity://privacy", t("set.privacy.keywords"))
+    ),
+    h(
+      "div.tools",
+      h("button.btn", {
+        text: adblockLists.fetching ? t("pv.lists.updating") : t("pv.lists.update"),
+        disabled: adblockLists.fetching,
+        attrs: { "data-action": "update-lists" },
+        onclick: async () => {
+          try {
+            apply(await call("privacy.update_lists"));
+            setTimeout(async () => {
+              await loadAdblockLists();
+              render();
+            }, 4000);
+          } catch (error) {
+            showError(error);
+          }
+        },
+      })
+    )
+  );
+}
+
 // ---- The sections ----------------------------------------------------------------
 
 const views = {
@@ -2717,6 +2785,7 @@ const views = {
           row(t("set.notifications"), "", bool("block_notification_requests"))
         )
       ),
+      adblockListsSection(),
       // The proxy manager, the browser's own way to choose the route.
       section(
         t("set.network"),
@@ -3079,6 +3148,7 @@ try {
 }
 await loadUpdate();
 await loadDefaultBrowser();
+await loadAdblockLists();
 await reload();
 // Opened from the browser's question after a crash: the report at once,
 // and the address names the section the page shows.

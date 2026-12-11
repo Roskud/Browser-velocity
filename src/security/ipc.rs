@@ -249,6 +249,18 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
         &[Who::Overlay, Who::Page(P::Privacy)],
     ),
     ("privacy.clear_site", &[Who::Overlay, Who::Page(P::Privacy)]),
+    (
+        "privacy.lists",
+        &[Who::Page(P::Privacy), Who::Page(P::Settings)],
+    ),
+    (
+        "privacy.set_list",
+        &[Who::Page(P::Privacy), Who::Page(P::Settings)],
+    ),
+    (
+        "privacy.update_lists",
+        &[Who::Page(P::Privacy), Who::Page(P::Settings)],
+    ),
     ("privacy.", &[Who::Page(P::Privacy)]),
     // --- performance ---------------------------------------------------------
     ("perf.", &[Who::Page(P::Performance)]),
