@@ -38,8 +38,7 @@
     return value;
   }
 
-  // 1a. Whatever the page reads with JSON.parse. A Proxy keeps the function
-  // as it was in every way a page can look at it.
+  // 1a. Whatever the page reads with JSON.parse or fetch Response.json/text.
   const parse = JSON.parse;
   JSON.parse = new Proxy(parse, {
     apply(target, self, args) {
@@ -52,6 +51,31 @@
       return result;
     },
   });
+
+  const origJson = Response.prototype.json;
+  Response.prototype.json = function () {
+    return origJson.call(this).then((data) => {
+      try {
+        prune(data);
+      } catch (error) {}
+      return data;
+    });
+  };
+
+  const origText = Response.prototype.text;
+  Response.prototype.text = function () {
+    const url = this.url || "";
+    return origText.call(this).then((text) => {
+      if (url.includes("/youtubei/v1/player") || url.includes("/youtubei/v1/next")) {
+        try {
+          const parsed = parse(text);
+          prune(parsed);
+          return JSON.stringify(parsed);
+        } catch (error) {}
+      }
+      return text;
+    });
+  };
 
   // 1b. The first video's answer, which the page sets as a variable.
   let initial;
@@ -76,7 +100,8 @@
     ytd-companion-slot-renderer, ytd-action-companion-ad-renderer, ytd-statement-banner-renderer,
     ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),
     ytd-reel-video-renderer:has(.ytd-ad-slot-renderer),
-    ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, ad-slot-renderer
+    ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, ad-slot-renderer,
+    ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)
     { display: none !important; }`;
   const addStyle = () => {
     const root = document.head || document.documentElement;
@@ -89,24 +114,37 @@
   if (document.documentElement) addStyle();
   else document.addEventListener("readystatechange", addStyle, { once: true });
 
-  // 2. An ad that plays all the same.
+  // 2. An ad that plays all the same, or anti-adblock pause.
   const SKIP = ".ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button-slot button";
   let wasMuted = null;
+  let prevRate = null;
   function check() {
     addStyle();
+    const enforcement = document.querySelector("ytd-enforcement-message-view-model");
     const player = document.querySelector(".html5-video-player");
     const video = player && player.querySelector("video");
     if (!player || !video) return;
+    if (enforcement && video.paused && video.currentTime > 0 && !video.ended) {
+      video.play().catch(() => {});
+    }
     if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")) {
       if (wasMuted === null) wasMuted = video.muted;
+      if (prevRate === null) prevRate = video.playbackRate;
       video.muted = true;
+      video.playbackRate = 16;
       if (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime < video.duration - 0.1) {
         video.currentTime = video.duration;
       }
       for (const button of document.querySelectorAll(SKIP)) button.click();
-    } else if (wasMuted !== null) {
-      video.muted = wasMuted;
-      wasMuted = null;
+    } else {
+      if (wasMuted !== null) {
+        video.muted = wasMuted;
+        wasMuted = null;
+      }
+      if (prevRate !== null) {
+        video.playbackRate = prevRate;
+        prevRate = null;
+      }
     }
   }
   // YouTube's pages change all the time: looked at no more often than every

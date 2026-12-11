@@ -1087,6 +1087,9 @@ fn create_page_view(
                 if extension.is_none() && spec.settings.filter.protects("www.youtube.com") {
                     scripts.push(crate::privacy::YOUTUBE_SCRIPT.to_string());
                 }
+                if extension.is_none() && spec.settings.filter.protects("rutube.ru") {
+                    scripts.push(crate::privacy::RUTUBE_SCRIPT.to_string());
+                }
                 // Link Peek and Smart Selection, for an ordinary tab (not an
                 // extension's window): the script checks itself that it
                 // runs once, in a web page's top frame.

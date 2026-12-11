@@ -1,0 +1,203 @@
+// Rutube without its ads: run in every document of a tab before the page's
+// own scripts (the browser's content filter, src/privacy/mod.rs), it does
+// nothing anywhere but on Rutube.
+//
+// 1. Player options fetched from /api/play/options/ or parsed via JSON have
+//    their ad payloads (ad_fox, adfox, advertising, vast, preroll, midroll,
+//    postroll, ad_url, ads...) removed before the player reads them.
+// 2. AdFox / Ya callbacks on Rutube are neutralized so they never stall video.
+// 3. Ad banners/overlays are hidden, and any ad skip button is clicked at once.
+(() => {
+  const host = location.hostname;
+  const rutube = /(^|\.)rutube\.ru$/.test(host);
+  if (!rutube || window.__velocityRutubeAds) return;
+  Object.defineProperty(window, "__velocityRutubeAds", { value: true });
+
+  const AD_KEYS = [
+    "ad_url",
+    "ad_urls",
+    "adfox",
+    "ad_fox",
+    "advertising",
+    "ads",
+    "vast",
+    "preroll",
+    "midroll",
+    "postroll",
+    "pauseroll",
+    "overroll",
+    "ad_slots",
+    "ad_breaks",
+  ];
+
+  function prune(value, depth = 0) {
+    if (!value || typeof value !== "object" || depth > 5) return value;
+    if (Array.isArray(value)) {
+      for (const item of value) prune(item, depth + 1);
+      return value;
+    }
+    const isPlayerPayload =
+      "video_balancer" in value ||
+      "live_streams" in value ||
+      "playlist" in value ||
+      "ad_fox" in value ||
+      "adfox" in value ||
+      "advertising" in value ||
+      "vast" in value;
+    if (isPlayerPayload) {
+      for (const key of AD_KEYS) {
+        if (key in value) {
+          if (Array.isArray(value[key])) value[key] = [];
+          else delete value[key];
+        }
+      }
+    }
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (child && typeof child === "object") prune(child, depth + 1);
+    }
+    return value;
+  }
+
+  // 1a. JSON.parse
+  const parse = JSON.parse;
+  JSON.parse = new Proxy(parse, {
+    apply(target, self, args) {
+      const result = Reflect.apply(target, self, args);
+      try {
+        prune(result);
+      } catch (error) {}
+      return result;
+    },
+  });
+
+  // 1b. Response.prototype.json / text for fetch('/api/play/options/...')
+  const origJson = Response.prototype.json;
+  Response.prototype.json = function () {
+    return origJson.call(this).then((data) => {
+      try {
+        prune(data);
+      } catch (error) {}
+      return data;
+    });
+  };
+
+  const origText = Response.prototype.text;
+  Response.prototype.text = function () {
+    const url = this.url || "";
+    return origText.call(this).then((text) => {
+      if (url.includes("/api/play/") || url.includes("/api/video/")) {
+        try {
+          const parsed = parse(text);
+          prune(parsed);
+          return JSON.stringify(parsed);
+        } catch (error) {}
+      }
+      return text;
+    });
+  };
+
+  // 2. Neutralize AdFox / Ya callbacks on Rutube
+  try {
+    const noop = () => {};
+    window.Ya = window.Ya || {};
+    if (!window.Ya.adfoxCode) {
+      window.Ya.adfoxCode = {
+        create: noop,
+        createAdaptive: noop,
+        createScroll: noop,
+        destroy: noop,
+        reload: noop,
+      };
+    }
+    const cb = (window.yaContextCb = window.yaContextCb || []);
+    cb.push = (fn) => {
+      if (typeof fn === "function") {
+        try {
+          fn();
+        } catch (error) {}
+      }
+      return cb.length;
+    };
+  } catch (error) {}
+
+  // 3. Hide ad banners/overlays & auto-skip any in-player ad overlay
+  const STYLE = `
+    [class*="ad-banner"], [class*="adBanner"], [class*="ad_banner"],
+    [class*="advertising-module"], [class*="ra-ad"], [data-testid*="ad-banner"],
+    [data-testid*="advertising"], [id^="adfox_"], [class^="adfox"],
+    iframe[src*="adfox"], iframe[src*="yandex.ru/ads"], iframe[src*="yast.rutube.ru"]
+    { display: none !important; }`;
+  const addStyle = () => {
+    const root = document.head || document.documentElement;
+    if (!root || document.getElementById("velocity-rutube-ads")) return;
+    const style = document.createElement("style");
+    style.id = "velocity-rutube-ads";
+    style.textContent = STYLE;
+    root.appendChild(style);
+  };
+  if (document.documentElement) addStyle();
+  else document.addEventListener("readystatechange", addStyle, { once: true });
+
+  const SKIP_TEXT = /пропустить|skip ad/i;
+  let wasMuted = null;
+  let prevRate = null;
+  function check() {
+    addStyle();
+    const buttons = document.querySelectorAll("button, [role='button']");
+    let adActive = false;
+    for (const btn of buttons) {
+      const label = (btn.textContent || btn.getAttribute("aria-label") || "").trim();
+      if (label && SKIP_TEXT.test(label) && btn.offsetParent !== null) {
+        adActive = true;
+        btn.click();
+      }
+    }
+    const adOverlay = document.querySelector(
+      "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i]"
+    );
+    if (adOverlay && adOverlay.offsetParent !== null) {
+      adActive = true;
+    }
+    const video = document.querySelector("video");
+    if (!video) return;
+    if (adActive) {
+      if (wasMuted === null) wasMuted = video.muted;
+      if (prevRate === null) prevRate = video.playbackRate;
+      video.muted = true;
+      video.playbackRate = 16;
+      if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 180 && video.currentTime < video.duration - 0.1) {
+        video.currentTime = video.duration;
+      }
+    } else {
+      if (wasMuted !== null) {
+        video.muted = wasMuted;
+        wasMuted = null;
+      }
+      if (prevRate !== null) {
+        video.playbackRate = prevRate;
+        prevRate = null;
+      }
+    }
+  }
+
+  let queued = false;
+  const schedule = () => {
+    if (queued) return;
+    queued = true;
+    setTimeout(() => {
+      queued = false;
+      check();
+    }, 80);
+  };
+  const start = () => {
+    if (!document.documentElement) return;
+    new MutationObserver(schedule).observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+    });
+    check();
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
+  else start();
+})();

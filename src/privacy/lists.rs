@@ -42,6 +42,24 @@ pub const CATALOG: &[ListInfo] = &[
         default_on: true,
     },
     ListInfo {
+        id: "adguardru",
+        name: "AdGuard Russian",
+        url: "https://filters.adtidy.org/extension/ublock/filters/1.txt",
+        default_on: true,
+    },
+    ListInfo {
+        id: "ublock",
+        name: "uBlock Filters",
+        url: "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+        default_on: true,
+    },
+    ListInfo {
+        id: "ublockquick",
+        name: "uBlock Quick Fixes",
+        url: "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+        default_on: true,
+    },
+    ListInfo {
         id: "easyprivacy",
         name: "EasyPrivacy",
         url: "https://easylist.to/easylist/easyprivacy.txt",
@@ -228,7 +246,10 @@ mod tests {
             );
         }
         let state = ListsState::default();
-        assert_eq!(state.enabled, vec!["easylist", "ruadlist"]);
+        assert_eq!(
+            state.enabled,
+            vec!["easylist", "ruadlist", "adguardru", "ublock", "ublockquick"]
+        );
     }
 
     #[test]
@@ -237,7 +258,16 @@ mod tests {
         assert!(state.set("easyprivacy", true));
         assert!(state.set("easylist", false));
         assert!(!state.set("unknown", true));
-        assert_eq!(state.enabled, vec!["ruadlist", "easyprivacy"]);
+        assert_eq!(
+            state.enabled,
+            vec![
+                "ruadlist",
+                "adguardru",
+                "ublock",
+                "ublockquick",
+                "easyprivacy"
+            ]
+        );
         state.meta.insert(
             "ruadlist".into(),
             ListMeta {
@@ -260,7 +290,10 @@ mod tests {
     fn stale_lists_are_those_never_or_long_ago_fetched() {
         let mut state = ListsState::default();
         let now = 10 * REFRESH_AFTER_MS;
-        assert_eq!(state.stale(now), vec!["easylist", "ruadlist"]);
+        assert_eq!(
+            state.stale(now),
+            vec!["easylist", "ruadlist", "adguardru", "ublock", "ublockquick"]
+        );
         state.meta.insert(
             "easylist".into(),
             ListMeta {
@@ -268,7 +301,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(state.stale(now), vec!["ruadlist"]);
+        assert_eq!(
+            state.stale(now),
+            vec!["ruadlist", "adguardru", "ublock", "ublockquick"]
+        );
     }
 
     #[test]

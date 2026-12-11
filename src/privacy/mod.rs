@@ -26,6 +26,10 @@ use filter::{FilterSet, RequestKind};
 /// `youtube.js`): given to a tab's documents while blocking is on and
 /// YouTube is not excepted.
 pub const YOUTUBE_SCRIPT: &str = include_str!("youtube.js");
+/// The script that takes Rutube's ads out of what its player plays (see
+/// `rutube.js`): given to a tab's documents while blocking is on and
+/// Rutube is not excepted.
+pub const RUTUBE_SCRIPT: &str = include_str!("rutube.js");
 
 /// Database key (in `settings`) of the user's own filter rules.
 pub const CUSTOM_RULES_KEY: &str = "privacy.custom_rules";

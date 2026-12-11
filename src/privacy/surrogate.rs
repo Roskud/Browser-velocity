@@ -24,6 +24,15 @@ pub fn for_url(url: &str) -> Option<&'static str> {
     if host_is("googletagmanager.com") && matches!(path, "/gtag/js" | "/gtm.js") {
         return Some(TAG_MANAGER);
     }
+    if host_is("mc.yandex.ru") && matches!(path, "/metrika/tag.js" | "/metrika/watch.js") {
+        return Some(YANDEX_METRIKA);
+    }
+    if host_is("imasdk.googleapis.com") && path == "/js/sdkloader/ima3.js" {
+        return Some(GOOGLE_IMA);
+    }
+    if host_is("yastatic.net") && path.starts_with("/pcode/adfox/") {
+        return Some(ADFOX);
+    }
     None
 }
 
@@ -95,6 +104,72 @@ const TAG_MANAGER: &str = r#"(function () {
   window.google_tag_manager = window.google_tag_manager || {};
 })();"#;
 
+/// `mc.yandex.ru/metrika/tag.js` / `watch.js`: keeps `ym()` and `Ya.Metrika`
+/// callers moving without sending telemetry.
+const YANDEX_METRIKA: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var metrika = function () { return { reachGoal: noop, hit: noop, params: noop, userParams: noop, extLink: noop, file: noop, notBounce: noop }; };
+  window.Ya = window.Ya || {};
+  window.Ya.Metrika = window.Ya.Metrika || metrika;
+  window.Ya.Metrika2 = window.Ya.Metrika2 || metrika;
+  if (typeof window.ym !== 'function') {
+    window.ym = function () {
+      var last = arguments[arguments.length - 1];
+      if (typeof last === 'function') { try { last(); } catch (e) {} }
+      var opts = arguments[2];
+      if (opts && typeof opts === 'object' && typeof opts.callback === 'function') {
+        try { opts.callback.call(opts.ctx || null); } catch (e) {}
+      }
+    };
+  }
+})();"#;
+
+/// `imasdk.googleapis.com/js/sdkloader/ima3.js`: video players that wait for
+/// Google IMA before starting playback get a harmless stub instead of hanging.
+const GOOGLE_IMA: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var Ctor = function () {};
+  Ctor.prototype = {
+    initialize: noop, destroy: noop, requestAds: noop, addEventListener: noop,
+    removeEventListener: noop, init: noop, start: noop, skip: noop,
+    stop: noop, pause: noop, resume: noop, resize: noop, setVolume: noop,
+    getVolume: function () { return 0; }, getRemainingTime: function () { return 0; },
+    getCuePoints: function () { return []; }, setAutoPlayAdBreaks: noop,
+    setContentType: noop, setVpaidMode: noop, setLocale: noop
+  };
+  window.google = window.google || {};
+  window.google.ima = window.google.ima || {
+    AdDisplayContainer: Ctor,
+    AdsLoader: Ctor,
+    AdsManager: Ctor,
+    AdsRequest: Ctor,
+    AdsRenderingSettings: Ctor,
+    ImaSdkSettings: { setVpaidMode: noop, setLocale: noop, VpaidMode: { ENABLED: 1, INSECURE: 2, DISABLED: 0 } },
+    AdErrorEvent: { Type: { AD_ERROR: 'adError' } },
+    AdsManagerLoadedEvent: { Type: { ADS_MANAGER_LOADED: 'adsManagerLoaded' } },
+    AdEvent: { Type: { CONTENT_PAUSE_REQUESTED: 'contentPauseRequested', CONTENT_RESUME_REQUESTED: 'contentResumeRequested', ALL_ADS_COMPLETED: 'allAdsCompleted' } },
+    ViewMode: { NORMAL: 'normal', FULLSCREEN: 'fullscreen' }
+  };
+})();"#;
+
+/// `yastatic.net/pcode/adfox/loader.js`: keeps pages using AdFox callbacks
+/// from stalling when AdFox is blocked.
+const ADFOX: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  window.Ya = window.Ya || {};
+  window.Ya.adfoxCode = window.Ya.adfoxCode || {
+    create: noop, createAdaptive: noop, createScroll: noop, destroy: noop, reload: noop
+  };
+  var cb = window.yaContextCb = window.yaContextCb || [];
+  cb.push = function (fn) {
+    if (typeof fn === 'function') { try { fn(); } catch (e) {} }
+    return cb.length;
+  };
+})();"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,7 +207,7 @@ mod tests {
 
     #[test]
     fn the_stand_ins_are_plain_scripts_of_their_own() {
-        for script in [ANALYTICS, TAG_MANAGER] {
+        for script in [ANALYTICS, TAG_MANAGER, YANDEX_METRIKA, GOOGLE_IMA, ADFOX] {
             // Nothing that loads or sends anything.
             for word in [
                 "fetch(",
