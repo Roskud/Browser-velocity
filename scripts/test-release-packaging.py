@@ -69,7 +69,7 @@ class ReleaseGates(unittest.TestCase):
 
     def report(self, engine, *, installed_engine=None, ok=True, installed_codecs=True):
         for name, value in (("default", engine), ("installed", installed_engine or engine)):
-            data = {"ok": ok, "failed": 0 if ok else 1, "passed": 1,
+            data = {"suite": "full", "ok": ok, "failed": 0 if ok else 1, "passed": 1,
                     "version": VERSION, "environment": {"engine": value}}
             if name == "default" or installed_codecs:
                 data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
@@ -144,6 +144,20 @@ class ReleaseGates(unittest.TestCase):
         report["steps"][0]["detail"] = "formats through Media Source: h264+ aac+; MP4 H.264/AAC: invalid output;"
         path.write_text(json.dumps(report), encoding="utf-8")
         self.assert_refused("built copy: the self-test did not confirm H.264 and AAC support")
+
+    def test_partial_or_unmarked_reports_block_release(self):
+        for copy in ("default", "installed"):
+            for suite in ("upgrade", "web_compat", None):
+                with self.subTest(copy=copy, suite=suite):
+                    self.report("Chromium (CEF)")
+                    path = self.dist / f"selftest-report-{copy}.json"
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    if suite is None:
+                        del data["suite"]
+                    else:
+                        data["suite"] = suite
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    self.assert_refused("expected the full self-test suite")
 
     def test_missing_or_skipped_web_compat_blocks_release(self):
         for name, label in (("default", "built"), ("installed", "installed")):

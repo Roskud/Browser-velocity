@@ -820,6 +820,7 @@ type CookiesRead = Result<Vec<crate::webview::host::StoredCookie>, String>;
 
 pub struct SelfTest {
     report_path: PathBuf,
+    suite: &'static str,
     server: TestServer,
     steps: Vec<Step>,
     index: usize,
@@ -1226,6 +1227,7 @@ impl SelfTest {
         let second = |n: u64| Duration::from_secs(n);
         let mut scenario = SelfTest {
             report_path,
+            suite: "full",
             server: TestServer::start(
                 internal,
                 crate::navigation::internal::error_page_url(
@@ -1785,7 +1787,40 @@ impl SelfTest {
         };
         // A separate run on a previous release's profile. The normal
         // scenario requires an empty bar and deletes its import fixtures.
-        if let Some(profile) = std::env::var_os("VELOCITY_SELFTEST_UPGRADE_PROFILE") {
+        let upgrade = std::env::var_os("VELOCITY_SELFTEST_UPGRADE_PROFILE");
+        if std::env::var_os("VELOCITY_SELFTEST_WEB_COMPAT").is_some_and(|value| value == "1") {
+            if upgrade.is_some() {
+                return Err(std::io::Error::other("conflicting self-test suites"));
+            }
+            // Reuse the full suite's ordering, timeouts and assertions. These
+            // steps never send global mouse or keyboard input to the desktop.
+            const WEB: &[&str] = &[
+                "toolbar_document_ready",
+                "new_tab_page_ready",
+                "navigate_to_web_page",
+                "download",
+                "blob_download_with_unicode_name",
+                "data_download_with_unicode_name",
+                "cut_short_download_can_be_resumed",
+                "web_compat",
+                "webauthn_signs_in_with_a_passkey_in_a_tab",
+                "a_pdf_opens_in_its_tab",
+                "a_video_is_recorded_and_played",
+            ];
+            scenario.suite = "web_compat";
+            scenario.steps.retain(|step| WEB.contains(&step.name));
+            if !scenario
+                .steps
+                .iter()
+                .map(|step| step.name)
+                .eq(WEB.iter().copied())
+            {
+                return Err(std::io::Error::other(
+                    "web compatibility steps missing or reordered",
+                ));
+            }
+        } else if let Some(profile) = upgrade {
+            scenario.suite = "upgrade";
             if profile.is_empty() || profile != std::ffi::OsStr::new(&app.core.profile.id) {
                 return Err(std::io::Error::other("upgrade opened the wrong profile"));
             }
@@ -1920,6 +1955,7 @@ impl SelfTest {
             "product": crate::PRODUCT_NAME,
             "version": crate::VERSION,
             "ok": failed == 0,
+            "suite": self.suite,
             "passed": passed,
             "failed": failed,
             "skipped": skipped,
@@ -5157,7 +5193,7 @@ struct WebAuthnCheck {
 /// browser's part, the engine's WebAuthn in a tab, is what is tested.
 fn step_webauthn(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
-        return Poll::Skip("the engine's virtual authenticator is WebView2's".into());
+        return Poll::Skip("virtual authenticator requires Windows CEF".into());
     }
     let url = format!("http://localhost:{}/webauthn", test.server.port);
     let core = &mut app.core;

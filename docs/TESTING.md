@@ -142,6 +142,24 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 
 ## Сквозной самотест
 
+Для отдельного прогона веб-проверок без системных кликов и нажатий клавиш
+запустите из каталога сборки Windows в PowerShell:
+
+```powershell
+$root = Join-Path $env:TEMP ("velocity-web-" + [guid]::NewGuid())
+$env:VELOCITY_SELFTEST_WEB_COMPAT = "1"
+try {
+    Start-Process -Wait -FilePath .\velocity.exe -ArgumentList "--user-data-dir `"$root`" --self-test `"$root.json`""
+    Get-Content -Raw "$root.json" | ConvertFrom-Json | Select-Object -ExpandProperty steps
+} finally {
+    Remove-Item Env:VELOCITY_SELFTEST_WEB_COMPAT
+}
+```
+
+Этот набор включает загрузки, виртуальный ключ доступа, просмотр PDF и видео.
+Для релиза нужны два полных отчёта с `suite: full` от собранной и установленной копий.
+Отдельные отчёты `web_compat` и `upgrade` для публикации не подходят.
+
 Шаг `web_compat` на Windows x64 декодирует MP3 и Opus через Web Audio,
 воспроизводит VP9 через Media Source и AV1 из WebM. Он проверяет наличие
 аудиосигнала и показанных кадров на односекундных образцах FFmpeg

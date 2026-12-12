@@ -35,6 +35,8 @@ def report(dist: pathlib.Path, name: str) -> dict:
     if not path.is_file():
         fail(f"{name} is missing: this build was not put through the self-test")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if data.get("suite") != "full":
+        fail(f"{name}: expected the full self-test suite")
     if data.get("ok") is not True or data.get("failed") != 0 or not data.get("passed"):
         fail(
             f"{name}: the self-test did not pass "
