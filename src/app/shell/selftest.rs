@@ -3,7 +3,7 @@
 //! Drives the real browser - real windows, real WebViews, the real database -
 //! through a fixed scenario against a local test web server and writes a JSON
 //! report. It exists so the Windows build can be verified on a machine with
-//! the actual WebView2 Runtime (in CI), not only cross-compiled.
+//! the packaged CEF runtime, including in CI.
 //!
 //! The scenario is compiled in; nothing is read from outside. It must be run
 //! with an explicit `--user-data-dir` so it can never touch a real profile.
@@ -23,6 +23,7 @@ use std::{
 use serde_json::{json, Value};
 
 use super::App;
+mod websocket;
 use crate::performance::memory::SystemMemory;
 use crate::{
     browser::{window::BrowserWindow, Command},
@@ -402,6 +403,12 @@ fn serve(
             path.to_string()
         });
         load = seen.iter().filter(|seen| seen.as_str() == path).count();
+    }
+    if path == "/compat/socket" {
+        if let Err(error) = websocket::echo(reader, stream, &header_lines, port) {
+            tracing::warn!(%error, "WebSocket compatibility fixture failed");
+        }
+        return;
     }
     if matches!(path, "/sign-in" | "/question-only/sign-in") {
         // A site that asks for a login (HTTP Basic), then shows its page.
@@ -2069,7 +2076,7 @@ fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     test.progress = Some(tab.title.clone());
     let result = if tab.title == "compat ok" {
         Poll::Pass(
-            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, WebRTC offer, localStorage, IndexedDB, WebGL 1/2 readback, WASM, service worker reply"
+            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, WebRTC offer, WebSocket echo, localStorage, IndexedDB, WebGL 1/2 readback, WASM, service worker reply"
                 .into(),
         )
     } else if tab.title.starts_with("compat failed:") {

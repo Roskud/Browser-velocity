@@ -144,6 +144,21 @@ async function checkPlatform() {
   await checkCalling();
   await checkIdentity();
   const token = crypto.randomUUID();
+  document.title = "WebSocket echo";
+  await new Promise((resolve, reject) => {
+    const socket = new WebSocket("ws://" + location.host + "/compat/socket");
+    let echoed = false;
+    socket.onopen = () => socket.send(token);
+    socket.onmessage = event => {
+      if (echoed || event.data !== token) reject(new Error("unexpected echo"));
+      echoed = true;
+    };
+    socket.onerror = () => reject(new Error("socket error"));
+    socket.onclose = event => {
+      if (echoed && event.wasClean && event.code === 1000) resolve();
+      else reject(new Error("incomplete exchange, close " + event.code));
+    };
+  });
   await checkEmbeddedLogin(token);
   document.title = "Local storage";
   try {
