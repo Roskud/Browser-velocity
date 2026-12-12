@@ -310,6 +310,27 @@ fn reserved() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Before either file exists the filesystem cannot detect case collisions.
+// Compare UTF-16 directly so non-ASCII names follow Windows ordinal casing.
+#[cfg(windows)]
+fn same_destination(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    if a == b {
+        return true;
+    }
+    let left: Vec<_> = a.as_os_str().encode_wide().collect();
+    let right: Vec<_> = b.as_os_str().encode_wide().collect();
+    // SAFETY: both slices remain valid for the duration of this call.
+    unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_destination(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 /// [`unique_path`] for a download that starts now: a name no file and no
 /// other running download has, kept for this one until [`release_path`].
 /// Two downloads of the same name that start before either file lands on
@@ -317,7 +338,10 @@ fn reserved() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
 pub fn reserve_unique_path(dir: &Path, filename: &str) -> PathBuf {
     let mut reserved = reserved();
     let path = unique_path(dir, filename, |candidate| {
-        candidate.exists() || reserved.iter().any(|taken| taken == candidate)
+        std::fs::symlink_metadata(candidate).is_ok()
+            || reserved
+                .iter()
+                .any(|taken| same_destination(taken, candidate))
     });
     reserved.push(path.clone());
     path
@@ -1029,6 +1053,27 @@ mod tests {
         ] {
             assert!(!engine_may_hold(ended), "{ended}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn simultaneous_downloads_respect_windows_case_folding() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = reserve_unique_path(dir.path(), "Отчёт.PDF");
+        let second = reserve_unique_path(dir.path(), "отчёт.pdf");
+        assert_eq!(second, dir.path().join("отчёт (1).pdf"));
+        release_path(&first);
+        release_path(&second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_still_occupies_a_download_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join("report.txt")).unwrap();
+        let path = reserve_unique_path(dir.path(), "report.txt");
+        assert_eq!(path, dir.path().join("report (1).txt"));
+        release_path(&path);
     }
 
     #[test]
