@@ -137,6 +137,30 @@ async function checkPlatform() {
     await request(indexedDB.deleteDatabase(token));
   }
 
+  for (const api of ["webgl", "webgl2"]) {
+    document.title = api;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    let reason = "context unavailable";
+    canvas.addEventListener("webglcontextcreationerror", event => {
+      if (event.statusMessage) reason = event.statusMessage;
+    });
+    const gl = canvas.getContext(api);
+    if (!gl) throw new Error(reason);
+    try {
+      gl.clearColor(1, 0, 1, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      const pixel = new Uint8Array(4);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+      const error = gl.getError();
+      if (error !== gl.NO_ERROR || pixel.join() !== "255,0,255,255") {
+        throw new Error(`readPixels returned ${pixel}, GL error ${error}`);
+      }
+    } finally {
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+  }
+
   document.title = "WebAssembly";
   // (module (func (export "value") (result i32) i32.const 42))
   const wasm = await WebAssembly.instantiate(new Uint8Array([

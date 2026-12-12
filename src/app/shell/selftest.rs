@@ -2023,7 +2023,7 @@ fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     test.progress = Some(tab.title.clone());
     let result = if tab.title == "compat ok" {
         Poll::Pass(
-            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, localStorage, IndexedDB, WASM, service worker reply"
+            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, localStorage, IndexedDB, WebGL 1/2 readback, WASM, service worker reply"
                 .into(),
         )
     } else if tab.title.starts_with("compat failed:") {

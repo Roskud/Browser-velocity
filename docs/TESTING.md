@@ -147,6 +147,9 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 аудиосигнала и показанных кадров на односекундных образцах FFmpeg
 (`sine` и `testsrc2`), затем проверяет чтение после записи в localStorage
 и IndexedDB, выполнение WebAssembly и ответ Service Worker через MessageChannel.
+Для WebGL и WebGL 2 самотест создаёт отдельные контексты, закрашивает
+буфер и сверяет цвет пикселя через `readPixels`. Отсутствие контекста
+прерывает проверку с указанием API и доступной диагностики Chromium.
 Самотест сравнивает User-Agent и Client Hints на сервере и в JavaScript
 с версией Chromium из загруженной библиотеки. Встроенный фрейм на `localhost`
 обменивается сообщениями с родителем на `127.0.0.1`. Сервер должен получить
