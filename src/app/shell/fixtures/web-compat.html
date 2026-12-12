@@ -58,8 +58,28 @@ async function checkMedia() {
   }
 }
 
+async function checkIdentity() {
+  document.title = "User-Agent and Client Hints";
+  const wire = await (await fetch("./identity")).json();
+  const major = wire.version.split(".")[0];
+  if (wire.ua !== navigator.userAgent || !wire.ua.includes("Chrome/" + major + ".")) {
+    throw new Error("User-Agent differs from Chromium " + major + " or navigator");
+  }
+  if (navigator.webdriver !== false) throw new Error("unexpected automation flag");
+  const hints = navigator.userAgentData;
+  if (!hints || hints.platform !== "Windows" || hints.mobile ||
+      wire.platform !== JSON.stringify(hints.platform) || wire.mobile !== "?0") {
+    throw new Error("Windows desktop hints missing or inconsistent");
+  }
+  const brands = hints.brands.map(({brand, version}) =>
+    JSON.stringify(brand) + ";v=" + JSON.stringify(version));
+  if (!hints.brands.some(b => b.brand === "Chromium" && b.version === major) ||
+      brands.join(", ") !== wire.brands) throw new Error("inconsistent Chromium brands");
+}
+
 async function checkPlatform() {
   await checkMedia();
+  await checkIdentity();
   const token = crypto.randomUUID();
   document.title = "Local storage";
   try {

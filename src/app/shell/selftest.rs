@@ -388,7 +388,7 @@ fn serve(
     if path == "/page1" {
         if let Ok(mut kept) = navigation_headers.lock() {
             if kept.is_empty() {
-                *kept = header_lines;
+                *kept = std::mem::take(&mut header_lines);
             }
         }
     }
@@ -545,6 +545,20 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/compat/identity" => {
+            let header = |name: &str| header_lines.iter().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then(|| value.trim())
+            });
+            let identity = json!({
+                "version": crate::webview::engine_version(),
+                "ua": header("user-agent"),
+                "brands": header("sec-ch-ua"),
+                "platform": header("sec-ch-ua-platform"),
+                "mobile": header("sec-ch-ua-mobile"),
+            });
+            ("200 OK", "application/json", "", identity.to_string().into_bytes())
+        },
         "/compat/vp9.webm" => (
             "200 OK",
             "video/webm",
@@ -1966,7 +1980,7 @@ fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     test.progress = Some(tab.title.clone());
     let result = if tab.title == "compat ok" {
         Poll::Pass(
-            "MP3, Opus, VP9 via MSE, AV1, localStorage, IndexedDB, WASM, service worker reply"
+            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, localStorage, IndexedDB, WASM, service worker reply"
                 .into(),
         )
     } else if tab.title.starts_with("compat failed:") {
