@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Checking web platform</title>
+<script>
+async function checkPlatform() {
+  const token = crypto.randomUUID();
+  document.title = "Local storage";
+  try {
+    localStorage.setItem(token, token);
+    if (localStorage.getItem(token) !== token) throw new Error("read mismatch");
+  } finally {
+    localStorage.removeItem(token);
+  }
+
+  document.title = "IndexedDB";
+  const request = op => new Promise((resolve, reject) => {
+    op.onsuccess = () => resolve(op.result);
+    op.onerror = () => reject(op.error);
+  });
+  const open = indexedDB.open(token, 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("items");
+  const db = await request(open);
+  try {
+    const tx = db.transaction("items", "readwrite");
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore("items").put(token, "key");
+    });
+    const read = db.transaction("items").objectStore("items").get("key");
+    if (await request(read) !== token) throw new Error("read mismatch");
+  } finally {
+    db.close();
+    await request(indexedDB.deleteDatabase(token));
+  }
+
+  document.title = "WebAssembly";
+  // (module (func (export "value") (result i32) i32.const 42))
+  const wasm = await WebAssembly.instantiate(new Uint8Array([
+    0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0,
+    7,9,1,5,118,97,108,117,101,0,0, 10,6,1,4,0,65,42,11
+  ]));
+  if (wasm.instance.exports.value() !== 42) throw new Error("wrong result");
+
+  document.title = "Service worker";
+  const registration = await navigator.serviceWorker.register("./worker.js");
+  try {
+    const ready = await navigator.serviceWorker.ready;
+    const channel = new MessageChannel();
+    const reply = new Promise(resolve => {
+      channel.port1.onmessage = event => resolve(event.data);
+    });
+    ready.active.postMessage(token, [channel.port2]);
+    if (await reply !== token) throw new Error("wrong reply");
+    channel.port1.close();
+  } finally {
+    await registration.unregister();
+  }
+}
+checkPlatform().then(
+  () => { document.title = "compat ok"; },
+  error => { document.title = "compat failed: " + document.title + " " + String(error); }
+);
+</script>

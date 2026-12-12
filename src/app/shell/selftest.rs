@@ -545,6 +545,18 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/compat/index.html" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            include_bytes!("fixtures/web-compat.html").to_vec(),
+        ),
+        "/compat/worker.js" => (
+            "200 OK",
+            "application/javascript",
+            "",
+            b"self.onmessage = event => event.ports[0].postMessage(event.data);".to_vec(),
+        ),
         "/surrogate-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -842,6 +854,7 @@ pub struct SelfTest {
     find_first: u32,
     /// The tab of the stand-in script step.
     surrogate_tab: Option<TabId>,
+    compat_tab: Option<TabId>,
     /// Progress of the language step, and the language the toolbar was in
     /// when it began.
     language_phase: u8,
@@ -1355,6 +1368,11 @@ impl SelfTest {
                     run: step_surrogate,
                 },
                 Step {
+                    name: "web_compat",
+                    timeout: second(30),
+                    run: step_web_compat,
+                },
+                Step {
                     name: "tab_proxy_routes_through_the_gateway",
                     timeout: second(40),
                     run: step_tab_proxy,
@@ -1607,6 +1625,7 @@ impl SelfTest {
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             surrogate_tab: None,
+            compat_tab: None,
             find_phase: 0,
             dialog_tab: None,
             dialog_left: None,
@@ -1892,6 +1911,46 @@ fn step_upgrade_bookmark(test: &mut SelfTest, app: &mut App, _first: bool) -> Po
         "profile {} retained its bookmark on the toolbar",
         app.core.profile.id
     ))
+}
+
+fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(all(windows, target_arch = "x86_64", feature = "cef-engine")) {
+        return Poll::Skip("Windows x64 CEF platform probe".into());
+    }
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no main window".into());
+    };
+    if first {
+        test.compat_tab = Some(win.open_tab(
+            &mut app.core,
+            &test.server.url("/compat/index.html"),
+            crate::tabs::InsertAt::End,
+            true,
+            None,
+            crate::tabs::DEFAULT_CONTEXT,
+        ));
+        return Poll::Pending;
+    }
+    let Some((id, tab)) = test
+        .compat_tab
+        .and_then(|id| win.strip.get(id).map(|tab| (id, tab)))
+    else {
+        return Poll::Fail("compatibility tab disappeared".into());
+    };
+    test.progress = Some(tab.title.clone());
+    let result = if tab.title == "compat ok" {
+        Poll::Pass(
+            "localStorage and IndexedDB round trips, WASM execution, service worker reply".into(),
+        )
+    } else if tab.title.starts_with("compat failed:") {
+        Poll::Fail(tab.title.clone())
+    } else {
+        return Poll::Pending;
+    };
+    win.close_tab(&mut app.core, id);
+    result
 }
 
 fn step_geometry(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
