@@ -230,7 +230,7 @@ enum Waiting {
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
     Login(AuthCallback),
-    Download(BeforeDownloadCallback),
+    Download(u32, BeforeDownloadCallback),
 }
 
 /// A key pressed in the page, offered to the browser before the page.
@@ -461,6 +461,7 @@ struct Shared {
     waiting: RefCell<HashMap<u64, Waiting>>,
     /// What controls each running download (its latest callback).
     downloads: RefCell<HashMap<u32, DownloadItemCallback>>,
+    download_targets: RefCell<HashMap<u32, PathBuf>>,
     devtools: RefCell<HashMap<i32, DevtoolsDone>>,
     next_devtools: Cell<i32>,
     /// Held while DevTools answers are wanted.
@@ -509,7 +510,7 @@ fn refuse(waiting: Waiting) {
         Waiting::Files(callback) => callback.cancel(),
         Waiting::Login(callback) => callback.cancel(),
         // Not continued: CEF drops the download.
-        Waiting::Download(_) => {}
+        Waiting::Download(..) => {}
     }
 }
 
@@ -850,13 +851,14 @@ wrap_download_handler! {
                 DownloadDecision::Save(path) => {
                     if let Some(callback) = callback {
                         // Saved there, and no dialog of the engine's.
+                        self.shared.download_targets.borrow_mut().insert(item.id(), path.clone());
                         let path = download_target(&path);
                         callback.cont(Some(&path), 0);
                     }
                 }
                 DownloadDecision::Ask => {
                     if let Some(callback) = callback {
-                        let request = self.shared.wait(Waiting::Download(callback.clone()));
+                        let request = self.shared.wait(Waiting::Download(item.id(), callback.clone()));
                         self.shared.send(ViewEvent::DownloadAsk {
                             request,
                             url: offer.url,
@@ -881,20 +883,30 @@ wrap_download_handler! {
             let Some(item) = download_item else {
                 return;
             };
-            let path = CefString::from(&item.full_path()).to_string();
-            if item.is_interrupted() == 1 {
-                let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
-                tracing::debug!(download = item.id(), has_path = !path.is_empty(), received = item.received_bytes(), total = item.total_bytes(), reason = reason as i32, "CEF download interrupted");
-            }
-            if path.is_empty() {
-                // Not given a path yet (or refused).
-                return;
-            }
             let id = item.id();
             let complete = item.is_complete() == 1;
             let canceled = item.is_canceled() == 1;
             let interrupted = item.is_interrupted() == 1;
+            let path = CefString::from(&item.full_path()).to_string();
+            if interrupted {
+                let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
+                tracing::debug!(download = item.id(), has_path = !path.is_empty(), received = item.received_bytes(), total = item.total_bytes(), reason = reason as i32, "CEF download interrupted");
+            }
+            let path = if path.is_empty() {
+                // An early interruption can precede CEF creating a file.
+                // Report it using the destination the browser approved.
+                if !(interrupted || canceled) {
+                    return;
+                }
+                let Some(target) = self.shared.download_targets.borrow().get(&id).cloned() else {
+                    return;
+                };
+                target
+            } else {
+                PathBuf::from(path)
+            };
             if complete || canceled {
+                self.shared.download_targets.borrow_mut().remove(&id);
                 self.shared.downloads.borrow_mut().remove(&id);
             } else if let Some(callback) = callback {
                 self.shared.downloads.borrow_mut().insert(id, callback.clone());
@@ -903,7 +915,7 @@ wrap_download_handler! {
             self.shared.send(ViewEvent::Download(DownloadState {
                 id,
                 url: CefString::from(&item.url()).to_string(),
-                path: PathBuf::from(path),
+                path,
                 mime: CefString::from(&item.mime_type()).to_string(),
                 received: item.received_bytes(),
                 total: item.total_bytes(),
@@ -1788,6 +1800,7 @@ impl ContentView {
             next_eval: Cell::new(1),
             waiting: RefCell::default(),
             downloads: RefCell::default(),
+            download_targets: RefCell::default(),
             next_waiting: Cell::new(1),
             devtools: RefCell::default(),
             next_devtools: Cell::new(1),
@@ -2150,8 +2163,12 @@ impl ContentView {
     pub fn save_download(&self, request: u64, path: Option<PathBuf>) {
         let waiting = self.shared.waiting.borrow_mut().remove(&request);
         match waiting {
-            Some(Waiting::Download(callback)) => {
+            Some(Waiting::Download(id, callback)) => {
                 if let Some(path) = path {
+                    self.shared
+                        .download_targets
+                        .borrow_mut()
+                        .insert(id, path.clone());
                     let path = download_target(&path);
                     callback.cont(Some(&path), 0);
                 }
