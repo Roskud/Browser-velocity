@@ -5782,7 +5782,7 @@ fn renderer_ids(core: &super::Core) -> Vec<u32> {
 /// A dozen tabs opened at once behind the one in front (as from a folder of
 /// bookmarks), loaded, and closed again: the browser keeps responding all
 /// along, and the tab in front keeps the keyboard.
-fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
     const COUNT: usize = 12;
     let Some(window) = main_window_id(&app.windows, test.first_tab) else {
         return Poll::Fail("no window".into());
@@ -5791,7 +5791,18 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some(win) = app.windows.get_mut(&window) else {
         return Poll::Fail("no window".into());
     };
-    if first {
+    if test.dozen_tabs.is_none() {
+        // The previous step may have consumed the spare. Its replacement
+        // belongs in the baseline, not among the twelve temporary tabs.
+        // Wait for the scheduler even if it decides against preloading
+        // (e.g. under memory pressure).
+        if core.spare_wanted
+            || app.spare_due.is_some()
+            || (win.has_spare_view() && !win.spare_view_is_idle())
+        {
+            test.progress = Some("waiting for spare view scheduling before PID baseline".into());
+            return Poll::Pending;
+        }
         let renderers = renderer_ids(core);
         let stalls_before = super::watchdog::stalls().len();
         let started = Instant::now();
