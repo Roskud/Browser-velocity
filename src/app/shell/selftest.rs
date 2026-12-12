@@ -674,12 +674,23 @@ fn serve(
             "Content-Disposition: attachment; filename=\"velocity-selftest.bin\"\r\n",
             DOWNLOAD_BODY.to_vec(),
         ),
+        "/download-cut-short" => (
+            "200 OK",
+            "application/octet-stream",
+            "Content-Disposition: attachment; filename=\"velocity-cut-short.bin\"\r\n",
+            vec![0; 64 * 1024],
+        ),
         _ => ("404 Not Found", "text/plain", "", b"not found".to_vec()),
     };
     let mut stream = stream;
+    let advertised_len = if path == "/download-cut-short" {
+        body.len() * 2
+    } else {
+        body.len()
+    };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+        advertised_len
     );
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&body);
@@ -1289,6 +1300,11 @@ impl SelfTest {
                     name: "download",
                     timeout: second(30),
                     run: step_download,
+                },
+                Step {
+                    name: "cut_short_download_stops_showing_progress",
+                    timeout: second(30),
+                    run: step_cut_short_download,
                 },
                 Step {
                     name: "program_download_ends_or_waits_for_a_decision",
@@ -10217,6 +10233,53 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         other => Poll::Fail(format!("download ended as {other:?}: {:?}", row.error)),
+    }
+}
+
+fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    if !cfg!(windows) {
+        return Poll::Skip("requires the Windows CEF download handler".into());
+    }
+    if first {
+        let Some(tab) = test.first_tab else {
+            return Poll::Fail("no tab".into());
+        };
+        let Some(win) =
+            main_window_id(&app.windows, Some(tab)).and_then(|id| app.windows.get_mut(&id))
+        else {
+            return Poll::Fail("no window".into());
+        };
+        win.navigate_input(
+            &mut app.core,
+            tab,
+            &test.server.url("/download-cut-short"),
+            false,
+        );
+        return Poll::Pending;
+    }
+    let rows = app
+        .core
+        .db
+        .call(|conn| crate::downloads::list(conn, "velocity-cut-short", 1, 0, false))
+        .unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Poll::Pending;
+    };
+    use crate::downloads::DownloadState;
+    match (row.state, row.error.as_deref()) {
+        (DownloadState::Paused, Some(error)) => {
+            app.core.queue(super::state::AppAction::ControlDownload {
+                row: row.id,
+                action: crate::webview::host::DownloadAction::Cancel,
+            });
+            Poll::Pass(format!(
+                "the partial response interrupted the download: {error}"
+            ))
+        }
+        (DownloadState::Completed, _) => {
+            Poll::Fail("saved the truncated response as complete".into())
+        }
+        _ => Poll::Pending,
     }
 }
 
