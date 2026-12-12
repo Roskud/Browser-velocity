@@ -143,7 +143,11 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
         request: request.parse().ok()?,
         allow: decided == Some(true),
         remember: decided
-            .filter(|_| !origin.is_empty() && !kind.is_empty())
+            .filter(|_| {
+                !origin.is_empty()
+                    && !kind.is_empty()
+                    && !matches!(kind, "screen" | "camera_and_microphone")
+            })
             .map(|_| (origin.to_string(), kind.to_string())),
     })
 }

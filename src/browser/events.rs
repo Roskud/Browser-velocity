@@ -1423,7 +1423,10 @@ impl BrowserWindow {
         kind: String,
         user_initiated: bool,
     ) {
-        if matches!(kind.as_str(), "camera" | "microphone") {
+        if matches!(
+            kind.as_str(),
+            "camera" | "microphone" | "camera_and_microphone" | "screen"
+        ) {
             // A call, or a recording: the tab is not to be put to sleep while
             // its page is there (see `TabActivity::is_capturing`).
             self.nav.entry(id).or_default().media_capture = true;
@@ -1435,7 +1438,15 @@ impl BrowserWindow {
             self.resolve_permission(id, request, Some(false));
             return;
         }
-        let stored = effective_stored_permission(core.permission_for(&site, &kind), self.private);
+        let decision = match kind.as_str() {
+            "screen" => None,
+            "camera_and_microphone" => combined_capture_permission(
+                core.permission_for(&site, "camera"),
+                core.permission_for(&site, "microphone"),
+            ),
+            _ => core.permission_for(&site, &kind),
+        };
+        let stored = effective_stored_permission(decision, self.private);
         if let Some(allow) = stored {
             self.resolve_permission(id, request, Some(allow));
             return;
@@ -2718,6 +2729,14 @@ fn stale_error_page_for(tab_has_error: bool, tab_url: &str, download_url: &str) 
     tab_has_error && navigation::host_of(tab_url) == navigation::host_of(download_url)
 }
 
+fn combined_capture_permission(camera: Option<bool>, microphone: Option<bool>) -> Option<bool> {
+    match (camera, microphone) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 /// What a stored permission decision should count for, given whether the
 /// window asking is private. A private window never persists one of its own
 /// (`handlers::ui`'s `infobar_action` already refuses to write one for it),
@@ -2843,6 +2862,21 @@ impl BrowserWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_capture_respects_each_device_decision() {
+        for other in [Some(true), Some(false), None] {
+            assert_eq!(combined_capture_permission(Some(false), other), Some(false));
+            assert_eq!(combined_capture_permission(other, Some(false)), Some(false));
+        }
+        assert_eq!(
+            combined_capture_permission(Some(true), Some(true)),
+            Some(true)
+        );
+        assert_eq!(combined_capture_permission(None, Some(true)), None);
+        assert_eq!(combined_capture_permission(Some(true), None), None);
+        assert_eq!(combined_capture_permission(None, None), None);
+    }
 
     #[test]
     fn a_private_window_never_acts_on_a_stored_permission_decision() {

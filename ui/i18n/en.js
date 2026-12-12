@@ -525,6 +525,8 @@ export default {
   "permission.allow": "Allow",
   "permission.block": "Block",
   "permission.ask.camera": "{site} wants to use your camera",
+  "permission.ask.camera_and_microphone": "{site} wants to use your camera and microphone this time",
+  "permission.ask.screen": "{site} wants to share your screen",
   "permission.kind.camera": "Camera",
   "permission.ask.microphone": "{site} wants to use your microphone",
   "permission.kind.microphone": "Microphone",

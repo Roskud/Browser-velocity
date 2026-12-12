@@ -529,6 +529,8 @@ export default {
   "permission.allow": "Разрешить",
   "permission.block": "Запретить",
   "permission.ask.camera": "{site} запрашивает доступ к камере",
+  "permission.ask.camera_and_microphone": "{site} запрашивает разовый доступ к камере и микрофону",
+  "permission.ask.screen": "{site} запрашивает демонстрацию экрана",
   "permission.kind.camera": "Камера",
   "permission.ask.microphone": "{site} запрашивает доступ к микрофону",
   "permission.kind.microphone": "Микрофон",

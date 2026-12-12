@@ -142,6 +142,12 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 
 ## Сквозной самотест
 
+Шаг `web_compat` на Windows x64 проверяет чтение после записи в localStorage
+и IndexedDB, выполнение WebAssembly и ответ Service Worker через MessageChannel.
+Модульный тест `combined_capture_respects_each_device_decision` проверяет
+все сочетания решений для камеры и микрофона. Для проверки реального звонка
+нужны устройства и отдельный ручной прогон с демонстрацией экрана.
+
 Перед публикацией Windows-релиза самотест должен подтвердить поддержку
 H.264 и AAC через Media Source Extensions, декодирование кадров из MP4 и
 получение аудиосигнала AAC через Web Audio. Проверка обязательна для сборки

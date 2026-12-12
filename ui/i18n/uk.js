@@ -525,6 +525,8 @@ export default {
   "permission.allow": "Дозволити",
   "permission.block": "Заборонити",
   "permission.ask.camera": "{site} запитує доступ до камери",
+  "permission.ask.camera_and_microphone": "{site} запитує одноразовий доступ до камери й мікрофона",
+  "permission.ask.screen": "{site} запитує показ екрана",
   "permission.kind.camera": "Камера",
   "permission.ask.microphone": "{site} запитує доступ до мікрофона",
   "permission.kind.microphone": "Мікрофон",
