@@ -333,6 +333,7 @@ jobs:
           $step = $report.steps | Where-Object { $_.name -eq 'a_video_is_recorded_and_played' }
           Write-Host $step.detail
           if ($step.detail -notmatch 'h264\+ aac\+') { Write-Host "::error::the engine built with codecs does not play H.264 and AAC"; exit 1 }
+          if ($step.detail -notmatch 'MP4 H\.264/AAC: decoded;') { Write-Host "::error::the engine did not decode the H.264 and AAC fixtures"; exit 1 }
 
       # A user's start: the browser opens on a profile where extensions are
       # installed (and start as they do, a page of welcome or a window of
@@ -784,6 +785,13 @@ jobs:
           $finished = $run.WaitForExit(360000)
           if (-not $finished) { $run.Kill(); $run.WaitForExit() }
           if (Test-Path $report) { Copy-Item $report 'dist\selftest-report-installed.json' }
+          if ($finished -and $run.ExitCode -eq 0 -and $env:VELOCITY_CEF_CODECS -eq '1') {
+            $media = (Get-Content $report -Raw | ConvertFrom-Json).steps | Where-Object { $_.name -eq 'a_video_is_recorded_and_played' }
+            Write-Host "Installed media test: $($media.detail)"
+            if ($media.status -ne 'pass' -or $media.detail -notmatch 'h264\+ aac\+' -or $media.detail -notmatch 'MP4 H\.264/AAC: decoded;') {
+              Fail 'the installed browser did not confirm H.264 and AAC support and decoding'
+            }
+          }
           # The browser's own log explains a failed step; it goes into the artifact.
           $log = Join-Path $data 'logs\velocity.log'
           if (Test-Path $log) { Copy-Item $log 'dist\selftest-browser-installed.log' }
