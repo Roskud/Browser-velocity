@@ -461,6 +461,21 @@ fn serve(
             "",
             AD_RULES_PAGE.as_bytes().to_vec(),
         ),
+        "/ad-frame" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            br#"<!doctype html><div class="velocity-ad-box" id="ad">embedded</div>
+            <script>
+            const report = () => parent.postMessage(
+                getComputedStyle(document.getElementById("ad")).display,
+                "http://127.0.0.1:" + location.port);
+            // CEF delivers the stylesheet asynchronously, possibly after load.
+            new MutationObserver(report).observe(document.documentElement,
+                { childList: true, subtree: true });
+            addEventListener("load", report);
+            </script>"#.to_vec(),
+        ),
         "/with-tracker" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -1809,6 +1824,9 @@ impl SelfTest {
                 "blob_download_with_unicode_name",
                 "data_download_with_unicode_name",
                 "cut_short_download_can_be_resumed",
+                "ad_rules_block_paths_and_hide_elements",
+                "third_party_tracker_is_blocked",
+                "blocked_tag_manager_still_calls_back",
                 "web_compat",
                 "webauthn_signs_in_with_a_passkey_in_a_tab",
                 "a_pdf_opens_in_its_tab",
@@ -10884,7 +10902,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
 /// nothing reaches the tag manager's host (the answer is the browser's own).
 fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
-        return Poll::Skip("request blocking is wired for WebView2 only".into());
+        return Poll::Skip("requires Windows CEF request filtering".into());
     }
     let core = &mut app.core;
     let Some(win) =
@@ -10928,11 +10946,21 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 /// would hide.
 const AD_RULES_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Ad Rules</title></head>
 <body><div class="velocity-ad-box" id="box">an ad</div><div id="kept">kept</div>
-<img src="/velocity-ad/pixel.png"><img src="/ok"></body></html>"#;
+<img src="/velocity-ad/pixel.png"><img src="/ok">
+<script>
+const frame = document.createElement("iframe");
+const origin = "http://localhost:" + location.port;
+addEventListener("message", event => {
+    if (event.source === frame.contentWindow && event.origin === origin)
+        document.body.dataset.embedded = event.data;
+});
+frame.src = origin + "/ad-frame";
+document.body.append(frame);
+</script></body></html>"#;
 
 /// The rules of the step: a rule of a path (on the site's own host, which no
 /// host rule could block) and a cosmetic rule of the site.
-const AD_RULES: &str = "/velocity-ad/*\n127.0.0.1##.velocity-ad-box\n";
+const AD_RULES: &str = "/velocity-ad/*\n127.0.0.1,localhost##.velocity-ad-box\n";
 
 /// Rules of filter lists in a real engine: a path rule stops the site's own
 /// request, a cosmetic rule hides its box, and the rest of the page stays.
@@ -10980,21 +11008,48 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let done = |win: &mut BrowserWindow, core: &mut super::Core, poll: Poll| {
         win.close_tab(core, tab);
         win.activate_tab(core, front);
+        core.filter.set_site_protection("127.0.0.1", true);
         core.filter.set_custom_rules("");
         poll
     };
+    if check.since.elapsed() > Duration::from_secs(20) {
+        return done(
+            win,
+            core,
+            Poll::Fail(format!("shield phase {} did not finish", check.phase)),
+        );
+    }
     let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
     if let Some(answer) = answer {
         let text: String = serde_json::from_str(&answer).unwrap_or(answer);
         let seen: Value = serde_json::from_str(&text).unwrap_or_default();
         let ad = test.server.requests_for("/velocity-ad/pixel.png");
         let ok = test.server.requests_for("/ok") > check.downloads_before;
-        if seen["box"] == "none" && seen["kept"] != "none" && ad == 0 && ok {
+        if check.phase == 0
+            && seen["box"] == "none"
+            && seen["embedded"] == "none"
+            && seen["kept"] == "block"
+            && ad == 0
+            && ok
+        {
+            check.phase = 1;
+            check.downloads_before = test.server.requests_for("/ok");
+            core.filter.set_site_protection("127.0.0.1", false);
+            win.navigate_input(core, tab, &test.server.url("/ad-rules?shield=off"), true);
+            return Poll::Pending;
+        }
+        if check.phase == 1
+            && seen["box"] == "block"
+            && seen["embedded"] == "block"
+            && seen["kept"] == "block"
+            && ad == 1
+            && ok
+        {
             return done(
                 win,
                 core,
                 Poll::Pass(format!(
-                    "the site's own ad request was not made, its box was hidden ({text}), the rest of the page stayed"
+                    "shield blocked the ad and hid both boxes; with the site exception the ad loaded and both boxes returned ({text})"
                 )),
             );
         }
@@ -11008,13 +11063,17 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             );
         }
     }
-    if check.since.elapsed() < Duration::from_millis(1500) {
+    if win
+        .strip
+        .get(tab)
+        .is_none_or(|page| page.loading || page.title != "Velocity Ad Rules")
+    {
         return Poll::Pending;
     }
     if let Some(view) = win.view(tab) {
         let slot = check.answer.clone();
         view.eval_with_result(
-            "JSON.stringify({ box: getComputedStyle(document.getElementById('box')).display, kept: getComputedStyle(document.getElementById('kept')).display })",
+            "JSON.stringify({ box: getComputedStyle(document.getElementById('box')).display, kept: getComputedStyle(document.getElementById('kept')).display, embedded: document.body.dataset.embedded })",
             move |answer| {
                 if let Ok(mut slot) = slot.lock() {
                     *slot = Some(answer);
@@ -11027,7 +11086,7 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 
 fn step_blocking(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
-        return Poll::Skip("request blocking is wired for WebView2 only".into());
+        return Poll::Skip("requires Windows CEF request filtering".into());
     }
     let port = test.server.port;
     let core = &mut app.core;
