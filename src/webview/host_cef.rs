@@ -1364,9 +1364,28 @@ fn tab_event(
                     total_bytes: download.total,
                 }));
             }
-            let interrupted = download
-                .interrupted
-                .map(|reason| format!("interrupted ({reason})"));
+            let interrupted = download.interrupted.map(|reason| {
+                // CEF uses Chromium's codes. Translate to the keys
+                // shared by the downloads page and toolbar popup.
+                match reason {
+                    1 | 10 | 13..=15 => "file",
+                    2 => "access_denied",
+                    3 => "disk_full",
+                    5 => "name_too_long",
+                    6 => "too_large",
+                    7 => "virus",
+                    11 => "policy",
+                    12 => "security_check",
+                    20 | 22 | 24 => "network",
+                    21 => "timeout",
+                    23 | 30 | 31 => "server",
+                    33 => "server_file",
+                    34 | 36 => "no_permission",
+                    35 => "certificate",
+                    _ => return format!("cef_interrupt_reason_{reason}"),
+                }
+                .to_owned()
+            });
             if download.complete || download.canceled {
                 state.downloads.borrow_mut().remove(&download.id);
                 shared
