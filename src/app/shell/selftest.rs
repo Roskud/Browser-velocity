@@ -2615,8 +2615,7 @@ fn step_prepared_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         // The prepared view has been idle for a moment, as it is in use:
         // it is made while the window is idle and taken some time later.
         1 => {
-            if !win.spare_view_is_idle() || test.step_started.elapsed() < Duration::from_millis(700)
-            {
+            if !win.spare_view_is_idle() {
                 return Poll::Pending;
             }
             let before = core.metrics.counters();

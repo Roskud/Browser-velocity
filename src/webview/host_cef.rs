@@ -1898,6 +1898,10 @@ impl ContentView {
         true
     }
 
+    pub(crate) fn document_ready(&self) -> bool {
+        self.view.document_ready()
+    }
+
     /// Known trackers are the content filter's to block; the level also
     /// sets what Chromium does itself (see [`apply_tracking`]).
     pub fn set_tracking_prevention(&self, level: crate::settings::TrackingLevel) {

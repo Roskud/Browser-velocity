@@ -1983,6 +1983,11 @@ impl ContentView {
         self.shared.browser.borrow().is_some()
     }
 
+    pub(crate) fn document_ready(&self) -> bool {
+        let browser = self.shared.browser.borrow().clone();
+        browser.is_some_and(|browser| browser.has_document() != 0 && browser.is_loading() == 0)
+    }
+
     /// Browser navigation takes precedence over the old document's pending
     /// dialogs and HTTP authentication. Their callbacks can hold a navigation
     /// before CEF reports the new document or resets the dialog state.

@@ -1116,9 +1116,15 @@ impl BrowserWindow {
 
     /// Is the spare view there and done with its start-up work?
     pub fn spare_view_is_idle(&self) -> bool {
-        self.spare
-            .as_ref()
-            .is_some_and(|view| view.filters_settled())
+        self.spare.as_ref().is_some_and(|view| {
+            // CEF creates the browser asynchronously. The initial about:blank
+            // must commit before its renderer belongs to the idle baseline.
+            #[cfg(windows)]
+            if !view.document_ready() {
+                return false;
+            }
+            view.filters_settled()
+        })
     }
 
     /// Takes a tab's WebView away from it. The view is destroyed - unless it
