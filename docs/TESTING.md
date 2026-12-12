@@ -147,6 +147,18 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 аудиосигнала и показанных кадров на односекундных образцах FFmpeg
 (`sine` и `testsrc2`), затем проверяет чтение после записи в localStorage
 и IndexedDB, выполнение WebAssembly и ответ Service Worker через MessageChannel.
+Самотест сравнивает User-Agent и Client Hints на сервере и в JavaScript
+с версией Chromium из загруженной библиотеки. Встроенный фрейм на `localhost`
+обменивается сообщениями с родителем на `127.0.0.1`. Сервер должен получить
+случайное значение cookie с атрибутами `Secure; SameSite=None; Partitioned`
+и не получить cookie `SameSite=Strict`. Это не проверяет изоляцию между
+двумя разными верхними сайтами или возврат из отдельного окна OAuth.
+
+Шаги `download` и `blob_download_with_unicode_name` проверяют каталог,
+кириллическое имя и содержимое файла из HTTP-ответа и Blob соответственно.
+После обрыва `cut_short_download_can_be_resumed` проверяет исходное имя
+и все 65 536 байт возобновлённой загрузки.
+
 Модульный тест `combined_capture_respects_each_device_decision` проверяет
 все сочетания решений для камеры и микрофона. Для проверки реального звонка
 нужны устройства и отдельный ручной прогон с демонстрацией экрана.
