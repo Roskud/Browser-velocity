@@ -189,6 +189,8 @@ pub struct Core {
     /// icons: the toolbar is sent the bar (and the icons, apart from the
     /// items) only when it changed, not with every state.
     pub bookmarks_rev: u64,
+    /// The bar's first database query completed successfully, even if empty.
+    pub bookmarks_loaded: bool,
     /// Are there bookmarks outside the bar? Then the bar offers the folder
     /// that holds them.
     pub bookmarks_other: bool,
@@ -401,6 +403,7 @@ impl Core {
             favicon_order: VecDeque::new(),
             bookmarks_bar: Vec::new(),
             bookmarks_rev: 0,
+            bookmarks_loaded: false,
             bookmarks_other: false,
             default_network,
             started: Instant::now(),

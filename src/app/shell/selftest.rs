@@ -1986,7 +1986,9 @@ fn step_upgrade_bookmark(test: &mut SelfTest, app: &mut App, _first: bool) -> Po
     let shown = win.chrome_bookmarks() as usize;
     let bar = &app.core.bookmarks_bar;
     test.progress = Some(format!("{} bookmarks loaded, {shown} shown", bar.len()));
-    if app.core.bookmarks_rev == 0 || shown != bar.len() {
+    // Startup favicon loading also increments bookmarks_rev, before the
+    // bookmark query returns. Two empty lists at that point prove nothing.
+    if !app.core.bookmarks_loaded || shown != bar.len() {
         return Poll::Pending;
     }
     if !bar.iter().any(|item| {

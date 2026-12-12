@@ -1241,6 +1241,7 @@ impl App {
             |app, result| {
                 let Ok((items, other)) = result else { return };
                 app.core.bookmarks_other = other;
+                app.core.bookmarks_loaded = true;
                 // The sites' icons go apart from the items (see
                 // `Core::bookmark_icons`).
                 app.core.bookmarks_bar = items
