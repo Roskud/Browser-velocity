@@ -486,6 +486,11 @@ impl Infobars {
         );
     }
 
+    #[cfg(any(windows, test))]
+    pub fn permission_gone(&mut self, tab: TabId, request: u64) -> bool {
+        self.remove_tagged(&permission_tag(tab, request))
+    }
+
     /// Takes the bar `id` away.
     pub fn remove(&mut self, id: u64) -> Option<Infobar> {
         let index = self.bars.iter().position(|bar| bar.id == id)?;
@@ -558,6 +563,20 @@ impl Infobars {
 #[cfg(test)]
 mod dialog_tests {
     use super::*;
+
+    #[test]
+    fn withdrawn_permission_only_removes_the_matching_tab_and_request() {
+        let mut bars = Infobars::default();
+        for (tab, request) in [(3, 9), (3, 10), (4, 9)] {
+            assert!(bars.ask_permission(tab, request, "https://example.com", "clipboard_read"));
+        }
+        assert!(bars.permission_gone(3, 9));
+        assert!(!bars.permission_gone(3, 9));
+        assert_eq!(bars.shown(Some(3)).count(), 1);
+        assert!(bars.permission_gone(3, 10));
+        assert!(bars.permission_gone(4, 9));
+        assert!(bars.is_empty());
+    }
 
     #[test]
     fn a_dialog_the_engine_took_back_leaves_its_tab() {

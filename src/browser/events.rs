@@ -675,6 +675,12 @@ impl BrowserWindow {
                     self.mark_dirty();
                 }
             }
+            #[cfg(windows)]
+            ViewEvent::PermissionGone { request } => {
+                if self.infobars.permission_gone(id, request) {
+                    self.mark_dirty();
+                }
+            }
             ViewEvent::DialogGone { request } => {
                 // The page went on: its question is gone from the tab.
                 if self.infobars.dialog_gone(id, request) {

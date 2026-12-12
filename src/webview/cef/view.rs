@@ -88,6 +88,10 @@ pub enum ViewEvent {
         url: String,
     },
     Download(DownloadState),
+    /// The engine withdrew an unanswered permission prompt.
+    PermissionGone {
+        id: u64,
+    },
     /// The page wants a permission (camera, microphone, location,
     /// notifications...): answered with [`ContentView::resolve_permission`].
     Permission {
@@ -224,7 +228,7 @@ pub enum EditCommand {
 
 /// A question of the page's that waits for the browser's answer.
 enum Waiting {
-    Permission(PermissionPromptCallback),
+    Permission(u64, PermissionPromptCallback),
     Media(MediaAccessCallback, u32),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
@@ -503,7 +507,7 @@ impl Shared {
 
 fn refuse(waiting: Waiting) {
     match waiting {
-        Waiting::Permission(callback) => callback.cont(PermissionRequestResult::DENY),
+        Waiting::Permission(_, callback) => callback.cont(PermissionRequestResult::DENY),
         Waiting::Media(callback, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
@@ -985,7 +989,7 @@ wrap_permission_handler! {
         fn on_show_permission_prompt(
             &self,
             _browser: Option<&mut Browser>,
-            _prompt_id: u64,
+            prompt_id: u64,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
@@ -997,13 +1001,31 @@ wrap_permission_handler! {
                 callback.cont(PermissionRequestResult::DENY);
                 return 1;
             };
-            let id = self.shared.wait(Waiting::Permission(callback.clone()));
+            let id = self.shared.wait(Waiting::Permission(prompt_id, callback.clone()));
             self.shared.send(ViewEvent::Permission {
                 id,
                 origin: text(requesting_origin),
                 kind,
             });
             1
+        }
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            // CEF also notifies us when we answered the prompt ourselves.
+            // In that case resolve_permission already took the callback.
+            let request = self.shared.waiting.borrow().iter().find_map(|(&id, waiting)| {
+                matches!(waiting, Waiting::Permission(prompt, _) if *prompt == prompt_id)
+                    .then_some(id)
+            });
+            if let Some(id) = request {
+                let withdrawn = self.shared.waiting.borrow_mut().remove(&id);
+                drop(withdrawn);
+                self.shared.send(ViewEvent::PermissionGone { id });
+            }
         }
     }
 }
@@ -2139,7 +2161,7 @@ impl ContentView {
     pub fn resolve_permission(&self, id: u64, allow: Option<bool>) {
         let waiting = self.shared.waiting.borrow_mut().remove(&id);
         match waiting {
-            Some(Waiting::Permission(callback)) => callback.cont(match allow {
+            Some(Waiting::Permission(_, callback)) => callback.cont(match allow {
                 Some(true) => PermissionRequestResult::ACCEPT,
                 Some(false) => PermissionRequestResult::DENY,
                 None => PermissionRequestResult::DISMISS,

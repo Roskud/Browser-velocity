@@ -211,6 +211,11 @@ pub enum ViewEvent {
     LoginGone {
         request: u64,
     },
+    /// Chromium withdrew an outstanding prompt before the user answered.
+    #[cfg(windows)]
+    PermissionGone {
+        request: u64,
+    },
     /// A site asked for a permission; answered with `resolve_permission`.
     Permission {
         request: u64,

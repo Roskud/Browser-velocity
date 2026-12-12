@@ -1475,6 +1475,7 @@ fn tab_event(
             default_text,
         }),
         Cef::DialogGone { id } => sink.send(ViewEvent::DialogGone { request: id }),
+        Cef::PermissionGone { id } => sink.send(ViewEvent::PermissionGone { request: id }),
         Cef::LoginGone { id } => sink.send(ViewEvent::LoginGone { request: id }),
         Cef::FileDialog {
             id,
