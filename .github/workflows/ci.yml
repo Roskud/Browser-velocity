@@ -753,6 +753,14 @@ jobs:
           if ($install.ExitCode -ne 0) { Fail "the installer exited with code $($install.ExitCode)" }
           if (-not (Test-Path $exe)) { Fail 'velocity.exe was not installed' }
           if (-not (Test-Path (Join-Path $target 'uninstall.exe'))) { Fail 'no uninstaller was installed' }
+          foreach ($file in @('velocity.exe', 'libcef.dll', 'chrome_elf.dll')) {
+            $installedFile = Join-Path $target $file
+            $testedFile = Join-Path 'target\release' $file
+            if (-not (Test-Path -LiteralPath $installedFile -PathType Leaf)) { Fail "$file was not installed" }
+            if ((Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $testedFile).Hash) {
+              Fail "Installed $file differs from the build that passed the self-test"
+            }
+          }
           # A signed build installs signed files: the browser, and the
           # uninstaller that the installer writes out.
           if ((Get-Content dist\signing.json -Raw | ConvertFrom-Json).signed) {
