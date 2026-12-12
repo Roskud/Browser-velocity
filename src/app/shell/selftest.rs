@@ -656,6 +656,18 @@ fn serve(
             "",
             SMOOTH_PAGE.as_bytes().to_vec(),
         ),
+        "/h264-test.mp4" => (
+            "200 OK",
+            "video/mp4",
+            "",
+            include_bytes!("fixtures/h264-test.mp4").to_vec(),
+        ),
+        "/aac-test.m4a" => (
+            "200 OK",
+            "audio/mp4",
+            "",
+            include_bytes!("fixtures/aac-test.m4a").to_vec(),
+        ),
         "/move-page" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -6292,6 +6304,29 @@ const MEDIA_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><t
 <body><canvas id="c" width="320" height="180"></canvas><video id="v" muted playsinline width="320" height="180"></video>
 <script>
 window.__media = { stage: "recording" };
+window.__mp4 = "pending";
+Promise.all([
+  new Promise((resolve, reject) => {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    document.body.append(video);
+    video.onerror = () => reject(new Error("H.264 playback error"));
+    video.onended = () => resolve(video.videoWidth === 64 && video.getVideoPlaybackQuality().totalVideoFrames > 0);
+    video.src = "/h264-test.mp4";
+    video.play().catch(reject);
+  }),
+  (async () => {
+    const context = new AudioContext();
+    try {
+      const response = await fetch("/aac-test.m4a");
+      if (!response.ok) throw new Error("AAC fixture unavailable");
+      const audio = await context.decodeAudioData(await response.arrayBuffer());
+      return audio.duration >= 0.9 && audio.getChannelData(0).some(sample => Math.abs(sample) > 0.01);
+    } finally { await context.close(); }
+  })(),
+]).then(results => { window.__mp4 = results.every(Boolean) ? "decoded" : "invalid output"; },
+        error => { window.__mp4 = String(error); });
 window.__drm = "widevine?";
 if (navigator.requestMediaKeySystemAccess) {
   navigator.requestMediaKeySystemAccess("com.widevine.alpha", [
@@ -6373,13 +6408,17 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let text: String = serde_json::from_str(&answer).unwrap_or(answer);
         let report: Value = serde_json::from_str(&text).unwrap_or_default();
         let stage = report["stage"].as_str().unwrap_or("");
-        if stage == "done" || stage == "failed" || check.since.elapsed() > Duration::from_secs(20) {
+        let mp4 = report["mp4"].as_str().unwrap_or("pending");
+        if (stage == "done" && mp4 != "pending")
+            || stage == "failed"
+            || check.since.elapsed() > Duration::from_secs(20)
+        {
             let (tab, front) = (check.tab, check.front);
             win.close_tab(core, tab);
             win.activate_tab(core, front);
             let number = |key: &str| report[key].as_i64().unwrap_or(-1);
             let line = format!(
-                "a video of {} bytes was recorded and played: {} ms in 1.5 s, {} frame(s) painted, {} decoded, {} dropped, {} px wide; formats through Media Source: {}",
+                "a video of {} bytes was recorded and played: {} ms in 1.5 s, {} frame(s) painted, {} decoded, {} dropped, {} px wide; formats through Media Source: {}; MP4 H.264/AAC: {mp4}",
                 number("bytes"),
                 number("time"),
                 number("painted"),
@@ -6452,7 +6491,7 @@ fn widevine_folder() -> String {
 const MEDIA_REPORT: &str = r#"JSON.stringify(Object.assign({}, window.__media || {}, { codecs: Object.entries({
   h264: 'video/mp4; codecs="avc1.42E01E"', aac: 'audio/mp4; codecs="mp4a.40.2"', hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
   vp9: 'video/webm; codecs="vp9"', av1: 'video/mp4; codecs="av01.0.05M.08"', opus: 'audio/webm; codecs="opus"'
-}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") + " " + window.__drm }))"#;
+}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") + " " + window.__drm, mp4: window.__mp4 }))"#;
 
 /// Two fields: the first has the keyboard.
 const CLIPBOARD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Clipboard</title></head>

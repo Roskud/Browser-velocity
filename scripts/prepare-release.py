@@ -177,6 +177,7 @@ def main() -> None:
             step.get("name") == "a_video_is_recorded_and_played"
             and step.get("status") == "pass"
             and "h264+ aac+" in step.get("detail", "")
+            and "MP4 H.264/AAC: decoded;" in step.get("detail", "")
             for step in result.get("steps", [])
         ):
             fail(f"{label}: the self-test did not confirm H.264 and AAC support")

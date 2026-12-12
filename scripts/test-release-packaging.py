@@ -38,7 +38,7 @@ class ReleaseGates(unittest.TestCase):
                     "version": VERSION, "environment": {"engine": value}}
             if name == "default" or installed_codecs:
                 data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
-                                  "detail": "formats through Media Source: h264+ aac+"}]
+                                  "detail": "formats through Media Source: h264+ aac+; MP4 H.264/AAC: decoded;"}]
             (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
 
     def archive(self, *, omit=None, executable=b"the tested executable", empty=None):
