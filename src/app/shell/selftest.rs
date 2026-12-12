@@ -10527,6 +10527,12 @@ fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> P
             Poll::Pending
         }
         (DownloadState::Completed, _) if test.cut_short_resume_requested => {
+            if std::path::Path::new(&row.path) != test.download_dir.join("velocity-cut-short.bin") {
+                return Poll::Fail(format!(
+                    "resume changed the reserved filename: {}",
+                    row.path
+                ));
+            }
             match std::fs::read(&row.path) {
                 Ok(bytes) if bytes.len() == 64 * 1024 && bytes.iter().all(|byte| *byte == 0) => {
                     Poll::Pass(

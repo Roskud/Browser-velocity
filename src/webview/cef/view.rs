@@ -842,6 +842,18 @@ wrap_download_handler! {
             let Some(item) = download_item else {
                 return 0;
             };
+            // Chromium can request the destination again for the same item
+            // on each network retry. Reuse its reservation unless a file
+            // appeared there. Drop the borrow before re-entering CEF.
+            let previous = self.shared.download_targets.borrow().get(&item.id()).cloned();
+            if let Some(target) = previous.as_ref() {
+                if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    if let Some(callback) = callback {
+                        callback.cont(Some(&download_target(target)), 0);
+                    }
+                    return 1;
+                }
+            }
             let offer = DownloadOffer {
                 url: CefString::from(&item.url()).to_string(),
                 suggested_name: text(suggested_name),
@@ -851,7 +863,9 @@ wrap_download_handler! {
                 DownloadDecision::Save(path) => {
                     if let Some(callback) = callback {
                         // Saved there, and no dialog of the engine's.
-                        self.shared.download_targets.borrow_mut().insert(item.id(), path.clone());
+                        if let Some(old) = self.shared.download_targets.borrow_mut().insert(item.id(), path.clone()) {
+                            crate::downloads::release_path(&old);
+                        }
                         let path = download_target(&path);
                         callback.cont(Some(&path), 0);
                     }
