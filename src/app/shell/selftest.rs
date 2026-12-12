@@ -683,7 +683,7 @@ fn serve(
         _ => ("404 Not Found", "text/plain", "", b"not found".to_vec()),
     };
     let mut stream = stream;
-    let advertised_len = if path == "/download-cut-short" {
+    let advertised_len = if path == "/download-cut-short" && load == 1 {
         body.len() * 2
     } else {
         body.len()
@@ -859,6 +859,7 @@ pub struct SelfTest {
     /// the documents that were asked about the extension's marks answered
     /// (and how many were asked), and whether the extension got a script
     /// into a web page by asking the engine to.
+    cut_short_resume_requested: bool,
     extension_phase: u8,
     /// The user's own extensions, copied in to be run (see
     /// `step_users_extensions`): what was installed (identifier, name), the
@@ -1302,7 +1303,7 @@ impl SelfTest {
                     run: step_download,
                 },
                 Step {
-                    name: "cut_short_download_stops_showing_progress",
+                    name: "cut_short_download_can_be_resumed",
                     timeout: second(30),
                     run: step_cut_short_download,
                 },
@@ -1608,6 +1609,7 @@ impl SelfTest {
             import_cookie_value: String::new(),
             import_cookie_expires: 0,
             import_other: None,
+            cut_short_resume_requested: false,
             extension_phase: 0,
             extension_id: String::new(),
             extension_report: Arc::new(std::sync::Mutex::new(None)),
@@ -10267,14 +10269,27 @@ fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> P
     };
     use crate::downloads::DownloadState;
     match (row.state, row.error.as_deref()) {
-        (DownloadState::Paused, Some(error)) => {
+        (DownloadState::Paused, Some(_)) if !test.cut_short_resume_requested => {
+            test.cut_short_resume_requested = true;
             app.core.queue(super::state::AppAction::ControlDownload {
                 row: row.id,
-                action: crate::webview::host::DownloadAction::Cancel,
+                action: crate::webview::host::DownloadAction::Resume,
             });
-            Poll::Pass(format!(
-                "the partial response interrupted the download: {error}"
-            ))
+            Poll::Pending
+        }
+        (DownloadState::Completed, _) if test.cut_short_resume_requested => {
+            match std::fs::read(&row.path) {
+                Ok(bytes) if bytes.len() == 64 * 1024 && bytes.iter().all(|byte| *byte == 0) => {
+                    Poll::Pass(
+                        "the interrupted download resumed and saved the full response".into(),
+                    )
+                }
+                Ok(bytes) => Poll::Fail(format!(
+                    "resumed download saved unexpected data ({} bytes)",
+                    bytes.len()
+                )),
+                Err(err) => Poll::Fail(format!("cannot read the resumed download: {err}")),
+            }
         }
         (DownloadState::Completed, _) => {
             Poll::Fail("saved the truncated response as complete".into())
