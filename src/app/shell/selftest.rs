@@ -1132,7 +1132,7 @@ impl SelfTest {
         let net_log_dir = app.core.paths.root().join("selftest-netlog");
         std::fs::create_dir_all(&net_log_dir)?;
         let second = |n: u64| Duration::from_secs(n);
-        Ok(SelfTest {
+        let mut scenario = SelfTest {
             report_path,
             server: TestServer::start(
                 internal,
@@ -1674,7 +1674,27 @@ impl SelfTest {
             pause_hits: 0,
             pause_since: None,
             popup_phase: 0,
-        })
+        };
+        // A separate run on a previous release's profile. The normal
+        // scenario requires an empty bar and deletes its import fixtures.
+        if let Some(profile) = std::env::var_os("VELOCITY_SELFTEST_UPGRADE_PROFILE") {
+            if profile.is_empty() || profile != std::ffi::OsStr::new(&app.core.profile.id) {
+                return Err(std::io::Error::other("upgrade opened the wrong profile"));
+            }
+            scenario.steps = vec![
+                Step {
+                    name: "toolbar_document_ready",
+                    timeout: second(30),
+                    run: step_chrome_ready,
+                },
+                Step {
+                    name: "upgrade_preserves_bookmark",
+                    timeout: second(15),
+                    run: step_upgrade_bookmark,
+                },
+            ];
+        }
+        Ok(scenario)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1849,6 +1869,29 @@ fn step_chrome_ready(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll 
         Some(_) => Poll::Pending,
         None => Poll::Fail("no window".into()),
     }
+}
+
+fn step_upgrade_bookmark(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    let Some(win) = window(app) else {
+        return Poll::Fail("no window after upgrade".into());
+    };
+    let shown = win.chrome_bookmarks() as usize;
+    let bar = &app.core.bookmarks_bar;
+    test.progress = Some(format!("{} bookmarks loaded, {shown} shown", bar.len()));
+    if app.core.bookmarks_rev == 0 || shown != bar.len() {
+        return Poll::Pending;
+    }
+    if !bar.iter().any(|item| {
+        item["title"] == "Imported bar"
+            && item["url"] == "https://import-bar.velocity-selftest.invalid/"
+            && item["is_folder"] == false
+    }) {
+        return Poll::Fail("previous release's bookmark missing or changed".into());
+    }
+    Poll::Pass(format!(
+        "profile {} retained its bookmark on the toolbar",
+        app.core.profile.id
+    ))
 }
 
 fn step_geometry(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
