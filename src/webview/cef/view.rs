@@ -882,6 +882,10 @@ wrap_download_handler! {
                 return;
             };
             let path = CefString::from(&item.full_path()).to_string();
+            if item.is_interrupted() == 1 {
+                let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
+                tracing::debug!(download = item.id(), has_path = !path.is_empty(), received = item.received_bytes(), total = item.total_bytes(), reason = reason as i32, "CEF download interrupted");
+            }
             if path.is_empty() {
                 // Not given a path yet (or refused).
                 return;
