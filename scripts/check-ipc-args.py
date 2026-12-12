@@ -26,7 +26,7 @@ root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__
 ui = {}
 call_re = re.compile(r'\b(?:send|call)\(\s*"([a-z_.]+)"\s*(?:,\s*)?')
 for path in sorted((root / 'ui/js').rglob('*.js')):
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     for m in call_re.finditer(text):
         cmd = m.group(1)
         rest = text[m.end():]
@@ -86,7 +86,7 @@ rust = {}
 struct_re = re.compile(r'struct\s+(\w+)\s*\{(.*?)\n\s*\}', re.S)
 field_re = re.compile(r'^\s*(?:pub\s+)?(?:r#)?([a-z_][a-z0-9_]*)\s*:', re.M)
 for path in sorted((root / 'src').rglob('*.rs')):
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     def read_structs(source):
         found = {}
         for m in struct_re.finditer(source):
