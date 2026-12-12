@@ -32,10 +32,13 @@ class ReleaseGates(unittest.TestCase):
         self.report("Chromium (CEF)")
         self.archive()
 
-    def report(self, engine, *, installed_engine=None, ok=True):
+    def report(self, engine, *, installed_engine=None, ok=True, installed_codecs=True):
         for name, value in (("default", engine), ("installed", installed_engine or engine)):
             data = {"ok": ok, "failed": 0 if ok else 1, "passed": 1,
                     "version": VERSION, "environment": {"engine": value}}
+            if name == "default" or installed_codecs:
+                data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
+                                  "detail": "formats through Media Source: h264+ aac+"}]
             (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
 
     def archive(self, *, omit=None, executable=b"the tested executable", empty=None):
@@ -93,6 +96,10 @@ class ReleaseGates(unittest.TestCase):
     def test_non_cef_engine_is_refused(self):
         self.report("WebView2")
         self.assert_refused("did not run on Chromium/CEF")
+
+    def test_release_without_installed_codec_evidence_is_refused(self):
+        self.report("Chromium (CEF)", installed_codecs=False)
+        self.assert_refused("installed copy: the self-test did not confirm H.264 and AAC support")
 
     def test_cef_without_a_zip_is_refused(self):
         (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()

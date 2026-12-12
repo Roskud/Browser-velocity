@@ -172,6 +172,14 @@ def main() -> None:
         fail("the reports did not run on Chromium/CEF")
     if built_engine != installed_engine:
         fail("the built and installed copies used different engines")
+    for label, result in (("built copy", built), ("installed copy", installed)):
+        if not any(
+            step.get("name") == "a_video_is_recorded_and_played"
+            and step.get("status") == "pass"
+            and "h264+ aac+" in step.get("detail", "")
+            for step in result.get("steps", [])
+        ):
+            fail(f"{label}: the self-test did not confirm H.264 and AAC support")
     portable = f"VelocityBrowser-{version}-windows-x64.zip"
     setup = f"VelocityBrowser-{version}-setup.exe"
     for name in (setup, portable, "velocity.exe"):

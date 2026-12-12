@@ -128,8 +128,14 @@ jobs:
       # of most Russian sites does not play without them.
       - name: CEF with codecs
         shell: bash
+        env:
+          REQUIRE_CEF_CODECS: ${{ inputs.publish_release && '1' || '0' }}
         run: |
           if [ ! -f cef-build/DISTRIB.json ]; then
+            if [ "$REQUIRE_CEF_CODECS" = 1 ]; then
+              echo '::error::Publishing requires a CEF distribution with H.264 and AAC'
+              exit 1
+            fi
             echo "the official CEF build: no H.264 and AAC"
             exit 0
           fi
