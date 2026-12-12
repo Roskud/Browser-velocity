@@ -2618,24 +2618,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         } else {
             session::rotate_at_startup(conn)?
         };
-        let cut_short = downloads::mark_stale_interrupted(conn)?;
-        if !cut_short.is_empty() {
-            // What those downloads left in the folder: off this thread, the
-            // start does not wait for the disk.
-            let _ = std::thread::Builder::new()
-                .name("download-leftovers".into())
-                .spawn(move || {
-                    let removed: usize = cut_short
-                        .iter()
-                        .map(|path| downloads::remove_leftovers(path))
-                        .sum();
-                    tracing::info!(
-                        downloads = cut_short.len(),
-                        removed,
-                        "downloads cut short by the last run's end: leftovers removed"
-                    );
-                });
-        }
+        downloads::mark_stale_interrupted(conn)?;
         // Private windows do not outlive a run; neither does the record of
         // what was downloaded in them (the files stay).
         downloads::forget_private(conn, true)?;
