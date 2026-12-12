@@ -102,8 +102,46 @@ async function checkEmbeddedLogin(token) {
   }
 }
 
+async function checkCalling() {
+  document.title = "WebRTC capture APIs";
+  for (const method of ["getUserMedia", "getDisplayMedia"]) {
+    if (typeof navigator.mediaDevices?.[method] !== "function") {
+      throw new Error(method + " unavailable");
+    }
+  }
+  // No devices, capture prompts, STUN servers or local ICE gathering. Exercise
+  // the actual media track and SDP offer without setting a local description.
+  document.title = "WebRTC offer";
+  const peer = new RTCPeerConnection({iceServers: []});
+  let track;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.getContext("2d").fillRect(0, 0, 10, 10);
+    const stream = canvas.captureStream(0);
+    [track] = stream.getVideoTracks();
+    if (track?.readyState !== "live") throw new Error("no live video track");
+    peer.addTrack(track, stream);
+    peer.addTransceiver("audio", {direction: "recvonly"});
+    peer.createDataChannel("compat");
+    const {sdp} = await peer.createOffer();
+    for (const codec of ["opus/48000", "VP8/90000"]) {
+      if (!sdp.split(/\r?\n/).some(line =>
+          line.startsWith("a=rtpmap:") && line.split(" ")[1]?.startsWith(codec))) {
+        throw new Error("missing " + codec);
+      }
+    }
+    if (!/^m=application [1-9]\d* .*webrtc-datachannel/m.test(sdp)) {
+      throw new Error("no data channel in offer");
+    }
+  } finally {
+    track?.stop();
+    peer.close();
+  }
+}
+
 async function checkPlatform() {
   await checkMedia();
+  await checkCalling();
   await checkIdentity();
   const token = crypto.randomUUID();
   await checkEmbeddedLogin(token);
