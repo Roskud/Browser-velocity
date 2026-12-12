@@ -2,7 +2,64 @@
 <meta charset="utf-8">
 <title>Checking web platform</title>
 <script>
+async function fixture(name) {
+  const response = await fetch(name);
+  if (!response.ok) throw new Error(name + " HTTP " + response.status);
+  return response.arrayBuffer();
+}
+
+async function checkMedia() {
+  const context = new OfflineAudioContext(1, 48000, 48000);
+  for (const name of ["tone.mp3", "opus.webm"]) {
+    document.title = "Decoding " + name;
+    const audio = await context.decodeAudioData(await fixture(name));
+    if (audio.duration < 0.9 || !audio.getChannelData(0).some(x => Math.abs(x) > 0.01)) {
+      throw new Error("silent or incomplete audio");
+    }
+  }
+  for (const name of ["vp9.webm", "av1.webm"]) {
+    document.title = "Playing " + name;
+    const video = document.createElement("video");
+    video.muted = true;
+    document.body.append(video);
+    try {
+      await new Promise((resolve, reject) => {
+        video.onerror = () => reject(new Error(video.error.message));
+        video.onended = resolve;
+        if (name === "vp9.webm") {
+          const source = new MediaSource();
+          source.onsourceopen = async () => {
+            try {
+              const buffer = source.addSourceBuffer('video/webm; codecs="vp9"');
+              buffer.onerror = () => reject(new Error("MSE append failed"));
+              buffer.onupdateend = () => {
+                if (source.readyState === "open") source.endOfStream();
+              };
+              buffer.appendBuffer(await fixture(name));
+            } catch (error) {
+              reject(error);
+            }
+          };
+          video.src = URL.createObjectURL(source);
+        } else {
+          video.src = name;
+        }
+        video.play().catch(reject);
+      });
+      const quality = video.getVideoPlaybackQuality();
+      if (video.videoWidth !== 64 || video.currentTime < 0.8 ||
+          quality.totalVideoFrames <= quality.droppedVideoFrames) {
+        throw new Error("no visible frames or incomplete playback");
+      }
+    } finally {
+      if (video.src.startsWith("blob:")) URL.revokeObjectURL(video.src);
+      video.remove();
+    }
+  }
+}
+
 async function checkPlatform() {
+  await checkMedia();
   const token = crypto.randomUUID();
   document.title = "Local storage";
   try {

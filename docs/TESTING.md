@@ -142,7 +142,10 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 
 ## Сквозной самотест
 
-Шаг `web_compat` на Windows x64 проверяет чтение после записи в localStorage
+Шаг `web_compat` на Windows x64 декодирует MP3 и Opus через Web Audio,
+воспроизводит VP9 через Media Source и AV1 из WebM. Он проверяет наличие
+аудиосигнала и показанных кадров на односекундных образцах FFmpeg
+(`sine` и `testsrc2`), затем проверяет чтение после записи в localStorage
 и IndexedDB, выполнение WebAssembly и ответ Service Worker через MessageChannel.
 Модульный тест `combined_capture_respects_each_device_decision` проверяет
 все сочетания решений для камеры и микрофона. Для проверки реального звонка

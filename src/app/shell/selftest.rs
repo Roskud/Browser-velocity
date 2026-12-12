@@ -545,6 +545,30 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/compat/vp9.webm" => (
+            "200 OK",
+            "video/webm",
+            "",
+            include_bytes!("fixtures/vp9.webm").to_vec(),
+        ),
+        "/compat/av1.webm" => (
+            "200 OK",
+            "video/webm",
+            "",
+            include_bytes!("fixtures/av1.webm").to_vec(),
+        ),
+        "/compat/tone.mp3" => (
+            "200 OK",
+            "audio/mpeg",
+            "",
+            include_bytes!("fixtures/tone.mp3").to_vec(),
+        ),
+        "/compat/opus.webm" => (
+            "200 OK",
+            "audio/webm",
+            "",
+            include_bytes!("fixtures/opus.webm").to_vec(),
+        ),
         "/compat/index.html" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -1942,7 +1966,8 @@ fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     test.progress = Some(tab.title.clone());
     let result = if tab.title == "compat ok" {
         Poll::Pass(
-            "localStorage and IndexedDB round trips, WASM execution, service worker reply".into(),
+            "MP3, Opus, VP9 via MSE, AV1, localStorage, IndexedDB, WASM, service worker reply"
+                .into(),
         )
     } else if tab.title.starts_with("compat failed:") {
         Poll::Fail(tab.title.clone())
