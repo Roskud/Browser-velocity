@@ -13,7 +13,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread,
@@ -51,6 +51,7 @@ struct Step {
 
 /// A minimal HTTP server for the test pages.
 struct TestServer {
+    allow_complete_download: Arc<AtomicBool>,
     port: u16,
     hits: Arc<AtomicU64>,
     /// Paths requested so far.
@@ -224,6 +225,8 @@ impl TestServer {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();
         let hits = Arc::new(AtomicU64::new(0));
+        let allow_complete_download = Arc::new(AtomicBool::new(false));
+        let thread_allow_complete_download = allow_complete_download.clone();
         let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let navigation_headers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (thread_hits, thread_paths) = (hits.clone(), paths.clone());
@@ -237,12 +240,22 @@ impl TestServer {
                     let urls = urls.clone();
                     let paths = thread_paths.clone();
                     let headers = thread_headers.clone();
+                    let allow_complete_download = thread_allow_complete_download.clone();
                     thread::spawn(move || {
-                        serve(stream, &urls.0, &urls.1, port, &paths, &headers);
+                        serve(
+                            stream,
+                            &urls.0,
+                            &urls.1,
+                            port,
+                            &paths,
+                            &headers,
+                            &allow_complete_download,
+                        );
                     });
                 }
             })?;
         Ok(TestServer {
+            allow_complete_download,
             port,
             hits,
             paths,
@@ -332,6 +345,7 @@ fn serve(
     port: u16,
     paths: &std::sync::Mutex<Vec<String>>,
     navigation_headers: &std::sync::Mutex<Vec<String>>,
+    allow_complete_download: &AtomicBool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -695,11 +709,12 @@ fn serve(
         _ => ("404 Not Found", "text/plain", "", b"not found".to_vec()),
     };
     let mut stream = stream;
-    let advertised_len = if path == "/download-cut-short" && load == 1 {
-        body.len() * 2
-    } else {
-        body.len()
-    };
+    let advertised_len =
+        if path == "/download-cut-short" && !allow_complete_download.load(Ordering::Acquire) {
+            body.len() * 2
+        } else {
+            body.len()
+        };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         advertised_len
@@ -10310,6 +10325,9 @@ fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> P
     match (row.state, row.error.as_deref()) {
         (DownloadState::Paused, Some(_)) if !test.cut_short_resume_requested => {
             test.cut_short_resume_requested = true;
+            test.server
+                .allow_complete_download
+                .store(true, Ordering::Release);
             app.core.queue(super::state::AppAction::ControlDownload {
                 row: row.id,
                 action: crate::webview::host::DownloadAction::Resume,
