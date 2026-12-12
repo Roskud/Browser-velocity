@@ -101,6 +101,13 @@ class ReleaseGates(unittest.TestCase):
         self.report("Chromium (CEF)", installed_codecs=False)
         self.assert_refused("installed copy: the self-test did not confirm H.264 and AAC support")
 
+    def test_reported_codec_support_without_decoding_is_refused(self):
+        path = self.dist / "selftest-report-default.json"
+        report = json.loads(path.read_text(encoding="utf-8"))
+        report["steps"][0]["detail"] = "formats through Media Source: h264+ aac+; MP4 H.264/AAC: invalid output;"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        self.assert_refused("built copy: the self-test did not confirm H.264 and AAC support")
+
     def test_cef_without_a_zip_is_refused(self):
         (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()
         self.assert_refused("is not in the build")
