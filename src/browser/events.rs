@@ -1252,6 +1252,9 @@ impl BrowserWindow {
                 let Some((row, name)) = self.downloads.get(&(view, key)).cloned() else {
                     return;
                 };
+                // CEF reports interruption separately from a user pause.
+                // Both wait for Resume, and interruption carries an error.
+                let paused = paused || interrupted.is_some();
                 if !paused {
                     self.note_download_progress(row, &name, received_bytes, total_bytes);
                 }
