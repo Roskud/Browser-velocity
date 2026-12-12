@@ -2,11 +2,15 @@
 
 import json
 import pathlib
+import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
+from contextlib import closing
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VERSION = "0.1.63"
@@ -17,6 +21,37 @@ RUNTIME = {
     "d3dcompiler_47.dll", "dxcompiler.dll", "vk_swiftshader.dll", "vulkan-1.dll",
     "locales/ru.pak",
 }
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows directory notifications")
+class UpgradeCapture(unittest.TestCase):
+    def test_committed_bookmark_survives_cleanup(self):
+        upgrade = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work).resolve()
+            relative = "profiles/default/velocity.db"
+            target = root / "copy"
+            with upgrade["watch_profile"](root) as changed, closing(
+                sqlite3.connect(root / relative)
+            ) as db, closing(sqlite3.connect(root / "global.db")) as registry:
+                registry.execute("CREATE TABLE profiles(id TEXT)")
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE bookmarks(title TEXT, url TEXT)")
+                bookmark = ("Imported bar", "https://import-bar.velocity-selftest.invalid/")
+                with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as proc:
+                    try:
+                        changed(proc, time.monotonic() + 5)
+                        self.assertFalse(upgrade["snapshot"](root, target))
+                        db.execute("INSERT INTO bookmarks VALUES (?, ?)", bookmark)
+                        db.commit()
+                        changed(proc, time.monotonic() + 5)
+                        self.assertTrue(upgrade["snapshot"](root, target))
+                    finally:
+                        proc.communicate(b"done\\n")
+                db.execute("DELETE FROM bookmarks")
+                db.commit()
+                with closing(sqlite3.connect(target / relative)) as saved:
+                    self.assertEqual(saved.execute("SELECT * FROM bookmarks").fetchall(), [bookmark])
 
 
 class ReleaseGates(unittest.TestCase):

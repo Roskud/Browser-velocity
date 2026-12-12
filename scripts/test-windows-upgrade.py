@@ -8,7 +8,52 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
+
+
+@contextmanager
+def watch_profile(root):
+    """Arm before launch so fast import commits cannot precede registration."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    first = kernel.FindFirstChangeNotificationW
+    first.argtypes = [w.LPCWSTR, w.BOOL, w.DWORD]
+    first.restype = w.HANDLE
+    advance = kernel.FindNextChangeNotification
+    close = kernel.FindCloseChangeNotification
+    for function in (advance, close):
+        function.argtypes = [w.HANDLE]
+        function.restype = w.BOOL
+    wait = kernel.WaitForMultipleObjects
+    wait.argtypes = [w.DWORD, ctypes.POINTER(w.HANDLE), w.BOOL, w.DWORD]
+    wait.restype = w.DWORD
+    directory = root / "profiles/default"
+    directory.mkdir(parents=True, exist_ok=True)
+    # FILE_NOTIFY_CHANGE_FILE_NAME | SIZE | LAST_WRITE, excluding CEF subtrees.
+    handle = first(str(directory), False, 0x01 | 0x08 | 0x10)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def changed(proc, deadline):
+        handles = (w.HANDLE * 2)(int(proc._handle), handle)
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, 420)
+        result = wait(2, handles, False, remaining)
+        if result == 0:
+            raise RuntimeError(f"previous browser exited before bookmark capture ({proc.wait()})")
+        if result == 258:  # WAIT_TIMEOUT
+            raise subprocess.TimeoutExpired(proc.args, 420)
+        # Rearm before opening the read transaction, including during migrations.
+        if result != 1 or not advance(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    try:
+        yield changed
+    finally:
+        close(handle)
 
 
 def previous_setup(directory, version):
@@ -61,18 +106,16 @@ def exercise(exe, root, report, version, capture=None):
            if not k.startswith("VELOCITY_SELFTEST_") and k != "GH_TOKEN"}
     if capture is None:
         env["VELOCITY_SELFTEST_UPGRADE_PROFILE"] = "default"
-    with subprocess.Popen([exe, "--user-data-dir", root, "--self-test", report], env=env) as proc:
+    watcher = watch_profile(root) if capture is not None else nullcontext()
+    command = [exe, "--user-data-dir", root, "--self-test", report]
+    with watcher as changed, subprocess.Popen(command, env=env) as proc:
         try:
             deadline = time.monotonic() + 420
-            if capture is not None:
-                while not snapshot(root, capture):
-                    try:
-                        proc.wait(timeout=min(0.05, max(0, deadline - time.monotonic())))
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() >= deadline:
-                            raise
-                        continue
-                    raise RuntimeError("previous browser exited before bookmark capture")
+            if changed is not None:
+                while True:
+                    changed(proc, deadline)
+                    if snapshot(root, capture):
+                        break
             if proc.wait(timeout=deadline - time.monotonic()) != 0:
                 raise RuntimeError(f"{version} self-test failed; see {report}")
         finally:

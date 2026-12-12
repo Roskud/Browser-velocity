@@ -887,6 +887,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          python scripts/test-release-packaging.py UpgradeCapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-windows-upgrade.py $version
 
       # A certificate file written for signing does not stay on the machine.
