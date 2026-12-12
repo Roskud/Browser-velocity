@@ -13,6 +13,21 @@ function loadDictionary(lang) {
   return Function(`"use strict"; return (${body});`)();
 }
 
+test("CEF permission prompts identify the site in every language", () => {
+  const source = fs.readFileSync(path.join(ui, "../src/webview/cef/permissions.rs"), "utf8")
+    .split("#[cfg(test)]")[0];
+  const kinds = new Set(Array.from(source.matchAll(/"([a-z_]+)"/g), match => match[1]));
+  for (const kind of ["camera", "microphone", "camera_and_microphone", "screen", "clipboard_read"]) {
+    expect(kinds.has(kind), kind).toBe(true);
+  }
+  for (const lang of ["en", "ru", "uk"]) {
+    const dict = loadDictionary(lang);
+    for (const kind of kinds) {
+      expect(dict[`permission.ask.${kind}`], `${lang}: ${kind}`).toContain("{site}");
+    }
+  }
+});
+
 function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(dir, entry.name);

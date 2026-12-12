@@ -938,17 +938,12 @@ fn create_page_view(
                 // gives it (the same rule as under WebView2); CEF does not
                 // tell a click, so none of it - answered here, never asked
                 // of the user, never left waiting.
-                if let (
-                    Some(_),
-                    cef_view::ViewEvent::Permission {
-                        id, kinds, media, ..
-                    },
-                ) = (&ipc_extension, &event)
+                if let (Some(_), cef_view::ViewEvent::Permission { id, kind, .. }) =
+                    (&ipc_extension, &event)
                 {
-                    let kind = permission_kind(*kinds, *media);
                     let allowed =
                         crate::browser::window::extension_popup::extension_window_permission(
-                            &kind, false,
+                            kind, false,
                         );
                     if let Some(page) = events_state.page.borrow().as_ref() {
                         page.resolve_permission(*id, Some(allowed));
@@ -1412,15 +1407,10 @@ fn tab_event(
                 }));
             }
         }
-        Cef::Permission {
-            id,
-            origin,
-            kinds,
-            media,
-        } => sink.send(ViewEvent::Permission {
+        Cef::Permission { id, origin, kind } => sink.send(ViewEvent::Permission {
             request: id,
             origin,
-            kind: permission_kind(kinds, media),
+            kind: kind.into(),
             user_initiated: false,
         }),
         Cef::ContextMenu(target) => {
@@ -1518,50 +1508,6 @@ fn tab_event(
 }
 
 /// The browser's name of a permission CEF asks for.
-fn permission_kind(kinds: u32, media: bool) -> String {
-    if media {
-        // CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE = 1, _VIDEO_CAPTURE = 2,
-        // desktop capture 4 and 8.
-        return match (kinds & 1 != 0, kinds & 2 != 0, kinds & 12 != 0) {
-            (_, _, true) => "screen",
-            (true, true, _) => "camera_and_microphone",
-            (false, true, _) => "camera",
-            _ => "microphone",
-        }
-        .into();
-    }
-    // cef_permission_request_types_t.
-    const KINDS: &[(u32, &str)] = &[
-        (1 << 1, "ar"),
-        (1 << 2, "camera_pan_tilt_zoom"),
-        (1 << 3, "camera"),
-        (1 << 4, "captured_surface_control"),
-        (1 << 5, "clipboard_read"),
-        (1 << 6, "local_fonts"),
-        (1 << 7, "file_access"),
-        (1 << 8, "geolocation"),
-        (1 << 9, "hand_tracking"),
-        (1 << 10, "identity_provider"),
-        (1 << 11, "idle_detection"),
-        (1 << 12, "microphone"),
-        (1 << 13, "midi_sysex"),
-        (1 << 14, "multiple_downloads"),
-        (1 << 15, "notifications"),
-        (1 << 16, "keyboard_lock"),
-        (1 << 17, "pointer_lock"),
-        (1 << 18, "protected_media"),
-        (1 << 19, "registers_protocol"),
-        (1 << 20, "storage_access"),
-        (1 << 21, "vr"),
-        (1 << 22, "window_management"),
-    ];
-    KINDS
-        .iter()
-        .find(|(bit, _)| kinds & bit != 0)
-        .map(|(_, name)| (*name).to_string())
-        .unwrap_or_else(|| "other".into())
-}
-
 /// The engine's part of a page's menu, by the stable names the browser's
 /// menu knows (`browser::context_menu`).
 fn menu_items(

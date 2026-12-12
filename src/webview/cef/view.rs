@@ -90,13 +90,10 @@ pub enum ViewEvent {
     Download(DownloadState),
     /// The page wants a permission (camera, microphone, location,
     /// notifications...): answered with [`ContentView::resolve_permission`].
-    /// `kinds` are CEF's bits (`cef_permission_request_types_t`, or
-    /// `cef_media_access_permission_types_t` when `media`).
     Permission {
         id: u64,
         origin: String,
-        kinds: u32,
-        media: bool,
+        kind: &'static str,
     },
     /// `alert`, `confirm`, `prompt` or "leave this page?": answered with
     /// [`ContentView::answer_dialog`]. Drawn by the browser, never the engine.
@@ -970,14 +967,17 @@ wrap_permission_handler! {
             let Some(callback) = callback else {
                 return 0;
             };
+            let Some(kind) = super::permissions::media(requested_permissions) else {
+                callback.cancel();
+                return 1;
+            };
             let id = self
                 .shared
                 .wait(Waiting::Media(callback.clone(), requested_permissions));
             self.shared.send(ViewEvent::Permission {
                 id,
                 origin: text(requesting_origin),
-                kinds: requested_permissions,
-                media: true,
+                kind,
             });
             1
         }
@@ -993,12 +993,15 @@ wrap_permission_handler! {
             let Some(callback) = callback else {
                 return 0;
             };
+            let Some(kind) = super::permissions::prompt(requested_permissions) else {
+                callback.cont(PermissionRequestResult::DENY);
+                return 1;
+            };
             let id = self.shared.wait(Waiting::Permission(callback.clone()));
             self.shared.send(ViewEvent::Permission {
                 id,
                 origin: text(requesting_origin),
-                kinds: requested_permissions,
-                media: false,
+                kind,
             });
             1
         }

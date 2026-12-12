@@ -14,6 +14,7 @@ pub mod check;
 pub mod context;
 pub mod extensions;
 pub mod ipc;
+mod permissions;
 mod scheme;
 pub mod view;
 
