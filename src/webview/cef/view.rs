@@ -386,10 +386,17 @@ impl NetPolicy {
 
     /// The script that hides what the filter lists hide on the page at
     /// `url`, if there is anything to hide and blocking applies there.
-    pub fn cosmetic_script(&self, url: &str) -> Option<String> {
+    fn cosmetic_script(&self, url: &str, top_url: Option<&str>) -> Option<String> {
         let filter = self.filter.as_ref().filter(|f| f.is_enabled())?;
-        if !url.starts_with("http") {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
             return None;
+        }
+        // A site exception applies to its embedded documents too. Otherwise
+        // a payment or sign-in frame can remain hidden with the shield off.
+        if let Some(top) = top_url {
+            if !filter.protects(&host_of(top)?) {
+                return None;
+            }
         }
         let host = host_of(url)?;
         if !filter.protects(&host) {
@@ -649,15 +656,23 @@ wrap_load_handler! {
 
         fn on_load_start(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
             // What the filter lists hide of this site's pages, in every
             // frame, as its document starts.
-            if let Some(frame) = frame.as_deref() {
+            if let Some(frame) = frame.as_deref().filter(|_| self.shared.owner.net.filter_enabled()) {
                 let url = CefString::from(&frame.url()).to_string();
-                if let Some(script) = self.shared.owner.net.cosmetic_script(&url) {
+                let top = if frame.is_main() == 1 {
+                    None
+                } else {
+                    let Some(main) = browser.and_then(|b| b.main_frame()) else {
+                        return;
+                    };
+                    Some(CefString::from(&main.url()).to_string())
+                };
+                if let Some(script) = self.shared.owner.net.cosmetic_script(&url, top.as_deref()) {
                     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
                 }
             }
@@ -2448,6 +2463,32 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_cosmetics_respect_both_sites_and_the_global_switch() {
+        let filter = Arc::new(crate::privacy::FilterShared::default());
+        filter.set_custom_rules("pay.example##.advert");
+        let policy = NetPolicy {
+            filter: Some(filter.clone()),
+            ..NetPolicy::default()
+        };
+        let frame = "https://pay.example/frame";
+        let shop = Some("https://checkout.shop.example/order");
+        assert!(policy.cosmetic_script(frame, shop).is_some());
+        filter.set_site_protection("shop.example", false);
+        assert!(policy.cosmetic_script(frame, shop).is_none());
+        assert!(policy.cosmetic_script(frame, None).is_some());
+        assert!(policy
+            .cosmetic_script(frame, Some("https://other.example"))
+            .is_some());
+        filter.set_site_protection("shop.example", true);
+        assert!(policy.cosmetic_script(frame, shop).is_some());
+        filter.set_site_protection("pay.example", false);
+        assert!(policy.cosmetic_script(frame, shop).is_none());
+        filter.set_site_protection("pay.example", true);
+        filter.set_enabled(false);
+        assert!(policy.cosmetic_script(frame, shop).is_none());
+    }
 
     #[test]
     fn layout_rectangles_meet_without_gaps_at_fractional_scales() {
