@@ -34,7 +34,7 @@ on:
 # A newer push replaces a run that is still going. A run that publishes a
 # release is in a group of its own: nothing cancels it and it cancels nothing.
 concurrency:
-  group: ci-${{ github.ref }}${{ inputs.publish_release && '-release' || '' }}
+  group: ci-${{ github.ref }}${{ inputs.publish_release && '-release' || github.event_name == 'workflow_dispatch' && '-upgrade' || '' }}
   cancel-in-progress: ${{ !inputs.publish_release }}
 
 permissions:
@@ -878,6 +878,16 @@ jobs:
           if (-not (Test-Path $marker)) { Fail 'a silent uninstall removed user data' }
           Write-Host 'uninstalled: program, shortcuts and registry entry are gone; user data was kept'
           Remove-Item -Recurse -Force $userData
+
+      - name: Upgrade the previous stable browser and verify its bookmark
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          python scripts/test-windows-upgrade.py $version
 
       # A certificate file written for signing does not stay on the machine.
       - name: Code signing - clean up
