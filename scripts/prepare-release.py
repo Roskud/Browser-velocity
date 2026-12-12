@@ -181,6 +181,10 @@ def main() -> None:
             for step in result.get("steps", [])
         ):
             fail(f"{label}: the self-test did not confirm H.264 and AAC support")
+        compat = [step.get("status") for step in result.get("steps", [])
+                  if step.get("name") == "web_compat"]
+        if compat != ["pass"]:
+            fail(f"{label}: expected one passing web_compat step")
     portable = f"VelocityBrowser-{version}-windows-x64.zip"
     setup = f"VelocityBrowser-{version}-setup.exe"
     for name in (setup, portable, "velocity.exe"):

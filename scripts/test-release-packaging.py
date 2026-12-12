@@ -39,6 +39,8 @@ class ReleaseGates(unittest.TestCase):
             if name == "default" or installed_codecs:
                 data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
                                   "detail": "formats through Media Source: h264+ aac+; MP4 H.264/AAC: decoded;"}]
+            data.setdefault("steps", []).append({"name": "web_compat", "status": "pass"})
+            data["passed"] = len(data["steps"])
             (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
 
     def archive(self, *, omit=None, executable=b"the tested executable", empty=None):
@@ -107,6 +109,17 @@ class ReleaseGates(unittest.TestCase):
         report["steps"][0]["detail"] = "formats through Media Source: h264+ aac+; MP4 H.264/AAC: invalid output;"
         path.write_text(json.dumps(report), encoding="utf-8")
         self.assert_refused("built copy: the self-test did not confirm H.264 and AAC support")
+
+    def test_missing_or_skipped_web_compat_blocks_release(self):
+        for name, label in (("default", "built"), ("installed", "installed")):
+            for statuses in ([], ["skip"], ["pass", "fail"]):
+                with self.subTest(name=name, statuses=statuses):
+                    self.report("Chromium (CEF)")
+                    path = self.dist / f"selftest-report-{name}.json"
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    data["steps"][1:] = [{"name": "web_compat", "status": s} for s in statuses]
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    self.assert_refused(f"{label} copy: expected one passing web_compat step")
 
     def test_cef_without_a_zip_is_refused(self):
         (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()
