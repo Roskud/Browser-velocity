@@ -481,11 +481,20 @@ jobs:
           $shown | ForEach-Object { Write-Host "  $_" }
           # Its window closed: the browser stays in the notification area
           # (its default), the window gone. Then it is ended: soon, in order.
+          $closeLogFrom = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
           foreach ($hwnd in $handles) { [void][Shown]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
           Start-Sleep -Seconds 2
           $after = New-Object 'System.Collections.Generic.List[IntPtr]'
-          $stillShown = ([Shown]::Of((& $pids), $after)).Count
+          $remaining = [Shown]::Of((& $pids), $after)
+          $stillShown = $remaining.Count
           Write-Host "after its window was closed: $stillShown window(s) shown"
+          if ($stillShown -gt 0) {
+            $remaining | ForEach-Object { Write-Host "  still shown: $_" }
+            if (Test-Path $log) {
+              Write-Host "the browser's log after the close request:"
+              Get-Content $log | Select-Object -Skip $closeLogFrom | ForEach-Object { Write-Host "  $_" }
+            }
+          }
           $closing = [Diagnostics.Stopwatch]::StartNew()
           $told = [Shown]::EndSession((& $pids))
           $closed = $process.WaitForExit(30000)
