@@ -1958,8 +1958,7 @@ impl App {
                 .view(tab.id)
                 .map(|v| v.has_active_downloads())
                 .unwrap_or(false),
-            // The page asked for the camera or the microphone (the engine
-            // reports no capture as such).
+            // Only active media access prevents unloading a background tab.
             is_capturing: win.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
         }
     }

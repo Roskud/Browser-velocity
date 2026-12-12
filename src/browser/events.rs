@@ -543,6 +543,10 @@ impl BrowserWindow {
                     remember_site_zoom(core, host, factor);
                 }
             }
+            #[cfg(windows)]
+            ViewEvent::MediaCapture { active } => {
+                self.nav.entry(id).or_default().media_capture = active;
+            }
             ViewEvent::Fullscreen { on } => {
                 if is_active {
                     self.set_page_fullscreen(on);
@@ -1423,14 +1427,6 @@ impl BrowserWindow {
         kind: String,
         user_initiated: bool,
     ) {
-        if matches!(
-            kind.as_str(),
-            "camera" | "microphone" | "camera_and_microphone" | "screen"
-        ) {
-            // A call, or a recording: the tab is not to be put to sleep while
-            // its page is there (see `TabActivity::is_capturing`).
-            self.nav.entry(id).or_default().media_capture = true;
-        }
         let site = navigation::origin_of(&origin).unwrap_or_default();
         // Internal pages are never asked through this path, and requests from
         // origins we cannot name are denied.

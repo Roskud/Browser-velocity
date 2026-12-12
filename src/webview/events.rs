@@ -144,6 +144,11 @@ pub enum ViewEvent {
     Zoom {
         factor: f64,
     },
+    /// The browser started or stopped accessing an audio or video source.
+    #[cfg(windows)]
+    MediaCapture {
+        active: bool,
+    },
     /// The page entered or left HTML fullscreen.
     Fullscreen {
         on: bool,

@@ -206,8 +206,7 @@ pub struct NavMeta {
     pub translate_generation: u64,
     /// A translation, or what follows one, is being asked for.
     pub translate_busy: bool,
-    /// The page asked for the camera or the microphone: likely a call or a
-    /// recording, kept awake until the next page.
+    /// CEF reports active capture. Asking permission alone does not pin a tab.
     pub media_capture: bool,
     /// Counts the documents loaded in this tab: what was offered to one is
     /// not done to the next.

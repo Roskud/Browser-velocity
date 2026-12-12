@@ -58,13 +58,9 @@ pub struct LifecyclePolicy {
 pub struct TabActivity {
     pub is_active: bool,
     pub has_active_download: bool,
-    /// Whether the tab captures camera/microphone/screen, or holds some
-    /// other open connection the user depends on. The engine reports no
-    /// capture as such: `App::housekeeping` sets it for a page that asked
-    /// for the camera or the microphone (a call, a recording), until the
-    /// tab's next page. A sustained in-page transfer that is not a WebView2
-    /// download (a page's own `fetch`/`XHR` upload, for instance) still has
-    /// no detector here; see the floor below that stands in for one.
+    /// Active audio or video capture reported by the engine. A sustained
+    /// in-page transfer (such as a fetch upload) still has no detector here;
+    /// see the floor below that stands in for one.
     pub is_capturing: bool,
 }
 

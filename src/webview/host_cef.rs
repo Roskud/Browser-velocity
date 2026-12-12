@@ -1459,6 +1459,7 @@ fn tab_event(
             });
         }
         Cef::Fullscreen(on) => sink.send(ViewEvent::Fullscreen { on }),
+        Cef::MediaCapture(active) => sink.send(ViewEvent::MediaCapture { active }),
         // Until the browser's own dialogs come (docs/CEF.md, stage 2): the
         // system's message box and file dialog, on a thread of their own,
         // the answer back on this one. A login is not asked for yet: the
