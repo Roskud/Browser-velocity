@@ -3226,7 +3226,9 @@ fn step_address_bar_typing(test: &mut SelfTest, app: &mut App, first: bool) -> P
                     system_input::focus_trail(win, check.clicked),
                 ));
             }
-            system_input::type_text(TYPED);
+            if let Err(err) = system_input::type_text(win, TYPED) {
+                return Poll::Fail(err);
+            }
             check.phase = 2;
             check.since = Instant::now();
             Poll::Pending
@@ -3291,6 +3293,38 @@ mod system_input {
         },
     };
 
+    fn send_checked(parent: HWND, inputs: &[INPUT], pointer: bool) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+        };
+        // SAFETY: handles are queried only, and the input slice is live for the call.
+        unsafe {
+            if GetForegroundWindow() != parent {
+                return Err(format!("test window is not in front: {}", focus()));
+            }
+            if pointer {
+                let mut point = POINT::default();
+                GetCursorPos(&mut point).map_err(|e| e.to_string())?;
+                if GetAncestor(WindowFromPoint(point), GA_ROOT) != parent {
+                    return Err("pointer is outside the test window or over another window".into());
+                }
+            }
+            let sent = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+            if sent as usize != inputs.len() {
+                return Err(format!(
+                    "Windows accepted {sent} of {} input events",
+                    inputs.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn keys(win: &BrowserWindow, inputs: &[INPUT]) -> Result<(), String> {
+        use tao::platform::windows::WindowExtWindows;
+        send_checked(HWND(win.window.hwnd() as _), inputs, false)
+    }
+
     /// A click at `x`, `y` of the toolbar's document (its CSS pixels).
     pub fn click(win: &BrowserWindow, x: f64, y: f64) -> Result<(), String> {
         use tao::platform::windows::WindowExtWindows;
@@ -3304,6 +3338,9 @@ mod system_input {
                 return Err("Windows did not say where the window is".into());
             }
             let _ = SetForegroundWindow(parent);
+            if GetForegroundWindow() != parent {
+                return Err(format!("cannot focus test window for click: {}", focus()));
+            }
             let (sx, sy) = (
                 origin.x + (x * scale).round() as i32,
                 origin.y + (y * scale).round() as i32,
@@ -3319,9 +3356,7 @@ mod system_input {
                 },
             };
             let inputs = [press(MOUSEEVENTF_LEFTDOWN), press(MOUSEEVENTF_LEFTUP)];
-            if SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != 2 {
-                return Err("Windows took no click (no desktop to click on?)".into());
-            }
+            send_checked(parent, &inputs, true)?;
         }
         Ok(())
     }
@@ -3346,12 +3381,19 @@ mod system_input {
                 return Err("Windows did not say where the window is".into());
             }
             let _ = SetForegroundWindow(parent);
+            if GetForegroundWindow() != parent {
+                return Err(format!(
+                    "cannot focus test window for scrolling: {}",
+                    focus()
+                ));
+            }
             SetCursorPos(
                 origin.x + (x * scale).round() as i32,
                 origin.y + (y * scale).round() as i32,
             )
             .map_err(|err| format!("the pointer could not be moved: {err}"))?;
         }
+        let target = parent.0 as isize;
         std::thread::Builder::new()
             .name("selftest-wheel".into())
             .spawn(move || {
@@ -3367,9 +3409,9 @@ mod system_input {
                             },
                         },
                     };
-                    // SAFETY: one input of the size given.
-                    unsafe {
-                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    if let Err(err) = send_checked(HWND(target as _), &[input], true) {
+                        tracing::warn!(%err, "stopped self-test wheel input");
+                        break;
                     }
                     std::thread::sleep(gap);
                 }
@@ -3398,7 +3440,7 @@ mod system_input {
     }
 
     /// Presses `vk` with Ctrl held, as the system's keys do (Ctrl+C, ...).
-    pub fn press_with_ctrl(vk: u16) {
+    pub fn press_with_ctrl(win: &BrowserWindow, vk: u16) -> Result<(), String> {
         let key = |code: u16, up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -3419,14 +3461,11 @@ mod system_input {
             key(vk, true),
             key(0x11, true),
         ];
-        // SAFETY: inputs of the size given.
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        keys(win, &inputs)
     }
 
     /// Presses and lets go of the key `vk` of the system's (Escape, ...).
-    pub fn press_key(vk: u16) {
+    pub fn press_key(win: &BrowserWindow, vk: u16) -> Result<(), String> {
         let key = |up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -3441,17 +3480,11 @@ mod system_input {
                 },
             },
         };
-        // SAFETY: inputs of the size given.
-        unsafe {
-            SendInput(
-                &[key(false), key(true)],
-                std::mem::size_of::<INPUT>() as i32,
-            );
-        }
+        keys(win, &[key(false), key(true)])
     }
 
     /// Types `text` as keys of the system's.
-    pub fn type_text(text: &str) {
+    pub fn type_text(win: &BrowserWindow, text: &str) -> Result<(), String> {
         let mut inputs = Vec::new();
         for unit in text.encode_utf16() {
             for up in [false, true] {
@@ -3472,10 +3505,7 @@ mod system_input {
                 });
             }
         }
-        // SAFETY: inputs of the size given.
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        keys(win, &inputs)
     }
 
     /// Which of the browser's windows is under the pointer: the toolbar's,
@@ -3674,11 +3704,17 @@ mod system_input {
         Err("typed as the system types on Windows only".into())
     }
 
-    pub fn type_text(_text: &str) {}
+    pub fn type_text(_win: &BrowserWindow, _text: &str) -> Result<(), String> {
+        Err("system input requires Windows".into())
+    }
 
-    pub fn press_key(_vk: u16) {}
+    pub fn press_key(_win: &BrowserWindow, _vk: u16) -> Result<(), String> {
+        Err("system input requires Windows".into())
+    }
 
-    pub fn press_with_ctrl(_vk: u16) {}
+    pub fn press_with_ctrl(_win: &BrowserWindow, _vk: u16) -> Result<(), String> {
+        Err("system input requires Windows".into())
+    }
 
     pub fn animations_on() -> bool {
         false
@@ -6233,7 +6269,9 @@ fn step_typing_latency(test: &mut SelfTest, app: &mut App, first: bool) -> Poll 
             if check.since.elapsed() < IDLE_BEFORE {
                 return Poll::Pending;
             }
-            system_input::type_text(TYPED_LATE);
+            if let Err(err) = system_input::type_text(win, TYPED_LATE) {
+                return Poll::Fail(err);
+            }
             check.since = Instant::now();
             check.phase = 2;
             Poll::Pending
@@ -6474,7 +6512,9 @@ fn step_page_fullscreen(test: &mut SelfTest, app: &mut App, first: bool) -> Poll
                 ));
             }
             // Escape, as a user leaves it.
-            system_input::press_key(0x1B);
+            if let Err(err) = system_input::press_key(win, 0x1B) {
+                return Poll::Fail(err);
+            }
             check.phase = 2;
             check.since = Instant::now();
             Poll::Pending
@@ -6751,17 +6791,22 @@ fn step_clipboard(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 return Poll::Pending;
             }
             win.focus_content();
-            system_input::type_text(COPIED);
+            if let Err(err) = system_input::type_text(win, COPIED) {
+                return Poll::Fail(err);
+            }
             check.phase = 1;
             check.since = Instant::now();
             Poll::Pending
         }
         1 if waited >= Duration::from_millis(500) => {
             // Select all, copy; then the second field (Tab) and paste.
-            system_input::press_with_ctrl(0x41);
-            system_input::press_with_ctrl(0x43);
-            system_input::press_key(0x09);
-            system_input::press_with_ctrl(0x56);
+            if let Err(err) = system_input::press_with_ctrl(win, 0x41)
+                .and_then(|_| system_input::press_with_ctrl(win, 0x43))
+                .and_then(|_| system_input::press_key(win, 0x09))
+                .and_then(|_| system_input::press_with_ctrl(win, 0x56))
+            {
+                return Poll::Fail(err);
+            }
             check.phase = 2;
             check.since = Instant::now();
             Poll::Pending
