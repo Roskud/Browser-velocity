@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+const parentOrigin = "http://127.0.0.1:" + location.port;
+window.addEventListener("message", async event => {
+  if (event.origin !== parentOrigin || event.source !== parent) return;
+  const token = event.data;
+  const attrs = "; Secure; SameSite=None; Partitioned; Path=/";
+  let error;
+  try {
+    document.cookie = "__Host-compat=" + token + attrs;
+    document.cookie = "compatStrict=" + token + "; Secure; SameSite=Strict; Path=/";
+    const response = await fetch("./cookies", {cache: "no-store"});
+    const cookies = await response.json();
+    if (cookies.partitioned !== token) throw new Error("partitioned cookie missing");
+    if (cookies.strict) throw new Error("cross-site Strict cookie sent");
+  } catch (reason) {
+    error = String(reason);
+  } finally {
+    document.cookie = "__Host-compat=; Max-Age=0" + attrs;
+    parent.postMessage({token, error}, parentOrigin);
+  }
+});
+</script>

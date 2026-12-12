@@ -545,6 +545,31 @@ fn serve(
             "",
             SCHEME_PAGE.as_bytes().to_vec(),
         ),
+        "/compat/embedded" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            include_bytes!("fixtures/embedded-login.html").to_vec(),
+        ),
+        "/compat/cookies" => {
+            let cookie = |name: &str| {
+                header_lines.iter().find_map(|line| {
+                    let (key, values) = line.split_once(':')?;
+                    if !key.eq_ignore_ascii_case("cookie") {
+                        return None;
+                    }
+                    values.split(';').find_map(|item| {
+                        let (key, value) = item.trim().split_once('=')?;
+                        (key == name).then_some(value)
+                    })
+                })
+            };
+            let result = json!({
+                "partitioned": cookie("__Host-compat"),
+                "strict": cookie("compatStrict").is_some(),
+            });
+            ("200 OK", "application/json", "", result.to_string().into_bytes())
+        },
         "/compat/identity" => {
             let header = |name: &str| header_lines.iter().find_map(|line| {
                 let (key, value) = line.split_once(':')?;

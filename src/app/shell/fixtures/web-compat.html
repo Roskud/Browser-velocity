@@ -77,10 +77,36 @@ async function checkIdentity() {
       brands.join(", ") !== wire.brands) throw new Error("inconsistent Chromium brands");
 }
 
+async function checkEmbeddedLogin(token) {
+  document.title = "Cross-site iframe and partitioned cookies";
+  const frame = document.createElement("iframe");
+  const target = new URL("./embedded", location.href);
+  target.hostname = "localhost";
+  const reply = new Promise((resolve, reject) => {
+    function receive(event) {
+      if (event.origin !== target.origin || event.source !== frame.contentWindow ||
+          event.data?.token !== token) return;
+      window.removeEventListener("message", receive);
+      if (event.data.error) reject(new Error(event.data.error));
+      else resolve();
+    }
+    window.addEventListener("message", receive);
+    frame.onload = () => frame.contentWindow.postMessage(token, target.origin);
+  });
+  frame.src = target;
+  document.body.append(frame);
+  try {
+    await reply;
+  } finally {
+    frame.remove();
+  }
+}
+
 async function checkPlatform() {
   await checkMedia();
   await checkIdentity();
   const token = crypto.randomUUID();
+  await checkEmbeddedLogin(token);
   document.title = "Local storage";
   try {
     localStorage.setItem(token, token);
