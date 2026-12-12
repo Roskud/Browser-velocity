@@ -157,8 +157,8 @@ Smart Selection (`src/browser/page_tools.js`, `page-tools.spec.js` —
 и не получить cookie `SameSite=Strict`. Это не проверяет изоляцию между
 двумя разными верхними сайтами или возврат из отдельного окна OAuth.
 
-Шаги `download` и `blob_download_with_unicode_name` проверяют каталог,
-кириллическое имя и содержимое файла из HTTP-ответа и Blob соответственно.
+Шаги `download`, `blob_download_with_unicode_name` и `data_download_with_unicode_name`
+проверяют каталог, кириллическое имя и содержимое файла для HTTP, `blob:` и `data:`.
 После обрыва `cut_short_download_can_be_resumed` проверяет исходное имя
 и все 65 536 байт возобновлённой загрузки.
 

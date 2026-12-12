@@ -769,15 +769,18 @@ fn serve(
             "Content-Disposition: attachment; filename=\"velocity-selftest-tool.exe\"\r\n",
             EXE_DOWNLOAD_BODY.to_vec(),
         ),
-        "/blob-download" => (
+        "/blob-download" | "/data-download" => (
             "200 OK",
             "text/html; charset=utf-8",
             "",
             r#"<!doctype html><body><script>
             const a = document.createElement("a");
-            a.href = URL.createObjectURL(new Blob(["velocity download test payload\n"],
-                {type: "application/octet-stream"}));
-            a.download = "velocity-blob-данные.bin";
+            const data = location.pathname === "/data-download";
+            const payload = "velocity download test payload\n";
+            a.href = data
+                ? "data:application/octet-stream;base64," + btoa(payload)
+                : URL.createObjectURL(new Blob([payload], {type: "application/octet-stream"}));
+            a.download = data ? "velocity-data-данные.bin" : "velocity-blob-данные.bin";
             document.body.append(a);
             a.click();
             </script>"#.as_bytes().to_vec(),
@@ -1422,6 +1425,11 @@ impl SelfTest {
                     name: "blob_download_with_unicode_name",
                     timeout: second(30),
                     run: step_blob_download,
+                },
+                Step {
+                    name: "data_download_with_unicode_name",
+                    timeout: second(30),
+                    run: step_data_download,
                 },
                 Step {
                     name: "cut_short_download_can_be_resumed",
@@ -10479,6 +10487,17 @@ fn step_blob_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         "/blob-download",
         "velocity-blob",
         "velocity-blob-данные.bin",
+    )
+}
+
+fn step_data_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    check_download(
+        test,
+        app,
+        first,
+        "/data-download",
+        "velocity-data",
+        "velocity-data-данные.bin",
     )
 }
 
