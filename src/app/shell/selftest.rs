@@ -744,10 +744,23 @@ fn serve(
             "Content-Disposition: attachment; filename=\"velocity-selftest-tool.exe\"\r\n",
             EXE_DOWNLOAD_BODY.to_vec(),
         ),
+        "/blob-download" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            r#"<!doctype html><body><script>
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(new Blob(["velocity download test payload\n"],
+                {type: "application/octet-stream"}));
+            a.download = "velocity-blob-данные.bin";
+            document.body.append(a);
+            a.click();
+            </script>"#.as_bytes().to_vec(),
+        ),
         "/download" => (
             "200 OK",
             "application/octet-stream",
-            "Content-Disposition: attachment; filename=\"velocity-selftest.bin\"\r\n",
+            "Content-Disposition: attachment; filename=\"velocity-selftest.bin\"; filename*=UTF-8''velocity-selftest-%D1%82%D0%B5%D1%81%D1%82.bin\r\n",
             DOWNLOAD_BODY.to_vec(),
         ),
         "/download-cut-short" => (
@@ -1379,6 +1392,11 @@ impl SelfTest {
                     name: "download",
                     timeout: second(30),
                     run: step_download,
+                },
+                Step {
+                    name: "blob_download_with_unicode_name",
+                    timeout: second(30),
+                    run: step_blob_download,
                 },
                 Step {
                     name: "cut_short_download_can_be_resumed",
@@ -10369,12 +10387,39 @@ fn step_site_errors(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    check_download(
+        test,
+        app,
+        first,
+        "/download",
+        "velocity-selftest",
+        "velocity-selftest-тест.bin",
+    )
+}
+
+fn step_blob_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    check_download(
+        test,
+        app,
+        first,
+        "/blob-download",
+        "velocity-blob",
+        "velocity-blob-данные.bin",
+    )
+}
+
+fn check_download(
+    test: &mut SelfTest,
+    app: &mut App,
+    first: bool,
+    route: &str,
+    prefix: &'static str,
+    filename: &str,
+) -> Poll {
     if !cfg!(windows) {
-        // wry's WebKitGTK backend does not turn attachment responses into
-        // downloads; the download manager is exercised on WebView2 only.
-        return Poll::Skip("downloads are only wired for WebView2".into());
+        return Poll::Skip("requires the Windows download handler".into());
     }
-    let url = test.server.url("/download");
+    let url = test.server.url(route);
     let dir = test.download_dir.clone();
     let Some(id) = test.first_tab else {
         return Poll::Fail("no tab".into());
@@ -10400,18 +10445,24 @@ fn step_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         win.navigate_input(core, id, &url, false);
         return Poll::Pending;
     }
-    let rows = core
+    let rows = match core
         .db
-        .call(|conn| crate::downloads::list(conn, "velocity-selftest", 5, 0, false))
-        .unwrap_or_default();
+        .call(move |conn| crate::downloads::list(conn, prefix, 5, 0, false))
+    {
+        Ok(rows) => rows,
+        Err(err) => return Poll::Fail(format!("cannot query downloads: {err}")),
+    };
     let Some(row) = rows.first() else {
         return Poll::Pending;
     };
     match row.state {
         crate::downloads::DownloadState::Completed => {
             let path = PathBuf::from(&row.path);
-            if !path.starts_with(&dir) {
-                return Poll::Fail(format!("saved outside the download folder: {}", row.path));
+            if path != dir.join(filename) {
+                return Poll::Fail(format!(
+                    "expected {filename} in the download folder, got {}",
+                    row.path
+                ));
             }
             match std::fs::read(&path) {
                 Ok(bytes) if bytes == DOWNLOAD_BODY => Poll::Pass(format!(
