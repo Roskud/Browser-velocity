@@ -1,4 +1,4 @@
-//! Messages between pages and the browser, as WebView2's `window.ipc`.
+//! Messages between pages and the browser through `window.ipc`.
 //!
 //! In each renderer, every new script context of a frame gets
 //! `window.ipc.postMessage(string)`; a message goes to the browser process
@@ -10,6 +10,8 @@
 //! [`EVAL`] / [`EVAL_RESULT`]: the renderer evaluates it in the frame's
 //! context and answers with `JSON.stringify` of the value (an empty string
 //! when the script threw).
+
+use std::rc::Rc;
 
 use cef::*;
 
@@ -115,7 +117,7 @@ pub(super) const DOCUMENT_SCRIPTS: &str = "velocity.document_scripts";
 thread_local! {
     /// The scripts each page of this renderer runs at the start of every
     /// document, before the document's own (by browser id).
-    static SCRIPTS: std::cell::RefCell<std::collections::HashMap<i32, Vec<String>>> =
+    static SCRIPTS: std::cell::RefCell<std::collections::HashMap<i32, Rc<[String]>>> =
         std::cell::RefCell::default();
 }
 
@@ -139,7 +141,7 @@ wrap_render_process_handler! {
                 .filter(|script| !script.is_empty())
                 .collect();
             if !scripts.is_empty() {
-                SCRIPTS.with_borrow_mut(|all| all.insert(browser.identifier(), scripts));
+                SCRIPTS.with_borrow_mut(|all| all.insert(browser.identifier(), scripts.into()));
             }
         }
 
@@ -158,15 +160,17 @@ wrap_render_process_handler! {
             let Some(context) = context else {
                 return;
             };
-            // The page's scripts for every document, before its own run (as
-            // WebView2's scripts on document creation).
-            let scripts = browser
-                .and_then(|browser| SCRIPTS.with_borrow(|all| all.get(&browser.identifier()).cloned()))
-                .unwrap_or_default();
-            for script in &scripts {
-                let mut value = None;
-                let mut thrown = None;
-                context.eval(Some(&cef(script)), None, 0, Some(&mut value), Some(&mut thrown));
+            // Share the immutable list across frames. Release the registry
+            // borrow before evaluating script, which can re-enter CEF.
+            if let Some(scripts) = browser.and_then(|browser| {
+                let id = browser.identifier();
+                SCRIPTS.with_borrow(|all| all.get(&id).cloned())
+            }) {
+                for script in scripts.iter() {
+                    let mut value = None;
+                    let mut thrown = None;
+                    context.eval(Some(&cef(script)), None, 0, Some(&mut value), Some(&mut thrown));
+                }
             }
             let Some(global) = context.global() else {
                 return;
