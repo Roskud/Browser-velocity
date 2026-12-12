@@ -1379,7 +1379,7 @@ fn tab_event(
                     20 | 22 | 24 => "network",
                     21 => "timeout",
                     23 | 30 | 31 => "server",
-                    33 => "server_file",
+                    33 | 38 => "server_file",
                     34 | 36 => "no_permission",
                     35 => "certificate",
                     _ => return format!("cef_interrupt_reason_{reason}"),
