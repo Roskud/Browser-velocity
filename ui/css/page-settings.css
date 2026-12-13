@@ -261,7 +261,7 @@ mark.found {
   gap: 2px;
   height: 28px;
   padding: 0 2px 0 10px;
-  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
   border-radius: calc(14px * var(--round));
   background: var(--bg-2);
 }

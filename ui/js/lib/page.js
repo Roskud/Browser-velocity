@@ -652,6 +652,11 @@ export function sidebar(title, items, initial, onSelect, top) {
   narrow.addEventListener("change", tooltips);
   tooltips();
   function choose(id, notify) {
+    const previous = node.querySelector(".nav-item.active");
+    const next = buttons.get(id);
+    if (previous && next && previous !== next) {
+      next.style.setProperty("--nav-offset", `${previous.offsetTop - next.offsetTop}px`);
+    }
     for (const [key, button] of buttons) {
       button.classList.toggle("active", key === id);
       if (key === id) button.setAttribute("aria-current", "page");

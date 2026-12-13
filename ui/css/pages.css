@@ -17,7 +17,7 @@ body.page {
   gap: 2px;
   width: 248px;
   flex: none;
-  padding: 22px 12px;
+  padding: 24px 12px;
   border-right: 1px solid var(--line);
   background: var(--bg-1);
   overflow-y: auto;
@@ -46,6 +46,7 @@ body.page {
   height: 22px;
 }
 .nav-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -56,15 +57,30 @@ body.page {
   background: transparent;
   color: var(--text-2);
   text-align: left;
-  transition: background var(--fast), color var(--fast);
 }
 .nav-item:hover {
   background: var(--bg-3);
   color: var(--text-1);
 }
+.nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  width: 3px;
+  height: 16px;
+  border-radius: var(--radius-xs);
+  background: var(--accent);
+}
+@keyframes nav-slide {
+  from { transform: translateY(var(--nav-offset, 0px)); }
+  to { transform: none; }
+}
+html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
+  animation: nav-slide var(--medium) var(--ease-out);
+}
 .nav-item.active {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-3);
+  color: var(--text-1);
   font-weight: 600;
 }
 .nav-item .count {
@@ -178,7 +194,7 @@ body.page {
   line-height: 1.55;
 }
 .group {
-  border: 1px solid var(--line);
+  box-shadow: var(--shadow-1);
   border-radius: var(--radius-l);
   background: var(--bg-1);
   overflow: hidden;
@@ -188,7 +204,7 @@ body.page {
   align-items: center;
   gap: 16px;
   min-height: 56px;
-  padding: 10px 16px;
+  padding: 12px 16px;
 }
 .row + .row {
   border-top: 1px solid var(--line);
@@ -344,7 +360,6 @@ body.page {
 .segmented.has-thumb button {
   position: relative;
   z-index: 1;
-  transition: color var(--fast) var(--ease);
 }
 .segmented.has-thumb button.active {
   background: transparent;
@@ -359,7 +374,7 @@ body.page {
   pointer-events: none;
 }
 html[data-animations="on"] .segmented.thumb-ready .seg-thumb {
-  transition: transform var(--medium) var(--ease), width var(--medium) var(--ease);
+  transition: transform var(--medium) var(--ease-spring);
 }
 /* In the light theme the track and --bg-3 are nearly the same grey: the
  * chosen button is white and lifted instead. */
@@ -791,7 +806,7 @@ html[data-animations="off"] .bar.indeterminate > span {
   align-items: center;
   gap: 10px;
   max-width: min(560px, 80vw);
-  padding: 10px 16px;
+  padding: 12px 16px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
   background: var(--bg-elevated);
@@ -1063,7 +1078,7 @@ html[data-animations="off"] .bar.indeterminate > span {
 /* Cards lift a little under the pointer (Settings > Appearance > Browser
    page animations). */
 .tile {
-  transition: transform var(--fast) var(--ease), box-shadow var(--fast) var(--ease), border-color var(--fast);
+  transition: transform var(--fast) var(--ease);
 }
 html[data-animations="on"][data-page-motion="on"] .tile:hover {
   transform: translateY(-2px);
