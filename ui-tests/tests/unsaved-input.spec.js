@@ -147,6 +147,32 @@ test("fields of a frame of the same site count, inside shadow trees too", async 
   expect(await check(page)).toBe(true);
 });
 
+test("a draft deep inside nested same-origin frames protects the tab", async ({ page }) => {
+  await page.evaluate(() => {
+    let doc = document;
+    for (let i = 0; i < 5; i++) {
+      const child = doc.createElement("iframe");
+      doc.body.append(child);
+      doc = child.contentDocument;
+    }
+    doc.body.innerHTML = "<textarea></textarea><button>Other</button>";
+  });
+  let frame = page;
+  for (let i = 0; i < 5; i++) frame = frame.frameLocator("iframe");
+  expect(await check(page)).toBe(false);
+  await frame.locator("textarea").pressSequentially("draft");
+  await frame.locator("button").click();
+  expect(await check(page)).toBe(true);
+});
+
+test("a child frame can request confirmation before leaving", async ({ page }) => {
+  await page.setContent("<iframe></iframe>");
+  await page.evaluate(() => { frames[0].onbeforeunload = () => "draft"; });
+  expect(await check(page)).toBe(true);
+  await page.evaluate(() => { frames[0].onbeforeunload = null; });
+  expect(await check(page)).toBe(false);
+});
+
 test("a frame of another site cannot be read, and is not an error", async ({ page }) => {
   await page.setContent(`<iframe src="data:text/html,<textarea>other site</textarea>"></iframe><p>page</p>`);
   expect(await check(page)).toBe(false);

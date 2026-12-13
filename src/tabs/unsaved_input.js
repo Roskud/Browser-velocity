@@ -53,8 +53,8 @@
     !!element &&
     ((element.isContentEditable && (element.textContent || "").trim() !== "") ||
       (isTextField(element) && !element.disabled && !element.readOnly && holdsText(element)));
-  const visit = (doc, depth) => {
-    if (!doc || depth > 3) return false;
+  const holdsDraft = (doc) => {
+    if (typeof doc.defaultView?.onbeforeunload === "function") return true;
     const body = doc.body;
     if (doc.designMode === "on" && body && (body.textContent || "").trim() !== "") return true;
     for (const field of doc.querySelectorAll("input, textarea")) {
@@ -66,21 +66,20 @@
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    if (typingInto(active)) return true;
-    for (const frame of doc.querySelectorAll("iframe, frame")) {
-      let inner = null;
-      try {
-        inner = frame.contentDocument;
-      } catch (_) {
-        inner = null;
-      }
-      if (visit(inner, depth + 1)) return true;
-    }
-    return false;
+    return typingInto(active);
   };
   try {
-    if (typeof window.onbeforeunload === "function") return true;
-    return visit(document, 0);
+    // Visit each accessible document once without a depth cutoff. Cross-origin
+    // frames expose a null contentDocument and cannot be inspected here.
+    const documents = new Set([document]);
+    for (const doc of documents) {
+      if (holdsDraft(doc)) return true;
+      for (const frame of doc.querySelectorAll("iframe, frame")) {
+        const inner = frame.contentDocument;
+        if (inner) documents.add(inner);
+      }
+    }
+    return false;
   } catch (_) {
     return true;
   }
