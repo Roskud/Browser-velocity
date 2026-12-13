@@ -104,19 +104,27 @@ impl BrowserWindow {
         }
     }
 
-    /// Follows the window into and out of the taskbar. As WebView2 asks of
-    /// its hosts, the views are hidden while the window is minimized (the
-    /// engine then stops drawing them and lets them use less) and shown
-    /// again when it comes back - left visible, they can come back black.
+    /// Keep the renderer hidden until both the tray and taskbar release it.
+    pub fn set_in_tray(&mut self, hidden: bool) {
+        self.in_tray = hidden;
+        if self.follow_minimized() {
+            self.layout();
+        }
+    }
+
+    /// Synchronize child views with the window's effective visibility.
     /// Returns true when the window just came back.
     pub fn follow_minimized(&mut self) -> bool {
-        let minimized = self.window.is_minimized();
+        let minimized = self.in_tray || self.window.is_minimized();
         if minimized == self.minimized {
             return false;
         }
         self.minimized = minimized;
         tracing::debug!(minimized, "window minimized state changed");
         if minimized {
+            self.focus_later.set(false);
+            self.hide_covered_views();
+            self.show_status("", false);
             self.chrome.set_visible(false);
             if let Some(view) = self.active_view() {
                 view.set_visible(false);

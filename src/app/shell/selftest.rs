@@ -1646,6 +1646,11 @@ impl SelfTest {
                     run: step_session,
                 },
                 Step {
+                    name: "tray_hides_views_until_restore",
+                    timeout: second(15),
+                    run: step_tray_views,
+                },
+                Step {
                     name: "minimize_and_restore_show_the_views_again",
                     timeout: second(20),
                     run: step_minimize,
@@ -1831,6 +1836,7 @@ impl SelfTest {
                 "webauthn_signs_in_with_a_passkey_in_a_tab",
                 "a_pdf_opens_in_its_tab",
                 "a_video_is_recorded_and_played",
+                "tray_hides_views_until_restore",
             ];
             scenario.suite = "web_compat";
             scenario.steps.retain(|step| WEB.contains(&step.name));
@@ -13390,8 +13396,42 @@ fn step_engine_exit(_test: &mut SelfTest, _app: &mut App, _first: bool) -> Poll 
     Poll::Skip("supervisor engine exit recovery check runs on Windows x86_64 (CEF)".into())
 }
 
+#[cfg(windows)]
+fn step_tray_views(_test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(win) = window(app) else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        if !win.chrome_view().is_shown() || !win.active_view().is_some_and(|v| v.is_shown()) {
+            return Poll::Fail("toolbar or page missing before tray transition".into());
+        }
+        // Keep the parent visible for this check: IsWindowVisible would
+        // otherwise report hidden even if the child retained WS_VISIBLE.
+        win.set_in_tray(true);
+        win.layout();
+        win.redraw();
+        let hidden =
+            !win.chrome_view().is_shown() && win.active_view().is_some_and(|v| !v.is_shown());
+        win.set_in_tray(false);
+        if !hidden {
+            return Poll::Fail("a child view stayed visible or reappeared during redraw".into());
+        }
+        return Poll::Pending;
+    }
+    if win.chrome_view().is_shown() && win.active_view().is_some_and(|v| v.is_shown()) {
+        Poll::Pass("tray hid both views across layout and redraw, then restored them".into())
+    } else {
+        Poll::Pending
+    }
+}
+
+#[cfg(not(windows))]
+fn step_tray_views(_: &mut SelfTest, _: &mut App, _: bool) -> Poll {
+    Poll::Skip("requires Windows child window visibility".into())
+}
+
 /// The window goes to the taskbar and comes back. While it is there its
-/// views are hidden (as WebView2 asks of its hosts); when it is back, the
+/// views are hidden; when it is back, the
 /// toolbar and the page are shown again and fill the window, instead of
 /// leaving it black.
 fn step_minimize(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {

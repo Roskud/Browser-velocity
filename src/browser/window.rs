@@ -377,6 +377,8 @@ pub struct BrowserWindow {
     /// Whether the window was minimized when its size last changed (see
     /// `recovery::follow_minimized`).
     minimized: bool,
+    /// Hiding to the tray does not generate a Windows minimize event.
+    in_tray: bool,
 }
 
 /// Role of a WebView inside a window.
@@ -579,6 +581,7 @@ impl BrowserWindow {
             save_dialog_open: false,
             closing: false,
             minimized: false,
+            in_tray: false,
         };
 
         match options.tabs {
@@ -719,7 +722,7 @@ impl BrowserWindow {
         #[cfg(windows)]
         {
             use tao::platform::windows::WindowExtWindows;
-            if text.is_empty() {
+            if text.is_empty() || self.minimized {
                 if let Some(status) = &mut self.status {
                     status.hide();
                 }
@@ -1390,7 +1393,7 @@ impl BrowserWindow {
                 // of showing the new one.
                 let mark = Instant::now();
                 view.raise();
-                view.set_visible(true);
+                view.set_visible(!self.minimized);
                 // A popup that is open stays above the tab.
                 if let (Some(overlay), Some(open)) = (&self.overlay, &self.overlay_open) {
                     if open.shown {
@@ -1398,9 +1401,9 @@ impl BrowserWindow {
                     }
                 }
                 timing[1] = mark.elapsed().as_secs_f64() * 1000.0;
-                self.focus_later.set(true);
-                core.focus_pending = true;
-                shown = true;
+                self.focus_later.set(!self.minimized);
+                core.focus_pending |= !self.minimized;
+                shown = !self.minimized;
             }
             if was_sleeping {
                 if let Some(tab) = self.strip.get_mut(id) {

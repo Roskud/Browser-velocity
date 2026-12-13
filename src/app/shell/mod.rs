@@ -1559,6 +1559,9 @@ impl App {
             win.closing = false;
             win.remove_infobars_tagged("close-with-downloads");
             win.remove_infobars_tagged("close-multiple-tabs");
+            win.hide_overlay(&mut self.core, "hidden to tray");
+            win.close_extension_popup("hidden to tray", false);
+            win.set_in_tray(true);
             win.window.set_visible(false);
             self.in_tray = Some(id);
             self.save_session(false);
@@ -1715,6 +1718,7 @@ impl App {
         }
         win.window.set_visible(true);
         win.window.set_minimized(false);
+        win.set_in_tray(false);
         win.window.set_focus();
         win.mark_dirty();
         self.core.redraw_wanted = true;
