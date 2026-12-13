@@ -1821,31 +1821,12 @@ impl SelfTest {
             }
             // Reuse the full suite's ordering, timeouts and assertions. These
             // steps never send global mouse or keyboard input to the desktop.
-            const WEB: &[&str] = &[
-                "toolbar_document_ready",
-                "new_tab_page_ready",
-                "navigate_to_web_page",
-                "download",
-                "blob_download_with_unicode_name",
-                "data_download_with_unicode_name",
-                "cut_short_download_can_be_resumed",
-                "ad_rules_block_paths_and_hide_elements",
-                "third_party_tracker_is_blocked",
-                "blocked_tag_manager_still_calls_back",
-                "web_compat",
-                "webauthn_signs_in_with_a_passkey_in_a_tab",
-                "a_pdf_opens_in_its_tab",
-                "a_video_is_recorded_and_played",
-                "tray_hides_views_until_restore",
-            ];
+            const WEB: &str = include_str!("web-compat-steps.txt");
             scenario.suite = "web_compat";
-            scenario.steps.retain(|step| WEB.contains(&step.name));
-            if !scenario
+            scenario
                 .steps
-                .iter()
-                .map(|step| step.name)
-                .eq(WEB.iter().copied())
-            {
+                .retain(|step| WEB.lines().any(|name| name == step.name));
+            if WEB.is_empty() || !scenario.steps.iter().map(|step| step.name).eq(WEB.lines()) {
                 return Err(std::io::Error::other(
                     "web compatibility steps missing or reordered",
                 ));

@@ -112,7 +112,12 @@ class ReleaseGates(unittest.TestCase):
             if name == "default" or installed_codecs:
                 data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
                                   "detail": "formats through Media Source: h264+ aac+; MP4 H.264/AAC: decoded;"}]
-            data.setdefault("steps", []).append({"name": "web_compat", "status": "pass"})
+            matrix = ROOT / "src/app/shell/web-compat-steps.txt"
+            data.setdefault("steps", []).extend(
+                {"name": step, "status": "pass"}
+                for step in matrix.read_text(encoding="utf-8").splitlines()
+                if step != "a_video_is_recorded_and_played"
+            )
             data["passed"] = len(data["steps"])
             (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
 
@@ -199,14 +204,18 @@ class ReleaseGates(unittest.TestCase):
 
     def test_missing_or_skipped_web_compat_blocks_release(self):
         for name, label in (("default", "built"), ("installed", "installed")):
-            for statuses in ([], ["skip"], ["pass", "fail"]):
-                with self.subTest(name=name, statuses=statuses):
+            for step, statuses in (("web_compat", []), ("web_compat", ["skip"]),
+                                   ("web_compat", ["pass", "fail"]), ("a_pdf_opens_in_its_tab", []),
+                                   ("cut_short_download_can_be_resumed", ["skip"]),
+                                   ("tray_hides_views_until_restore", ["pass", "pass"])):
+                with self.subTest(name=name, step=step, statuses=statuses):
                     self.report("Chromium (CEF)")
                     path = self.dist / f"selftest-report-{name}.json"
                     data = json.loads(path.read_text(encoding="utf-8"))
-                    data["steps"][1:] = [{"name": "web_compat", "status": s} for s in statuses]
+                    data["steps"] = [s for s in data["steps"] if s["name"] != step]
+                    data["steps"].extend({"name": step, "status": s} for s in statuses)
                     path.write_text(json.dumps(data), encoding="utf-8")
-                    self.assert_refused(f"{label} copy: expected one passing web_compat step")
+                    self.assert_refused(f"{label} copy: expected one passing {step} step")
 
     def test_cef_without_a_zip_is_refused(self):
         (self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip").unlink()

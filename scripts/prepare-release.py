@@ -174,6 +174,10 @@ def main() -> None:
         fail("the reports did not run on Chromium/CEF")
     if built_engine != installed_engine:
         fail("the built and installed copies used different engines")
+    matrix = pathlib.Path(__file__).resolve().parents[1] / "src/app/shell/web-compat-steps.txt"
+    required = matrix.read_text(encoding="utf-8").splitlines()
+    if "web_compat" not in required or len(set(required)) != len(required):
+        fail("invalid web compatibility step list")
     for label, result in (("built copy", built), ("installed copy", installed)):
         if not any(
             step.get("name") == "a_video_is_recorded_and_played"
@@ -183,10 +187,11 @@ def main() -> None:
             for step in result.get("steps", [])
         ):
             fail(f"{label}: the self-test did not confirm H.264 and AAC support")
-        compat = [step.get("status") for step in result.get("steps", [])
-                  if step.get("name") == "web_compat"]
-        if compat != ["pass"]:
-            fail(f"{label}: expected one passing web_compat step")
+        for name in required:
+            statuses = [step.get("status") for step in result.get("steps", [])
+                        if step.get("name") == name]
+            if statuses != ["pass"]:
+                fail(f"{label}: expected one passing {name} step")
     portable = f"VelocityBrowser-{version}-windows-x64.zip"
     setup = f"VelocityBrowser-{version}-setup.exe"
     for name in (setup, portable, "velocity.exe"):
