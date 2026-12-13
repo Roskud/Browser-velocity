@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { awaitingDecision, awaitingIn, fileBadge, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
 
@@ -1578,20 +1578,7 @@ const views = {
               )
             : null
         ),
-        running && awaitingDecision(item)
-          ? button(
-              "shield",
-              t("dl.review"),
-              () => {
-                // The engine's own window, where the decision is made,
-                // takes this list's place: never the two over each other.
-                send("downloads.review", { id: item.id });
-                close();
-              },
-              "review"
-            )
-          : null,
-        running && !awaitingDecision(item) ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
+        running && !finalizing(item) ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
         paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
         done ? button("external", t("downloads.open"), () => open(item, false)) : null,
@@ -1641,7 +1628,7 @@ const views = {
         item.danger,
         item.total_bytes > 0,
         asking === item.id,
-        awaitingDecision(item),
+        finalizing(item),
         notes.get(item.id) || "",
         item.state === "paused" && !!item.error,
       ].join("|");
@@ -1660,13 +1647,7 @@ const views = {
       }
     };
     let shown = "";
-    // A download that keeps every byte and does not end is shown as waiting
-    // for a decision only after a moment: drawn again then.
-    let awaitingTimer = 0;
     const draw = () => {
-      clearTimeout(awaitingTimer);
-      const wait = awaitingIn(items);
-      if (wait !== null) awaitingTimer = setTimeout(redraw, wait + 20);
       if (!items.length) {
         rows.clear();
         shown = "";

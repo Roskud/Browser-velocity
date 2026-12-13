@@ -958,16 +958,6 @@ impl ContentView {
         ));
     }
 
-    pub fn open_download_dialog(&self) -> bool {
-        false
-    }
-
-    pub fn close_download_dialog(&self) {}
-
-    pub fn download_dialog_open(&self) -> Option<bool> {
-        None
-    }
-
     pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
         let _ = (key, action);
         false

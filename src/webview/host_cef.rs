@@ -2217,17 +2217,6 @@ impl ContentView {
         );
     }
 
-    /// CEF has no downloads window of its own: the browser's list is it.
-    pub fn open_download_dialog(&self) -> bool {
-        false
-    }
-
-    pub fn close_download_dialog(&self) {}
-
-    pub fn download_dialog_open(&self) -> Option<bool> {
-        None
-    }
-
     pub fn control_download(&self, key: u64, action: DownloadAction) -> bool {
         let Ok(id) = u32::try_from(key) else {
             return false;
@@ -2236,10 +2225,6 @@ impl ContentView {
             DownloadAction::Pause => cef_view::DownloadControl::Pause,
             DownloadAction::Resume => cef_view::DownloadControl::Resume,
             DownloadAction::Cancel => cef_view::DownloadControl::Cancel,
-            // Nothing is held for a decision: CEF has no window of Edge's
-            // for it, and the file carries the mark of the internet, which
-            // Windows' SmartScreen checks when it is opened.
-            DownloadAction::Review => return false,
         };
         self.view.control_download(id, control)
     }

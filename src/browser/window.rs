@@ -38,7 +38,6 @@ use crate::{
 };
 
 pub(crate) mod extension_popup;
-mod held_downloads;
 mod passwords;
 pub(crate) mod peek;
 pub mod recovery;
@@ -360,13 +359,6 @@ pub struct BrowserWindow {
     /// Download rows and file names by (view, engine key). The name is
     /// kept for the notice of a download that fails.
     pub downloads: HashMap<(ViewId, u64), (i64, String)>,
-    /// Programs whose every byte is there and that have not ended, and
-    /// when the engine's window for the user's decision is to be opened
-    /// for them if they still have not (`decide_held_downloads`).
-    pub(crate) held_downloads: Vec<(i64, std::time::Instant)>,
-    /// Held programs whose engine's window was opened once already: they
-    /// are not looked at again (their "Review" in the list is there).
-    pub(crate) held_shown: std::collections::HashSet<i64>,
     /// Downloads waiting for the "Save as" dialog, one dialog at a time:
     /// (view, request, suggested path).
     pub(crate) save_queue: std::collections::VecDeque<(ViewId, u64, std::path::PathBuf)>,
@@ -575,8 +567,6 @@ impl BrowserWindow {
             dirty: true,
             session_dirty: false,
             downloads: HashMap::new(),
-            held_downloads: Vec::new(),
-            held_shown: std::collections::HashSet::new(),
             save_queue: std::collections::VecDeque::new(),
             save_dialog_open: false,
             closing: false,
@@ -2253,18 +2243,6 @@ impl BrowserWindow {
         if !anchor.is_finite() {
             return;
         }
-        // The list of downloads is the engine's own window where the engine
-        // has one (WebView2): the downloads button, Ctrl+J and the menu show
-        // that, and the browser makes no second list over it.
-        if kind == "downloads" && request.is_none() {
-            let shown = self
-                .active_view()
-                .is_some_and(|view| view.open_download_dialog());
-            if shown {
-                self.close_overlay(core, "the engine's downloads window opens");
-                return;
-            }
-        }
         // The card of a tab under the pointer never takes the place of a
         // popup the user opened, and one card takes another's place.
         let open_kind = self.overlay_open.as_ref().map(|o| o.kind.as_str());
@@ -2278,9 +2256,6 @@ impl BrowserWindow {
         }
         self.close_overlay(core, "another popup takes its place");
         self.close_extension_popup("a popup opens", false);
-        if kind == "downloads" {
-            self.downloads_list_opens();
-        }
         self.ensure_overlay(core);
         self.overlay_generation += 1;
         tracing::debug!(

@@ -2,7 +2,7 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { awaitingDecision, fileBadge, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, stateLine } from "../lib/download-state.js";
 import { initPage, confirmDialog, emptyState, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
@@ -128,14 +128,7 @@ function itemRow(item) {
     ),
     h(
       "div.row-actions.always",
-      awaitingDecision(item)
-        ? h(
-            "button.icon-btn",
-            { title: t("dl.review"), attrs: { "data-action": "review" }, onclick: () => act("downloads.review", item.id) },
-            icon("shield")
-          )
-        : null,
-      item.state === "in_progress" && !awaitingDecision(item)
+      item.state === "in_progress" && !finalizing(item)
         ? h("button.icon-btn", { title: t("dl.pause"), onclick: () => act("downloads.pause", item.id) }, icon("pause"))
         : null,
       item.state === "paused"

@@ -1259,15 +1259,12 @@ impl BrowserWindow {
                 paused,
                 interrupted,
             } => {
-                let Some((row, name)) = self.downloads.get(&(view, key)).cloned() else {
+                let Some(&(row, _)) = self.downloads.get(&(view, key)) else {
                     return;
                 };
                 // CEF reports interruption separately from a user pause.
                 // Both wait for Resume, and interruption carries an error.
                 let paused = paused || interrupted.is_some();
-                if !paused {
-                    self.note_download_progress(row, &name, received_bytes, total_bytes);
-                }
                 core.downloads_live.insert(
                     row,
                     LiveDownload {
@@ -1305,7 +1302,6 @@ impl BrowserWindow {
                 let Some((row, name)) = self.downloads.remove(&(view, key)) else {
                     return;
                 };
-                self.forget_held_download(row);
                 core.downloads_live.remove(&row);
                 let state = if success {
                     DownloadState::Completed

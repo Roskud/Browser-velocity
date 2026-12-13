@@ -379,10 +379,6 @@ pub enum DownloadAction {
     Pause,
     Resume,
     Cancel,
-    /// Shows the engine's own downloads window, where a download it holds
-    /// for the user's decision (a program, by SmartScreen) is kept or
-    /// discarded.
-    Review,
 }
 
 #[derive(Debug, thiserror::Error)]

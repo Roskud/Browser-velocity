@@ -1473,7 +1473,7 @@ impl SelfTest {
                     run: step_cut_short_download,
                 },
                 Step {
-                    name: "program_download_ends_or_waits_for_a_decision",
+                    name: "program_download_finishes_under_its_own_name",
                     timeout: second(40),
                     run: step_program_download,
                 },
@@ -1908,13 +1908,6 @@ impl SelfTest {
             Poll::Skip(detail) => ("skip", detail),
         };
         tracing::info!(step = name, status, detail = %detail, "self-test step");
-        // The engine's downloads window opens over the page as a download
-        // starts: it is not left over the page for the next step.
-        for win in app.windows.values() {
-            for view in win.views.values() {
-                view.close_download_dialog();
-            }
-        }
         if status == "fail" {
             // Whatever the step left behind must not fail the next ones: a
             // popup on screen, a proxy mode that holds tabs back, a private
@@ -10728,15 +10721,11 @@ fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> P
     }
 }
 
-/// A file that can run programs is downloaded: it is saved under its own
-/// name - no empty file left at it, no "(1)" - or, when the engine holds it
-/// for the user's decision (its check of the file's type, SmartScreen), the
-/// browser does not hide the engine's downloads window where that decision
-/// is made, and the download is shown as waiting for it rather than as
-/// still downloading. The held download is then cancelled.
+/// Require the final file, its original bytes and name, and the Internet
+/// zone marker for non-loopback downloads. A pending transfer cannot pass.
 fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     if !cfg!(windows) {
-        return Poll::Skip("downloads are only wired for WebView2".into());
+        return Poll::Skip("this download test requires Windows".into());
     }
     let url = test.server.url("/tool.exe");
     let dir = test.download_dir.clone();
@@ -10751,8 +10740,6 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         return Poll::Fail("no window".into());
     };
     if first {
-        test.extension_since = None;
-        test.extension_phase = 0;
         win.navigate_input(core, id, &url, false);
         return Poll::Pending;
     }
@@ -10760,9 +10747,8 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         .db
         .call(|conn| crate::downloads::list(conn, "velocity-selftest-tool", 5, 0, false))
         .unwrap_or_default();
-    let open = win.view(id).and_then(|view| view.download_dialog_open());
     test.progress = Some(format!(
-        "the tab shows {:?}; the engine's downloads window open: {open:?}; rows: {:?}",
+        "the tab shows {:?}; rows: {:?}",
         win.strip.get(id).map(|tab| tab.url.clone()),
         rows.iter()
             .map(|row| format!(
@@ -10817,84 +10803,8 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                     "the folder has {files:?} of it, not the file alone"
                 ));
             }
-            // The engine's window, left on for such files, is not left over
-            // the page for the steps that follow.
-            if let Some(view) = win.view(id) {
-                view.close_download_dialog();
-            }
             Poll::Pass(format!(
                 "the engine let it end: saved as {name}, nothing else of it in the folder"
-            ))
-        }
-        crate::downloads::DownloadState::InProgress
-            if row.total_bytes > 0 && row.received_bytes >= row.total_bytes =>
-        {
-            // Held: every byte there, not ended. Looked at once it has been
-            // so for a moment (a download that just ends passes through).
-            let since = *test.extension_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < Duration::from_millis(1500) {
-                return Poll::Pending;
-            }
-            let open = win.view(id).and_then(|view| view.download_dialog_open());
-            // The engine's own window, where the user decides, is opened
-            // for it by the browser once the moment has passed - not left
-            // for the user to look for, and with the browser's own list
-            // of downloads not open under it.
-            if test.extension_phase == 0 {
-                if open != Some(true) {
-                    if since.elapsed() < Duration::from_secs(4) {
-                        return Poll::Pending;
-                    }
-                    return Poll::Fail(format!(
-                        "the engine holds the download for a decision, but its downloads window, where that is decided, was not opened ({open:?})"
-                    ));
-                }
-                if win.overlay_kind() == Some("downloads") {
-                    return Poll::Fail(
-                        "the browser's list of downloads was left open under the engine's window"
-                            .into(),
-                    );
-                }
-                // The downloads button (and Ctrl+J) shows the engine's
-                // window, not a list of the browser's over it.
-                win.open_overlay(
-                    core,
-                    "downloads",
-                    crate::browser::layout::Rect::new(900.0, 40.0, 32.0, 32.0),
-                    crate::browser::layout::PopupAlign::End,
-                    json!({}),
-                    None,
-                );
-                test.extension_phase = 1;
-                test.extension_since = Some(Instant::now());
-                return Poll::Pending;
-            }
-            if win.overlay_kind() == Some("downloads") {
-                return Poll::Fail(
-                    "the downloads button opened a list of the browser's, not the engine's window"
-                        .into(),
-                );
-            }
-            if open != Some(true) {
-                return Poll::Fail(format!(
-                    "the downloads button did not leave the engine's window open ({open:?})"
-                ));
-            }
-            win.close_overlay(core, "the self-test has seen it");
-            let files = leftovers();
-            if files.iter().any(|file| file.contains("(1)")) {
-                return Poll::Fail(format!("a second name was made for it: {files:?}"));
-            }
-            core.queue(super::state::AppAction::ControlDownload {
-                row: row.id,
-                action: crate::webview::host::DownloadAction::Cancel,
-            });
-            if let Some(view) = win.view(id) {
-                view.close_download_dialog();
-            }
-            Poll::Pass(format!(
-                "the engine held it for the user's decision with all {} bytes there; its downloads window, where that is decided, was opened for it with no list of the browser's over it, and the downloads button shows that window; the files of it in the folder: {files:?}; cancelled",
-                row.total_bytes
             ))
         }
         crate::downloads::DownloadState::InProgress | crate::downloads::DownloadState::Paused => {
