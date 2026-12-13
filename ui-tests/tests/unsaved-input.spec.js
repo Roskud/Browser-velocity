@@ -145,6 +145,25 @@ test("fields of a frame of the same site count, inside shadow trees too", async 
     </script>`);
   await page.locator("#box textarea").pressSequentially("typed in a component");
   expect(await check(page)).toBe(true);
+  await page.locator("#box textarea").blur();
+  expect(await check(page)).toBe(true);
+  await page.locator("#box textarea").fill("");
+  expect(await check(page)).toBe(false);
+});
+
+test("a hidden file picker in nested open shadow roots protects the tab", async ({ page }) => {
+  await page.setContent("<div id='outer'></div>");
+  await page.evaluate(() => {
+    const root = document.querySelector("#outer").attachShadow({ mode: "open" });
+    const child = root.appendChild(document.createElement("section"));
+    child.attachShadow({ mode: "open" }).innerHTML = "<input type=file hidden>";
+  });
+  const field = page.locator("input");
+  expect(await check(page)).toBe(false);
+  await field.setInputFiles({ name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("draft") });
+  expect(await check(page)).toBe(true);
+  await field.setInputFiles([]);
+  expect(await check(page)).toBe(false);
 });
 
 test("a draft deep inside nested same-origin frames protects the tab", async ({ page }) => {

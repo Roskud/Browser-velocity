@@ -53,30 +53,30 @@
     !!element &&
     ((element.isContentEditable && (element.textContent || "").trim() !== "") ||
       (isTextField(element) && !element.disabled && !element.readOnly && holdsText(element)));
-  const holdsDraft = (doc) => {
-    if (typeof doc.defaultView?.onbeforeunload === "function") return true;
-    const body = doc.body;
-    if (doc.designMode === "on" && body && (body.textContent || "").trim() !== "") return true;
-    for (const field of doc.querySelectorAll("input, textarea")) {
+  const holdsDraft = (root) => {
+    if (typeof root.defaultView?.onbeforeunload === "function") return true;
+    if (root.designMode === "on" && root.body && (root.body.textContent || "").trim() !== "") return true;
+    if (typingInto(root.activeElement)) return true;
+    for (const field of root.querySelectorAll("input, textarea")) {
       if (field.type === "file" && field.files.length > 0) return true;
       if (edited(field)) return true;
     }
-    // The element being typed into, also inside shadow trees.
-    let active = doc.activeElement;
-    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-      active = active.shadowRoot.activeElement;
-    }
-    return typingInto(active);
+    return false;
   };
   try {
-    // Visit each accessible document once without a depth cutoff. Cross-origin
-    // frames expose a null contentDocument and cannot be inspected here.
-    const documents = new Set([document]);
-    for (const doc of documents) {
-      if (holdsDraft(doc)) return true;
-      for (const frame of doc.querySelectorAll("iframe, frame")) {
-        const inner = frame.contentDocument;
-        if (inner) documents.add(inner);
+    // Selectors cannot cross shadow boundaries. Walk hosts without allocating
+    // a list of every element. Cross-origin frames expose no contentDocument.
+    const roots = new Set([document]);
+    for (const root of roots) {
+      if (holdsDraft(root)) return true;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const shadow = node.shadowRoot;
+        if (shadow) roots.add(shadow);
+        if (node.localName === "iframe" || node.localName === "frame") {
+          const inner = node.contentDocument;
+          if (inner) roots.add(inner);
+        }
       }
     }
     return false;
