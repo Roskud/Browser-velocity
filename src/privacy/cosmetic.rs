@@ -174,14 +174,19 @@ impl Cosmetic {
     }
 }
 
+/// Remove only the style injected by the content filter.
+pub const CLEAR_STYLE: &str =
+    "document.querySelector('style#velocity-cosmetic[data-velocity-filter]')?.remove()";
+
 /// A script that puts `css` into the document it runs in, once, as soon as
 /// the document has somewhere to put it.
 pub fn style_script(css: &str) -> String {
     let css = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "(()=>{{const css={css};const add=()=>{{if(document.getElementById('velocity-cosmetic'))return true;\
+        "(()=>{{const css={css};const add=()=>{{const old=document.getElementById('velocity-cosmetic');\
+if(old){{if(old.matches('style[data-velocity-filter]')&&old.textContent!==css)old.textContent=css;return true;}}\
 const root=document.head||document.documentElement;if(!root)return false;\
-const style=document.createElement('style');style.id='velocity-cosmetic';style.textContent=css;\
+const style=document.createElement('style');style.id='velocity-cosmetic';style.dataset.velocityFilter='';style.textContent=css;\
 root.appendChild(style);return true;}};\
 if(!add())document.addEventListener('readystatechange',add,{{once:true}});}})();"
     )

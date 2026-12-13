@@ -1170,6 +1170,10 @@ impl App {
         self.core
             .filter
             .set_enabled(self.core.settings.adblock_enabled);
+        #[cfg(windows)]
+        if keys.iter().any(|k| k == "adblock_enabled") {
+            self.refresh_cosmetics();
+        }
         if self.core.settings.adblock_enabled && keys.iter().any(|k| k == "adblock_enabled") {
             // Views created while blocking was off never registered the list.
             for win in self.windows.values() {

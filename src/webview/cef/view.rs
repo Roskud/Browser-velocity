@@ -1707,17 +1707,25 @@ fn apply(shared: &Shared, pending: Pending) {
 /// Runs a script in each frame of the page: the main one and every frame
 /// embedded in it, whatever its site (each in its own context).
 fn run_script_in_frames(browser: &Browser, script: &str) {
+    let code = CefString::from(script);
+    for_each_frame(browser, |frame| {
+        frame.execute_java_script(Some(&code), None, 0)
+    });
+}
+
+fn for_each_frame(browser: &Browser, mut visit: impl FnMut(&Frame)) {
     let mut ids = CefStringList::new();
     browser.frame_identifiers(Some(&mut ids));
     let ids: Vec<String> = ids.into_iter().collect();
     if ids.is_empty() {
-        run_script(browser, script);
+        if let Some(frame) = browser.main_frame() {
+            visit(&frame);
+        }
         return;
     }
-    let code = CefString::from(script);
     for id in ids {
         if let Some(frame) = browser.frame_by_identifier(Some(&CefString::from(id.as_str()))) {
-            frame.execute_java_script(Some(&code), None, 0);
+            visit(&frame);
         }
     }
 }
@@ -2081,6 +2089,28 @@ impl ContentView {
         self.cancel_navigation_questions();
         let url = url.to_string();
         self.ask(|pending| pending.url = Some(url));
+    }
+
+    pub fn refresh_cosmetics(&self) {
+        let Some(browser) = self.shared.browser.borrow().clone() else {
+            return;
+        };
+        let Some(main) = browser.main_frame() else {
+            return;
+        };
+        let top = CefString::from(&main.url()).to_string();
+        let net = &self.shared.owner.net;
+        for_each_frame(&browser, |frame| {
+            let url = CefString::from(&frame.url()).to_string();
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return;
+            }
+            let script = net.cosmetic_script(&url, (frame.is_main() != 1).then_some(top.as_str()));
+            let script = script
+                .as_deref()
+                .unwrap_or(crate::privacy::cosmetic::CLEAR_STYLE);
+            frame.execute_java_script(Some(&CefString::from(script)), None, 0);
+        });
     }
 
     /// Runs a script in the page; its result is not returned.

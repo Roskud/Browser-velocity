@@ -1833,6 +1833,10 @@ impl ContentView {
     /// request (on CEF's network thread): nothing to register.
     pub fn watch_domains(&self, _domains: &[String]) {}
 
+    pub fn refresh_cosmetics(&self) {
+        self.view.refresh_cosmetics();
+    }
+
     pub fn start_filters(&self) {}
 
     pub fn pump_filters(&self, _budget: usize) -> usize {

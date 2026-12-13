@@ -88,6 +88,8 @@ pub fn rebuild_filter(core: &mut Core) {
                 if !app.core.filter.is_latest_rebuild(revision) {
                     return;
                 }
+                #[cfg(windows)]
+                app.refresh_cosmetics();
                 for (id, rules) in counts {
                     app.core.filter_lists.meta.entry(id).or_default().rules = rules;
                 }
@@ -95,6 +97,17 @@ pub fn rebuild_filter(core: &mut Core) {
         });
     if spawned.is_err() {
         tracing::warn!("could not spawn the thread that makes the content filter");
+    }
+}
+
+#[cfg(windows)]
+impl crate::app::shell::App {
+    pub(crate) fn refresh_cosmetics(&self) {
+        for window in self.windows.values() {
+            for (_, view) in window.views() {
+                view.refresh_cosmetics();
+            }
+        }
     }
 }
 
@@ -350,6 +363,8 @@ pub fn handle(
                 for window in app.windows.values_mut() {
                     window.mark_dirty();
                 }
+                #[cfg(windows)]
+                app.refresh_cosmetics();
             });
             let stored = host.clone();
             core.db.execute("store site protection", move |conn| {

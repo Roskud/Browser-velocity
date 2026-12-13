@@ -11041,10 +11041,23 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             check.phase = 1;
             check.downloads_before = test.server.requests_for("/ok");
             core.filter.set_site_protection("127.0.0.1", false);
-            win.navigate_input(core, tab, &test.server.url("/ad-rules?shield=off"), true);
+            #[cfg(windows)]
+            if let Some(view) = win.view(tab) {
+                view.refresh_cosmetics();
+            }
             return Poll::Pending;
         }
         if check.phase == 1
+            && seen["box"] == "block"
+            && seen["embedded"] == "block"
+            && seen["kept"] == "block"
+            && ad == 0
+        {
+            check.phase = 2;
+            win.navigate_input(core, tab, &test.server.url("/ad-rules?shield=off"), true);
+            return Poll::Pending;
+        }
+        if check.phase == 2
             && seen["box"] == "block"
             && seen["embedded"] == "block"
             && seen["kept"] == "block"
