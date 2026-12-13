@@ -976,6 +976,7 @@ const views = {
     const closedEntries = closed.map((tab, nth) => ({ kind: "closed", tab, nth }));
     let historyEntries = [];
     let found = [];
+    let options = [];
     let selected = 0;
     let shown = false;
     let querySeq = 0;
@@ -1025,6 +1026,18 @@ const views = {
       const text = `${item.title || ""} ${item.url || ""}`.toLocaleLowerCase();
       return words.every((word) => text.includes(word));
     };
+    const selectOption = (index) => {
+      if (index === selected || !options[index]) return;
+      const previous = options[selected];
+      previous.classList.remove("selected");
+      previous.setAttribute("aria-selected", "false");
+      selected = index;
+      const next = options[index];
+      next.classList.add("selected");
+      next.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", next.id);
+      next.scrollIntoView({ block: "nearest" });
+    };
     const draw = () => {
       const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
       const openMatches = openEntries.filter(({ tab }) => matchesWords(tab, words));
@@ -1032,6 +1045,7 @@ const views = {
       const historyMatches = words.length ? historyEntries.filter(({ item }) => matchesWords(item, words)) : [];
       found = [...openMatches, ...closedMatches, ...historyMatches];
       selected = Math.min(selected, Math.max(0, found.length - 1));
+      options = found.map(row);
       if (!found.length) {
         input.removeAttribute("aria-activedescendant");
         mount(list, h("div.empty", { text: t("tab_search.none") }));
@@ -1044,12 +1058,11 @@ const views = {
           } else if (entry.kind === "history" && (!prev || prev.kind !== "history")) {
             rows.push(h("div.menu-title", { text: t("menu.history"), attrs: { role: "presentation" } }));
           }
-          rows.push(row(entry, index));
+          rows.push(options[index]);
         });
         mount(list, rows);
         input.setAttribute("aria-activedescendant", `tab-search-opt-${selected}`);
-        const chosen = list.querySelectorAll(".menu-item")[selected];
-        if (chosen) chosen.scrollIntoView({ block: "nearest" });
+        options[selected].scrollIntoView({ block: "nearest" });
       }
       if (shown) reportSize();
     };
@@ -1091,13 +1104,11 @@ const views = {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (!found.length) return;
-        selected = (selected + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length;
-        draw();
+        selectOption((selected + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length);
       } else if (event.key === "Home" || event.key === "End") {
         if (!found.length) return;
         event.preventDefault();
-        selected = event.key === "Home" ? 0 : found.length - 1;
-        draw();
+        selectOption(event.key === "Home" ? 0 : found.length - 1);
       } else if (event.key === "Enter") {
         event.preventDefault();
         pick(found[selected], event);

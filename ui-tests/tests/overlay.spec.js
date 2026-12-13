@@ -489,9 +489,14 @@ test("the tab search narrows the window's tabs as words are typed and switches t
   await input.fill("");
   await expect(rows).toHaveCount(4);
   // The arrows choose, Enter switches.
+  const original = await rows.nth(2).elementHandle();
   await input.press("ArrowDown");
   await input.press("ArrowDown");
   await expect(rows.nth(2)).toHaveClass(/selected/);
+  expect(await original.evaluate((node) => node.isConnected)).toBe(true);
+  await expect(rows.nth(2)).toHaveAttribute("aria-selected", "true");
+  await expect(rows.nth(1)).toHaveAttribute("aria-selected", "false");
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-2");
   await input.press("ArrowUp");
   await input.press("Enter");
   expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 2 });
