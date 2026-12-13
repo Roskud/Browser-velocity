@@ -781,8 +781,9 @@ for (const theme of ["light", "dark"]) {
       expect(colours.border).not.toBe("rgba(0, 0, 0, 0)");
       expect(colours.border).not.toBe(colours.field);
     } else {
-      // As it was: sunk into the surface.
-      expect(colours.field).toBe("rgb(12, 13, 17)");
+      // The recessed field matches the graphite canvas, not the dialog.
+      expect(colours.field).not.toBe(colours.dialog);
+      expect(colours.field).toBe("rgb(21, 21, 21)");
       expect(colours.field).toBe(colours.page);
     }
     expect(errors).toEqual([]);

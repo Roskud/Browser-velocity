@@ -1115,18 +1115,18 @@ html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
  * a tint of the accent colour, as Firefox's colorways do; menus and pages
  * keep their own surfaces. */
 :root[data-tint="on"] {
-  --bg-0: color-mix(in srgb, var(--accent) 13%, #0c0d11);
-  --bg-1: color-mix(in srgb, var(--accent) 10%, #13151b);
-  --bg-2: color-mix(in srgb, var(--accent) 9%, #1a1d25);
-  --bg-3: color-mix(in srgb, var(--accent) 9%, #232732);
-  --bg-4: color-mix(in srgb, var(--accent) 9%, #2d3240);
+  --bg-0: color-mix(in srgb, var(--accent) 13%, #151515);
+  --bg-1: color-mix(in srgb, var(--accent) 10%, #1c1c1c);
+  --bg-2: color-mix(in srgb, var(--accent) 9%, #252525);
+  --bg-3: color-mix(in srgb, var(--accent) 9%, #303030);
+  --bg-4: color-mix(in srgb, var(--accent) 9%, #393939);
 }
 :root[data-theme="light"][data-tint="on"] {
-  --bg-0: color-mix(in srgb, var(--accent) 12%, #e8eaf0);
-  --bg-1: color-mix(in srgb, var(--accent) 5%, #f6f7fa);
+  --bg-0: color-mix(in srgb, var(--accent) 12%, #efefed);
+  --bg-1: color-mix(in srgb, var(--accent) 5%, #fafaf9);
   --bg-2: color-mix(in srgb, var(--accent) 4%, #ffffff);
-  --bg-3: color-mix(in srgb, var(--accent) 11%, #eceef4);
-  --bg-4: color-mix(in srgb, var(--accent) 14%, #dfe3ec);
+  --bg-3: color-mix(in srgb, var(--accent) 11%, #ececea);
+  --bg-4: color-mix(in srgb, var(--accent) 14%, #e2e2df);
 }
 /* Every tab wide enough for one shows its close button, not only the
    selected tab and the one under the pointer. */

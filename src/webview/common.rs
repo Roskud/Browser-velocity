@@ -19,10 +19,10 @@ use crate::{
 };
 
 /// Graphite background painted before a document renders (no white flash).
-pub const BACKGROUND: (u8, u8, u8, u8) = (12, 13, 17, 255);
+pub const BACKGROUND: (u8, u8, u8, u8) = (21, 21, 21, 255);
 /// The same for the light theme (no dark flash): `--bg-0` of the light theme
 /// in `ui/css/tokens.css`.
-pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (232, 234, 240, 255);
+pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (239, 239, 237, 255);
 
 /// Matches `--radius-m` in `ui/css/tokens.css`: the corner radius the
 /// overlay's own page draws its popup box with. Windows clips the window
