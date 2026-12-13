@@ -2337,9 +2337,12 @@ on("overlay.show", async (payload) => {
   // just appear.
   popup.style.setProperty("--popup-origin", current.fill ? "top center" : payload.kind === "page_menu" ? "top left" : "top right");
   popup.classList.add("entering");
-  setTimeout(() => {
+  // Only await entrance animations. Progress indicators can run indefinitely.
+  const entrance = popup.getAnimations({ subtree: true })
+    .filter(({ animationName }) => animationName === "popup-in" || animationName === "row-in");
+  Promise.allSettled(entrance.map((animation) => animation.finished)).then(() => {
     if (mine === generation) popup.classList.remove("entering");
-  }, 320);
+  });
   if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) enableRowKeys(popup, ".menu-item");
   reportSize();
 });

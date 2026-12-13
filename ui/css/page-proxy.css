@@ -1077,7 +1077,6 @@ pre.pac {
   border-radius: var(--radius-m);
   background: var(--bg-2);
   cursor: pointer;
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
 .preset-card:hover {
   border-color: var(--line-strong);

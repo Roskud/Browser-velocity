@@ -844,7 +844,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   color: var(--text-2);
   font-size: var(--font-size);
   opacity: 0.75;
-  transition: opacity var(--fast), color var(--fast), border-color var(--fast);
+  transition: opacity var(--fast);
 }
 .nt-customize:hover,
 .nt-customize:focus-visible {
@@ -871,8 +871,8 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   width: 34px;
   height: 34px;
   border-radius: var(--radius-m);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  background: var(--bg-3);
+  color: var(--text-2);
 }
 .nt-widget-option-text {
   display: flex;
@@ -928,8 +928,8 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 .nt-rate-code {
   padding: 2px 8px;
   border-radius: calc(999px * var(--round));
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  background: var(--bg-3);
+  color: var(--text-2);
   font-size: var(--font-size-s);
   font-weight: 600;
   letter-spacing: 0.03em;
@@ -948,7 +948,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   }
 }
 html[data-animations="on"][data-page-motion="on"] .nt-hero > * {
-  animation: nt-rise 0.5s var(--ease) both;
+  animation: nt-rise var(--slow) var(--ease) both;
 }
 html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(2) {
   animation-delay: 0.06s;

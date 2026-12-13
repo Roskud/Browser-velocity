@@ -397,7 +397,6 @@ html[data-animations="on"] .segmented.thumb-ready .seg-thumb {
   background-clip: padding-box;
   outline: 2px solid transparent;
   outline-offset: 1px;
-  transition: outline-color var(--fast);
 }
 .swatch.active {
   outline-color: var(--text-1);

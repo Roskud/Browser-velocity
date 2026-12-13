@@ -499,6 +499,7 @@ html[data-animations="off"] *,
 html[data-animations="off"] *::before,
 html[data-animations="off"] *::after {
   transition-duration: 0s !important;
+  animation-delay: 0s !important;
   animation-duration: 0s !important;
   scroll-behavior: auto !important;
 }
@@ -508,6 +509,7 @@ html[data-animations="off"] *::after {
   *::before,
   *::after {
     transition-duration: 0s !important;
+    animation-delay: 0s !important;
     animation-duration: 0s !important;
     scroll-behavior: auto !important;
   }
