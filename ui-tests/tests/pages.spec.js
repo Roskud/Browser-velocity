@@ -679,6 +679,24 @@ test("downloads: progress updates rows in place and does not flood the host with
   expect(errors).toEqual([]);
 });
 
+test("downloads: finalizing a file preserves focus on the other file", async ({ page }) => {
+  const errors = await open(page, "downloads");
+  const transfer = page.locator(".list-item.download.in_progress");
+  const other = page.locator(".list-item.download.completed button.title");
+  await expect(transfer.getByTitle("Pause")).toBeVisible();
+  await other.focus();
+  await page.evaluate(() => {
+    const item = window.__mock.fixtures["downloads.list"][0];
+    item.received_bytes = item.total_bytes;
+    window.__mock.emit("downloads.changed", {});
+  });
+  await expect(transfer).toContainText("Finishing");
+  await expect(transfer.getByTitle("Pause")).toHaveCount(0);
+  await expect(transfer.getByTitle("Cancel")).toBeVisible();
+  await expect(other).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
 test("downloads: a file that can run programs is opened only after a yes", async ({ page }) => {
   const errors = await open(page, "downloads", {
     "downloads.list": [

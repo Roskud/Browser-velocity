@@ -50,6 +50,19 @@ export function finalizing(item) {
   return item.state === "in_progress" && item.total_bytes > 0 && item.received_bytes >= item.total_bytes;
 }
 
+// Keep unaffected controls attached during another transfer's state change.
+// Replacing every child would lose keyboard focus and pointer presses.
+export function reconcileDownloads(list, nodes) {
+  const wanted = nodes.flat();
+  const keep = new Set(wanted);
+  for (const child of Array.from(list.children)) if (!keep.has(child)) child.remove();
+  let at = list.firstChild;
+  for (const node of wanted) {
+    if (node === at) at = at.nextSibling;
+    else list.insertBefore(node, at);
+  }
+}
+
 export function stateLine(item) {
   const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
   const done = formatBytes(Math.max(0, item.received_bytes || 0));

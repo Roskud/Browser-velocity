@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { fileBadge, finalizing, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, reconcileDownloads, stateLine } from "../lib/download-state.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
 
@@ -1668,17 +1668,7 @@ const views = {
       const order = items.map((item) => `${item.id}:${rows.get(item.id).shape}`).join(",");
       if (order === shown) return;
       shown = order;
-      // What is no longer wanted goes (rows drawn anew, downloads gone, the
-      // empty list's words); what is wanted goes where it is not already,
-      // which moves a row only when the order of the downloads changed.
-      const wanted = nodes.flat();
-      const keep = new Set(wanted);
-      for (const child of Array.from(list.children)) if (!keep.has(child)) child.remove();
-      let at = list.firstChild;
-      for (const node of wanted) {
-        if (node === at) at = at.nextSibling;
-        else list.insertBefore(node, at);
-      }
+      reconcileDownloads(list, nodes);
       for (const id of rows.keys()) if (!items.some((item) => item.id === id)) rows.delete(id);
     };
     // Every running download reports its progress several times a second,

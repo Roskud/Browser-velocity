@@ -2,7 +2,7 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { fileBadge, finalizing, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, reconcileDownloads, stateLine } from "../lib/download-state.js";
 import { initPage, confirmDialog, emptyState, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
@@ -169,7 +169,7 @@ const rows = new Map();
 
 /** What a row is made of, apart from its progress. */
 function shapeOf(item) {
-  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item)].join("|");
+  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item), finalizing(item)].join("|");
 }
 
 function rowFor(item) {
@@ -208,7 +208,7 @@ function render() {
     // changed what they are; otherwise the rows were updated in place.
     if (order !== shownOrder) {
       shownOrder = order;
-      mount(list, nodes);
+      reconcileDownloads(list, nodes);
       const present = new Set(items.map((item) => item.id));
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
     }
