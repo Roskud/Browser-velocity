@@ -601,6 +601,7 @@ fn serve(
                 "version": crate::webview::engine_version(),
                 "ua": header("user-agent"),
                 "brands": header("sec-ch-ua"),
+                "full": header("sec-ch-ua-full-version-list"),
                 "platform": header("sec-ch-ua-platform"),
                 "mobile": header("sec-ch-ua-mobile"),
             });
@@ -633,7 +634,7 @@ fn serve(
         "/compat/index.html" => (
             "200 OK",
             "text/html; charset=utf-8",
-            "",
+            "Accept-CH: Sec-CH-UA-Full-Version-List\r\n",
             include_bytes!("fixtures/web-compat.html").to_vec(),
         ),
         "/compat/worker.js" => (

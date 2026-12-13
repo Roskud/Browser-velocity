@@ -71,10 +71,17 @@ async function checkIdentity() {
       wire.platform !== JSON.stringify(hints.platform) || wire.mobile !== "?0") {
     throw new Error("Windows desktop hints missing or inconsistent");
   }
-  const brands = hints.brands.map(({brand, version}) =>
-    JSON.stringify(brand) + ";v=" + JSON.stringify(version));
+  const serialize = brands => brands.map(({brand, version}) =>
+    JSON.stringify(brand) + ";v=" + JSON.stringify(version)).join(", ");
   if (!hints.brands.some(b => b.brand === "Chromium" && b.version === major) ||
-      brands.join(", ") !== wire.brands) throw new Error("inconsistent Chromium brands");
+      serialize(hints.brands) !== wire.brands) throw new Error("inconsistent Chromium brands");
+  const {fullVersionList} = await hints.getHighEntropyValues(["fullVersionList"]);
+  if (!fullVersionList?.some(b => b.brand === "Chromium" && b.version === wire.version)) {
+    throw new Error("Chromium full version differs from the loaded engine");
+  }
+  if (serialize(fullVersionList) !== wire.full) {
+    throw new Error("full version hints missing or inconsistent after Accept-CH");
+  }
 }
 
 async function checkEmbeddedLogin(token) {
