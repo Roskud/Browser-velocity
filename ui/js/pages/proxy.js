@@ -945,7 +945,7 @@ function batchPanel() {
         ? h("button.icon-btn", { title: t("common.close"), attrs: { "data-action": "batch-close" }, onclick: () => { batch = null; render(); } }, icon("close"))
         : null
     ),
-    h("div.bar", h("span", { style: { width: `${total ? Math.round((done / total) * 100) : 0}%` } })),
+    h("div.bar", h("span", { style: { transform: `scaleX(${total ? done / total : 0})` } })),
     h(
       "div.pm-batch-counts",
       h("span.ok", { text: t("pm.batch.ok", { count: counts.ok }) }),

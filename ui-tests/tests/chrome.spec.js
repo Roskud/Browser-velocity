@@ -2171,14 +2171,27 @@ test("a rest of the pointer on a tab shows its card, the next tab's at once, and
   expect(errors).toEqual([]);
 });
 
+test("reduced motion removes a closed tab without animating its neighbours", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const errors = await open(page);
+  const next = { ...snapshot, tabs: snapshot.tabs.filter((tab) => tab.id !== 3) };
+  const count = await page.evaluate(async (state) => {
+    window.__mock.emit("state", state);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return document.querySelectorAll(".tab.leaving, .tab.settling, .tab[data-opening]").length;
+  }, next);
+  expect(count).toBe(0);
+  await expect(page.locator(".tab")).toHaveCount(3);
+  expect(errors).toEqual([]);
+});
+
 test("a closed tab folds away where it was, and the tabs after it keep their order", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const errors = await open(page);
   const next = JSON.parse(JSON.stringify(snapshot));
   next.tabs = next.tabs.filter((tab) => tab.id !== 3);
   // Looked at in the same turn the state comes in: the fold is short.
   const rightAfter = await page.evaluate(async (state) => {
-    // The tests run with the motion of a reduced-motion system (0 ms).
-    document.documentElement.style.setProperty("--medium", "300ms");
     window.__mock.emit("state", state);
     await new Promise((resolve) => requestAnimationFrame(resolve));
     const node = document.querySelector('.tab[data-id="3"]');
