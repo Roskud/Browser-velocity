@@ -561,6 +561,24 @@ test("the tab search searches recent history alongside tabs and supports Home, E
   await expect(rows).toHaveCount(3);
 });
 
+test("tab search cannot open a stale history match while the new query is pending", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search");
+  const input = page.locator(".tab-search-input");
+  await input.fill("docs.rs");
+  await expect(page.locator(".tab-search-list .menu-item")).toHaveCount(1);
+  // Dispatch both events in one turn, before the next host reply can arrive.
+  await input.evaluate((field) => {
+    window.__mock.fixtures["history.query"] = [];
+    field.value = "docs";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(await page.evaluate(() => window.__mock.count("tabs.open"))).toBe(0);
+  await expect(page.locator(".tab-search-list .empty")).toBeVisible();
+  await expect(input).not.toHaveAttribute("aria-activedescendant", /.+/);
+  expect(errors).toEqual([]);
+});
+
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
   await openPopup(page, "tab_menu", { id: 2 });
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();

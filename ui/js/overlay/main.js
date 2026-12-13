@@ -956,7 +956,9 @@ const views = {
   // Enter or a click activates, reopens, or opens the chosen entry, and
   // Delete closes the selected open tab.
   async tab_search() {
+    const mine = current;
     const { tabs, active, closed = [] } = await call("tabs.list");
+    if (current !== mine) return null;
     const box = h("div.menu.tab-search");
     const input = h("input.tab-search-input", {
       attrs: {
@@ -1069,18 +1071,14 @@ const views = {
     const refreshHistory = async () => {
       const q = input.value.trim();
       const seq = ++querySeq;
-      if (!q) {
-        historyEntries = [];
-        draw();
-        return;
-      }
+      if (!q) return;
       let visits = [];
       try {
         visits = (await call("history.query", { text: q, limit: 30 })) || [];
       } catch {
         visits = [];
       }
-      if (seq !== querySeq) return;
+      if (seq !== querySeq || current !== mine) return;
       const seen = new Set([
         ...openEntries.map((e) => e.tab.url).filter(Boolean),
         ...closedEntries.map((e) => e.tab.url).filter(Boolean),
@@ -1092,11 +1090,13 @@ const views = {
         next.push({ kind: "history", item });
         if (next.length >= 10) break;
       }
+      if (!next.length) return;
       historyEntries = next;
       draw();
     };
     input.addEventListener("input", () => {
       selected = 0;
+      historyEntries = [];
       draw();
       refreshHistory();
     });
@@ -1129,7 +1129,9 @@ const views = {
     mount(box, [input, list]);
     draw();
     shown = true;
-    requestAnimationFrame(() => input.focus());
+    requestAnimationFrame(() => {
+      if (current === mine) input.focus();
+    });
     return box;
   },
 
