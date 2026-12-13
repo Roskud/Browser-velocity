@@ -230,17 +230,13 @@ function renderTabs() {
       tabNodes.set(tab.id, node);
       // A tab opened after the strip first appeared opens out (see
       // .tab[data-opening] in chrome.css); the tabs of the start do not.
-      const motion = document.documentElement.dataset;
-      if (tabsShown && motion.animations === "on" && motion.tabMotion === "on") {
+      if (tabsShown && tabMotionOn()) {
         node.dataset.opening = "";
         const opened = (event) => {
           if (event.animationName !== "tab-open") return;
           delete node.dataset.opening;
           node.removeEventListener("animationend", opened);
           node.removeEventListener("animationcancel", opened);
-          // The strip was fitted while the tab had no width yet: now that
-          // it has, the tabs may need to scroll, and the active one to be
-          // brought into view.
           fitTabScroll();
           if (state && state.active === tab.id) revealActiveTab();
         };
@@ -304,11 +300,9 @@ function renderTabs() {
  * being dragged, it goes at once.
  */
 function closeOut(node) {
-  const motion = document.documentElement.dataset;
   const width = node.getBoundingClientRect().width;
   if (
-    motion.animations !== "on" ||
-    motion.tabMotion !== "on" ||
+    !tabMotionOn() ||
     width === 0 ||
     node.classList.contains("dragging") ||
     node.classList.contains("torn-off")
@@ -316,18 +310,23 @@ function closeOut(node) {
     node.remove();
     return;
   }
+  // Take the closing tab out of flex layout once. FLIP moves its neighbours.
+  const left = node.offsetLeft;
+  const top = node.offsetTop;
+  node.inert = true;
+  delete node.dataset.opening;
   node.classList.add("leaving");
   node.classList.remove("active");
   node.removeAttribute("role");
   node.setAttribute("aria-hidden", "true");
-  node.style.setProperty("--leaving-from", `${width}px`);
+  Object.assign(node.style, { left: `${left}px`, top: `${top}px`, width: `${width}px` });
   const gone = () => {
     node.remove();
     fitTabScroll();
   };
-  node.addEventListener("animationend", gone, { once: true });
-  // Should the animation never run (the document hidden), it goes anyway.
-  setTimeout(gone, 600);
+  const exit = node.getAnimations().find((animation) => animation.animationName === "tab-close");
+  if (exit) exit.finished.then(gone, gone);
+  else gone();
 }
 
 // ------------------------------------------------------------ tab scroll --
@@ -571,7 +570,7 @@ function dragTabTo(clientX) {
 
 function tabMotionOn() {
   const motion = document.documentElement.dataset;
-  return motion.animations === "on" && motion.tabMotion === "on";
+  return motion.animations === "on" && motion.tabMotion === "on" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 // Where each tab was shown when the order was last changed by a drop, for
@@ -593,7 +592,7 @@ function holdTabsForSettling(nodes) {
 function settleTabs(from) {
   const moving = [];
   for (const [node, left] of from) {
-    if (!node.isConnected) continue;
+    if (!node.isConnected || node.classList.contains("leaving")) continue;
     node.style.transition = "none";
     node.style.transform = "";
     moving.push([node, left]);
@@ -625,7 +624,7 @@ function tabOrderChanges() {
   const shown = Array.from(els.tabs.children).filter(
     (node) => node.classList.contains("tab") && !node.classList.contains("leaving")
   );
-  if (shown.length !== state.tabs.length) return false;
+  if (shown.length !== state.tabs.length) return true;
   let changed = false;
   for (let i = 0; i < shown.length; i++) {
     const node = tabNodes.get(state.tabs[i].id);

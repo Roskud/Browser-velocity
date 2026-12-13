@@ -2335,6 +2335,7 @@ on("overlay.show", async (payload) => {
   // Played once per popup shown (see .popup.entering in overlay.css), and
   // over then: rows made again while it is open (a search typed into it)
   // just appear.
+  popup.style.setProperty("--popup-origin", current.fill ? "top center" : payload.kind === "page_menu" ? "top left" : "top right");
   popup.classList.add("entering");
   setTimeout(() => {
     if (mine === generation) popup.classList.remove("entering");

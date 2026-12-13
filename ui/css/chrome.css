@@ -88,6 +88,7 @@ body.chrome {
    wheel; the active tab is brought into view), so no tab is ever drawn over
    the new-tab button or the window buttons. */
 .tabs {
+  position: relative;
   display: flex;
   align-items: flex-end;
   flex: 0 1 auto;
@@ -129,7 +130,6 @@ body.chrome {
   /* A size container has no width of its own content: this is the width
      the strip asks for, so it is as wide as its tabs want to be. */
   contain-intrinsic-inline-size: 220px;
-  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .tab::before {
   /* separator between inactive tabs */
@@ -157,8 +157,10 @@ body.chrome {
   color: var(--text-1);
 }
 .tab.active {
-  background: var(--bg-1);
+  background: var(--bg-2);
+  box-shadow: var(--rim);
   color: var(--text-1);
+  font-weight: 600;
 }
 .tab.active::after {
   /* accent line on top of the active tab */
@@ -208,7 +210,6 @@ body.chrome {
   width: 3px;
   border-radius: 2px;
   background: var(--accent);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 60%, transparent);
   pointer-events: none;
 }
 .tab.tab-ghost {
@@ -314,7 +315,7 @@ body.chrome {
   color: var(--text-3);
   flex: none;
   opacity: 0;
-  transition: opacity var(--fast), background var(--fast), color var(--fast);
+  transition: opacity var(--fast);
 }
 .tab-close .icon {
   width: 13px;
@@ -385,7 +386,6 @@ body.chrome {
   border: 0;
   background: transparent;
   color: var(--text-2);
-  transition: background var(--fast), color var(--fast);
 }
 .wc .icon {
   width: 15px;
@@ -432,7 +432,6 @@ body.chrome {
   border-radius: var(--radius-m);
   background: var(--bg-0);
   cursor: text;
-  transition: border-color var(--fast) var(--ease), background var(--fast) var(--ease);
 }
 .omnibox:hover {
   border-color: var(--line-strong);
@@ -440,7 +439,7 @@ body.chrome {
 .omnibox:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .site-info {
   display: flex;
@@ -541,7 +540,6 @@ body.chrome {
   color: var(--text-2);
   font-size: var(--font-size-s);
   font-weight: 500;
-  transition: background var(--fast), border-color var(--fast), color var(--fast);
 }
 .proxy-chip:hover {
   background: var(--bg-3);
@@ -683,10 +681,9 @@ body.chrome {
   font-size: calc(11px + var(--font-delta));
   font-weight: 700;
   text-transform: uppercase;
-  transition: box-shadow var(--fast);
 }
 .profile-btn:hover {
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 #btn-downloads {
@@ -858,7 +855,7 @@ html[data-animations="off"] .progress.loading::after {
 }
 .find-box:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .find-input {
   flex: 1 1 auto;
@@ -1028,7 +1025,7 @@ html[data-floating-tabs="on"] .tab-scroll {
   margin-bottom: calc((var(--tabstrip-height) - 28px) / 2);
 }
 html[data-floating-tabs="on"] .tab.active {
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.22);
+  box-shadow: var(--shadow-1);
 }
 html[data-floating-tabs="on"] .tab.active::after {
   left: 12px;
@@ -1082,15 +1079,8 @@ html[data-animations="on"] #btn-star.pop .icon {
 /* A new tab opens out of nothing; the accent line of the tab made active
    grows from its middle. */
 @keyframes tab-open {
-  from {
-    max-width: 0;
-    min-width: 0;
-    opacity: 0;
-  }
-  to {
-    max-width: 240px;
-    opacity: 1;
-  }
+  from { transform: translateY(4px) scale(0.96); opacity: 0; }
+  to { transform: none; opacity: 1; }
 }
 @keyframes tab-accent-in {
   from {
@@ -1103,26 +1093,17 @@ html[data-animations="on"] #btn-star.pop .icon {
   }
 }
 html[data-animations="on"][data-tab-motion="on"] .tab[data-opening] {
-  animation: tab-open var(--medium) var(--ease);
+  animation: tab-open var(--slow) var(--ease-out);
 }
 /* A closed tab folds away where it was, taking nothing from the pointer. */
 @keyframes tab-close {
-  from {
-    flex-basis: var(--leaving-from);
-    max-width: var(--leaving-from);
-  }
-  to {
-    flex-basis: 0;
-    max-width: 0;
-    min-width: 0;
-    padding: 0;
-    opacity: 0;
-  }
+  to { transform: translateY(4px) scale(0.94); opacity: 0; }
 }
 .tab.leaving {
+  position: absolute;
   overflow: hidden;
   pointer-events: none;
-  animation: tab-close var(--medium) var(--ease) forwards;
+  animation: tab-close var(--fast) var(--ease-exit) forwards;
 }
 html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
   animation: tab-accent-in var(--medium) var(--ease);
