@@ -385,6 +385,7 @@ impl App {
                 let id = dest.id();
                 dest.window.set_visible(true);
                 dest.window.set_focus();
+                dest.next_save_dialog(core);
                 self.windows.insert(id, dest);
                 id
             }
@@ -396,6 +397,7 @@ impl App {
                     return;
                 }
                 dest.window.set_focus();
+                dest.next_save_dialog(core);
                 id
             }
         };

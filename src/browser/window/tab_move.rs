@@ -11,12 +11,27 @@
 //! between windows of the same kind: a private tab's engine is another one,
 //! and its data must not reach an ordinary window.
 
+use std::{collections::VecDeque, path::PathBuf};
+
 use super::BrowserWindow;
 use crate::{
     app::shell::{state::AppAction, Core},
     tabs::{InsertAt, TabId},
     webview::events::ViewId,
 };
+
+type SaveQueue = VecDeque<(ViewId, u64, PathBuf)>;
+
+fn transfer_saves(source: &mut SaveQueue, destination: &mut SaveQueue, view: ViewId) {
+    source.retain(|entry| {
+        if entry.0 == view {
+            destination.push_back(entry.clone());
+            false
+        } else {
+            true
+        }
+    });
+}
 
 impl BrowserWindow {
     /// Keep ownership and pending prompts until Windows accepts the new
@@ -88,6 +103,7 @@ impl BrowserWindow {
         if let Some(view) = view {
             // Its events go to this window from now on.
             core.view_windows.insert(view.id, destination.id());
+            transfer_saves(&mut self.save_queue, &mut destination.save_queue, view.id);
             destination.view_tabs.insert(view.id, id);
             destination.views.insert(id, view);
         }
@@ -135,5 +151,20 @@ impl BrowserWindow {
         // without asking the toolbar's document).
         let share = (width / count as f64).clamp(40.0, 240.0);
         ((x / share).round().max(0.0) as usize).min(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_saves_follow_only_the_moved_view_in_fifo_order() {
+        let entry = |view, request| (view, request, PathBuf::from("файл.txt"));
+        let mut source = SaveQueue::from([entry(1, 1), entry(2, 1), entry(1, 2)]);
+        let mut destination = SaveQueue::from([entry(3, 1)]);
+        transfer_saves(&mut source, &mut destination, 1);
+        assert_eq!(source, [entry(2, 1)]);
+        assert_eq!(destination, [entry(3, 1), entry(1, 1), entry(1, 2)]);
     }
 }

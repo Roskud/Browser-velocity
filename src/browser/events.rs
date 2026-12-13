@@ -1563,14 +1563,17 @@ impl BrowserWindow {
                     };
                     let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
                         move |shell| {
-                            let Some(win) = shell.windows.get_mut(&window) else {
-                                return;
-                            };
-                            win.save_dialog_open = false;
-                            if let Some(view) = win.view_by_id(view) {
+                            // The dialog belongs to the original window, but
+                            // the callback follows its tab across moves.
+                            let owner = shell.core.view_windows.get(&view).unwrap_or(&window);
+                            let tab = shell.windows.get(owner).and_then(|w| w.view_by_id(view));
+                            if let Some(view) = tab {
                                 view.resolve_download_path(request, path);
                             }
-                            win.next_save_dialog(&mut shell.core);
+                            if let Some(win) = shell.windows.get_mut(&window) {
+                                win.save_dialog_open = false;
+                                win.next_save_dialog(&mut shell.core);
+                            }
                         },
                     )));
                 },
