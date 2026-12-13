@@ -340,6 +340,31 @@ pub fn query_visits(
         .map_err(Into::into)
 }
 
+/// Preserve literal matches from the whole history. Only scan the most
+/// recent visits for abbreviations, then let the picker rank all sources.
+pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
+    let mut hits = query_visits(conn, text, None, limit)?;
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|visit| seen.insert(visit.url_id));
+    let query = fold(text);
+    if !query.split_whitespace().any(|word| word.chars().count() >= 3) {
+        return Ok(hits);
+    }
+    for visit in query_visits(conn, "", None, 100)? {
+        if !seen.insert(visit.url_id) {
+            continue;
+        }
+        let fields = search_text(&visit.url, &visit.title);
+        if query.split_whitespace().all(|word| {
+            let mut letters = fields.chars();
+            word.chars().all(|ch| letters.any(|next| next == ch))
+        }) {
+            hits.push(visit);
+        }
+    }
+    Ok(hits)
+}
+
 /// Strips the scheme and a leading `www.` for prefix matching.
 fn strip_url_prefix(url: &str) -> &str {
     let rest = url
@@ -836,6 +861,19 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn tab_search_adds_recent_abbreviations_without_repeating_urls() {
+        let conn = conn();
+        let url = "https://example.org/";
+        for time in 1..=2 {
+            record_visit(&conn, url, "Гитхаб", time, Transition::Link).unwrap();
+        }
+        assert!(query_visits(&conn, "гтхб", None, 30).unwrap().is_empty());
+        assert_eq!(tab_search(&conn, "ГТХБ", 30).unwrap().len(), 1);
+        assert_eq!(tab_search(&conn, "гит", 30).unwrap().len(), 1);
+        assert!(tab_search(&conn, "гх", 30).unwrap().is_empty());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
 import { fileBadge, finalizing, reconcileDownloads, stateLine } from "../lib/download-state.js";
+import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
 
@@ -1024,10 +1025,6 @@ const views = {
       }
       return button;
     };
-    const matchesWords = (item, words) => {
-      const text = `${item.title || ""} ${item.url || ""}`.toLocaleLowerCase();
-      return words.every((word) => text.includes(word));
-    };
     const selectOption = (index) => {
       if (index === selected || !options[index]) return;
       const previous = options[selected];
@@ -1041,10 +1038,10 @@ const views = {
       next.scrollIntoView({ block: "nearest" });
     };
     const draw = () => {
-      const words = input.value.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-      const openMatches = openEntries.filter(({ tab }) => matchesWords(tab, words));
-      const closedMatches = closedEntries.filter(({ tab }) => matchesWords(tab, words));
-      const historyMatches = words.length ? historyEntries.filter(({ item }) => matchesWords(item, words)) : [];
+      const words = searchWords(input.value);
+      const openMatches = rankEntries(openEntries, words);
+      const closedMatches = rankEntries(closedEntries, words);
+      const historyMatches = words.length ? rankEntries(historyEntries, words).slice(0, 10) : [];
       found = [...openMatches, ...closedMatches, ...historyMatches];
       selected = Math.min(selected, Math.max(0, found.length - 1));
       options = found.map(row);
@@ -1088,7 +1085,6 @@ const views = {
         if (!item || !item.url || seen.has(item.url)) continue;
         seen.add(item.url);
         next.push({ kind: "history", item });
-        if (next.length >= 10) break;
       }
       if (!next.length) return;
       historyEntries = next;

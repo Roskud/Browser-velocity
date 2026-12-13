@@ -692,6 +692,10 @@ pub fn handle(
             Some(Ok(json!({ "restart": restart })))
         }
         "history.query" => {
+            let picker = caller.principal == Principal::Overlay;
+            if picker && win.private {
+                return Some(Ok(json!([])));
+            }
             #[derive(Deserialize, Default)]
             #[serde(default)]
             struct Query {
@@ -714,7 +718,13 @@ pub fn handle(
                 .before
                 .map(|time| (time, query.before_id.unwrap_or(i64::MIN)));
             core.db_then(
-                move |conn| history::query_visits(conn, &query.text, before, limit),
+                move |conn| {
+                    if picker {
+                        history::tab_search(conn, &query.text, limit)
+                    } else {
+                        history::query_visits(conn, &query.text, before, limit)
+                    }
+                },
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|visits| {
                         Value::Array(

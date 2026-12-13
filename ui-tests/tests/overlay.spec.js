@@ -501,7 +501,27 @@ test("the tab search narrows the window's tabs as words are typed and switches t
   await input.press("Enter");
   expect(await page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 2 });
   await input.fill("nothing like this");
-  await expect(page.locator(".tab-search-list .empty")).toHaveText("No tab matches");
+  await expect(page.locator(".tab-search-list .empty")).toHaveText("No matches");
+});
+
+test("tab search ranks literal matches first and finds abbreviations across sources", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": {
+      tabs: [{ id: 1, title: "Гитхаб" }, { id: 2, title: "ГТХБ" }],
+      closed: [{ title: "Гитхаб команды", url: "https://team.example" }],
+    },
+    "history.query": [
+      { title: "Гитхаб команды", url: "https://team.example" },
+      { title: "Гитхаб проекта", url: "https://project.example" },
+    ],
+  });
+  const input = page.locator(".tab-search-input");
+  await input.fill("гтхб");
+  const labels = page.locator(".tab-search-list .menu-item .label");
+  await expect(labels).toHaveText(["ГТХБ", "Гитхаб", "Гитхаб команды", "Гитхаб проекта"]);
+  await input.fill("гх");
+  await expect(labels).toHaveCount(0);
+  expect(errors).toEqual([]);
 });
 
 test("the tab search lists the tabs closed last after the open ones, and opens one again when chosen", async ({ page }) => {
