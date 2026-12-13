@@ -2005,6 +2005,14 @@ impl App {
                 }
             }
         }
+        // Moved views can outlive their tabs while a download finishes.
+        // Keep routing their callbacks until the detached view is gone too.
+        self.core.view_windows.retain(|view, window| {
+            self.windows
+                .get(window)
+                .and_then(|win| win.view_by_id(*view))
+                .is_some()
+        });
     }
 
     /// While the system is short of memory: background tabs left a while
