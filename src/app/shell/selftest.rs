@@ -573,6 +573,17 @@ fn serve(
             "",
             include_bytes!("fixtures/embedded-login.html").to_vec(),
         ),
+        "/compat/strict-frame" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "",
+            br#"<!doctype html><script>
+            const reply = result => parent.postMessage(result, "http://localhost:" + location.port);
+            fetch("./cookies").then(response => response.json())
+                .then(cookies => reply({strict: cookies.strict}))
+                .catch(reason => reply({error: String(reason)}));
+            </script>"#.to_vec(),
+        ),
         "/compat/cookies" => {
             let cookie = |name: &str| {
                 header_lines.iter().find_map(|line| {
@@ -588,7 +599,7 @@ fn serve(
             };
             let result = json!({
                 "partitioned": cookie("__Host-compat"),
-                "strict": cookie("compatStrict").is_some(),
+                "strict": cookie("compatStrict"),
             });
             ("200 OK", "application/json", "", result.to_string().into_bytes())
         },

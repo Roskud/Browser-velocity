@@ -2,6 +2,27 @@
 <meta charset="utf-8">
 <script>
 const parentOrigin = "http://127.0.0.1:" + location.port;
+async function checkNestedRequest() {
+  // Return to the top site's origin under a cross-site ancestor. The
+  // first-party cookie exists there, but this request must not carry it.
+  const nested = document.createElement("iframe");
+  const result = new Promise((resolve, reject) => {
+    function receive(event) {
+      if (event.origin !== parentOrigin || event.source !== nested.contentWindow) return;
+      window.removeEventListener("message", receive);
+      if (event.data?.strict === null) resolve();
+      else reject(new Error(event.data?.error || "cross-site Strict cookie sent"));
+    }
+    window.addEventListener("message", receive);
+  });
+  nested.src = parentOrigin + "/compat/strict-frame";
+  document.body.append(nested);
+  try {
+    await result;
+  } finally {
+    nested.remove();
+  }
+}
 window.addEventListener("message", async event => {
   if (event.origin !== parentOrigin || event.source !== parent) return;
   const token = event.data;
@@ -9,11 +30,10 @@ window.addEventListener("message", async event => {
   let error;
   try {
     document.cookie = "__Host-compat=" + token + attrs;
-    document.cookie = "compatStrict=" + token + "; Secure; SameSite=Strict; Path=/";
     const response = await fetch("./cookies", {cache: "no-store"});
     const cookies = await response.json();
     if (cookies.partitioned !== token) throw new Error("partitioned cookie missing");
-    if (cookies.strict) throw new Error("cross-site Strict cookie sent");
+    await checkNestedRequest();
   } catch (reason) {
     error = String(reason);
   } finally {
@@ -22,3 +42,4 @@ window.addEventListener("message", async event => {
   }
 });
 </script>
+<body></body>

@@ -86,6 +86,22 @@ async function checkIdentity() {
 
 async function checkEmbeddedLogin(token) {
   document.title = "Cross-site iframe and partitioned cookies";
+  const attrs = "; Secure; SameSite=Strict; Path=/compat/";
+  const verifyFirstParty = async () => {
+    const cookies = await (await fetch("./cookies")).json();
+    if (cookies.strict !== token) throw new Error("first-party Strict cookie missing");
+  };
+  document.cookie = "compatStrict=" + token + attrs;
+  try {
+    await verifyFirstParty();
+    await exchangeWithFrame(token);
+    await verifyFirstParty();
+  } finally {
+    document.cookie = "compatStrict=; Max-Age=0" + attrs;
+  }
+}
+
+async function exchangeWithFrame(token) {
   const frame = document.createElement("iframe");
   const target = new URL("./embedded", location.href);
   target.hostname = "localhost";
