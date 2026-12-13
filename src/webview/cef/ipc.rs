@@ -114,10 +114,17 @@ fn readonly() -> V8Propertyattribute {
 /// the browser's `extra_info` for it.
 pub(super) const DOCUMENT_SCRIPTS: &str = "velocity.document_scripts";
 
+pub(super) const PLAYER_EXCEPTIONS: &str = "velocity.player_exceptions";
+
+struct Scripts {
+    common: Vec<String>,
+    players: Option<Vec<String>>,
+}
+
 thread_local! {
     /// The scripts each page of this renderer runs at the start of every
     /// document, before the document's own (by browser id).
-    static SCRIPTS: std::cell::RefCell<std::collections::HashMap<i32, Rc<[String]>>> =
+    static SCRIPTS: std::cell::RefCell<std::collections::HashMap<i32, Rc<Scripts>>> =
         std::cell::RefCell::default();
 }
 
@@ -140,8 +147,12 @@ wrap_render_process_handler! {
                 .map(|index| CefString::from(&list.string(index)).to_string())
                 .filter(|script| !script.is_empty())
                 .collect();
-            if !scripts.is_empty() {
-                SCRIPTS.with_borrow_mut(|all| all.insert(browser.identifier(), scripts.into()));
+            let players = extra_info.list(Some(&cef(PLAYER_EXCEPTIONS))).map(|sites| {
+                (0..sites.size()).map(|i| CefString::from(&sites.string(i)).to_string()).collect()
+            });
+            if !scripts.is_empty() || players.is_some() {
+                let scripts = Rc::new(Scripts { common: scripts, players });
+                SCRIPTS.with_borrow_mut(|all| all.insert(browser.identifier(), scripts));
             }
         }
 
@@ -154,7 +165,7 @@ wrap_render_process_handler! {
         fn on_context_created(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
             let Some(context) = context else {
@@ -162,11 +173,18 @@ wrap_render_process_handler! {
             };
             // Share the immutable list across frames. Release the registry
             // borrow before evaluating script, which can re-enter CEF.
-            if let Some(scripts) = browser.and_then(|browser| {
+            if let Some(scripts) = browser.as_ref().and_then(|browser| {
                 let id = browser.identifier();
                 SCRIPTS.with_borrow(|all| all.get(&id).cloned())
             }) {
-                for script in scripts.iter() {
+                let player = scripts.players.as_ref().and_then(|sites| {
+                    let frame = frame?;
+                    let top = if frame.is_main() == 1 { None } else {
+                        Some(CefString::from(&browser?.main_frame()?.url()).to_string())
+                    };
+                    crate::privacy::player_script(&CefString::from(&frame.url()).to_string(), top.as_deref(), sites)
+                });
+                for script in scripts.common.iter().map(String::as_str).chain(player) {
                     let mut value = None;
                     let mut thrown = None;
                     context.eval(Some(&cef(script)), None, 0, Some(&mut value), Some(&mut thrown));

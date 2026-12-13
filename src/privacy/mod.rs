@@ -72,7 +72,59 @@ impl Default for FilterShared {
     }
 }
 
+fn within_site(host: &str, site: &str) -> bool {
+    host == site
+        || host
+            .strip_suffix(site)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn player_for(host: &str) -> Option<&'static str> {
+    if within_site(host, "youtube.com") || within_site(host, "youtube-nocookie.com") {
+        Some(YOUTUBE_SCRIPT)
+    } else if within_site(host, "rutube.ru") {
+        Some(RUTUBE_SCRIPT)
+    } else {
+        None
+    }
+}
+
+/// Avoid modifying third-party embeds on sites with independent shield settings.
+pub fn player_script(url: &str, top: Option<&str>, exceptions: &[String]) -> Option<&'static str> {
+    let page = url::Url::parse(url).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = page.host_str()?;
+    let script = player_for(host)?;
+    if exceptions.iter().any(|site| within_site(host, site)) {
+        return None;
+    }
+    if let Some(top) = top {
+        let parent = url::Url::parse(top).ok()?;
+        if parent.origin() != page.origin() {
+            return None;
+        }
+    }
+    Some(script)
+}
+
 impl FilterShared {
+    /// Only disclose exceptions relevant to the two player scripts to the renderer.
+    pub fn player_exceptions(&self) -> Option<Vec<String>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let sites = self.sites_off.read().ok()?;
+        Some(
+            sites
+                .iter()
+                .filter(|host| player_for(host).is_some())
+                .cloned()
+                .collect(),
+        )
+    }
+
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
@@ -229,6 +281,26 @@ impl FrameNavigations {
     pub fn clear(&self) {
         self.0.borrow_mut().clear();
     }
+}
+
+#[test]
+fn player_scripts_use_the_document_site_and_only_relevant_exceptions() {
+    let filter = FilterShared::default();
+    filter.set_enabled(true);
+    filter.set_site_protection("m.youtube.com", false);
+    filter.set_site_protection("bank.example", false);
+    let sites = filter.player_exceptions().unwrap();
+    assert_eq!(sites, ["m.youtube.com"]);
+    let script = |url| player_script(url, None, &sites);
+    assert!(script("https://m.youtube.com/").is_none());
+    assert!(script("https://sub.m.youtube.com/").is_none());
+    assert!(script("https://notyoutube.com/").is_none());
+    assert!(script("https://www.youtube.com/").is_some());
+    assert!(script("https://youtube-nocookie.com/").is_some());
+    assert!(script("https://rutube.ru/").is_some());
+    assert!(player_script("https://rutube.ru/", Some("https://bank.example"), &sites).is_none());
+    filter.set_enabled(false);
+    assert!(filter.player_exceptions().is_none());
 }
 
 #[cfg(test)]

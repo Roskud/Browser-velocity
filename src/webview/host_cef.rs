@@ -469,6 +469,7 @@ pub fn create_ui_view(
             visible: spec.visible,
             background: spec.appearance.background(),
             document_scripts: Vec::new(),
+            player_exceptions: None,
         },
     );
     let _ = spec.devtools;
@@ -1060,6 +1061,11 @@ fn create_page_view(
             } else {
                 spec.settings.appearance.background()
             },
+            player_exceptions: if extension.is_none() {
+                spec.settings.filter.player_exceptions()
+            } else {
+                None
+            },
             document_scripts: {
                 let mut scripts = Vec::new();
                 if extension.is_some() {
@@ -1075,15 +1081,6 @@ fn create_page_view(
                 // itself that it runs once, in a web page's top frame.
                 if spec.settings.password_assist {
                     scripts.push(crate::passwords::assist::page_script(!spec.private));
-                }
-                // YouTube's ads, while blocking is on and YouTube is not one
-                // of the sites it is switched off for (the script itself does
-                // nothing on any other site).
-                if extension.is_none() && spec.settings.filter.protects("www.youtube.com") {
-                    scripts.push(crate::privacy::YOUTUBE_SCRIPT.to_string());
-                }
-                if extension.is_none() && spec.settings.filter.protects("rutube.ru") {
-                    scripts.push(crate::privacy::RUTUBE_SCRIPT.to_string());
                 }
                 // Link Peek and Smart Selection, for an ordinary tab (not an
                 // extension's window): the script checks itself that it

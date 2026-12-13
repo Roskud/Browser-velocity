@@ -1790,8 +1790,9 @@ fn show(host: &BrowserHost, visible: bool) {
 }
 
 /// The renderer's part of a page: its scripts for every document.
-fn document_scripts(scripts: &[String]) -> Option<DictionaryValue> {
-    if scripts.is_empty() {
+fn document_scripts(options: &Options) -> Option<DictionaryValue> {
+    let scripts = &options.document_scripts;
+    if scripts.is_empty() && options.player_exceptions.is_none() {
         return None;
     }
     let list = list_value_create()?;
@@ -1805,6 +1806,17 @@ fn document_scripts(scripts: &[String]) -> Option<DictionaryValue> {
         Some(&CefString::from(super::ipc::DOCUMENT_SCRIPTS)),
         Some(&mut list),
     );
+    if let Some(sites) = &options.player_exceptions {
+        let mut exceptions = list_value_create()?;
+        exceptions.set_size(sites.len());
+        for (index, site) in sites.iter().enumerate() {
+            exceptions.set_string(index, Some(&CefString::from(site.as_str())));
+        }
+        extra.set_list(
+            Some(&CefString::from(super::ipc::PLAYER_EXCEPTIONS)),
+            Some(&mut exceptions),
+        );
+    }
     Some(extra)
 }
 
@@ -1818,6 +1830,7 @@ pub struct Options {
     pub background: (u8, u8, u8, u8),
     /// Scripts run at the start of every document, before its own.
     pub document_scripts: Vec<String>,
+    pub player_exceptions: Option<Vec<String>>,
 }
 
 impl Default for Options {
@@ -1827,6 +1840,7 @@ impl Default for Options {
             visible: true,
             background: (255, 255, 255, 255),
             document_scripts: Vec::new(),
+            player_exceptions: None,
         }
     }
 }
@@ -1917,7 +1931,7 @@ impl ContentView {
                 background_color: u32::from_be_bytes([a, r, g, b]),
                 ..BrowserSettings::default()
             };
-            let mut extra = document_scripts(&options.document_scripts);
+            let mut extra = document_scripts(&options);
             let created = browser_host_create_browser(
                 Some(&window_info),
                 Some(&mut client),
