@@ -79,6 +79,16 @@ jobs:
         run: npm ci && npx playwright install --with-deps chromium
       - name: Tests
         run: npx playwright test --trace off
+      - name: Capture browser UI for documentation
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish_release
+        run: node screenshots.js
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish_release
+        with:
+          name: velocity-ui-screenshots
+          path: docs/screenshot-*.png
+          if-no-files-found: error
+          retention-days: 7
       # The relay that files error reports as issues (tools/report-relay).
       - name: Relay for error reports - tests
         working-directory: tools/report-relay

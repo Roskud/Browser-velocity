@@ -551,3 +551,11 @@ Run workflow, флажок `publish_release`) и только после тог�
   — тестами интерфейса. Живой запрос к GitHub и запуск настоящего установщика
   в CI не выполняются (это зависит от сети и от Windows); механизм загрузки —
   тот же, что у установки расширений из магазина, проверенной вручную.
+
+## Desktop appearance
+
+The Playwright look suite checks primary action and secondary label contrast
+across both themes and all six accents. A manual CI run without publication
+also captures the mock browser with `node screenshots.js` in `ui-tests`.
+Review the `velocity-ui-screenshots` artifact before updating the PNGs in
+`docs/`. These images exercise the web interface, not native CEF composition.

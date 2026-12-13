@@ -220,3 +220,43 @@ test("every image of the browser's documents loads", async ({ page }) => {
   }
   expect(broken).toEqual([]);
 });
+
+test("primary actions and muted labels meet AA in both themes and every accent", async ({ page }) => {
+  await installMockHost(page, {});
+  await page.goto("/chrome.html?theme=dark&lang=en");
+  const samples = await page.evaluate(() => {
+    const button = document.createElement("button");
+    button.className = "btn primary";
+    document.body.append(button);
+    const root = document.documentElement;
+    function luminance(rgb) {
+      const [r, g, b] = rgb.match(/[0-9]+/g).map((value) => {
+        const c = Number(value) / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function contrast() {
+      const style = getComputedStyle(button);
+      const a = luminance(style.backgroundColor);
+      const b = luminance(style.color);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    }
+    const results = [];
+    for (const theme of ["light", "dark"]) {
+      root.dataset.theme = theme;
+      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose"]) {
+        root.dataset.accent = accent;
+        button.removeAttribute("style");
+        const primary = contrast();
+        button.style.color = "var(--text-3)";
+        button.style.background = "var(--bg-elevated)";
+        results.push({ theme, accent, primary, muted: contrast() });
+      }
+    }
+    return results;
+  });
+  for (const sample of samples) {
+    expect(Math.min(sample.primary, sample.muted), JSON.stringify(sample)).toBeGreaterThanOrEqual(4.5);
+  }
+});
