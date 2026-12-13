@@ -6989,6 +6989,16 @@ fn step_tab_move(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             )
         })
     });
+    #[cfg(windows)]
+    if let Some((window, _, Some(view), _)) = place {
+        let win = &app.windows[&window];
+        let Some(page) = win.view(check.tab) else {
+            return Poll::Fail("moved tab lost its view".into());
+        };
+        if view == check.view && !page.belongs_to_window(&win.window) {
+            return Poll::Fail("moved tab or its dialogs still belong to another window".into());
+        }
+    }
     let ask = |app: &App, check: &TabMoveCheck| {
         let view = app.windows.values().find_map(|win| win.view(check.tab));
         if let Some(view) = view {

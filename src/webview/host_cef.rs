@@ -849,6 +849,8 @@ mod tests {
 /// What a tab's page has told so far that the browser asks about later.
 #[derive(Default)]
 struct TabState {
+    /// Shared by layout and CEF callbacks. Dragging a tab changes its owner.
+    parent_hwnd: std::cell::Cell<isize>,
     can_go_back: std::cell::Cell<bool>,
     can_go_forward: std::cell::Cell<bool>,
     muted: std::cell::Cell<bool>,
@@ -889,7 +891,6 @@ pub struct ContentView {
     state: Rc<TabState>,
     visible: std::cell::Cell<bool>,
     layout_epoch: std::cell::Cell<u64>,
-    parent_hwnd: std::cell::Cell<isize>,
     _private: Option<PrivateTab>,
 }
 
@@ -908,7 +909,7 @@ pub fn create_content_view(
 /// of who initiates browser creation. A web-initiated view must not inherit
 /// the opener's navigation attribution or pending callbacks.
 fn page_owner(
-    scale_hwnd: isize,
+    parent_hwnd: isize,
     context_name: &str,
     settings: &ContentSettings,
     flavor: UrlFlavor,
@@ -937,6 +938,7 @@ fn page_owner(
     // attempt to get there.
     shared.attribution.set_kind_reported();
     let state = Rc::new(TabState::default());
+    state.parent_hwnd.set(parent_hwnd);
     state.dark.set(settings.appearance.dark);
 
     let owner = {
@@ -995,7 +997,7 @@ fn page_owner(
                     &events_shared,
                     &events_state,
                     &events_sink,
-                    scale_hwnd,
+                    events_state.parent_hwnd.get(),
                     event,
                 )
             }),
@@ -1160,7 +1162,6 @@ fn create_page_view(
         state,
         visible: std::cell::Cell::new(spec.visible),
         layout_epoch: std::cell::Cell::new(0),
-        parent_hwnd: std::cell::Cell::new(hwnd_of(parent.window)),
         _private: spec.private.then(PrivateTab::new),
     })
 }
@@ -1201,7 +1202,7 @@ fn tab_event(
     shared: &ContentShared,
     state: &TabState,
     sink: &ViewSink,
-    scale_hwnd: isize,
+    parent_hwnd: isize,
     event: cef_view::ViewEvent,
 ) {
     use super::events::DownloadEvent;
@@ -1464,7 +1465,7 @@ fn tab_event(
         Cef::ContextMenu(target) => {
             let request = state.next_menu.get() + 1;
             state.next_menu.set(request);
-            let scale = scale_of(scale_hwnd);
+            let scale = scale_of(parent_hwnd);
             let items = menu_items(&target, state);
             let context_target = crate::browser::context_menu::ContextTarget {
                 link_url: (!target.link_url.is_empty()).then(|| target.link_url.clone()),
@@ -1533,7 +1534,7 @@ fn tab_event(
             ..
         } => {
             if let Some(page) = state.page() {
-                ask_for_files(scale_hwnd, page, id, mode, &title, accept);
+                ask_for_files(parent_hwnd, page, id, mode, &title, accept);
             }
         }
         Cef::Status(text) => sink.send(ViewEvent::StatusText { text }),
@@ -1669,7 +1670,7 @@ impl ContentView {
     /// Carries out the extension plan waiting with `context` through a
     /// hidden page in this view's window.
     pub fn apply_extension_plan(&self, context: &mut NetContext) {
-        carry_out_extension_plan(self.parent_hwnd.get(), context);
+        carry_out_extension_plan(self.state.parent_hwnd.get(), context);
     }
 
     /// Navigates as the browser (address bar, bookmark, restore...).
@@ -1757,7 +1758,7 @@ impl ContentView {
     pub fn set_bounds(&self, bounds: Rect) {
         self.view.set_bounds(Pixels::from_layout(
             bounds,
-            scale_of(self.parent_hwnd.get()),
+            scale_of(self.state.parent_hwnd.get()),
         ));
     }
 
@@ -2135,6 +2136,18 @@ impl ContentView {
         }
     }
 
+    /// Check both Win32 placement and the owner used for menus and dialogs.
+    pub(crate) fn belongs_to_window(&self, window: &tao::window::Window) -> bool {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetParent};
+        let Some(child) = self.view.hwnd() else {
+            return false;
+        };
+        let expected = hwnd_of(window);
+        // SAFETY: query the live CEF child on its UI thread.
+        let parent = unsafe { GetParent(HWND(child as *mut _)) };
+        self.state.parent_hwnd.get() == expected && parent.is_ok_and(|p| p.0 as isize == expected)
+    }
+
     /// Gives the view to another window of the browser.
     pub fn reparent(&self, parent: &Parent<'_>) -> bool {
         use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetParent};
@@ -2146,7 +2159,7 @@ impl ContentView {
         let moved =
             unsafe { SetParent(HWND(hwnd as *mut _), Some(HWND(new_parent as *mut _))).is_ok() };
         if moved {
-            self.parent_hwnd.set(new_parent);
+            self.state.parent_hwnd.set(new_parent);
             self.layout_epoch.set(0);
         }
         moved
