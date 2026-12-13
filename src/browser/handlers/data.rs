@@ -1211,6 +1211,10 @@ fn remove_download(conn: &rusqlite::Connection, id: i64, private: bool) -> Resul
     if download.private != private {
         return Err(CmdError::not_found("download not found"));
     }
+    // The live handle can disappear before the final state reaches storage.
+    if download.state.is_active() {
+        return Err(CmdError::invalid("the download is still running"));
+    }
     downloads::remove(conn, id)?;
     Ok(())
 }
@@ -1363,6 +1367,10 @@ mod download_tests {
         let normal_done = record("normal.pdf", DownloadState::Completed, false);
         let private_done = record("private.pdf", DownloadState::Completed, true);
         let private_running = record("private-active.bin", DownloadState::InProgress, true);
+        let paused = record("paused.bin", DownloadState::Paused, false);
+        assert!(remove_download(&conn, private_running, true).is_err());
+        assert!(remove_download(&conn, paused, false).is_err());
+        assert!(downloads::get(&conn, paused).unwrap().is_some());
 
         // Cross-mode open, show-in-folder, and remove are all rejected as not_found.
         assert_eq!(
