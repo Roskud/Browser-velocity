@@ -102,6 +102,26 @@ test("an editor being typed into is held; an editable area nobody is in is not",
   expect(await check(page)).toBe(false);
 });
 
+test("a selected attachment survives blur and stops protecting the tab when cleared", async ({ page }) => {
+  await page.setContent('<input type="file" hidden><button>Other</button>');
+  const field = page.locator("input");
+  expect(await check(page)).toBe(false);
+  await field.setInputFiles({ name: "пустой.txt", mimeType: "text/plain", buffer: Buffer.alloc(0) });
+  await page.locator("button").click();
+  expect(await check(page)).toBe(true);
+  await field.setInputFiles([]);
+  expect(await check(page)).toBe(false);
+});
+
+test("a selected attachment in an embedded form protects its tab", async ({ page }) => {
+  await page.setContent(`<iframe srcdoc='<input type="file" multiple>'></iframe>`);
+  const field = page.frameLocator("iframe").locator("input");
+  await field.setInputFiles({ name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("draft") });
+  expect(await check(page)).toBe(true);
+  await field.setInputFiles([]);
+  expect(await check(page)).toBe(false);
+});
+
 test("a page that would ask before it is left is held", async ({ page }) => {
   await page.setContent(`<p>Draft</p><script>window.onbeforeunload = () => "unsaved";</script>`);
   expect(await check(page)).toBe(true);

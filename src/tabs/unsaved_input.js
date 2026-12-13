@@ -1,4 +1,4 @@
-// Does the page hold text the user typed and has not sent? The browser asks
+// Does the page hold unsent text or selected attachments? The browser asks
 // (`tabs::lifecycle`) before it puts a background tab to sleep or unloads
 // it: a tab that does is never unloaded on a timer, because loading its page
 // again would lose what was typed.
@@ -8,6 +8,8 @@
 // a tab costs memory, unloading it could cost the user their work.
 //
 // What counts:
+// * any selected file, even in a hidden picker. Reloading a page cannot
+//   restore that selection. Only the count is needed, never names or data;
 // * a text field or text area the user has edited and that still holds
 //   text. "Edited" is what the engine itself tracks for `:user-valid` and
 //   `:user-invalid` (the user changed the value, not a script). Where the
@@ -56,6 +58,7 @@
     const body = doc.body;
     if (doc.designMode === "on" && body && (body.textContent || "").trim() !== "") return true;
     for (const field of doc.querySelectorAll("input, textarea")) {
+      if (field.type === "file" && field.files.length > 0) return true;
       if (edited(field)) return true;
     }
     // The element being typed into, also inside shadow trees.
