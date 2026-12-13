@@ -431,8 +431,8 @@ function cancelTabPointer() {
 // How far above or below the tab strip a dragged tab has to be taken to
 // come off it - into a window of its own, or onto another window's tabs.
 const DETACH_DISTANCE = 32;
-// The host can make a window follow the pointer (Windows).
-const TEAR_OFF = /Windows/.test(navigator.userAgent);
+// The native host moves windows. A user agent override cannot change that.
+const TEAR_OFF = document.documentElement.dataset.platform === "windows";
 
 function moveTabPointer(event) {
   if (!drag) return;

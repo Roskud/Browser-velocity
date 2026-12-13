@@ -702,8 +702,8 @@ test("a tab dragged from another window shows where it will be inserted", async 
   await expect(marker).toHaveCount(0);
 });
 
-test.describe("on Windows", () => {
-  test.use({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36" });
+test.describe("on a Windows host with a non-Windows user agent", () => {
+  test.use({ userAgent: "Mozilla/5.0 (X11; Linux x86_64)" });
 
   test("a tab pulled off the strip is torn off at once, with the button still down", async ({ page }) => {
     await open(page);
@@ -725,7 +725,7 @@ test.describe("on Windows", () => {
 });
 
 test("a tab dragged off the strip goes to where it is let go; brought back, it is only moved", async ({ page }) => {
-  await open(page);
+  await open(page, {}, "theme=dark&accent=violet&lang=en&frame=custom&platform=other");
   const second = page.locator(".tab").nth(1);
   const from = await second.boundingBox();
   const strip = await page.locator("#tabs").boundingBox();
@@ -745,13 +745,24 @@ test("a tab dragged off the strip goes to where it is let go; brought back, it i
   const pointer = { x: from.x + from.width / 2 + 40, y: strip.y + strip.height + 160 };
   expect(Math.abs(held.x + held.width / 2 - pointer.x)).toBeLessThan(3);
   expect(Math.abs(held.y + held.height / 2 - pointer.y)).toBeLessThan(3);
-  const screen = await page.evaluate(() => ({ x: window.screenX, y: window.screenY }));
+  // The viewport can start below a native title bar. Capture both coordinate
+  // systems from the release itself, before the tab handler processes it.
+  await page.evaluate(() => {
+    window.addEventListener("pointerup", (event) => {
+      window.releasePoint = {
+        x: event.screenX, y: event.screenY, clientX: event.clientX, clientY: event.clientY,
+      };
+    }, { once: true, capture: true });
+  });
   await page.mouse.up();
+  const release = await page.evaluate(() => window.releasePoint);
+  expect(Math.round(release.clientX)).toBe(Math.round(pointer.x));
+  expect(Math.round(release.clientY)).toBe(Math.round(pointer.y));
   const detach = await page.evaluate(() => window.__mock.last("tabs.detach"));
   expect(detach.id).toBe(2);
   // Where it was let go, on the screen.
-  expect(Math.round(detach.x - screen.x)).toBe(Math.round(from.x + from.width / 2 + 40));
-  expect(Math.round(detach.y - screen.y)).toBe(Math.round(strip.y + strip.height + 160));
+  expect(detach.x).toBe(release.x);
+  expect(detach.y).toBe(release.y);
   expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
   await expect(page.locator(".tab.detaching")).toHaveCount(0);
   await expect(ghost).toHaveCount(0);
