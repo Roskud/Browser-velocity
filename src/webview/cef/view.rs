@@ -1859,7 +1859,50 @@ pub struct ContentView {
     shared: Rc<Shared>,
 }
 
+/// Non-owning handle for callbacks stored by the page itself.
+#[derive(Default)]
+pub(crate) struct WeakContentView(std::rc::Weak<Shared>);
+
+impl WeakContentView {
+    pub(crate) fn upgrade(&self) -> Option<ContentView> {
+        self.0.upgrade().map(|shared| ContentView { shared })
+    }
+}
+
 impl ContentView {
+    pub(crate) fn downgrade(&self) -> WeakContentView {
+        WeakContentView(Rc::downgrade(&self.shared))
+    }
+
+    /// Build callback state before CEF has produced a browser handle.
+    pub(crate) fn prepare(owner: Owner, visible: bool) -> Self {
+        let shared = Rc::new(Shared {
+            owner,
+            evals: RefCell::default(),
+            next_eval: Cell::new(1),
+            waiting: RefCell::default(),
+            downloads: RefCell::default(),
+            download_targets: RefCell::default(),
+            next_waiting: Cell::new(1),
+            devtools: RefCell::default(),
+            next_devtools: Cell::new(1),
+            devtools_observer: RefCell::new(None),
+            browser: RefCell::new(None),
+            commands_ready: Cell::new(false),
+            pending: RefCell::new(Pending::default()),
+            visible: Cell::new(visible),
+            loading: Cell::new(false),
+        });
+        // A page of Chrome's runtime is shown by CEF once it is made, however
+        // its window was made: one made hidden is hidden again then (unless
+        // it is shown before), or it stays over the window where it was put,
+        // a dark box, until it is next placed.
+        if !visible {
+            shared.pending.borrow_mut().visible = Some(false);
+        }
+        Self { shared }
+    }
+
     /// Makes the view in `parent` (a window handle of the browser's) and
     /// starts loading `url`.
     pub fn create(
@@ -1881,33 +1924,10 @@ impl ContentView {
         owner: Owner,
         options: Options,
     ) -> ContentView {
-        let shared = Rc::new(Shared {
-            owner,
-            evals: RefCell::default(),
-            next_eval: Cell::new(1),
-            waiting: RefCell::default(),
-            downloads: RefCell::default(),
-            download_targets: RefCell::default(),
-            next_waiting: Cell::new(1),
-            devtools: RefCell::default(),
-            next_devtools: Cell::new(1),
-            devtools_observer: RefCell::new(None),
-            browser: RefCell::new(None),
-            commands_ready: Cell::new(false),
-            pending: RefCell::new(Pending::default()),
-            visible: Cell::new(options.visible),
-            loading: Cell::new(false),
-        });
-        // A page of Chrome's runtime is shown by CEF once it is made, however
-        // its window was made: one made hidden is hidden again then (unless
-        // it is shown before), or it stays over the window where it was put,
-        // a dark box, until it is next placed.
-        if !options.visible {
-            shared.pending.borrow_mut().visible = Some(false);
-        }
+        let view = Self::prepare(owner, options.visible);
         // Made once the context is set up - its proxy above all - and never
         // if it could not be: then nothing of the page goes out at all.
-        let made = shared.clone();
+        let made = view.shared.clone();
         let mut request_context = context.inner.clone();
         let url = url.to_string();
         context.when_ready(move |ready| {
@@ -1954,7 +1974,7 @@ impl ContentView {
                 ));
             }
         });
-        ContentView { shared }
+        view
     }
 
     fn ask(&self, change: impl FnOnce(&mut Pending)) {

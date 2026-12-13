@@ -801,7 +801,31 @@ fn round_corners(hwnd: isize, radius_dip: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::cookie_origins;
+    use super::{cef_view, cookie_origins, TabState};
+    use std::rc::Rc;
+
+    #[test]
+    fn failed_creation_releases_tab_callbacks_without_a_close_event() {
+        let state = Rc::new(TabState::default());
+        let observer = Rc::downgrade(&state);
+        let held = state.clone();
+        let owner = cef_view::Owner {
+            events: Box::new(move |_| assert!(held.page().is_some())),
+            download_path: Box::new(|_| cef_view::DownloadDecision::Refuse),
+            navigation: Box::new(|_| false),
+            shortcuts: Box::new(|_| false),
+            net: Default::default(),
+        };
+        let page = cef_view::ContentView::prepare(owner, false);
+        *state.page.borrow_mut() = page.downgrade();
+        let weak = page.downgrade();
+        drop(state);
+        assert!(weak.upgrade().is_some());
+        assert!(observer.upgrade().and_then(|state| state.page()).is_some());
+        drop(page);
+        assert!(weak.upgrade().is_none());
+        assert!(observer.upgrade().is_none());
+    }
 
     #[test]
     fn the_sites_of_cookies_are_their_origins_once() {
@@ -836,9 +860,9 @@ struct TabState {
     /// Requests the content filter stopped (from CEF's IO thread), for the
     /// browser's count; handed over with the page's next event.
     blocked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// The page itself, for what the browser runs in it on its own (the
-    /// password helper); let go when the page closes.
-    page: RefCell<Option<cef_view::ContentView>>,
+    /// The view owns the event handler that holds this state. Creation
+    /// failures have no on_before_close callback to break an ownership cycle.
+    page: RefCell<cef_view::WeakContentView>,
     /// The color scheme pages are offered.
     dark: std::cell::Cell<bool>,
     /// Navigations the policy refused, as many as a failed load has been
@@ -847,6 +871,13 @@ struct TabState {
     loading: std::cell::Cell<bool>,
     /// The last address CEF announced for the main frame.
     announced: RefCell<String>,
+}
+
+impl TabState {
+    /// Release the borrow before a CEF call can re-enter the event handler.
+    fn page(&self) -> Option<cef_view::ContentView> {
+        self.page.borrow().upgrade()
+    }
 }
 
 /// A tab's page, on CEF.
@@ -943,7 +974,7 @@ fn create_page_view(
                         crate::browser::window::extension_popup::extension_window_permission(
                             kind, false,
                         );
-                    if let Some(page) = events_state.page.borrow().as_ref() {
+                    if let Some(page) = events_state.page() {
                         page.resolve_permission(*id, Some(allowed));
                     }
                     return;
@@ -1091,7 +1122,7 @@ fn create_page_view(
             },
         },
     );
-    *state.page.borrow_mut() = Some(view.clone());
+    *state.page.borrow_mut() = view.downgrade();
     // A plan left before the context had a view is carried out now. A
     // private tab's profile runs no extensions, and an extension's window
     // leaves plans to the others.
@@ -1163,7 +1194,7 @@ fn tab_event(
     }
     match event {
         Cef::Created => {
-            if let Some(page) = state.page.borrow().as_ref() {
+            if let Some(page) = state.page() {
                 page.set_color_scheme(state.dark.get());
             }
         }
@@ -1217,7 +1248,7 @@ fn tab_event(
             }
         }
         Cef::FaviconUrls(urls) => {
-            let page = state.page.borrow().clone();
+            let page = state.page();
             if let Some(page) = page {
                 let page_url = page.url();
                 let candidates = super::icons::icon_candidates(&page_url, &urls);
@@ -1252,17 +1283,14 @@ fn tab_event(
             tracing::debug!(status, "a tab's page loaded");
             // An HTTP error with no document: the site's answer, as WebView2
             // tells it - a failure with the site's status.
-            let empty_error = state
-                .page
-                .borrow()
+            let page = state.page();
+            let empty_error = page
                 .as_ref()
                 .is_some_and(cef_view::ContentView::main_empty_error);
             // The engine shows a blank page of its own for it, at an address
             // of its own: the site's is the one that was asked for.
             let url = if empty_error {
-                let asked = state
-                    .page
-                    .borrow()
+                let asked = page
                     .as_ref()
                     .map(cef_view::ContentView::main_url)
                     .filter(|url| !url.is_empty())
@@ -1285,8 +1313,7 @@ fn tab_event(
         Cef::LoadFailed { code, url, .. } => {
             tracing::debug!(code, "a tab's page did not load");
             let http_status = state
-                .page
-                .borrow()
+                .page()
                 .as_ref()
                 .map_or(0, cef_view::ContentView::main_status);
             // Treat a policy refusal as a cancellation so an error page
@@ -1478,7 +1505,7 @@ fn tab_event(
             accept,
             ..
         } => {
-            if let Some(page) = state.page.borrow().clone() {
+            if let Some(page) = state.page() {
                 ask_for_files(scale_hwnd, page, id, mode, &title, accept);
             }
         }
@@ -1497,7 +1524,7 @@ fn tab_event(
             sink.send(ViewEvent::Focused { by_browser });
         }
         Cef::Closed => {
-            state.page.borrow_mut().take();
+            state.page.take();
         }
     }
 }
