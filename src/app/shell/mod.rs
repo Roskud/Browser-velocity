@@ -304,6 +304,9 @@ impl App {
         let Some(source) = self.windows.get(&from) else {
             return;
         };
+        if source.strip.get(tab).is_none() {
+            return;
+        }
         let private = source.private;
         let to = match to {
             TabDestination::NewWindow { at: Some(point) } => self
@@ -357,53 +360,47 @@ impl App {
             _ => {}
         }
         let core = &mut self.core;
-        let Some(moving) = self
-            .windows
-            .get_mut(&from)
-            .and_then(|win| win.take_tab_for_move(core, tab))
-        else {
-            return;
-        };
-        match to {
+        let id = match to {
             TabDestination::NewWindow { .. } => {
-                tracing::debug!(tab, "a tab moves to a new window");
-                let opened = self.open_window(
-                    target,
-                    WindowOptions {
-                        private,
-                        placement: Some(placement).filter(|p| p.is_sane()),
-                        tabs: InitialTabs::Moved(moving),
-                    },
-                );
-                if opened.is_none() {
-                    tracing::error!("the window for a moved tab could not be made");
-                }
-            }
-            TabDestination::Window { id, index } => {
-                let core = &mut self.core;
-                let Some(win) = self.windows.get_mut(&id) else {
+                let Some(source) = self.windows.get_mut(&from) else {
                     return;
                 };
-                match win.adopt_tab(core, moving, crate::tabs::InsertAt::Index(index)) {
-                    Ok(_) => {
-                        win.window.set_focus();
-                        self.touch_focus(id);
-                        tracing::debug!(tab, "a tab moved to another window");
+                let options = WindowOptions {
+                    private,
+                    placement: Some(placement).filter(|p| p.is_sane()),
+                    tabs: InitialTabs::AwaitingMove,
+                };
+                let mut dest = match BrowserWindow::open(core, target, options) {
+                    Ok(window) => window,
+                    Err(err) => {
+                        tracing::error!(%err, "could not open a window for the tab");
+                        return;
                     }
-                    Err(moving) => {
-                        // Not a window it may go to: it goes back.
-                        if let Some(source) = self.windows.get_mut(&from) {
-                            source.closing = false;
-                            let _ = source.adopt_tab(
-                                &mut self.core,
-                                moving,
-                                crate::tabs::InsertAt::End,
-                            );
-                        }
-                    }
+                };
+                let moved = source.move_tab_to(core, tab, &mut dest, crate::tabs::InsertAt::End);
+                watchdog::stage("window_open");
+                if !moved {
+                    return;
                 }
+                let id = dest.id();
+                dest.window.set_visible(true);
+                dest.window.set_focus();
+                self.windows.insert(id, dest);
+                id
             }
-        }
+            TabDestination::Window { id, index } => {
+                let [Some(source), Some(dest)] = self.windows.get_disjoint_mut([&from, &id]) else {
+                    return;
+                };
+                if !source.move_tab_to(core, tab, dest, crate::tabs::InsertAt::Index(index)) {
+                    return;
+                }
+                dest.window.set_focus();
+                id
+            }
+        };
+        self.touch_focus(id);
+        tracing::debug!(tab, "a tab moved to another window");
     }
 
     /// Keeps the list of windows a tab's menu offers to move it to: while

@@ -45,7 +45,6 @@ pub mod recovery;
 #[cfg(windows)]
 mod status_bubble;
 mod tab_move;
-pub use tab_move::MovingTab;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -110,8 +109,8 @@ pub enum InitialTabs {
     Urls(Vec<String>),
     /// A saved window; tabs other than the active one stay unloaded.
     Restore(SessionWindow),
-    /// A tab moved from another window (`tab_move`), as it is.
-    Moved(Box<MovingTab>),
+    /// Stay hidden until the native tab transfer succeeds.
+    AwaitingMove,
 }
 
 pub struct WindowOptions {
@@ -475,7 +474,8 @@ impl BrowserWindow {
         // sees something immediately. `VELOCITY_STARTUP_HIDDEN` keeps it
         // hidden until the views exist (a diagnostic switch).
         let show_late = std::env::var_os("VELOCITY_STARTUP_HIDDEN").is_some();
-        if !show_late {
+        let awaiting_move = matches!(&options.tabs, InitialTabs::AwaitingMove);
+        if !show_late && !awaiting_move {
             window.set_visible(true);
             core.metrics.mark("window_visible");
         }
@@ -615,19 +615,9 @@ impl BrowserWindow {
                     );
                 }
             }
-            InitialTabs::Moved(moving) => {
-                if let Err(moving) = this.adopt_tab(core, moving, InsertAt::End) {
-                    // Never the case: the window is made of the tab's kind.
-                    tracing::warn!(private = moving.private, "a moved tab was not taken in");
-                    this.open_tab(
-                        core,
-                        "velocity://newtab",
-                        InsertAt::End,
-                        true,
-                        None,
-                        DEFAULT_CONTEXT,
-                    );
-                }
+            InitialTabs::AwaitingMove => {
+                crate::app::shell::watchdog::stage("awaiting_tab_transfer");
+                return Ok(this);
             }
             InitialTabs::Restore(saved) => {
                 this.strip = crate::tabs::session::restore_window(&saved);

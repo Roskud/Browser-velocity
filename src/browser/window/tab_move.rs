@@ -11,36 +11,42 @@
 //! between windows of the same kind: a private tab's engine is another one,
 //! and its data must not reach an ordinary window.
 
-use std::time::Instant;
-
-use super::{BrowserWindow, NavMeta};
+use super::BrowserWindow;
 use crate::{
     app::shell::{state::AppAction, Core},
-    tabs::{InsertAt, Tab, TabId},
-    webview::{events::ViewId, host::ContentView},
+    tabs::{InsertAt, TabId},
+    webview::events::ViewId,
 };
 
-/// A tab on its way to another window.
-pub struct MovingTab {
-    pub tab: Tab,
-    view: Option<ContentView>,
-    nav: Option<NavMeta>,
-    token: Option<String>,
-    popup_times: Option<Vec<Instant>>,
-    downloads: Vec<((ViewId, u64), (i64, String))>,
-    /// It comes from a private window.
-    pub private: bool,
-}
-
 impl BrowserWindow {
-    /// Takes tab `id` out of this window to move it to another one. The
-    /// window closes if it was its last tab.
-    pub fn take_tab_for_move(&mut self, core: &mut Core, id: TabId) -> Option<Box<MovingTab>> {
+    /// Keep ownership and pending prompts until Windows accepts the new
+    /// parent. A loading view may not have its native window yet.
+    pub(crate) fn move_tab_to(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        destination: &mut BrowserWindow,
+        at: InsertAt,
+    ) -> bool {
+        if self.private != destination.private
+            || self.strip.get(id).is_none()
+            || destination.strip.get(id).is_some()
+        {
+            return false;
+        }
+        if let Some(view) = self.views.get(&id) {
+            if !view.reparent(&destination.parent()) {
+                tracing::warn!(id, "could not move the tab's native window");
+                return false;
+            }
+        }
         let before_active = self.strip.active_id();
         // What its page was asking in this window goes, answered "no".
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
-        let outcome = self.strip.take(id)?;
+        let Some(outcome) = self.strip.take(id) else {
+            return false;
+        };
         let view = self.views.remove(&id);
         if let Some(view) = &view {
             self.view_tabs.remove(&view.id);
@@ -60,15 +66,6 @@ impl BrowserWindow {
             }
             None => Vec::new(),
         };
-        let moving = Box::new(MovingTab {
-            tab: outcome.closed,
-            view,
-            nav: self.nav.remove(&id),
-            token: self.page_tokens.remove(&id),
-            popup_times: self.popup_times.remove(&id),
-            downloads,
-            private: self.private,
-        });
         let next_active = self.strip.active_id();
         if before_active == Some(id) {
             self.close_extension_popup("its tab was closed", false);
@@ -86,58 +83,29 @@ impl BrowserWindow {
             core.queue(AppAction::CloseWindow(self.id()));
         }
         self.tab_changed();
-        Some(moving)
-    }
 
-    /// Takes in a tab another window gave up, at `at`, and shows it.
-    /// Returns its id; `Err` gives the tab back if this window may not
-    /// have it (another kind of window).
-    pub fn adopt_tab(
-        &mut self,
-        core: &mut Core,
-        moving: Box<MovingTab>,
-        at: InsertAt,
-    ) -> Result<TabId, Box<MovingTab>> {
-        if moving.private != self.private {
-            return Err(moving);
-        }
-        let MovingTab {
-            tab,
-            view,
-            nav,
-            token,
-            popup_times,
-            downloads,
-            private: _,
-        } = *moving;
-        let id = tab.id;
-        // Not made active here: `activate_tab` below switches to it from
-        // the tab that was active, and hides that one's view.
-        self.strip.insert(tab, at, false);
+        destination.strip.insert(outcome.closed, at, false);
         if let Some(view) = view {
-            if !view.reparent(&self.parent()) {
-                tracing::warn!("a moved tab's view could not be given to its new window");
-            }
             // Its events go to this window from now on.
-            core.view_windows.insert(view.id, self.id());
-            self.view_tabs.insert(view.id, id);
-            self.views.insert(id, view);
+            core.view_windows.insert(view.id, destination.id());
+            destination.view_tabs.insert(view.id, id);
+            destination.views.insert(id, view);
         }
-        if let Some(nav) = nav {
-            self.nav.insert(id, nav);
+        if let Some(nav) = self.nav.remove(&id) {
+            destination.nav.insert(id, nav);
         }
-        if let Some(token) = token {
-            self.page_tokens.insert(id, token);
+        if let Some(token) = self.page_tokens.remove(&id) {
+            destination.page_tokens.insert(id, token);
         }
-        if let Some(times) = popup_times {
-            self.popup_times.insert(id, times);
+        if let Some(times) = self.popup_times.remove(&id) {
+            destination.popup_times.insert(id, times);
         }
-        self.downloads.extend(downloads);
-        self.layout();
-        self.activate_tab(core, id);
-        self.session_dirty = true;
-        self.tab_changed();
-        Ok(id)
+        destination.downloads.extend(downloads);
+        destination.layout();
+        destination.activate_tab(core, id);
+        destination.session_dirty = true;
+        destination.tab_changed();
+        true
     }
 
     /// Where a new tab would go if dropped at `x` (logical pixels from the
