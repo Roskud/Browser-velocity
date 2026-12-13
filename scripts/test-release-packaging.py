@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zipfile
 from contextlib import closing
 
@@ -52,6 +53,27 @@ class UpgradeCapture(unittest.TestCase):
                 db.commit()
                 with closing(sqlite3.connect(target / relative)) as saved:
                     self.assertEqual(saved.execute("SELECT * FROM bookmarks").fetchall(), [bookmark])
+
+
+class UpgradeInstall(unittest.TestCase):
+    def test_installer_cannot_remove_or_replace_either_database(self):
+        install = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))["install_over_profile"]
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work) / "Velocity Browser"
+            (root / "profiles/default").mkdir(parents=True)
+            files = [root / "global.db", root / "profiles/default/velocity.db"]
+            for path in files:
+                path.write_bytes(b"old")
+            with patch.object(subprocess, "run") as run:
+                install("setup.exe", root)
+                run.assert_called_once_with(["setup.exe", "/S"], check=True, timeout=180)
+                for path in files:
+                    for action in (path.unlink, lambda: path.write_bytes(b"new")):
+                        with self.subTest(path=path.name, action=action):
+                            run.side_effect = lambda *args, **kwargs: action()
+                            with self.assertRaisesRegex(RuntimeError, path.name):
+                                install("setup.exe", root)
+                            path.write_bytes(b"old")
 
 
 class ReleaseGates(unittest.TestCase):

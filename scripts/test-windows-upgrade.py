@@ -129,6 +129,27 @@ def exercise(exe, root, report, version, capture=None):
         raise RuntimeError(f"{version} did not confirm {step}")
 
 
+def profile_hashes(root):
+    """The installer must leave both databases intact until the first launch."""
+    hashes = {}
+    for relative in ("global.db", "profiles/default/velocity.db"):
+        path = root / relative
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f"missing or empty upgrade database: {relative}")
+        with path.open("rb") as stream:
+            hashes[relative] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def install_over_profile(setup, root):
+    before = profile_hashes(root)
+    subprocess.run([setup, "/S"], check=True, timeout=180)
+    after = profile_hashes(root)
+    for name, digest in before.items():
+        if digest != after[name]:
+            raise RuntimeError(f"installer changed the previous profile: {name}")
+
+
 def main(version):
     if os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or sys.platform != "win32":
         raise RuntimeError("requires a disposable GitHub-hosted Windows runner")
@@ -140,10 +161,13 @@ def main(version):
     old, setup = previous_setup(work, version)
     os.environ.pop("GH_TOKEN", None)
     subprocess.run([setup, "/S"], check=True, timeout=180)
-    profile = work / "preserved"
+    # Use the same path the installer and uninstaller know. Never populate
+    # an existing profile, even on a hosted runner.
+    profile = Path(os.environ["LOCALAPPDATA"]) / "Velocity Browser"
+    profile.mkdir()
     exercise(exe, work / "original", Path("dist/upgrade-before.json").resolve(), old, profile)
     current = Path(f"dist/VelocityBrowser-{version}-setup.exe").resolve()
-    subprocess.run([current, "/S"], check=True, timeout=180)
+    install_over_profile(current, profile)
     exercise(exe, profile, Path("dist/upgrade-after.json").resolve(), version)
     print(f"Upgrade {old} -> {version}: bookmark visible in the original profile")
 
