@@ -502,11 +502,11 @@ fn ui_event(flavor: UrlFlavor, sink: &ViewSink, event: cef_view::ViewEvent) {
         // ERR_ABORTED: the load was ended on purpose - another document
         // asked for, or the view closed while it loaded (a window made
         // for a moved tab and closed again at once).
-        Cef::LoadFailed { code: -3, url, .. } => {
-            tracing::debug!(%url, "a UI document's load was ended before it was done")
+        Cef::LoadFailed { code: -3, .. } => {
+            tracing::debug!("a UI document's load was ended before it was done")
         }
-        Cef::LoadFailed { code, text, url } => {
-            tracing::error!(code, %text, %url, "a UI document did not load")
+        Cef::LoadFailed { code, .. } => {
+            tracing::error!(code, "a UI document did not load")
         }
         Cef::RendererGone { status, code, text } => {
             tracing::error!(status, code, %text, "the renderer of the browser's UI ended");
@@ -1247,7 +1247,9 @@ fn tab_event(
         }
         Cef::Loaded(status) => {
             let url = shared.current_url.borrow().clone();
-            tracing::debug!(status, %url, "a tab's page loaded");
+            // Even internal error pages can embed the full navigation URL.
+            // Keep addresses and free-form engine errors out of the log.
+            tracing::debug!(status, "a tab's page loaded");
             // An HTTP error with no document: the site's answer, as WebView2
             // tells it - a failure with the site's status.
             let empty_error = state
@@ -1280,16 +1282,15 @@ fn tab_event(
                 engine_error_page: empty_error,
             });
         }
-        Cef::LoadFailed { code, text, url } => {
-            tracing::debug!(code, %text, %url, "a tab's page did not load");
+        Cef::LoadFailed { code, url, .. } => {
+            tracing::debug!(code, "a tab's page did not load");
             let http_status = state
                 .page
                 .borrow()
                 .as_ref()
                 .map_or(0, cef_view::ContentView::main_status);
-            // A navigation the policy refused ends as a failed load on CEF
-            // (blocked by the client): for the browser it was cancelled, as
-            // WebView2 tells it - no error page in place of the tab's page.
+            // Treat a policy refusal as a cancellation so an error page
+            // does not replace the current document.
             let denied = shared.denied_navigations.get();
             let refused = denied > state.denied_seen.replace(denied);
             const ERR_ABORTED: i32 = -3;
@@ -1300,8 +1301,7 @@ fn tab_event(
             } else {
                 crate::navigation::errors::web_error_status_of_net_error(code)
             };
-            // As WebView2 tells it: the address the tab shows, which a
-            // cancelled navigation leaves as it was.
+            // A cancelled navigation leaves the displayed address unchanged.
             let url = if error_status
                 == crate::navigation::errors::web_error_status::OPERATION_CANCELED
             {
@@ -1319,7 +1319,7 @@ fn tab_event(
             });
         }
         Cef::NewWindow { url, user_gesture } => {
-            tracing::debug!(user_gesture, %url, "a tab's page asks for a window");
+            tracing::debug!(user_gesture, "a tab's page asks for a window");
             sink.send(ViewEvent::NewWindow { url, user_gesture })
         }
         Cef::DownloadAsk {

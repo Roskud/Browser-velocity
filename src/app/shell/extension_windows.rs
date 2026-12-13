@@ -1012,7 +1012,6 @@ impl App {
             ViewEvent::NavResult {
                 success: false,
                 superseded: false,
-                url,
                 ..
             } => {
                 // An extension taken away (or turned off) takes its pages
@@ -1023,7 +1022,7 @@ impl App {
                     .iter()
                     .any(|wanted| wanted.id == bridge.extension && wanted.enabled);
                 if wanted {
-                    tracing::warn!(extension = %bridge.extension, %url, "an extension's bridge page did not load");
+                    tracing::warn!(extension = %bridge.extension, "an extension's bridge page did not load");
                 } else {
                     tracing::debug!(extension = %bridge.extension, "the bridge page of an extension that went closed with it");
                 }
