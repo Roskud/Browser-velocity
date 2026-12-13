@@ -253,25 +253,31 @@ pub fn sanitize_filename(name: &str) -> String {
             c => c,
         })
         .collect();
-    clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
-    while clean.starts_with('.') {
-        clean.remove(0);
-    }
+    clean = clean.trim().trim_matches(['.', ' ']).to_string();
     if clean.is_empty() {
         return "download".to_string();
     }
     if is_device_name(&clean) {
         clean.insert(0, '_');
     }
-    // Keep the extension when shortening.
-    const MAX_CHARS: usize = 150;
-    if clean.chars().count() > MAX_CHARS {
-        let (stem, ext) = match clean.rsplit_once('.') {
-            Some((stem, ext)) if ext.chars().count() <= 16 => (stem.to_string(), format!(".{ext}")),
-            _ => (clean.clone(), String::new()),
-        };
-        let keep = MAX_CHARS.saturating_sub(ext.chars().count());
-        clean = stem.chars().take(keep).collect::<String>() + &ext;
+    // Windows counts UTF-16 units. Leave the existing headroom for the
+    // directory, collision suffix and Chromium's temporary extension.
+    const MAX_UNITS: usize = 150;
+    if clean.encode_utf16().count() > MAX_UNITS {
+        let ext = clean
+            .rfind('.')
+            .map(|dot| &clean[dot..])
+            .filter(|ext| ext.chars().count() <= 17)
+            .unwrap_or("");
+        let mut units = ext.encode_utf16().count();
+        let end = clean
+            .char_indices()
+            .find_map(|(index, ch)| {
+                units += ch.len_utf16();
+                (units > MAX_UNITS).then_some(index)
+            })
+            .unwrap_or(clean.len());
+        return format!("{}{ext}", clean[..end].trim_end_matches(['.', ' ']));
     }
     clean
 }
@@ -1043,6 +1049,18 @@ mod tests {
         let clean = sanitize_filename(&long_unicode);
         assert_eq!(clean.chars().count(), 150);
         assert!(clean.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn long_download_names_fit_windows_even_with_surrogate_pairs() {
+        let name = format!("{}.exe", "🎬".repeat(145));
+        let clean = sanitize_filename(&name);
+        assert_eq!(clean, format!("{}.exe", "🎬".repeat(73)));
+        assert_eq!(clean.encode_utf16().count(), 150);
+        assert_eq!(sanitize_filename(". . CON.txt"), "_CON.txt");
+        let stem = "x".repeat(144);
+        let trailing = format!("{stem} more text.more");
+        assert_eq!(sanitize_filename(&trailing), format!("{stem}.more"));
     }
 
     #[test]
