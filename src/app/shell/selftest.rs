@@ -10811,6 +10811,15 @@ fn check_program_download(test: &mut SelfTest, app: &mut App, first: bool, proxy
     let Some(row) = rows.into_iter().find(|row| row.url == url) else {
         return Poll::Pending;
     };
+    let proxy_served = || {
+        test.proxy.as_ref().is_some_and(|fixture| {
+            fixture
+                .server
+                .paths
+                .lock()
+                .is_ok_and(|paths| paths.iter().any(|path| path == "/zone-tool.exe"))
+        })
+    };
     let leftovers = || -> Vec<String> {
         std::fs::read_dir(&dir)
             .map(|entries| {
@@ -10835,14 +10844,7 @@ fn check_program_download(test: &mut SelfTest, app: &mut App, first: bool, proxy
                 }
             }
             if proxy {
-                let served = test.proxy.as_ref().is_some_and(|fixture| {
-                    fixture
-                        .server
-                        .paths
-                        .lock()
-                        .is_ok_and(|paths| paths.iter().any(|path| path == "/zone-tool.exe"))
-                });
-                if !served {
+                if !proxy_served() {
                     return Poll::Fail("the proxy fixture did not serve the download".into());
                 }
                 let Some(zone) = zone_identifier(&path) else {
@@ -10871,7 +10873,13 @@ fn check_program_download(test: &mut SelfTest, app: &mut App, first: bool, proxy
         crate::downloads::DownloadState::InProgress | crate::downloads::DownloadState::Paused => {
             Poll::Pending
         }
-        other => Poll::Fail(format!("the download ended as {other:?}: {:?}", row.error)),
+        other => {
+            let served = proxy_served();
+            Poll::Fail(format!(
+                "download ended as {other:?}: {:?}, bytes={}/{}, proxy={proxy}, proxy_served={served}, files={:?}",
+                row.error, row.received_bytes, row.total_bytes, leftovers()
+            ))
+        }
     }
 }
 

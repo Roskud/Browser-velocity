@@ -948,9 +948,19 @@ wrap_download_handler! {
             let canceled = item.is_canceled() == 1;
             let interrupted = item.is_interrupted() == 1;
             let path = CefString::from(&item.full_path()).to_string();
-            if interrupted {
-                let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
-                tracing::debug!(download = item.id(), has_path = !path.is_empty(), received = item.received_bytes(), total = item.total_bytes(), reason = reason as i32, "CEF download interrupted");
+            let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
+            if interrupted || canceled {
+                tracing::debug!(
+                    download = id,
+                    canceled,
+                    interrupted,
+                    has_path = !path.is_empty(),
+                    approved = self.shared.download_targets.borrow().contains_key(&id),
+                    received = item.received_bytes(),
+                    total = item.total_bytes(),
+                    reason = reason as i32,
+                    "CEF download stopped"
+                );
             }
             let path = if path.is_empty() {
                 // An early interruption can precede CEF creating a file.
@@ -971,7 +981,6 @@ wrap_download_handler! {
             } else if let Some(callback) = callback {
                 self.shared.downloads.borrow_mut().insert(id, callback.clone());
             }
-            let reason: sys::cef_download_interrupt_reason_t = item.interrupt_reason().into();
             self.shared.send(ViewEvent::Download(DownloadState {
                 id,
                 url: CefString::from(&item.url()).to_string(),
@@ -2355,7 +2364,10 @@ impl ContentView {
         match control {
             DownloadControl::Pause => callback.pause(),
             DownloadControl::Resume => callback.resume(),
-            DownloadControl::Cancel => callback.cancel(),
+            DownloadControl::Cancel => {
+                tracing::debug!(download = id, "Velocity requested download cancellation");
+                callback.cancel();
+            }
         }
         true
     }
