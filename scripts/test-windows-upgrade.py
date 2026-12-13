@@ -164,6 +164,24 @@ def install_over_profile(setup, root):
             raise RuntimeError(f"installer changed the previous profile: {name}")
 
 
+def verify_runtime(build, installed):
+    # Check before launching: an old DLL may still load but fail only when
+    # a particular codec, GPU backend or locale is used.
+    script = Path(__file__).resolve().parents[1] / "installer/velocity.nsi"
+    manifest = script.read_text(encoding="utf-8").split("!macro CefRuntimeFiles action", 1)[1]
+    files = set(re.findall(r'!insertmacro \$\{action\} "([^"]+)"', manifest.split("!macroend", 1)[0]))
+    if not {"libcef.dll", "chrome_elf.dll"} <= files:
+        raise RuntimeError("CEF installer manifest is incomplete")
+    files.update(("velocity.exe", "locales/en-US.pak", "locales/ru.pak", "locales/uk.pak"))
+    if (build / "locales/en-GB.pak").is_file():
+        files.add("locales/en-GB.pak")
+    for name in sorted(files):
+        with (build / name).open("rb") as source, (installed / name).open("rb") as target:
+            if hashlib.file_digest(source, "sha256").digest() != hashlib.file_digest(target, "sha256").digest():
+                raise RuntimeError(f"upgrade SHA-256 mismatch: {name}")
+    print(f"Upgrade verified {len(files)} browser and runtime files")
+
+
 def main(version):
     if os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or sys.platform != "win32":
         raise RuntimeError("requires a disposable GitHub-hosted Windows runner")
@@ -182,6 +200,7 @@ def main(version):
     exercise(exe, work / "original", Path("dist/upgrade-before.json").resolve(), old, profile)
     current = Path(f"dist/VelocityBrowser-{version}-setup.exe").resolve()
     install_over_profile(current, profile)
+    verify_runtime(Path("target/release"), exe.parent)
     exercise(exe, profile, Path("dist/upgrade-after.json").resolve(), version)
     print(f"Upgrade {old} -> {version}: bookmark visible in the original profile")
 

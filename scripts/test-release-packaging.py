@@ -56,6 +56,26 @@ class UpgradeCapture(unittest.TestCase):
 
 
 class UpgradeInstall(unittest.TestCase):
+    def test_upgrade_rejects_stale_runtime_and_missing_locale(self):
+        verify = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))["verify_runtime"]
+        with tempfile.TemporaryDirectory() as work:
+            build = pathlib.Path(work) / "build"
+            installed = pathlib.Path(work) / "installed"
+            for root in (build, installed):
+                (root / "locales").mkdir(parents=True)
+                for name in RUNTIME | {"velocity.exe", "locales/en-US.pak", "locales/uk.pak"}:
+                    (root / name).write_bytes(b"new")
+            verify(build, installed)
+            for name in ("velocity.exe", "libcef.dll", "chrome_elf.dll", "resources.pak"):
+                with self.subTest(name=name):
+                    (installed / name).write_bytes(b"old")
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        verify(build, installed)
+                    (installed / name).write_bytes(b"new")
+            (installed / "locales/uk.pak").unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(build, installed)
+
     def test_previous_release_uses_numeric_order_across_pages(self):
         upgrade = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))
 
