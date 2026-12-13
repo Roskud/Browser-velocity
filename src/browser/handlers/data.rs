@@ -1052,30 +1052,11 @@ pub fn handle(
             // in a private window only from a private window.
             let tab = caller.tab;
             core.db_then(
-                move |conn| {
-                    let found = downloads::get(conn, id.id)?;
-                    let (url, context) = match found {
-                        Some(d) if d.private != private => return Ok(Err("another_window_kind")),
-                        Some(d) if downloads::retryable(&d) => (d.url, d.context),
-                        Some(_) | None => return Ok(Err("not_retryable")),
-                    };
-                    // The new attempt is a row of its own; the failed one goes.
-                    downloads::remove(conn, id.id)?;
-                    Ok(Ok((url, context)))
-                },
+                move |conn| Ok(download_retry_target(conn, id.id, private)),
                 move |app, found| {
                     let (url, context) = match found {
                         Ok(Ok(found)) => found,
-                        Ok(Err("another_window_kind")) => {
-                            return responder.send(Err(CmdError::invalid(
-                                "this download was made in another kind of window",
-                            )))
-                        }
-                        Ok(Err(_)) => {
-                            return responder.send(Err(CmdError::invalid(
-                                "this download cannot be started again",
-                            )))
-                        }
+                        Ok(Err(err)) => return responder.send(Err(err)),
                         Err(err) => return responder.send(Err(err.into())),
                     };
                     let Some(win) = app.windows.get_mut(&window) else {
@@ -1106,7 +1087,6 @@ pub fn handle(
                             );
                         }
                     }
-                    core.queue(AppAction::DownloadsChanged);
                     responder.send(Ok(Value::Null));
                 },
             );
@@ -1207,6 +1187,23 @@ fn download_to_open(
     }
 }
 
+/// Retrying is navigation, not a transfer yet: the server may return a login
+/// page or the window may close. Keep the original record and its route.
+/// The download handler records a new attempt only when a file is offered.
+fn download_retry_target(
+    conn: &rusqlite::Connection,
+    id: i64,
+    private: bool,
+) -> Result<(String, String), CmdError> {
+    let download = downloads::get(conn, id)?
+        .filter(|item| item.private == private)
+        .ok_or_else(|| CmdError::not_found("download not found"))?;
+    if !downloads::retryable(&download) {
+        return Err(CmdError::invalid("this download cannot be started again"));
+    }
+    Ok((download.url, download.context))
+}
+
 /// Removes a finished download only if it belongs to the caller's window mode.
 fn remove_download(conn: &rusqlite::Connection, id: i64, private: bool) -> Result<(), CmdError> {
     let download =
@@ -1244,7 +1241,10 @@ fn shell_reply(opened: std::io::Result<()>, missing: &str) -> CmdResult {
 
 #[cfg(test)]
 mod download_tests {
-    use super::{clear_finished_for_mode, download_to_open, remove_download, shell_reply};
+    use super::{
+        clear_finished_for_mode, download_retry_target, download_to_open, remove_download,
+        shell_reply,
+    };
     use crate::{
         downloads::{self, DownloadState},
         storage::{open_memory_connection, PROFILE_SCHEMA},
@@ -1314,6 +1314,34 @@ mod download_tests {
         std::fs::remove_file(dir.path().join("report.pdf")).unwrap();
         assert_eq!(code(report, false, false), "file_missing");
         assert_eq!(code(report, false, true), "file_missing");
+    }
+
+    #[test]
+    fn retry_keeps_the_interrupted_record_and_its_private_proxy_route() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let origin = downloads::Origin {
+            private: true,
+            context: "proxy-7".into(),
+        };
+        let url = "https://example.com/archive.zip";
+        downloads::insert_with_id(&conn, 7, url, "archive.zip", "", 100, &origin).unwrap();
+        assert_eq!(
+            download_retry_target(&conn, 7, true).unwrap_err().code,
+            "invalid_argument"
+        );
+        downloads::finish(&conn, 7, DownloadState::Interrupted, None, None).unwrap();
+        assert_eq!(
+            download_retry_target(&conn, 7, false).unwrap_err().code,
+            "not_found"
+        );
+        assert_eq!(
+            download_retry_target(&conn, 7, true).unwrap(),
+            (url.into(), origin.context)
+        );
+        assert_eq!(
+            downloads::get(&conn, 7).unwrap().unwrap().state,
+            DownloadState::Interrupted
+        );
     }
 
     #[test]
