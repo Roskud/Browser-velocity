@@ -56,26 +56,40 @@ def watch_profile(root):
         close(handle)
 
 
-def previous_setup(directory, version):
-    releases = json.loads(subprocess.check_output(
-        ["gh", "api", "repos/{owner}/{repo}/releases?per_page=100"]))
+def previous_release(releases, version):
+    """Choose the closest lower stable version even after a backport."""
+    current = tuple(map(int, version.split(".")))
+    best = None
+    selected = None
     for release in releases:
         tag = release["tag_name"]
         if release["draft"] or release["prerelease"] or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
             continue
-        old = tag[1:]
-        if tuple(map(int, old.split("."))) >= tuple(map(int, version.split("."))):
-            continue
-        name = f"VelocityBrowser-{old}-setup.exe"
-        asset = next(a for a in release["assets"] if a["name"] == name)
-        subprocess.run(["gh", "release", "download", tag, "-p", name, "-D", directory], check=True)
-        setup = directory / name
-        with setup.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if asset["digest"] != "sha256:" + digest:
-            raise RuntimeError("previous installer SHA-256 mismatch")
-        return old, setup
-    raise RuntimeError("no earlier stable release found")
+        candidate = tuple(map(int, tag[1:].split(".")))
+        if candidate < current and (best is None or candidate > best):
+            best, selected = candidate, release
+    if selected is None:
+        raise RuntimeError("no earlier stable release found")
+    return selected
+
+
+def previous_setup(directory, version):
+    pages = json.loads(subprocess.check_output(
+        ["gh", "api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100"]))
+    release = previous_release((item for page in pages for item in page), version)
+    tag = release["tag_name"]
+    old = tag[1:]
+    name = f"VelocityBrowser-{old}-setup.exe"
+    assets = [a for a in release["assets"] if a["name"] == name]
+    if len(assets) != 1:
+        raise RuntimeError(f"{tag}: expected exactly one {name}")
+    subprocess.run(["gh", "release", "download", tag, "-p", name, "-D", directory], check=True)
+    setup = directory / name
+    with setup.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if assets[0].get("digest") != "sha256:" + digest:
+        raise RuntimeError("previous installer SHA-256 mismatch")
+    return old, setup
 
 
 def snapshot(root, destination):

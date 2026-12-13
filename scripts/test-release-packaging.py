@@ -56,6 +56,22 @@ class UpgradeCapture(unittest.TestCase):
 
 
 class UpgradeInstall(unittest.TestCase):
+    def test_previous_release_uses_numeric_order_across_pages(self):
+        upgrade = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))
+
+        def release(tag, **extra):
+            return {"tag_name": tag, "draft": False, "prerelease": False, "assets": [], **extra}
+
+        pages = [[release("v0.1.99"), release("v0.2.9"), release("v0.3.0")],
+                 [release("v0.2.11", draft=True), release("v0.2.12", prerelease=True),
+                  release("v0.2.12-beta"), release("v0.2.10"), release("v0.2.13")]]
+        with patch.object(subprocess, "check_output", return_value=json.dumps(pages)):
+            # Missing assets on the immediate predecessor must not cause a fallback.
+            with self.assertRaisesRegex(RuntimeError, "v0.2.10: expected exactly one"):
+                upgrade["previous_setup"](pathlib.Path("."), "0.2.13")
+        with self.assertRaisesRegex(RuntimeError, "no earlier stable"):
+            upgrade["previous_release"](pages[0], "0.1.99")
+
     def test_installer_cannot_remove_or_replace_either_database(self):
         install = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))["install_over_profile"]
         with tempfile.TemporaryDirectory() as work:
