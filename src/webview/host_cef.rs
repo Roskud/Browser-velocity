@@ -1280,7 +1280,11 @@ fn tab_event(
             let url = shared.current_url.borrow().clone();
             // Even internal error pages can embed the full navigation URL.
             // Keep addresses and free-form engine errors out of the log.
-            tracing::debug!(status, "a tab's page loaded");
+            tracing::debug!(
+                status,
+                https = url.starts_with("https://"),
+                "a tab's page loaded"
+            );
             // An HTTP error with no document: the site's answer, as WebView2
             // tells it - a failure with the site's status.
             let page = state.page();

@@ -470,7 +470,11 @@ jobs:
             Start-Process -FilePath .\target\release\velocity.exe -ArgumentList '--user-data-dir', $data, '--allow-extensions', $site | Out-Null
             Start-Sleep -Seconds 8
           }
-          $handedOver = if (Test-Path $log) { @(Get-Content $log | Select-Object -Skip $browsingFrom | Where-Object { $_ -match 'a tab.s page loaded' -and $_ -match 'https://' }).Count } else { 0 }
+          # Count HTTPS load events without recording browsing addresses.
+          $loads = @(Get-Content -LiteralPath $log | Select-Object -Skip $browsingFrom |
+            Where-Object { $_ -match "webview::host: a tab's page loaded " })
+          if ($loads -match '://|\burl=') { throw 'A page load logged a browsing address' }
+          $handedOver = @($loads -match '\bhttps=true\b').Count
           $memoryAfter = & $memory
           Start-Sleep -Seconds 10
           $afterBrowsing = & $measure 'at rest after browsing'
