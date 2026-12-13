@@ -465,6 +465,14 @@ struct Pending {
 /// What is done with a script's result (JSON; empty when it threw).
 type EvalDone = Box<dyn FnOnce(String)>;
 
+/// Destroying a child window alone does not mean the user closed its tab.
+/// The host can also drop a view to reclaim memory or move a tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseSource {
+    Host,
+    Page,
+}
+
 struct Shared {
     owner: Owner,
     evals: RefCell<HashMap<i32, EvalDone>>,
@@ -482,6 +490,7 @@ struct Shared {
     /// CEF still uses its platform delegate after OnAfterCreated returns.
     /// Commands that can tear it down wait for the next UI task.
     commands_ready: Cell<bool>,
+    close_source: Cell<Option<CloseSource>>,
     pending: RefCell<Pending>,
     /// Whether the page is to be seen, as last asked (`apply`).
     visible: Cell<bool>,
@@ -800,6 +809,10 @@ wrap_life_span_handler! {
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            // DestroyWindow can synchronously reach on_before_close.
+            if self.shared.close_source.get().is_none() {
+                self.shared.close_source.set(Some(CloseSource::Page));
+            }
             // A page closes, not the browser's window: its own child window
             // is taken down here, and CEF goes on to `on_before_close`
             // (returning 0 would send WM_CLOSE to the browser's window).
@@ -1912,6 +1925,7 @@ impl ContentView {
             devtools_observer: RefCell::new(None),
             browser: RefCell::new(None),
             commands_ready: Cell::new(false),
+            close_source: Cell::new(None),
             pending: RefCell::new(Pending::default()),
             visible: Cell::new(visible),
             loading: Cell::new(false),
@@ -2183,7 +2197,14 @@ impl ContentView {
 
     /// Closes the browser; [`ViewEvent::Closed`] follows.
     pub fn close(&self) {
-        self.ask(|pending| pending.close = true);
+        if self.shared.close_source.get().is_none() {
+            self.shared.close_source.set(Some(CloseSource::Host));
+            self.ask(|pending| pending.close = true);
+        }
+    }
+
+    pub(crate) fn closed_by_page(&self) -> bool {
+        self.shared.close_source.get() == Some(CloseSource::Page)
     }
 
     pub fn url(&self) -> String {
@@ -2534,6 +2555,34 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_close_is_distinct_from_discarding_the_view() {
+        let make = || {
+            let owner = Owner {
+                events: Box::new(|_| {}),
+                download_path: Box::new(|_| DownloadDecision::Refuse),
+                navigation: Box::new(|_| false),
+                shortcuts: Box::new(|_| false),
+                net: Default::default(),
+            };
+            ContentView::prepare(owner, false)
+        };
+        let discarded = make();
+        discarded.close();
+        let handler = LifeSpan::new(discarded.shared.clone());
+        assert_eq!(handler.do_close(None), 1);
+        assert!(!discarded.closed_by_page());
+        assert!(discarded.shared.pending.borrow().close);
+
+        let popup = make();
+        assert!(!popup.closed_by_page());
+        let handler = LifeSpan::new(popup.shared.clone());
+        assert_eq!(handler.do_close(None), 1);
+        assert!(popup.closed_by_page());
+        popup.close();
+        assert!(!popup.shared.pending.borrow().close);
+    }
 
     #[test]
     fn hidden_child_preserves_parent_and_runtime_without_stealing_focus() {

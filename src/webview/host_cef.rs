@@ -979,14 +979,17 @@ fn page_owner(
                     }
                     return;
                 }
-                if ipc_extension.is_some() {
-                    match &event {
-                        cef_view::ViewEvent::FileDialog { .. } => {
-                            events_sink.send(ViewEvent::FileDialogOpening)
-                        }
-                        cef_view::ViewEvent::Closed => events_sink.send(ViewEvent::CloseRequested),
-                        _ => {}
+                match &event {
+                    cef_view::ViewEvent::FileDialog { .. } if ipc_extension.is_some() => {
+                        events_sink.send(ViewEvent::FileDialogOpening)
                     }
+                    cef_view::ViewEvent::Closed => {
+                        let page = events_state.page();
+                        if ipc_extension.is_some() || page.is_some_and(|p| p.closed_by_page()) {
+                            events_sink.send(ViewEvent::CloseRequested);
+                        }
+                    }
+                    _ => {}
                 }
                 tab_event(
                     &events_shared,
@@ -2227,7 +2230,7 @@ impl ContentView {
 }
 
 impl Drop for ContentView {
-    /// The tab is gone: so is its page (WebView2's went with its object).
+    /// Dropping the native view need not close its logical tab.
     fn drop(&mut self) {
         self.view.close();
     }
