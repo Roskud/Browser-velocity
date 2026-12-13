@@ -17,6 +17,7 @@ use std::{
 use cef::*;
 
 use crate::browser::layout::Rect;
+use crate::downloads::DownloadTarget;
 
 /// A rectangle in physical pixels of the parent window, as CEF takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -268,10 +269,10 @@ pub struct DownloadState {
 }
 
 /// What the browser decides about a download the page started.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum DownloadDecision {
     /// Saved at this full path, with no dialog.
-    Save(PathBuf),
+    Save(DownloadTarget),
     /// The browser asks the user where first:
     /// [`ViewEvent::DownloadAsk`] comes, answered by
     /// [`ContentView::save_download`].
@@ -479,7 +480,7 @@ struct Shared {
     waiting: RefCell<HashMap<u64, Waiting>>,
     /// What controls each running download (its latest callback).
     downloads: RefCell<HashMap<u32, DownloadItemCallback>>,
-    download_targets: RefCell<HashMap<u32, PathBuf>>,
+    download_targets: RefCell<HashMap<u32, DownloadTarget>>,
     devtools: RefCell<HashMap<i32, DevtoolsDone>>,
     next_devtools: Cell<i32>,
     /// Held while DevTools answers are wanted.
@@ -500,6 +501,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn download_path(&self, id: u32) -> Option<PathBuf> {
+        self.download_targets
+            .borrow()
+            .get(&id)
+            .map(|target| target.path().to_owned())
+    }
+
     fn send(&self, event: ViewEvent) {
         (self.owner.events)(event);
     }
@@ -885,7 +893,7 @@ wrap_download_handler! {
             // Chromium can request the destination again for the same item
             // on each network retry. Reuse its reservation unless a file
             // appeared there. Drop the borrow before re-entering CEF.
-            let previous = self.shared.download_targets.borrow().get(&item.id()).cloned();
+            let previous = self.shared.download_path(item.id());
             if let Some(target) = previous.as_ref() {
                 if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                     if let Some(callback) = callback {
@@ -903,11 +911,9 @@ wrap_download_handler! {
                 DownloadDecision::Save(path) => {
                     if let Some(callback) = callback {
                         // Saved there, and no dialog of the engine's.
-                        if let Some(old) = self.shared.download_targets.borrow_mut().insert(item.id(), path.clone()) {
-                            crate::downloads::release_path(&old);
-                        }
-                        let path = download_target(&path);
-                        callback.cont(Some(&path), 0);
+                        let target = download_target(path.path());
+                        self.shared.download_targets.borrow_mut().insert(item.id(), path);
+                        callback.cont(Some(&target), 0);
                     }
                 }
                 DownloadDecision::Ask => {
@@ -952,7 +958,7 @@ wrap_download_handler! {
                 if !(interrupted || canceled) {
                     return;
                 }
-                let Some(target) = self.shared.download_targets.borrow().get(&id).cloned() else {
+                let Some(target) = self.shared.download_path(id) else {
                     return;
                 };
                 target
@@ -2322,17 +2328,14 @@ impl ContentView {
 
     /// The browser's answer to [`ViewEvent::DownloadAsk`]: saved at `path`,
     /// or dropped with `None`.
-    pub fn save_download(&self, request: u64, path: Option<PathBuf>) {
+    pub fn save_download(&self, request: u64, path: Option<DownloadTarget>) {
         let waiting = self.shared.waiting.borrow_mut().remove(&request);
         match waiting {
             Some(Waiting::Download(id, callback)) => {
                 if let Some(path) = path {
-                    self.shared
-                        .download_targets
-                        .borrow_mut()
-                        .insert(id, path.clone());
-                    let path = download_target(&path);
-                    callback.cont(Some(&path), 0);
+                    let target = download_target(path.path());
+                    self.shared.download_targets.borrow_mut().insert(id, path);
+                    callback.cont(Some(&target), 0);
                 }
             }
             Some(other) => {

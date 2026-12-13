@@ -238,7 +238,8 @@ pub fn run(report: &Path) -> i32 {
                 // A folder selected through CLI/settings may use forward
                 // slashes. Exercise that boundary with the real CEF download.
                 let path = downloads.join(name).to_string_lossy().replace('\\', "/");
-                super::view::DownloadDecision::Save(PathBuf::from(path))
+                let target = crate::downloads::DownloadTarget::selected(PathBuf::from(path));
+                super::view::DownloadDecision::Save(target)
             }),
             navigation: Box::new(|_| true),
             shortcuts: Box::new(|_| false),

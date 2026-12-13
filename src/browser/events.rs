@@ -1555,7 +1555,7 @@ impl BrowserWindow {
                 &suggested,
                 move |picked| {
                     let path = match picked {
-                        Ok(path) => path,
+                        Ok(path) => path.map(crate::downloads::DownloadTarget::selected),
                         Err(err) => {
                             tracing::warn!(%err, "save dialog failed; saving to the downloads folder");
                             Some(unique_download_path(&fallback))
@@ -2757,14 +2757,14 @@ fn effective_stored_permission(stored: Option<bool>, private: bool) -> Option<bo
 
 /// A free name next to `suggested` in its folder, reserved as the
 /// downloads folder's names are (`downloads::reserve_unique_path`).
-fn unique_download_path(suggested: &std::path::Path) -> std::path::PathBuf {
+fn unique_download_path(suggested: &std::path::Path) -> crate::downloads::DownloadTarget {
     let dir = suggested.parent().unwrap_or(std::path::Path::new("."));
     let _ = std::fs::create_dir_all(dir);
     let name = suggested
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_string());
-    crate::downloads::reserve_unique_path(dir, &name)
+    crate::downloads::DownloadTarget::reserve(dir, &name)
 }
 
 impl BrowserWindow {

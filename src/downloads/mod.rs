@@ -351,6 +351,42 @@ pub fn release_path(path: &Path) {
     reserved().retain(|taken| taken != path);
 }
 
+/// Owns the final name even when the engine reports a temporary path.
+/// Explicit dialog selections do not own another transfer's reservation.
+#[derive(Debug, PartialEq)]
+pub struct DownloadTarget {
+    path: PathBuf,
+    reserved: bool,
+}
+
+impl DownloadTarget {
+    pub fn reserve(dir: &Path, name: &str) -> Self {
+        Self {
+            path: reserve_unique_path(dir, name),
+            reserved: true,
+        }
+    }
+
+    pub fn selected(path: PathBuf) -> Self {
+        Self {
+            path,
+            reserved: false,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DownloadTarget {
+    fn drop(&mut self) {
+        if self.reserved {
+            release_path(&self.path);
+        }
+    }
+}
+
 /// What the browser does when asked to open a downloaded file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenDecision {
@@ -1073,6 +1109,19 @@ mod tests {
         let path = reserve_unique_path(dir.path(), "report.txt");
         assert_eq!(path, dir.path().join("report (1).txt"));
         release_path(&path);
+    }
+
+    #[test]
+    fn only_the_owner_releases_the_final_download_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DownloadTarget::reserve(dir.path(), "movie.mp4");
+        let path = first.path().to_owned();
+        drop(DownloadTarget::selected(path.clone()));
+        let concurrent = DownloadTarget::reserve(dir.path(), "movie.mp4");
+        assert_ne!(concurrent.path(), path);
+        drop(first);
+        let retry = DownloadTarget::reserve(dir.path(), "movie.mp4");
+        assert_eq!(retry.path(), path);
     }
 
     #[test]

@@ -794,7 +794,11 @@ impl ContentView {
         self.shared.ask_download_location.set(ask);
     }
 
-    pub fn resolve_download_path(&self, request: u64, path: Option<PathBuf>) {
+    pub fn resolve_download_path(
+        &self,
+        request: u64,
+        path: Option<crate::downloads::DownloadTarget>,
+    ) {
         let _ = (request, path);
     }
 

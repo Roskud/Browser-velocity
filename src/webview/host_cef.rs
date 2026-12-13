@@ -1194,7 +1194,7 @@ fn download_decision(
     } else {
         offer.suggested_name.clone()
     };
-    cef_view::DownloadDecision::Save(crate::downloads::reserve_unique_path(&dir, &name))
+    cef_view::DownloadDecision::Save(crate::downloads::DownloadTarget::reserve(&dir, &name))
 }
 
 /// What a tab's page reports, as the browser takes it.
@@ -1435,7 +1435,6 @@ fn tab_event(
                 shared
                     .active_downloads
                     .set(shared.active_downloads.get().saturating_sub(1));
-                crate::downloads::release_path(&download.path);
                 sink.send(ViewEvent::Download(DownloadEvent::Finished {
                     key,
                     path: Some(path),
@@ -1813,7 +1812,11 @@ impl ContentView {
     }
 
     /// Settles a download that waits for the user's choice of where.
-    pub fn resolve_download_path(&self, request: u64, path: Option<std::path::PathBuf>) {
+    pub fn resolve_download_path(
+        &self,
+        request: u64,
+        path: Option<crate::downloads::DownloadTarget>,
+    ) {
         self.view.save_download(request, path);
     }
 
