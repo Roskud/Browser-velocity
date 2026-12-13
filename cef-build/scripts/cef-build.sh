@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a CEF "minimal" binary distribution from source with the proprietary
-# codecs (H.264, AAC, HEVC) that the official builds at
+# codecs (H.264 and AAC) that the official builds at
 # cef-builds.spotifycdn.com leave out on purpose
 # (https://github.com/chromiumembedded/cef/issues/3559).
 #
@@ -245,9 +245,7 @@ fetch() {
   # one Release configuration.
   (cd "$SRC/cef" && env GN_DEFINES="$(gn_defines)" GN_OUT_CONFIGS="$OUT_CONFIG" \
     "$ARCH_ENV=1" "$PY" tools/gclient_hook.py)
-  cat "$OUT/args.gn"
-  grep -q 'proprietary_codecs *= *true' "$OUT/args.gn" || fail "args.gn lacks proprietary_codecs = true."
-  grep -q 'ffmpeg_branding *= *"Chrome"' "$OUT/args.gn" || fail "args.gn lacks ffmpeg_branding = \"Chrome\"."
+  "$PY" "$ROOT/scripts/check-media-config.py" "$OUT/args.gn"
   check_configured_codecs
 
   # Once everything that writes into the sources has run (CEF's patches, its
@@ -540,7 +538,7 @@ publish() {
   done
 
   local tag="cef-$version"
-  notes="CEF $version, the engine of Velocity Browser: its minimal distribution built from source with the proprietary codecs (H.264, AAC, HEVC) that the official builds leave out. Not a release of the browser.
+  notes="CEF $version, the engine of Velocity Browser. The build checks the H.264 and AAC decoders. HEVC playback and availability of a working Widevine module are not guaranteed. This is an engine package, not a browser release.
 
 Each archive comes with its SHA-256 and the \`args.gn\` it was built with.
 

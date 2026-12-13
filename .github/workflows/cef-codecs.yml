@@ -1,7 +1,7 @@
 name: CEF with codecs
 
 # Builds the engine of the browser, CEF, from Chromium's and CEF's own sources
-# with the proprietary codecs (H.264, AAC, HEVC) that the official builds at
+# with the proprietary codecs (H.264 and AAC) that the official builds at
 # cef-builds.spotifycdn.com leave out on purpose
 # (https://github.com/chromiumembedded/cef/issues/3559): without them, the
 # video of sites that serve H.264 and AAC alone (Rutube, VK Video and most

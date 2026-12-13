@@ -24,6 +24,27 @@ RUNTIME = {
 }
 
 
+class MediaConfiguration(unittest.TestCase):
+    def test_requires_decoder_and_cdm_settings_even_with_misleading_comments(self):
+        config = runpy.run_path(str(ROOT / "cef-build/scripts/check-media-config.py"))
+        verify = config["verify"]
+        lines = [
+            "enable_cdm_host_verification=true",
+            "enable_cdm_storage_id=true",
+            "enable_widevine=true",
+            'ffmpeg_branding="Chrome"',
+            "proprietary_codecs=true",
+        ]
+        verify("\r\n".join(lines))
+        for line in lines:
+            name = line.split("=")[0]
+            with self.subTest(setting=name):
+                other = "\n".join(item for item in lines if item != line)
+                for replacement in ("# " + line, f"{name}=false", line + "\n" + line):
+                    with self.assertRaisesRegex(ValueError, name):
+                        verify(other + "\n" + replacement)
+
+
 @unittest.skipUnless(sys.platform == "win32", "Windows directory notifications")
 class UpgradeCapture(unittest.TestCase):
     def test_committed_bookmark_survives_cleanup(self):
