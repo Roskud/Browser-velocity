@@ -1691,16 +1691,19 @@ const views = {
     let again = false;
     let lastLoad = 0;
     let timer = 0;
-    const refresh = async () => {
+    const refresh = async (initial = false) => {
+      timer = 0;
       loading = true;
-      lastLoad = Date.now();
+      lastLoad = performance.now();
       try {
         const answer = await call("downloads.list", { limit: 8 });
         if (current !== mine) return;
         items = answer;
-        redraw();
-      } catch {
-        // The next change asks again.
+        if (initial) draw();
+        else redraw();
+      } catch (error) {
+        if (initial) throw error;
+        if (current === mine) console.warn("Could not refresh downloads", error?.code);
       } finally {
         loading = false;
         if (again && current === mine) {
@@ -1714,13 +1717,11 @@ const views = {
         again = true;
         return;
       }
-      clearTimeout(timer);
-      timer = setTimeout(refresh, Math.max(0, lastLoad + REFRESH_GAP - Date.now()));
+      if (!timer) timer = setTimeout(refresh, Math.max(0, lastLoad + REFRESH_GAP - performance.now()));
     };
     current.cleanup.push(on("downloads.changed", requestRefresh));
     current.cleanup.push(() => clearTimeout(timer));
-    items = await call("downloads.list", { limit: 8 });
-    draw();
+    await refresh(true);
     return h(
       "div.bubble.wide",
       h("div.bubble-title", icon("download"), t("downloads.title")),

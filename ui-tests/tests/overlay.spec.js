@@ -2199,6 +2199,33 @@ test("downloads popup updates a running download in place: a press on its button
   expect(errors).toEqual([]);
 });
 
+test("downloads popup serializes changes arriving before the initial list", async ({ page }) => {
+  const errors = collectErrors(page);
+  const start = Date.now();
+  await page.clock.install({ time: start });
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.clock.pauseAt(start + 60_000);
+  await page.evaluate(() => {
+    const mock = window.__mock;
+    mock.fixtures["downloads.list"] = { __delay: 1000, __data: mock.fixtures["downloads.list"] };
+    mock.emit("overlay.show", { kind: "downloads", data: {}, generation: 7, max_width: 900, max_height: 600 });
+  });
+  await expect.poll(() => page.evaluate(() => window.__mock.count("downloads.list"))).toBe(1);
+  await page.evaluate(() => {
+    window.__mock.fixtures["downloads.list"] = [];
+    window.__mock.emit("downloads.changed", null);
+    window.__mock.emit("downloads.changed", null);
+  });
+  await page.clock.runFor(500);
+  expect(await page.evaluate(() => window.__mock.count("downloads.list"))).toBe(1);
+  await page.clock.runFor(600);
+  await expect(page.locator(".dl-list")).toHaveText("No downloads yet");
+  expect(await page.evaluate(() => window.__mock.count("downloads.list"))).toBe(2);
+  expect(errors).toEqual([]);
+});
+
 test("downloads popup keeps the other rows when one download finishes or pauses, or another starts", async ({ page }) => {
   const iso = (state, received) => ({
     id: 1, url: "https://example.com/big.iso", path: "C:\\Users\\me\\Downloads\\big.iso", mime: "", total_bytes: 1048576, received_bytes: received,
