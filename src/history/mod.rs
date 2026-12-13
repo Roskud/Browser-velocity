@@ -347,7 +347,10 @@ pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit
     let mut seen = std::collections::HashSet::new();
     hits.retain(|visit| seen.insert(visit.url_id));
     let query = fold(text);
-    if !query.split_whitespace().any(|word| word.chars().count() >= 3) {
+    if !query
+        .split_whitespace()
+        .any(|word| word.chars().count() >= 3)
+    {
         return Ok(hits);
     }
     for visit in query_visits(conn, "", None, 100)? {

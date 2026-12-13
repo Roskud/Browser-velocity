@@ -363,6 +363,7 @@ pub fn handle(
             Some(Ok(json!({ "zoom": win.zoom_active(core, &zoom.dir) })))
         }
         "tabs.list" => Some(Ok(json!({
+            "private": win.private,
             "tabs": win.strip.tabs(),
             "active": win.strip.active_id(),
             "closed_count": win.strip.closed().count(),

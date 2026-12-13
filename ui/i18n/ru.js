@@ -255,6 +255,7 @@ export default {
   "widgets.rates_source": "Курсы дня, open.er-api.com",
   "widgets.rates_unreachable": "Не удалось получить курсы валют.",
   "tab_search.placeholder": "Поиск по вкладкам и истории",
+  "tab_search.private": "Поиск по приватным вкладкам",
   "tab_search.none": "Совпадений нет",
   "tab_search.current": "Текущая",
   "tab_search.closed": "Недавно закрытые",

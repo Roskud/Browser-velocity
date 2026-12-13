@@ -253,6 +253,7 @@ export default {
   "widgets.rates_source": "Курси дня, open.er-api.com",
   "widgets.rates_unreachable": "Не вдалося отримати курси валют.",
   "tab_search.placeholder": "Пошук у вкладках та історії",
+  "tab_search.private": "Пошук у приватних вкладках",
   "tab_search.none": "Збігів немає",
   "tab_search.current": "Поточна",
   "tab_search.closed": "Нещодавно закриті",

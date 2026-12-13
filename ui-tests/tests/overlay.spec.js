@@ -581,6 +581,35 @@ test("the tab search searches recent history alongside tabs and supports Home, E
   await expect(rows).toHaveCount(3);
 });
 
+test("private tab search never requests ordinary history", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { private: true, tabs: [{ id: 5, title: "Private notes" }] },
+  });
+  const input = page.getByRole("combobox", { name: "Search private tabs" });
+  await input.fill("notes");
+  await expect(page.getByRole("option")).toContainText("Private notes");
+  await input.fill("docs.rs");
+  await expect(page.locator(".tab-search-list .empty")).toBeVisible();
+  expect(await page.evaluate(() => window.__mock.count("history.query"))).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("tab search coalesces changes while history is busy", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search");
+  await page.locator(".tab-search-input").evaluate((field) => {
+    for (const value of ["d", "do", "doc", "docs.rs"]) {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await expect(page.locator(".tab-search-list .menu-item")).toContainText("Docs.rs");
+  const queries = await page.evaluate(() =>
+    window.__mock.calls.filter(call => call.cmd === "history.query").map(call => call.args.text)
+  );
+  expect(queries).toEqual(["d", "docs.rs"]);
+  expect(errors).toEqual([]);
+});
+
 test("tab search cannot open a stale history match while the new query is pending", async ({ page }) => {
   const errors = await openPopup(page, "tab_search");
   const input = page.locator(".tab-search-input");

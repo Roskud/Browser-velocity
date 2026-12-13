@@ -958,14 +958,15 @@ const views = {
   // Delete closes the selected open tab.
   async tab_search() {
     const mine = current;
-    const { tabs, active, closed = [] } = await call("tabs.list");
+    const { tabs, active, closed = [], private: isPrivate } = await call("tabs.list");
     if (current !== mine) return null;
+    const label = t(isPrivate ? "tab_search.private" : "tab_search.placeholder");
     const box = h("div.menu.tab-search");
     const input = h("input.tab-search-input", {
       attrs: {
         type: "search",
-        placeholder: t("tab_search.placeholder"),
-        "aria-label": t("tab_search.placeholder"),
+        placeholder: label,
+        "aria-label": label,
         role: "combobox",
         "aria-expanded": "true",
         "aria-controls": "tab-search-list",
@@ -974,7 +975,7 @@ const views = {
         autocomplete: "off",
       },
     });
-    const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": t("tab_search.placeholder") } });
+    const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": label } });
     let openEntries = tabs.map((tab) => ({ kind: "open", tab }));
     const closedEntries = closed.map((tab, nth) => ({ kind: "closed", tab, nth }));
     let historyEntries = [];
@@ -982,7 +983,7 @@ const views = {
     let options = [];
     let selected = 0;
     let shown = false;
-    let querySeq = 0;
+    let querying = false;
     const pick = (entry, event) => {
       if (!entry) return;
       if (entry.kind === "open") {
@@ -1066,16 +1067,21 @@ const views = {
       if (shown) reportSize();
     };
     const refreshHistory = async () => {
+      if (isPrivate || querying || current !== mine) return;
       const q = input.value.trim();
-      const seq = ++querySeq;
       if (!q) return;
+      querying = true;
       let visits = [];
       try {
         visits = (await call("history.query", { text: q, limit: 30 })) || [];
-      } catch {
-        visits = [];
+      } catch (error) {
+        console.warn("History search failed", error?.code);
+      } finally {
+        querying = false;
       }
-      if (seq !== querySeq || current !== mine) return;
+      if (current !== mine) return;
+      // Only the latest text needs another database query after a burst.
+      if (q !== input.value.trim()) return refreshHistory();
       const seen = new Set([
         ...openEntries.map((e) => e.tab.url).filter(Boolean),
         ...closedEntries.map((e) => e.tab.url).filter(Boolean),
@@ -1097,6 +1103,7 @@ const views = {
       refreshHistory();
     });
     input.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (!found.length) return;

@@ -255,6 +255,7 @@ export default {
   "widgets.rates_source": "Rates of the day, open.er-api.com",
   "widgets.rates_unreachable": "The exchange rates could not be had.",
   "tab_search.placeholder": "Search tabs and history",
+  "tab_search.private": "Search private tabs",
   "tab_search.none": "No matches",
   "tab_search.current": "Current",
   "tab_search.closed": "Recently closed",
