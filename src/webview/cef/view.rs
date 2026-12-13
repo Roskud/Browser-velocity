@@ -1841,6 +1841,29 @@ pub struct Options {
     pub player_exceptions: Option<Vec<String>>,
 }
 
+impl Options {
+    fn child_window(&self, parent: isize, bounds: Pixels) -> WindowInfo {
+        let mut window_info = WindowInfo {
+            runtime_style: if self.chrome_style {
+                RuntimeStyle::CHROME
+            } else {
+                RuntimeStyle::ALLOY
+            },
+            ..WindowInfo::default()
+        }
+        .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
+        if !self.visible {
+            // Made hidden: no flash of a page that is not to be seen,
+            // and the keyboard is not taken from where the user types
+            // (CEF focuses a page it makes unless told not to; the style
+            // is taken off once the page is made, `on_after_created`).
+            window_info.style &= !windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0;
+            window_info.ex_style |= windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0;
+        }
+        window_info
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -1936,23 +1959,7 @@ impl ContentView {
                 return;
             }
             let mut client = ViewClient::new(made.clone(), LifeSpan::new(made.clone()));
-            let mut window_info = WindowInfo {
-                runtime_style: if options.chrome_style {
-                    RuntimeStyle::CHROME
-                } else {
-                    RuntimeStyle::ALLOY
-                },
-                ..WindowInfo::default()
-            }
-            .set_as_child(sys::HWND(parent as *mut _), &cef_rect(bounds));
-            if !options.visible {
-                // Made hidden: no flash of a page that is not to be seen,
-                // and the keyboard is not taken from where the user types
-                // (CEF focuses a page it makes unless told not to; the style
-                // is taken off once the page is made, `on_after_created`).
-                window_info.style &= !windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE.0;
-                window_info.ex_style |= windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0;
-            }
+            let window_info = options.child_window(parent, bounds);
             let (r, g, b, a) = options.background;
             let settings = BrowserSettings {
                 // Painted before the document renders: no white flash.
@@ -2527,6 +2534,33 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_child_preserves_parent_and_runtime_without_stealing_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_EX_NOACTIVATE, WS_VISIBLE};
+        let bounds = Pixels {
+            x: 7,
+            y: 120,
+            width: 900,
+            height: 640,
+        };
+        for (chrome_style, runtime) in [(true, RuntimeStyle::CHROME), (false, RuntimeStyle::ALLOY)]
+        {
+            let options = Options {
+                chrome_style,
+                visible: false,
+                ..Options::default()
+            };
+            let child = options.child_window(42, bounds);
+            assert_eq!(child.parent_window.0 as isize, 42);
+            assert_eq!(child.runtime_style, runtime);
+            assert_ne!(child.style & WS_CHILD.0, 0);
+            assert_eq!(child.style & WS_VISIBLE.0, 0);
+            assert_ne!(child.ex_style & WS_EX_NOACTIVATE.0, 0);
+            assert_eq!((child.bounds.x, child.bounds.y), (7, 120));
+            assert_eq!((child.bounds.width, child.bounds.height), (900, 640));
+        }
+    }
 
     #[test]
     fn embedded_cosmetics_respect_both_sites_and_the_global_switch() {

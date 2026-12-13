@@ -904,30 +904,31 @@ pub fn create_content_view(
 
 /// A popup shares tab downloads and network policy, but its main frame and
 /// IPC are restricted to the extension whose toolbar button opened it.
-fn create_page_view(
-    parent: &Parent<'_>,
-    context: &mut NetContext,
-    spec: ContentSpec,
+/// Bind one document's navigation, downloads and network policy independently
+/// of who initiates browser creation. A web-initiated view must not inherit
+/// the opener's navigation attribution or pending callbacks.
+fn page_owner(
+    scale_hwnd: isize,
+    context_name: &str,
+    settings: &ContentSettings,
+    flavor: UrlFlavor,
+    initial_url: Option<&str>,
     sink: ViewSink,
-    extension: Option<String>,
-    // Scripts of the page beside the browser's own, from its documents'
-    // start (an extension window's `chrome.windows`).
-    extra_scripts: Vec<String>,
-) -> Result<ContentView> {
+    extension: Option<&str>,
+) -> (Owner, Rc<ContentShared>, Rc<TabState>) {
     use crate::security::attribution::Attribution;
-    let flavor = spec.flavor;
     let shared = Rc::new(ContentShared {
         current_url: RefCell::new(String::new()),
         pending_url: RefCell::new(String::new()),
         frame_navigations: crate::privacy::FrameNavigations::default(),
-        filter: spec.settings.filter.clone(),
-        attribution: Attribution::new(flavor, spec.url.as_deref()),
+        filter: settings.filter.clone(),
+        attribution: Attribution::new(flavor, initial_url),
         focus_requested: std::cell::Cell::new(None),
-        file_urls_enabled: std::cell::Cell::new(spec.settings.file_urls),
+        file_urls_enabled: std::cell::Cell::new(settings.file_urls),
         rejected_messages: std::cell::Cell::new(0),
         denied_navigations: std::cell::Cell::new(0),
-        download_dir: Rc::new(RefCell::new(spec.settings.download_dir.clone())),
-        ask_download_location: Rc::new(std::cell::Cell::new(spec.settings.ask_download_location)),
+        download_dir: Rc::new(RefCell::new(settings.download_dir.clone())),
+        ask_download_location: Rc::new(std::cell::Cell::new(settings.ask_download_location)),
         active_downloads: std::cell::Cell::new(0),
         flavor,
     });
@@ -936,8 +937,7 @@ fn create_page_view(
     // attempt to get there.
     shared.attribution.set_kind_reported();
     let state = Rc::new(TabState::default());
-    state.dark.set(spec.settings.appearance.dark);
-    let scale_hwnd = hwnd_of(parent.window);
+    state.dark.set(settings.appearance.dark);
 
     let owner = {
         let events_shared = shared.clone();
@@ -947,10 +947,10 @@ fn create_page_view(
         let nav_sink = sink.clone();
         let dl_shared = shared.clone();
         let dl_sink = sink.clone();
-        let keys_sink = sink.clone();
+        let keys_sink = sink;
         let blocked = state.blocked.clone();
-        let ipc_extension = extension.clone();
-        let nav_extension = extension.clone();
+        let ipc_extension = extension.map(str::to_owned);
+        let nav_extension = ipc_extension.clone();
         Owner {
             events: Box::new(move |event| {
                 if let (
@@ -1005,8 +1005,6 @@ fn create_page_view(
                     return extension_popup::navigate(extension, request, &nav_sink);
                 }
                 use crate::security::attribution::NavKind;
-                // The policy of WebView2's tabs, with what CEF tells about
-                // the navigation at once.
                 if !nav_shared.on_navigation(&nav_sink, request.url.clone()) {
                     return false;
                 }
@@ -1032,7 +1030,7 @@ fn create_page_view(
                 }
             }),
             net: std::sync::Arc::new(cef_view::NetPolicy {
-                filter: Some(spec.settings.filter.clone()),
+                filter: Some(settings.filter.clone()),
                 blocked: Some(Box::new(move |request| {
                     if let Ok(mut blocked) = blocked.lock() {
                         if blocked.len() < 1000 {
@@ -1040,16 +1038,38 @@ fn create_page_view(
                         }
                     }
                 })),
-                proxy_login: crate::proxy::front::login(&context.name),
+                proxy_login: crate::proxy::front::login(context_name),
                 // A tab bound to a proxy: CEF has one proxy, the profile's
                 // gateway (see `start_engine`), so the tab's requests are
                 // refused rather than sent around its proxy.
-                refuse_network: context.name != crate::tabs::DEFAULT_CONTEXT
+                refuse_network: context_name != crate::tabs::DEFAULT_CONTEXT
                     && !crate::proxy::front::is_started(),
                 ..Default::default()
             }),
         }
     };
+    (owner, shared, state)
+}
+
+fn create_page_view(
+    parent: &Parent<'_>,
+    context: &mut NetContext,
+    spec: ContentSpec,
+    sink: ViewSink,
+    extension: Option<String>,
+    // Scripts of the page beside the browser's own, from its documents'
+    // start (an extension window's `chrome.windows`).
+    extra_scripts: Vec<String>,
+) -> Result<ContentView> {
+    let (owner, shared, state) = page_owner(
+        hwnd_of(parent.window),
+        &context.name,
+        &spec.settings,
+        spec.flavor,
+        spec.url.as_deref(),
+        sink,
+        extension.as_deref(),
+    );
     let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
     let request_context = context_of(context, spec.private)?;
     downloads_go_to(&request_context, &spec.settings.download_dir);
