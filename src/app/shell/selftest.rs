@@ -797,6 +797,12 @@ fn serve(
             "",
             b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Moving tab</title></head><body><p>A tab that moves.</p><script>window.__loadedAt = Date.now();</script></body></html>".to_vec(),
         ),
+        "/zone-tool.exe" => (
+            "200 OK",
+            "application/octet-stream",
+            "Content-Disposition: attachment; filename=\"velocity-zone-tool.exe\"\r\n",
+            EXE_DOWNLOAD_BODY.to_vec(),
+        ),
         "/tool.exe" => (
             "200 OK",
             "application/octet-stream",
@@ -1501,6 +1507,11 @@ impl SelfTest {
                     name: "tab_proxy_routes_through_the_gateway",
                     timeout: second(40),
                     run: step_tab_proxy,
+                },
+                Step {
+                    name: "proxied_program_download_has_internet_zone",
+                    timeout: second(40),
+                    run: step_program_zone,
                 },
                 Step {
                     name: "proxied_tab_looks_up_no_names_itself",
@@ -10724,15 +10735,34 @@ fn step_cut_short_download(test: &mut SelfTest, app: &mut App, first: bool) -> P
 /// Require the final file, its original bytes and name, and the Internet
 /// zone marker for non-loopback downloads. A pending transfer cannot pass.
 fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    check_program_download(test, app, first, false)
+}
+
+fn step_program_zone(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    check_program_download(test, app, first, true)
+}
+
+fn check_program_download(test: &mut SelfTest, app: &mut App, first: bool, proxy: bool) -> Poll {
     if !cfg!(windows) {
         return Poll::Skip("this download test requires Windows".into());
     }
-    let url = test.server.url("/tool.exe");
     let dir = test.download_dir.clone();
-    let name = "velocity-selftest-tool.exe";
-    let Some(id) = test.first_tab else {
-        return Poll::Fail("no tab".into());
+    let (id, url, stem) = if proxy {
+        let Some(fixture) = &test.proxy else {
+            return Poll::Fail("no proxy fixture for the zone check".into());
+        };
+        let url = format!("http://{PROXY_ONLY_HOST}/zone-tool.exe");
+        if !is_non_loopback_url(&url) {
+            return Poll::Fail("the zone check requires an Internet origin".into());
+        }
+        (fixture.tab, url, "velocity-zone-tool")
+    } else {
+        let Some(id) = test.first_tab else {
+            return Poll::Fail("no tab".into());
+        };
+        (id, test.server.url("/tool.exe"), "velocity-selftest-tool")
     };
+    let name = format!("{stem}.exe");
     let core = &mut app.core;
     let Some(win) =
         main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
@@ -10745,7 +10775,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     }
     let rows = core
         .db
-        .call(|conn| crate::downloads::list(conn, "velocity-selftest-tool", 5, 0, false))
+        .call(move |conn| crate::downloads::list(conn, stem, 5, 0, false))
         .unwrap_or_default();
     test.progress = Some(format!(
         "the tab shows {:?}; rows: {:?}",
@@ -10766,7 +10796,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 entries
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .filter(|file| file.starts_with("velocity-selftest-tool"))
+                    .filter(|file| file.starts_with(stem))
                     .collect()
             })
             .unwrap_or_default()
@@ -10774,7 +10804,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
     match row.state {
         crate::downloads::DownloadState::Completed => {
             let path = PathBuf::from(&row.path);
-            if path != dir.join(name) {
+            if path != dir.join(&name) {
                 return Poll::Fail(format!("saved as {}, not under its own name", row.path));
             }
             match std::fs::read(&path) {
@@ -10783,7 +10813,17 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                     return Poll::Fail(format!("the saved file is not the download: {other:?}"))
                 }
             }
-            if is_non_loopback_url(&url) {
+            if proxy {
+                let served = test.proxy.as_ref().is_some_and(|fixture| {
+                    fixture
+                        .server
+                        .paths
+                        .lock()
+                        .is_ok_and(|paths| paths.iter().any(|path| path == "/zone-tool.exe"))
+                });
+                if !served {
+                    return Poll::Fail("the proxy fixture did not serve the download".into());
+                }
                 let Some(zone) = zone_identifier(&path) else {
                     return Poll::Fail(format!(
                         "downloaded executable {} is missing :Zone.Identifier",
@@ -10798,7 +10838,7 @@ fn step_program_download(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 }
             }
             let files = leftovers();
-            if files != [name.to_string()] {
+            if files != [name.as_str()] {
                 return Poll::Fail(format!(
                     "the folder has {files:?} of it, not the file alone"
                 ));
