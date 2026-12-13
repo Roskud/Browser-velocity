@@ -119,6 +119,24 @@ test.describe("Smart Selection in the page", () => {
     await expect.poll(async () => (await sent(page)).at(-1)).toEqual({ kind: "unselect" });
   });
 
+  test("selection geometry excludes surrounding spaces without changing the selection", async ({ page }) => {
+    await webPage(page);
+    await page.evaluate(() => {
+      const word = document.getElementById("word");
+      const before = word.previousSibling;
+      const after = word.nextSibling;
+      getSelection().setBaseAndExtent(before, before.length - 1, after, 1);
+      document.dispatchEvent(new MouseEvent("mouseup", { button: 0 }));
+    });
+    await expect.poll(() => sent(page)).toHaveLength(1);
+    const [selected] = await sent(page);
+    const word = await page.locator("#word").boundingBox();
+    expect(selected.text).toBe("total");
+    expect(Math.abs(selected.rect[0] - word.x)).toBeLessThan(2);
+    expect(Math.abs(selected.rect[2] - word.width)).toBeLessThan(2);
+    expect(await page.evaluate(() => String(getSelection()))).toBe(" total ");
+  });
+
   test("the whole sentence selected by dragging is the text reported", async ({ page }) => {
     await webPage(page);
     const box = await page.locator("#text").boundingBox();

@@ -120,8 +120,26 @@
         const text = String(selection).trim();
         if (!text || text.length > 5000) return hide();
         if (editable(selection.anchorNode) || editable(selection.focusNode)) return hide();
-        const rects = selection.getRangeAt(0).getClientRects();
-        const box = rects.length ? rects[rects.length - 1] : selection.getRangeAt(0).getBoundingClientRect();
+        // Windows often includes a following space on double-click, even
+        // across an inline element. Measure the trimmed text on a copy so
+        // the page and the clipboard still see the user's original range.
+        const range = selection.getRangeAt(0).cloneRange();
+        const { startContainer: start, endContainer: end, startOffset, endOffset } = range;
+        if (start.nodeType === Node.TEXT_NODE) {
+          const limit = start === end ? endOffset : start.length;
+          const part = start.substringData(startOffset, limit - startOffset);
+          const offset = limit - part.trimStart().length;
+          if (offset === start.length) range.setStartAfter(start);
+          else if (offset !== startOffset) range.setStart(start, offset);
+        }
+        if (end.nodeType === Node.TEXT_NODE) {
+          const base = start === end ? startOffset : 0;
+          const offset = base + end.substringData(base, endOffset - base).trimEnd().length;
+          if (offset === 0) range.setEndBefore(end);
+          else if (offset !== endOffset) range.setEnd(end, offset);
+        }
+        const rects = range.getClientRects();
+        const box = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
         const first = rects.length ? rects[0] : box;
         const left = Math.max(0, Math.min(first.left, box.left));
         const top = Math.max(0, first.top);
