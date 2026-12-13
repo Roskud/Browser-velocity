@@ -636,7 +636,7 @@ html[data-animations="on"] .menu-item:hover .icon {
   display: block;
   height: 100%;
   border-radius: 3px;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
 }
 .dl-item.paused .dl-bar > span {
   background: var(--text-3);

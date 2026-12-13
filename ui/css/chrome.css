@@ -169,7 +169,7 @@ body.chrome {
   top: 0;
   height: 2px;
   border-radius: 0 0 2px 2px;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
 }
 .tab.pinned {
   flex: 0 0 44px;
@@ -678,7 +678,7 @@ body.chrome {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
   color: #fff;
   font-size: calc(11px + var(--font-delta));
   font-weight: 700;
@@ -735,7 +735,7 @@ body.chrome {
   bottom: 0;
   left: -40%;
   width: 40%;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
   border-radius: 2px;
 }
 .progress.loading {
@@ -1164,7 +1164,7 @@ html[data-animations="on"] .tab:not(.active):not(.dragging)::after {
   top: 0;
   height: 2px;
   border-radius: 0 0 2px 2px;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
   opacity: 0;
   transform: scaleX(0.4);
   transition: opacity var(--fast) var(--ease), transform var(--medium) var(--ease);

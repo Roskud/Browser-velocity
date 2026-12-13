@@ -8,12 +8,12 @@
   color-scheme: dark;
 
   /* Surfaces, darkest to lightest */
-  --bg-0: #0c0d11;
-  --bg-1: #13151b;
-  --bg-2: #1a1d25;
-  --bg-3: #232732;
-  --bg-4: #2d3240;
-  --bg-elevated: #1c1f28;
+  --bg-0: #151515;
+  --bg-1: #1c1c1c;
+  --bg-2: #252525;
+  --bg-3: #303030;
+  --bg-4: #393939;
+  --bg-elevated: #292929;
   /* Text fields and lists: sunk into the surface they are on. */
   --field-bg: var(--bg-0);
   --scrim: rgba(5, 6, 9, 0.6);
@@ -21,9 +21,9 @@
   --line: rgba(255, 255, 255, 0.07);
   --line-strong: rgba(255, 255, 255, 0.13);
 
-  --text-1: #eceef5;
-  --text-2: #a8aec0;
-  --text-3: #6d7488;
+  --text-1: #f6f6f6;
+  --text-2: #c7c7c7;
+  --text-3: #a8a8a8;
   --text-on-accent: #ffffff;
 
   /* Each named accent's own two colors, fixed regardless of which one is
@@ -49,7 +49,7 @@
   --accent-soft: rgba(124, 92, 255, 0.16);
   --accent-softer: rgba(124, 92, 255, 0.09);
   --accent-ring: rgba(124, 92, 255, 0.55);
-  --accent-gradient: linear-gradient(135deg, var(--accent-a), var(--accent-b));
+  --accent-fill: #6747d4;
 
   --ok: #3ddc97;
   --ok-soft: rgba(61, 220, 151, 0.14);
@@ -68,8 +68,9 @@
   --radius-l: calc(14px * var(--round));
   --radius-xl: calc(20px * var(--round));
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.45);
+  --rim: inset 0 1px rgb(255 255 255 / 8%);
+  --shadow-1: var(--rim), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-2: var(--rim), 0 2px 6px rgb(0 0 0 / 9%), 0 8px 28px rgba(0, 0, 0, 0.45);
 
   --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system,
     "Helvetica Neue", "Noto Sans", sans-serif;
@@ -81,13 +82,16 @@
   --font-size-xs: 11px;
   --font-size-l: 15px;
 
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease: var(--ease-out);
   /* A little past the end and back: for things that land or pop in. */
-  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
   /* For things that go: they speed up as they leave. */
-  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-in: var(--ease-exit);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --fast: 120ms;
   --medium: 200ms;
+  --slow: 280ms;
 
   /* Chrome metrics (kept in sync with src/browser/layout.rs) */
   --tabstrip-height: 40px;
@@ -98,11 +102,11 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg-0: #e8eaf0;
-  --bg-1: #f6f7fa;
+  --bg-0: #efefed;
+  --bg-1: #fafaf9;
   --bg-2: #ffffff;
-  --bg-3: #eceef4;
-  --bg-4: #dfe3ec;
+  --bg-3: #ececea;
+  --bg-4: #e2e2df;
   --bg-elevated: #ffffff;
   /* White, as in Edge: the page grey would make an empty field on a white
    * dialog look disabled. The border sets it off on white. */
@@ -112,9 +116,9 @@
   --line: rgba(20, 24, 40, 0.09);
   --line-strong: rgba(20, 24, 40, 0.17);
 
-  --text-1: #171a23;
-  --text-2: #4d5466;
-  --text-3: #8189a0;
+  --text-1: #191919;
+  --text-2: #484848;
+  --text-3: #606060;
 
   --accent-soft: rgba(124, 92, 255, 0.13);
   --accent-softer: rgba(124, 92, 255, 0.07);
@@ -123,14 +127,16 @@
   --warn: #b86e00;
   --danger: #d92b4b;
 
-  --shadow-1: 0 1px 2px rgba(20, 24, 40, 0.12);
-  --shadow-2: 0 8px 28px rgba(20, 24, 40, 0.18);
+  --rim: inset 0 1px rgb(255 255 255 / 80%);
+  --shadow-1: var(--rim), 0 1px 2px rgba(20, 24, 40, 0.12);
+  --shadow-2: var(--rim), 0 2px 6px rgb(0 0 0 / 9%), 0 8px 28px rgba(20, 24, 40, 0.18);
 }
 
 :root[data-accent="blue"] {
   --accent-a: var(--accent-blue-a);
   --accent-b: var(--accent-blue-b);
   --accent: #3b82f6;
+  --accent-fill: #205fca;
   --accent-hover: #5b98f8;
   --accent-soft: rgba(59, 130, 246, 0.17);
   --accent-softer: rgba(59, 130, 246, 0.09);
@@ -140,6 +146,7 @@
   --accent-a: var(--accent-cyan-a);
   --accent-b: var(--accent-cyan-b);
   --accent: #0ea5c4;
+  --accent-fill: #006e84;
   --accent-hover: #22b8d6;
   --accent-soft: rgba(14, 165, 196, 0.17);
   --accent-softer: rgba(14, 165, 196, 0.09);
@@ -149,6 +156,7 @@
   --accent-a: var(--accent-emerald-a);
   --accent-b: var(--accent-emerald-b);
   --accent: #10a877;
+  --accent-fill: #007552;
   --accent-hover: #22bd8b;
   --accent-soft: rgba(16, 168, 119, 0.17);
   --accent-softer: rgba(16, 168, 119, 0.09);
@@ -158,6 +166,7 @@
   --accent-a: var(--accent-amber-a);
   --accent-b: var(--accent-amber-b);
   --accent: #e39212;
+  --accent-fill: #e39212;
   --accent-hover: #f0a52e;
   --accent-soft: rgba(227, 146, 18, 0.17);
   --accent-softer: rgba(227, 146, 18, 0.09);
@@ -168,6 +177,7 @@
   --accent-a: var(--accent-rose-a);
   --accent-b: var(--accent-rose-b);
   --accent: #ec3f73;
+  --accent-fill: #b92756;
   --accent-hover: #f15c88;
   --accent-soft: rgba(236, 63, 115, 0.17);
   --accent-softer: rgba(236, 63, 115, 0.09);
@@ -237,5 +247,6 @@
   :root {
     --fast: 0ms;
     --medium: 0ms;
+    --slow: 0ms;
   }
 }

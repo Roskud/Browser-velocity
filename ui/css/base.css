@@ -7,6 +7,7 @@
 
 html,
 body {
+  font-variant-numeric: tabular-nums;
   margin: 0;
   padding: 0;
   height: 100%;
@@ -158,7 +159,6 @@ textarea {
   border-radius: var(--radius-s);
   background: transparent;
   color: var(--text-2);
-  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .icon-btn:hover {
   background: var(--bg-3);
@@ -182,23 +182,22 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   height: 32px;
-  padding: 0 14px;
+  padding: 0 16px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-s);
   background: var(--bg-2);
   color: var(--text-1);
   font-weight: 500;
   white-space: nowrap;
-  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease),
-    transform var(--fast) var(--ease);
+  transition: transform var(--fast) var(--ease);
 }
 .btn:hover {
   background: var(--bg-3);
 }
 .btn:active {
-  transform: translateY(0.5px);
+  transform: scale(0.97);
   background: var(--bg-4);
 }
 .btn:disabled {
@@ -207,7 +206,7 @@ textarea {
 }
 .btn.primary {
   border-color: transparent;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
   color: var(--text-on-accent);
 }
 .btn.primary:hover {
@@ -248,7 +247,6 @@ textarea {
   background: var(--field-bg);
   color: var(--text-1);
   user-select: text;
-  transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
 }
 .textarea {
   height: auto;
@@ -312,7 +310,7 @@ textarea {
   inset: 0;
   border-radius: calc(20px * var(--round));
   background: var(--bg-4);
-  transition: background var(--medium) var(--ease);
+
   pointer-events: none;
 }
 .switch .track::after {
@@ -324,7 +322,7 @@ textarea {
   height: 14px;
   border-radius: 50%;
   background: var(--text-2);
-  transition: transform var(--medium) var(--ease), background var(--medium) var(--ease);
+  transition: transform var(--medium) var(--ease-spring);
 }
 /* The accent comes in over the track as a fade (a gradient itself does
    not change gradually). */
@@ -333,27 +331,24 @@ textarea {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--accent-gradient);
+  background: var(--accent-fill);
   opacity: 0;
   transition: opacity var(--medium) var(--ease);
 }
 .switch input:checked + .track::before {
   opacity: 1;
 }
-.switch .track::after {
-  transition: transform var(--medium) var(--ease-spring), background var(--medium) var(--ease),
-    width var(--fast) var(--ease);
-}
+
 .switch input:checked + .track::after {
   transform: translateX(16px);
   background: #fff;
 }
 /* Held down, the knob stretches towards where it will go. */
 .switch input:active:not(:disabled) + .track::after {
-  width: 18px;
+  transform: translateX(2px) scaleX(1.25);
 }
 .switch input:checked:active:not(:disabled) + .track::after {
-  transform: translateX(12px);
+  transform: translateX(14px) scaleX(1.25);
 }
 .switch input:focus-visible + .track {
   outline: 2px solid var(--accent-ring);
@@ -374,7 +369,6 @@ textarea {
   border-radius: calc(4px * var(--round));
   background: transparent;
   cursor: pointer;
-  transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
 .check:checked {
   border-color: transparent;
@@ -513,6 +507,8 @@ html[data-animations="off"] *::after {
   *,
   *::before,
   *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
     scroll-behavior: auto !important;
   }
   .spinner {
@@ -567,7 +563,7 @@ html[data-animations="on"] .icon-btn > .icon {
   transition: transform var(--fast) var(--ease);
 }
 html[data-animations="on"] .icon-btn:not(:disabled):active > .icon {
-  transform: scale(0.86);
+  transform: scale(0.96);
 }
 
 /* The menu of a text field (lib/edit-menu.js): a strip beside the pointer. */
