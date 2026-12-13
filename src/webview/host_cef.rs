@@ -396,8 +396,7 @@ fn hwnd_of(parent: &tao::window::Window) -> isize {
     parent.hwnd()
 }
 
-/// The browser's shortcuts, as WebView2's accelerator handler has them:
-/// a key that is a command of the browser's goes to the browser.
+/// Translate CEF key events into Velocity shortcuts.
 fn shortcut_of(press: &cef_view::KeyPress) -> Option<crate::browser::shortcuts::KeyStroke> {
     // CEF's EVENTFLAG_SHIFT_DOWN, _CONTROL_DOWN and _ALT_DOWN.
     const SHIFT: u32 = 1 << 1;
@@ -935,10 +934,8 @@ fn create_page_view(
                     }
                     return;
                 }
-                // An extension's window gets only what the user's own click
-                // gives it (the same rule as under WebView2); CEF does not
-                // tell a click, so none of it - answered here, never asked
-                // of the user, never left waiting.
+                // The permission event carries no proof of a user gesture.
+                // Deny the popup's request immediately so no callback hangs.
                 if let (Some(_), cef_view::ViewEvent::Permission { id, kind, .. }) =
                     (&ipc_extension, &event)
                 {

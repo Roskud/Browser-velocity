@@ -1,10 +1,9 @@
 //! Download manager model: persistence, file-name hygiene and the safety
 //! policy for opening downloaded files.
 //!
-//! The transfer itself is performed by WebView2 (which also applies
-//! SmartScreen reputation checks and the Mark of the Web). This module tracks
-//! the downloads and decides what the browser is willing to do with the
-//! resulting files.
+//! On Windows, Chromium handles transfers through CEF. This module tracks
+//! their state and decides when a file may be handed to the Windows shell.
+//! A completed transfer alone says nothing about a file's reputation.
 
 use std::path::{Path, PathBuf};
 

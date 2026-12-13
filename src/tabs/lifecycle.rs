@@ -18,8 +18,8 @@ pub enum LifecycleAction {
     /// before it is put to sleep or unloaded. The answer goes to
     /// `Tab::input_check`, and a later round decides with it.
     CheckInput,
-    /// Suspend the WebView (WebView2 `TrySuspend`): scripts stop, memory is
-    /// trimmed, the page stays as it is and resumes instantly.
+    /// Ask Chromium to release caches and freeze the page. A successful
+    /// freeze keeps the document alive for activation without a reload.
     Sleep,
     /// Destroy the WebView; the tab reloads its URL when activated.
     Discard,
@@ -47,7 +47,7 @@ pub struct LifecyclePolicy {
     pub sleep_minutes: u32,
     /// Minutes of inactivity before discarding (0 = never).
     pub discard_minutes: u32,
-    /// Whether the engine can suspend a page (WebView2's `TrySuspend`).
+    /// Whether the engine can freeze and reactivate a page.
     /// WebKitGTK cannot: there a page does not sleep at all, and a web page
     /// is unloaded straight from running, at the unloading mark.
     pub can_suspend: bool,

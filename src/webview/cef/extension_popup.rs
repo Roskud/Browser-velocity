@@ -84,8 +84,7 @@ pub fn create_extension_popup_view(
         },
         sink,
         Some(extension),
-        // `chrome.windows` from Velocity, as under WebView2: for an
-        // extension whose bridge page is open to answer its calls.
+        // Provide chrome.windows only while a bridge page can answer calls.
         if windows {
             vec![crate::extensions::windows::shim_when_chrome_is_there()]
         } else {
@@ -112,7 +111,7 @@ impl ExtensionPopupView {
         self.page.open_devtools();
     }
 
-    /// CEF does not expose WebView2's settings getters. Do not report the
+    /// CEF has no getters for these popup settings. Do not report the
     /// requested values as though they had been read from the engine.
     pub fn engine_settings(&self) -> Option<super::super::win_common::PopupSettings> {
         None
@@ -129,7 +128,7 @@ impl ExtensionPopupView {
         };
         let hwnd = windows::Win32::Foundation::HWND(self.page.view.hwnd()? as *mut _);
         // The window's rectangle is on the screen; where it was placed is in
-        // the parent's client area, as under WebView2 (`win::placement`).
+        // the parent's client area.
         let ((left, top, width, height), _) = self.page.geometry(parent)?;
         let mut origin = POINT::default();
         // SAFETY: a query on the live parent window; `origin` is valid.

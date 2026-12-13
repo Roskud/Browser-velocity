@@ -350,7 +350,7 @@ pub struct RuntimeSettings {
     pub locale: String,
     /// Chromium switches of the browser process, `--name` or
     /// `--name=value`: the proxy and WebRTC policy of
-    /// [`crate::webview::args::build_browser_args`], as WebView2 gets them.
+    /// [`crate::webview::args::build_browser_args`].
     pub switches: Vec<String>,
 }
 
@@ -1024,7 +1024,7 @@ const SWITCHES: &[&str] = &[
     "disable-quic",
     // Every window a page asks for comes to the browser (`on_before_popup`,
     // with whether a user's gesture is behind it), which refuses those
-    // without one and tells the user, as under WebView2: Chromium's own
+    // without one and tells the user. Chromium's own
     // blocker would drop them unseen. No page ever gets a window of the
     // engine's: the browser opens what it allows as a tab.
     "disable-popup-blocking",

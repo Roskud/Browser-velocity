@@ -2,8 +2,8 @@
 //!
 //! The schemes of [`Bundle`] are registered in every process of CEF's as
 //! standard, secure and CORS-enabled (a secure origin of its own, like
-//! `https`, not a website), and served by [`crate::ui::serve`] - the same
-//! answer, Content-Security-Policy included, as under WebView2.
+//! `https`, not a website). [`crate::ui::serve`] supplies the response
+//! body and headers, including Content-Security-Policy.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
