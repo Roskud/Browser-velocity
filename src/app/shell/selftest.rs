@@ -6656,13 +6656,31 @@ Promise.all([
   })(),
 ]).then(results => { window.__mp4 = results.every(Boolean) ? "decoded" : "invalid output"; },
         error => { window.__mp4 = String(error); });
-window.__drm = "widevine?";
-if (navigator.requestMediaKeySystemAccess) {
-  navigator.requestMediaKeySystemAccess("com.widevine.alpha", [
-    { videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }] },
-    { videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }] },
-  ]).then(() => { window.__drm = "widevine+"; }, (error) => { window.__drm = "widevine- (" + error.name + ")"; });
+// A list of alternative configurations only tests the first accepted one.
+// Check each container separately, including actual CDM initialization.
+async function probeKeys(system, contentType) {
+  if (!navigator.requestMediaKeySystemAccess) return "EME unavailable";
+  let stage = "access";
+  try {
+    const access = await navigator.requestMediaKeySystemAccess(system, [
+      { videoCapabilities: [{ contentType }] },
+    ]);
+    stage = "createMediaKeys";
+    await access.createMediaKeys();
+    return "keys initialized";
+  } catch (error) {
+    return stage + ": " + error.name;
+  }
 }
+window.__drm = "pending";
+const mp4Type = 'video/mp4; codecs="avc1.42E01E"';
+Promise.all([
+  probeKeys("org.w3.clearkey", mp4Type),
+  probeKeys("com.widevine.alpha", mp4Type),
+  probeKeys("com.widevine.alpha", 'video/webm; codecs="vp9"'),
+]).then(([control, mp4, webm]) => {
+  window.__drm = "ClearKey MP4: " + control + "; Widevine MP4: " + mp4 + "; Widevine WebM: " + webm;
+});
 (async () => {
   try {
     const canvas = document.getElementById("c");
@@ -6738,7 +6756,8 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         let report: Value = serde_json::from_str(&text).unwrap_or_default();
         let stage = report["stage"].as_str().unwrap_or("");
         let mp4 = report["mp4"].as_str().unwrap_or("pending");
-        if (stage == "done" && mp4 != "pending")
+        let drm = report["drm"].as_str().unwrap_or("pending");
+        if (stage == "done" && mp4 != "pending" && drm != "pending")
             || stage == "failed"
             || check.since.elapsed() > Duration::from_secs(20)
         {
@@ -6755,7 +6774,7 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 number("dropped"),
                 number("width"),
                 report["codecs"].as_str().unwrap_or("?")
-            ) + &widevine_folder();
+            ) + "; " + drm + &widevine_folder();
             // WebKitGTK without GStreamer's encoders records nothing: the
             // engine of the development shell, not the browser, lacks it.
             let unsupported = report["error"]
@@ -6766,6 +6785,9 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
             if stage != "done" {
                 return Poll::Fail(format!("the video did not play: {text}"));
+            }
+            if drm == "pending" {
+                return Poll::Fail(format!("media key initialization did not settle: {line}"));
             }
             if number("time") < 1000 || number("painted") < 20 || number("width") != 320 {
                 return Poll::Fail(format!("the video did not play on: {line}"));
@@ -6790,8 +6812,7 @@ fn step_media_plays(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     Poll::Pending
 }
 
-/// Whether the engine's component updater has put Widevine in its folder
-/// yet: it fetches it in the first minutes of a profile's first start.
+/// A component directory alone does not establish that the CDM can load.
 fn widevine_folder() -> String {
     #[cfg(all(windows, feature = "cef-engine"))]
     {
@@ -6820,7 +6841,7 @@ fn widevine_folder() -> String {
 const MEDIA_REPORT: &str = r#"JSON.stringify(Object.assign({}, window.__media || {}, { codecs: Object.entries({
   h264: 'video/mp4; codecs="avc1.42E01E"', aac: 'audio/mp4; codecs="mp4a.40.2"', hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
   vp9: 'video/webm; codecs="vp9"', av1: 'video/mp4; codecs="av01.0.05M.08"', opus: 'audio/webm; codecs="opus"'
-}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" ") + " " + window.__drm, mp4: window.__mp4 }))"#;
+}).map(([name, type]) => name + (window.MediaSource && MediaSource.isTypeSupported(type) ? "+" : "-")).join(" "), drm: window.__drm, mp4: window.__mp4 }))"#;
 
 /// Two fields: the first has the keyboard.
 const CLIPBOARD_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Clipboard</title></head>

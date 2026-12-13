@@ -1032,10 +1032,9 @@ const SWITCHES: &[&str] = &[
     // this CEF on Chrome's base shows a login prompt of its own instead
     // (chromiumembedded/cef#3603) - for the gateway's front door too.
     "disable-chrome-login-prompt",
-    // No "disable-component-update": Chromium's component updater is what
-    // installs Widevine, without which no site plays protected video
-    // (online cinemas, licensed series), and it keeps the certificate
-    // revocation lists current. Chrome does the same.
+    // Keep component updates enabled for certificate revocation lists.
+    // This alone does not ensure Widevine is available. The media self-test
+    // checks CDM initialization separately from ordinary MP4 decoding.
     // Nor does the engine reach out on its own otherwise: field trials,
     // extension update checks (Velocity installs and updates extensions
     // itself), Google's reports on how its domains load.
