@@ -160,6 +160,28 @@ async function checkPlatform() {
     };
   });
   await checkEmbeddedLogin(token);
+  document.title = "Clipboard and fullscreen APIs";
+  if (typeof navigator.clipboard?.readText !== "function" ||
+      typeof navigator.clipboard?.writeText !== "function") {
+    throw new Error("clipboard text API unavailable");
+  }
+  if (!document.fullscreenEnabled || typeof document.body.requestFullscreen !== "function") {
+    throw new Error("fullscreen unavailable");
+  }
+  document.title = "File transfer";
+  const transfer = new DataTransfer();
+  const filename = "Проверка.txt";
+  transfer.items.add(new File([token], filename, {type: "text/plain"}));
+  const form = document.createElement("form");
+  const input = document.createElement("input");
+  input.type = "file";
+  input.name = "upload";
+  form.append(input);
+  input.files = transfer.files;
+  const upload = new FormData(form).get(input.name);
+  if (upload?.name !== filename || await upload.text() !== token) {
+    throw new Error("file name or contents changed");
+  }
   document.title = "Local storage";
   try {
     localStorage.setItem(token, token);
