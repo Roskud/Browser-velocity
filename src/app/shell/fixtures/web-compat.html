@@ -113,29 +113,56 @@ async function checkCalling() {
   // the actual media track and SDP offer without setting a local description.
   document.title = "WebRTC offer";
   const peer = new RTCPeerConnection({iceServers: []});
-  let track;
+  const tracks = [];
+  let audio;
   try {
     const canvas = document.createElement("canvas");
     canvas.getContext("2d").fillRect(0, 0, 10, 10);
     const stream = canvas.captureStream(0);
-    [track] = stream.getVideoTracks();
-    if (track?.readyState !== "live") throw new Error("no live video track");
-    peer.addTrack(track, stream);
-    peer.addTransceiver("audio", {direction: "recvonly"});
+    const [video] = stream.getVideoTracks();
+    tracks.push(video);
+    audio = new AudioContext();
+    const destination = audio.createMediaStreamDestination();
+    const [voice] = destination.stream.getAudioTracks();
+    tracks.push(voice);
+    if (tracks.some(track => track?.readyState !== "live")) {
+      throw new Error("missing live audio or video track");
+    }
+    stream.addTrack(voice);
+    const sender = peer.addTrack(video, stream);
+    peer.addTrack(voice, stream);
     peer.createDataChannel("compat");
     const {sdp} = await peer.createOffer();
-    for (const codec of ["opus/48000", "VP8/90000"]) {
-      if (!sdp.split(/\r?\n/).some(line =>
+    const sections = sdp.split(/^m=/m);
+    for (const [kind, codec] of [["audio", "opus/48000"], ["video", "VP8/90000"]]) {
+      const section = sections.find(part => part.startsWith(kind + " "));
+      if (!section || !/^[a-z]+ [1-9]\d* /.test(section) || !/^a=sendrecv$/m.test(section)) {
+        throw new Error("no two-way " + kind + " in offer");
+      }
+      if (!section.split(/\r?\n/).some(line =>
           line.startsWith("a=rtpmap:") && line.split(" ")[1]?.startsWith(codec))) {
-        throw new Error("missing " + codec);
+        throw new Error("missing " + codec + " in " + kind);
       }
     }
     if (!/^m=application [1-9]\d* .*webrtc-datachannel/m.test(sdp)) {
       throw new Error("no data channel in offer");
     }
+    document.title = "WebRTC video source switch";
+    const slides = document.createElement("canvas");
+    slides.getContext("2d").fillText("Velocity", 10, 20);
+    const [presentation] = slides.captureStream(0).getVideoTracks();
+    if (!presentation || presentation === video) throw new Error("no second video source");
+    tracks.push(presentation);
+    for (const next of [presentation, video]) {
+      await sender.replaceTrack(next);
+      if (sender.track !== next || next.readyState !== "live") {
+        throw new Error("video source switch failed");
+      }
+    }
   } finally {
-    track?.stop();
+    for (const track of tracks) track?.stop();
     peer.close();
+    if (audio) await audio.close();
   }
 }
 
