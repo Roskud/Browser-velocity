@@ -178,6 +178,10 @@ def main() -> None:
     required = matrix.read_text(encoding="utf-8").splitlines()
     if "web_compat" not in required or len(set(required)) != len(required):
         fail("invalid web compatibility step list")
+    # These require the full scenario's proxy fixture and download folder.
+    # Neither a skipped zone check nor a local transfer alone proves MOTW.
+    required.extend(("program_download_finishes_under_its_own_name",
+                     "proxied_program_download_has_internet_zone"))
     for label, result in (("built copy", built), ("installed copy", installed)):
         if not any(
             step.get("name") == "a_video_is_recorded_and_played"

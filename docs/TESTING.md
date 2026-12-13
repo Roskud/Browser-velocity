@@ -170,6 +170,9 @@ try {
 отчёте ровно один раз со статусом `pass`. Этот же список задаёт порядок
 проверок при отдельном запуске `web_compat`.
 Отдельные отчёты `web_compat` и `upgrade` для публикации не подходят.
+В обоих полных отчётах обязательны также `program_download_finishes_under_its_own_name`
+и `proxied_program_download_has_internet_zone`. Пропуск, отсутствие или повтор
+любой из этих проверок блокирует выпуск.
 
 Для Ctrl+Shift+A тест `tab_search_adds_recent_abbreviations_without_repeating_urls`
 проверяет поиск сокращений по недавним посещениям и исключение дублей.

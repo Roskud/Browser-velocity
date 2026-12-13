@@ -138,6 +138,10 @@ class ReleaseGates(unittest.TestCase):
                 for step in matrix.read_text(encoding="utf-8").splitlines()
                 if step != "a_video_is_recorded_and_played"
             )
+            data["steps"].extend([
+                {"name": "program_download_finishes_under_its_own_name", "status": "pass"},
+                {"name": "proxied_program_download_has_internet_zone", "status": "pass"},
+            ])
             data["passed"] = len(data["steps"])
             (self.dist / f"selftest-report-{name}.json").write_text(json.dumps(data))
 
@@ -227,6 +231,9 @@ class ReleaseGates(unittest.TestCase):
             for step, statuses in (("web_compat", []), ("web_compat", ["skip"]),
                                    ("web_compat", ["pass", "fail"]), ("a_pdf_opens_in_its_tab", []),
                                    ("cut_short_download_can_be_resumed", ["skip"]),
+                                   ("program_download_finishes_under_its_own_name", []),
+                                   ("proxied_program_download_has_internet_zone", ["skip"]),
+                                   ("proxied_program_download_has_internet_zone", ["pass", "pass"]),
                                    ("tray_hides_views_until_restore", ["pass", "pass"])):
                 with self.subTest(name=name, step=step, statuses=statuses):
                     self.report("Chromium (CEF)")
