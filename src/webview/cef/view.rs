@@ -1440,12 +1440,17 @@ wrap_request_handler! {
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            _request: Option<&mut Request>,
-            _is_navigation: ::std::os::raw::c_int,
+            request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
             _is_download: ::std::os::raw::c_int,
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
+            let main_frame = is_navigation != 0
+                || request.is_some_and(|req| req.resource_type() == ResourceType::MAIN_FRAME);
+            if !main_frame && !self.net.refuse_network && !self.net.filter_enabled() {
+                return None;
+            }
             Some(Resources::new(
                 self.net.clone(),
                 Arc::new(std::sync::Mutex::new(None)),
