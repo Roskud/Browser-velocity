@@ -191,6 +191,16 @@ def main() -> None:
             for step in result.get("steps", [])
         ):
             fail(f"{label}: the self-test did not confirm H.264 and AAC support")
+        media = [step.get("detail", "") for step in result["steps"]
+                 if step.get("name") == "a_video_is_recorded_and_played"]
+        if len(media) != 1 or "ClearKey MP4: request generated;" not in media[0]:
+            fail(f"{label}: no working EME control request")
+        for container in ("MP4", "WebM"):
+            prefix = f"Widevine {container}: "
+            outcomes = [field[len(prefix):] for field in media[0].split("; ")
+                        if field.startswith(prefix)]
+            if len(outcomes) != 1 or not outcomes[0] or outcomes[0] == "pending":
+                fail(f"{label}: missing Widevine {container} probe")
         for name in required:
             statuses = [step.get("status") for step in result.get("steps", [])
                         if step.get("name") == name]

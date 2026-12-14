@@ -152,7 +152,9 @@ class ReleaseGates(unittest.TestCase):
                     "version": VERSION, "environment": {"engine": value}}
             if name == "default" or installed_codecs:
                 data["steps"] = [{"name": "a_video_is_recorded_and_played", "status": "pass",
-                                  "detail": "formats through Media Source: h264+ aac+; MP4 H.264/AAC: decoded;"}]
+                                  "detail": ("formats through Media Source: h264+ aac+; MP4 H.264/AAC: decoded; "
+                                             "ClearKey MP4: request generated; Widevine MP4: access: NotSupportedError; "
+                                             "Widevine WebM: access: NotSupportedError")}]
             matrix = ROOT / "src/app/shell/web-compat-steps.txt"
             data.setdefault("steps", []).extend(
                 {"name": step, "status": "pass"}
@@ -232,6 +234,19 @@ class ReleaseGates(unittest.TestCase):
         report["steps"][0]["detail"] = "formats through Media Source: h264+ aac+; MP4 H.264/AAC: invalid output;"
         path.write_text(json.dumps(report), encoding="utf-8")
         self.assert_refused("built copy: the self-test did not confirm H.264 and AAC support")
+
+    def test_missing_eme_evidence_blocks_release(self):
+        for marker, reason in (("ClearKey MP4", "no working EME control request"),
+                               ("Widevine MP4", "missing Widevine MP4 probe"),
+                               ("Widevine WebM", "missing Widevine WebM probe")):
+            with self.subTest(marker=marker):
+                self.report("Chromium (CEF)")
+                path = self.dist / "selftest-report-installed.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                step = data["steps"][0]
+                step["detail"] = step["detail"].replace(marker, "absent")
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assert_refused(f"installed copy: {reason}")
 
     def test_partial_or_unmarked_reports_block_release(self):
         for copy in ("default", "installed"):

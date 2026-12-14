@@ -6666,8 +6666,24 @@ async function probeKeys(system, contentType) {
       { videoCapabilities: [{ contentType }] },
     ]);
     stage = "createMediaKeys";
-    await access.createMediaKeys();
-    return "keys initialized";
+    const keys = await access.createMediaKeys();
+    const player = document.createElement("video");
+    stage = "setMediaKeys";
+    await player.setMediaKeys(keys);
+    stage = "createSession";
+    const session = keys.createSession("temporary");
+    // ClearKey provides a local control for the EME request path. No
+    // service credentials, licenses or network requests are involved.
+    if (system === "org.w3.clearkey") {
+      stage = "generateRequest";
+      const init = JSON.stringify({ kids: ["AAECAwQFBgcICQoLDA0ODw"] });
+      await session.generateRequest("keyids", new TextEncoder().encode(init));
+      stage = "close";
+      await session.close();
+    }
+    stage = "detach";
+    await player.setMediaKeys(null);
+    return system === "org.w3.clearkey" ? "request generated" : "player attached";
   } catch (error) {
     return stage + ": " + error.name;
   }
