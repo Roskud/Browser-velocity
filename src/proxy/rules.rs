@@ -228,7 +228,10 @@ impl Pattern {
     /// Does the pattern match this destination host (a lower-case DNS name
     /// or an IP literal without brackets)?
     pub fn matches(&self, host: &str) -> bool {
-        let ip = host.parse::<IpAddr>().ok();
+        self.matches_with_ip(host, host.parse::<IpAddr>().ok())
+    }
+
+    fn matches_with_ip(&self, host: &str, ip: Option<IpAddr>) -> bool {
         match self {
             Pattern::Domain(domain) => {
                 ip.is_none()
@@ -241,7 +244,7 @@ impl Pattern {
             Pattern::Glob(glob) => ip.is_none() && glob_match(glob.as_bytes(), host.as_bytes()),
             Pattern::Ip(rule) => ip.is_some_and(|ip| same_address(ip, *rule)),
             Pattern::Net(net, bits) => ip.is_some_and(|ip| in_net(ip, *net, *bits)),
-            Pattern::Local => is_local_destination(host),
+            Pattern::Local => is_local_destination_with_ip(host, ip),
         }
     }
 }
@@ -276,6 +279,8 @@ fn mask(ip: IpAddr, bits: u8) -> IpAddr {
             let value = u32::from(v4);
             let mask = if bits == 0 {
                 0
+            } else if bits >= 32 {
+                u32::MAX
             } else {
                 u32::MAX << (32 - bits as u32)
             };
@@ -285,6 +290,8 @@ fn mask(ip: IpAddr, bits: u8) -> IpAddr {
             let value = u128::from(v6);
             let mask = if bits == 0 {
                 0
+            } else if bits >= 128 {
+                u128::MAX
             } else {
                 u128::MAX << (128 - bits as u32)
             };
@@ -306,9 +313,18 @@ fn same_address(a: IpAddr, b: IpAddr) -> bool {
 }
 
 fn in_net(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
+    let was_v6 = net.is_ipv6();
     let (ip, net) = (unmap(ip), unmap(net));
     match (ip, net) {
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => mask(ip, bits) == net,
+        (IpAddr::V4(_), IpAddr::V4(_)) => {
+            let effective_bits = if was_v6 {
+                bits.saturating_sub(96)
+            } else {
+                bits
+            };
+            mask(ip, effective_bits) == mask(net, effective_bits)
+        }
+        (IpAddr::V6(_), IpAddr::V6(_)) => mask(ip, bits) == net,
         _ => false,
     }
 }
@@ -339,11 +355,15 @@ pub fn is_private_address(ip: IpAddr) -> bool {
 /// decide this, so a public name pointing at a private address is *not*
 /// local - resolving it here would be exactly the DNS query a proxy user
 /// does not want to make.
-pub fn is_local_destination(host: &str) -> bool {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+fn is_local_destination_with_ip(host: &str, ip: Option<IpAddr>) -> bool {
+    if let Some(ip) = ip {
         return is_private_address(ip);
     }
     host == "localhost" || host.ends_with(".localhost") || !host.contains('.')
+}
+
+pub fn is_local_destination(host: &str) -> bool {
+    is_local_destination_with_ip(host, host.parse::<IpAddr>().ok())
 }
 
 /// A loopback destination (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`).
@@ -351,7 +371,7 @@ pub fn is_local_destination(host: &str) -> bool {
 /// local OAuth callback servers).
 pub fn is_loopback_destination(host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return ip.is_loopback();
+        return unmap(ip).is_loopback();
     }
     host == "localhost" || host.ends_with(".localhost")
 }
@@ -397,7 +417,10 @@ pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
 
 /// First matching rule, in list order.
 pub fn first_match<'a>(rules: &'a [CompiledRule], host: &str) -> Option<&'a CompiledRule> {
-    rules.iter().find(|rule| rule.pattern.matches(host))
+    let ip = host.parse::<IpAddr>().ok();
+    rules
+        .iter()
+        .find(|rule| rule.pattern.matches_with_ip(host, ip))
 }
 
 /// The "site" a host belongs to, for keeping one proxy per site in rotation.
@@ -417,22 +440,27 @@ pub fn site_key(host: &str) -> &str {
     if host.parse::<IpAddr>().is_ok() {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
+    let Some(last_dot) = host.rfind('.') else {
         return host;
-    }
-    let tld = labels[labels.len() - 1];
-    let second = labels[labels.len() - 2];
+    };
+    let tld = &host[last_dot + 1..];
+    let before_tld = &host[..last_dot];
+    let Some(second_dot) = before_tld.rfind('.') else {
+        return host;
+    };
+    let second = &before_tld[second_dot + 1..];
     let generic = matches!(
         second,
         "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "or" | "ne" | "go" | "gob" | "nom"
     );
-    let keep = if tld.len() == 2 && generic { 3 } else { 2 };
-    let skip: usize = labels[..labels.len() - keep.min(labels.len())]
-        .iter()
-        .map(|label| label.len() + 1)
-        .sum();
-    &host[skip..]
+    if tld.len() == 2 && generic {
+        match host[..second_dot].rfind('.') {
+            Some(third_dot) => &host[third_dot + 1..],
+            None => host,
+        }
+    } else {
+        &host[second_dot + 1..]
+    }
 }
 
 #[cfg(test)]
@@ -714,5 +742,16 @@ mod tests {
         );
         assert_eq!(site_key("10.0.0.1."), "10.0.0.1");
         assert_ne!(site_key("example.com."), site_key("other.com."));
+    }
+
+    #[test]
+    fn ipv4_mapped_cidr_and_loopback_do_not_panic_and_match_correctly() {
+        let net = Pattern::parse("::ffff:10.0.0.0/104").unwrap();
+        assert!(net.matches("10.1.2.3"));
+        assert!(net.matches("::ffff:10.255.0.1"));
+        assert!(!net.matches("192.168.1.1"));
+        assert!(!net.matches("2001:db8::1"));
+        assert!(is_loopback_destination("::ffff:127.0.0.1"));
+        assert!(!is_loopback_destination("::ffff:10.0.0.1"));
     }
 }
