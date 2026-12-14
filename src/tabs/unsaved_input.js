@@ -74,8 +74,10 @@
         const shadow = node.shadowRoot;
         if (shadow) roots.add(shadow);
         if (node.localName === "iframe" || node.localName === "frame") {
-          const inner = node.contentDocument;
-          if (inner) roots.add(inner);
+          try {
+            const inner = node.contentDocument;
+            if (inner) roots.add(inner);
+          } catch (_) {}
         }
       }
     }
