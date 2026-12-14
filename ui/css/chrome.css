@@ -436,7 +436,8 @@ body.chrome {
 .omnibox:hover {
   border-color: var(--line-strong);
 }
-.omnibox:focus-visible {
+.omnibox:focus-visible,
+.omnibox[aria-expanded="true"] {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
@@ -1183,4 +1184,13 @@ html[data-animations="on"] .tab:not(.dragging):hover .tab-icon {
 }
 html[data-animations="on"] .tab-close:active {
   transform: scale(0.88);
+}
+
+.toolbar .icon-btn[aria-expanded="true"],
+.toolbar .site-info[aria-expanded="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.toolbar :is(.proxy-chip, .profile-btn)[aria-expanded="true"] {
+  box-shadow: 0 0 0 2px var(--bg-1), 0 0 0 3px var(--accent);
 }

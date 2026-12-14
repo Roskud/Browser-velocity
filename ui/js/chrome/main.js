@@ -1464,6 +1464,30 @@ function reportTabBounds() {
   });
 }
 
+const popupAnchors = {
+  omnibox: [els.omnibox, "cover"],
+  main_menu: [els.menu, "end"],
+  proxy: [els.proxy, "end"],
+  downloads: [els.downloads, "end"],
+  bookmark: [els.star, "end"],
+  shield: [els.shield, "end"],
+  profile: [els.profile, "end"],
+  zoom: [els.zoom, "end"],
+  site_info: [els.siteInfo, "start"],
+  extensions_menu: [els.extensions, "end"],
+  tab_search: [els.newTab, "start"],
+};
+let expandedButton = null;
+function renderPopupState(kind) {
+  // A tab preview and the tab switcher do not expand any toolbar button.
+  const button = popupAnchors[kind]?.[0];
+  const next = button?.hasAttribute("aria-haspopup") ? button : null;
+  if (expandedButton === next) return;
+  expandedButton?.setAttribute("aria-expanded", "false");
+  next?.setAttribute("aria-expanded", "true");
+  expandedButton = next;
+}
+
 function render() {
   if (!state) return;
   root.dataset.maximized = state.window.maximized ? "1" : "0";
@@ -1481,6 +1505,7 @@ function render() {
   renderTabs();
   reportTabBounds();
   renderToolbar();
+  renderPopupState(state.overlay);
   renderBookmarks();
   renderFind();
   renderInfobars();
@@ -1737,25 +1762,13 @@ on("ui.popup", ({ kind }) => {
   // The host opens a popup (the address bar by Ctrl+L on the page, a menu
   // by its key): the user has moved on from any notice.
   hideToast();
-  const anchors = {
-    omnibox: [els.omnibox, "cover"],
-    main_menu: [els.menu, "end"],
-    proxy: [els.proxy, "end"],
-    downloads: [els.downloads, "end"],
-    bookmark: [els.star, "end"],
-    shield: [els.shield, "end"],
-    profile: [els.profile, "end"],
-    zoom: [els.zoom.classList.contains("hidden") ? els.star : els.zoom, "end"],
-    site_info: [els.siteInfo, "start"],
-    extensions_menu: [els.extensions, "end"],
-    tab_search: [els.newTab, "start"],
-  };
-  const entry = anchors[kind];
+  const entry = popupAnchors[kind];
   if (!entry) return;
   const data = kind === "omnibox" ? { text: state ? state.nav.display.full : "" } : {};
   // A button that is not there (no puzzle button in a private window, or
   // one that gave way in a narrow window): under the main menu's button.
-  const anchor = shown(entry[0]) ? entry[0] : els.menu;
+  const button = kind === "zoom" && els.zoom.classList.contains("hidden") ? els.star : entry[0];
+  const anchor = shown(button) ? button : els.menu;
   openPopup(kind, anchor, anchor === els.menu ? "end" : entry[1], data);
 });
 on("find.focus", () => {

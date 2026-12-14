@@ -2274,3 +2274,20 @@ test("new tab motion keeps the button still and follows reduced motion", async (
   await expect(glyph).toHaveCSS("transform", "none");
   expect(errors).toEqual([]);
 });
+
+test("toolbar follows popup changes from the host, including dismissal", async ({ page }) => {
+  const errors = await open(page);
+  const show = (overlay) => page.evaluate((next) => window.__mock.emit("state", next), { ...snapshot, overlay });
+  const menu = page.locator("#btn-menu");
+  const box = page.locator("#omnibox");
+  await show("main_menu");
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await show("omnibox");
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(box).toHaveAttribute("aria-expanded", "true");
+  await show(null);
+  await expect(box).toHaveAttribute("aria-expanded", "false");
+  await show("tab_card");
+  await expect(page.locator('[aria-expanded="true"]')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
