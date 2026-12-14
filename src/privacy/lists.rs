@@ -123,6 +123,9 @@ impl ListsState {
     pub fn from_json(json: &str) -> ListsState {
         let mut state: ListsState = serde_json::from_str(json).unwrap_or_default();
         state.enabled.retain(|id| info(id).is_some());
+        state
+            .enabled
+            .sort_by_key(|id| CATALOG.iter().position(|list| list.id == id));
         state.enabled.dedup();
         state.meta.retain(|id, _| info(id).is_some());
         state
@@ -176,6 +179,7 @@ fn file(dir: &Path, id: &str) -> PathBuf {
 
 /// Is a fetched body a filter list, not a page of an error or a portal?
 pub fn looks_like_list(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let head: String = text.chars().take(2048).collect();
     let lower = head.to_ascii_lowercase();
     if lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<body") {
@@ -195,7 +199,11 @@ pub fn store(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
     let path = file(dir, id);
     let temporary = path.with_extension("txt.part");
     std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, &path)
+    if let Err(err) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// The kept text of the lists given, those there are.
@@ -382,5 +390,19 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn bom_lists_are_accepted_and_non_consecutive_duplicates_are_removed() {
+        assert!(looks_like_list(
+            "\u{feff}[Adblock Plus 2.0]\n||ads.example^\n"
+        ));
+        assert!(looks_like_list(
+            "\u{feff}! Title: Quick Fixes\n||ads.example^\n"
+        ));
+        let state = ListsState::from_json(
+            r#"{"enabled":["ruadlist","easylist","ruadlist","bogus","easylist"],"meta":{}}"#,
+        );
+        assert_eq!(state.enabled, vec!["easylist", "ruadlist"]);
     }
 }
