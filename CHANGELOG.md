@@ -4,6 +4,16 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.3.13
+
+<!-- highlight-ru: Поддержка OAuth/3DS окон (window.opener) и фоновых кликов -->
+<!-- highlight-en: Native OAuth/3DS popups (window.opener) and middle-click -->
+
+- Добавлено нативное подключение пользовательских `window.open()` всплывающих окон как вкладок CEF с сохранением живой связи `window.opener` и `postMessage` — это обеспечивает работу входа через OAuth (Google, VK ID, Яндекс, Сбер) и подтверждений банковских платежей 3DS с автоматическим возвратом фокуса после `window.close()`.
+- Средняя кнопка мыши и `Ctrl+клик` по ссылкам теперь открывают вкладку в фоне, а `Shift+клик` — в новом окне (реализованы `on_open_urlfrom_tab` и обработка `WindowOpenDisposition`).
+- Расширен автопоиск Widevine CDM (добавлены Opera, Opera GX, Chrome Beta и Edge Beta) и обновлена документация после подтверждения `Widevine MP4/WebM: player attached` в самотесте Windows.
+- Добавлены скрипты-заглушки для Top.Mail.Ru / VK Pixel (`_tmr`), Facebook Pixel (`fbq`), Yandex Header Bidding (`Ya.headerBidding`), `tag_turbo.js` и `ima3_debug.js`.
+
 ## 0.3.12
 
 <!-- highlight-ru: Улучшенная совместимость фильтров, перевода и Hysteria2 -->
