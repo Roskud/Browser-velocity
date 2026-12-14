@@ -679,6 +679,20 @@ test("downloads: progress updates rows in place and does not flood the host with
   expect(errors).toEqual([]);
 });
 
+test("downloads: moving the system clock back does not freeze progress", async ({ page }) => {
+  const errors = await open(page, "downloads");
+  const transfer = page.locator(".list-item.download.in_progress");
+  await expect(transfer.getByTitle("Pause")).toBeVisible();
+  await page.clock.setFixedTime(new Date(Date.now() - 3_600_000));
+  await page.evaluate(() => {
+    const item = window.__mock.fixtures["downloads.list"][0];
+    item.received_bytes = item.total_bytes;
+    window.__mock.emit("downloads.changed", {});
+  });
+  await expect(transfer).toContainText("Finishing");
+  expect(errors).toEqual([]);
+});
+
 test("downloads: finalizing a file preserves focus on the other file", async ({ page }) => {
   const errors = await open(page, "downloads");
   const transfer = page.locator(".list-item.download.in_progress");

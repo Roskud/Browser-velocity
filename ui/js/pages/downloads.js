@@ -233,8 +233,8 @@ function requestLoad() {
     again = true;
     return;
   }
-  clearTimeout(pending);
-  pending = setTimeout(load, Math.max(0, lastLoad + LOAD_GAP - Date.now()));
+  // Keep the first deadline even under a continuous stream of updates.
+  if (!pending) pending = setTimeout(load, Math.max(0, lastLoad + LOAD_GAP - performance.now()));
 }
 
 // A load asked for directly (a search, a button) may overlap one that was
@@ -242,8 +242,11 @@ function requestLoad() {
 let latest = 0;
 
 async function load() {
+  clearTimeout(pending);
+  pending = 0;
   loading = true;
-  lastLoad = Date.now();
+  again = false;
+  lastLoad = performance.now();
   const mine = ++latest;
   try {
     const answer = await call("downloads.list", { text: query, limit: 300 });
@@ -252,12 +255,11 @@ async function load() {
       render();
     }
   } catch (error) {
-    showError(error);
+    if (mine === latest) showError(error);
   } finally {
-    loading = false;
-    if (again) {
-      again = false;
-      requestLoad();
+    if (mine === latest) {
+      loading = false;
+      if (again) requestLoad();
     }
   }
 }
