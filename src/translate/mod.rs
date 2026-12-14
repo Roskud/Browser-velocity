@@ -380,16 +380,32 @@ const SPLIT_MARKER: &str = "\u{1}VELOCITY-SPLIT\u{1}";
 pub const MAX_BATCH_TEXTS: usize = 50;
 pub const MAX_BATCH_BYTES: usize = 3000;
 
+/// Approximate length of `text` once encoded as an `application/x-www-form-urlencoded`
+/// query value (`q=...`). Non-ASCII UTF-8 bytes expand 3x (`%XX`), so sizing
+/// batches by encoded length avoids HTTP 414 URI Too Long on Cyrillic/CJK/Arabic pages.
+fn encoded_query_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*' | b' ') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum()
+}
+
 /// Splits `texts` into runs of indices for [`translate_batch_url`], each
 /// under both limits above (an empty list makes no runs). A caller zips a
 /// batch's own answer back to `texts[run]`, in order.
 pub fn batches(texts: &[String]) -> Vec<std::ops::Range<usize>> {
+    let sep_len = encoded_query_len("\n") * 2 + encoded_query_len(SPLIT_MARKER);
     let mut out = Vec::new();
     let mut start = 0;
     let mut count = 0usize;
     let mut bytes = 0usize;
     for (i, text) in texts.iter().enumerate() {
-        let added = text.len() + SPLIT_MARKER.len();
+        let added = encoded_query_len(text) + if count > 0 { sep_len } else { 0 };
         if count > 0 && (count >= MAX_BATCH_TEXTS || bytes + added > MAX_BATCH_BYTES) {
             out.push(start..i);
             start = i;
@@ -397,7 +413,11 @@ pub fn batches(texts: &[String]) -> Vec<std::ops::Range<usize>> {
             bytes = 0;
         }
         count += 1;
-        bytes += added;
+        bytes += if count == 1 {
+            encoded_query_len(text)
+        } else {
+            added
+        };
     }
     if count > 0 {
         out.push(start..texts.len());
@@ -428,20 +448,23 @@ pub fn translate_batch_url(texts: &[String], from: Option<&str>, to: &str) -> Op
 }
 
 /// Reads the translator's own nested-array answer as `(translated,
-/// original)` pairs, in the order they came.
+/// original)` pairs, in the order they came. Skips trailing `[null, null, ...]`
+/// transliteration metadata entries that Google appends for Cyrillic/CJK/Arabic.
 fn parse_segments(answer: &[u8]) -> Option<Vec<(String, String)>> {
     let value: serde_json::Value = serde_json::from_slice(answer).ok()?;
     let segments = value.get(0)?.as_array()?;
-    segments
-        .iter()
-        .map(|segment| {
-            let pair = segment.as_array()?;
-            Some((
-                pair.first()?.as_str()?.to_string(),
-                pair.get(1)?.as_str()?.to_string(),
-            ))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let pair = segment.as_array()?;
+        match (pair.first(), pair.get(1)) {
+            (Some(t), Some(o)) if t.is_null() && o.is_null() => continue,
+            (Some(t), Some(o)) => {
+                out.push((t.as_str()?.to_string(), o.as_str()?.to_string()));
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Splits one request's answer back into one translation per text that was
@@ -693,6 +716,39 @@ mod tests {
         assert_eq!(split_translated_batch(answer, 2), None);
         assert_eq!(split_translated_batch(b"not json", 1), None);
         assert_eq!(split_translated_batch(b"{}", 1), None);
+    }
+
+    #[test]
+    fn trailing_transliteration_entries_do_not_drop_the_batch() {
+        // Google appends `[null, null, transliteration, source_translit]` for
+        // CJK, Cyrillic and Arabic answers.
+        let answer = r#"[[["Привет\n","Hello\n",null,null,10],["\u0001VELOCITY-SPLIT\u0001\n","\u0001VELOCITY-SPLIT\u0001\n",null,null,10],["Мир","World",null,null,10],[null,null,"Privet\nMir",null]],null,"en"]"#.as_bytes();
+        assert_eq!(
+            split_translated_batch(answer, 2),
+            Some(vec!["Привет".to_string(), "Мир".to_string()])
+        );
+        // An array with only null metadata entries still fails cleanly.
+        let only_meta = r#"[[[null,null,"Privet",null]],null,"en"]"#.as_bytes();
+        assert_eq!(split_translated_batch(only_meta, 1), None);
+    }
+
+    #[test]
+    fn non_latin_batches_stay_within_url_encoded_budget() {
+        // 300 Cyrillic chars = 600 UTF-8 bytes, but ~1800 bytes once percent-encoded.
+        let cyrillic = vec!["Приветмир ".repeat(30); 4];
+        let runs = batches(&cyrillic);
+        assert!(
+            runs.len() >= 2,
+            "expected encoded-length splitting for Cyrillic texts, got {runs:?}"
+        );
+        for run in runs {
+            let url = translate_batch_url(&cyrillic[run], Some("ru"), "en").unwrap();
+            assert!(
+                url.as_str().len() <= MAX_BATCH_BYTES + 256,
+                "batch URL too long: {} bytes",
+                url.as_str().len()
+            );
+        }
     }
 
     #[test]
