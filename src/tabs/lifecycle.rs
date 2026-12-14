@@ -70,8 +70,10 @@ pub struct TabActivity {
 fn in_use(tab: &Tab, activity: TabActivity, now_ms: i64) -> bool {
     // Sound a few minutes ago: music between two tracks, a call gone quiet.
     const RECENTLY_AUDIBLE_MS: i64 = 5 * 60_000;
+    let recently_audible = tab.last_audible_ms > 0
+        && (0..RECENTLY_AUDIBLE_MS).contains(&(now_ms - tab.last_audible_ms));
     activity.is_active
-        || now_ms.saturating_sub(tab.last_audible_ms) < RECENTLY_AUDIBLE_MS
+        || recently_audible
         || activity.has_active_download
         || activity.is_capturing
         || tab.loading
@@ -928,6 +930,30 @@ mod tests {
         assert_eq!(
             under_pressure(no_unloading, &live_tab(), idle(), now),
             LifecycleAction::Keep
+        );
+    }
+
+    #[test]
+    fn backwards_clock_on_last_audible_does_not_pin_tab_forever() {
+        let policy = LifecyclePolicy {
+            sleep_minutes: 15,
+            discard_minutes: 60,
+            can_suspend: true,
+        };
+        let mut tab = live_tab();
+        // Clock jumped backwards so last_audible_ms is in the future.
+        tab.last_audible_ms = 50 * MIN;
+        assert_eq!(
+            decide(policy, &tab, idle(), 20 * MIN),
+            LifecycleAction::Sleep
+        );
+        // Never played audio (last_audible_ms == 0) with small now_ms.
+        let mut quiet = live_tab();
+        quiet.last_audible_ms = 0;
+        quiet.last_active_ms = 0;
+        assert_eq!(
+            under_pressure(policy, &quiet, idle(), PRESSURE_IDLE_MS + 1),
+            LifecycleAction::Sleep
         );
     }
 }
