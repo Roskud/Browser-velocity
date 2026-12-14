@@ -9147,7 +9147,8 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
         test.users_extensions_phase = if dark_reader && std::env::var_os(REAL_SITES_ENV).is_some() {
             12
         } else {
-            11
+            // Toolbar popups do not depend on Dark Reader or external sites.
+            13
         };
     }
     // A real site, with the extensions running: Dark Reader darkens it, as
