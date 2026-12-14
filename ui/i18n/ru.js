@@ -210,6 +210,7 @@ export default {
   "page_menu.save_pdf": "Сохранить как PDF",
   "page_menu.reader_view": "Режим чтения",
   "page_menu.search": "Искать в {engine}: «{text}»",
+  "zoom.reset_action": "Сбросить масштаб",
   "zoom.reset": "Сбросить",
   "tab.reload": "Обновить",
   "tab.duplicate": "Дублировать",

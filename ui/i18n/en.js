@@ -210,6 +210,7 @@ export default {
   "page_menu.save_pdf": "Save as PDF",
   "page_menu.reader_view": "Reader view",
   "page_menu.search": "Search {engine} for “{text}”",
+  "zoom.reset_action": "Reset zoom",
   "zoom.reset": "Reset",
   "tab.reload": "Reload",
   "tab.duplicate": "Duplicate",

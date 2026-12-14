@@ -568,3 +568,8 @@ Review the `velocity-ui-screenshots` artifact before updating the PNGs in
 `the_users_extensions_run_and_go` проверяет отрисовку окон независимо от Dark Reader
 и доступа к внешним сайтам. Для CYBERSHOKE Enhancer 1.0.60 проверьте число элементов
 в отчёте и отсутствие предупреждения `did not say its size` в журнале этого окна.
+
+### Масштаб в главном меню
+
+В `overlay.spec.js` проверьте сброс с 125% клавишей Enter. Значение обновляется
+по ответу браузера, меню остаётся открытым. Проверьте также отдельную панель масштаба.

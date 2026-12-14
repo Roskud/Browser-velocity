@@ -471,21 +471,35 @@ function problemNote(item) {
 
 // ------------------------------------------------------------------ views --
 
+function zoomControls(initial, withFullscreen) {
+  const change = async (dir) => {
+    const result = await call("tabs.zoom", { dir });
+    render(result.zoom);
+  };
+  const reset = () => change("reset");
+  const value = withFullscreen
+    ? h("button.value", { title: t("zoom.reset_action"), onclick: reset })
+    : h("span.value");
+  function render(zoom) {
+    value.textContent = Math.round(zoom * 100) + "%";
+    if (withFullscreen) value.setAttribute("aria-label", t("zoom.reset_action") + " · " + value.textContent);
+  }
+  render(initial);
+  return h(
+    "div.menu-zoom",
+    h("span.label", icon("zoom-in"), t("menu.zoom")),
+    h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => change("out") }, icon("minus")),
+    value,
+    h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => change("in") }, icon("plus")),
+    withFullscreen
+      ? h("button.icon-btn", { title: t("menu.fullscreen"), onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
+      : h("button.btn.small", { text: t("zoom.reset"), onclick: reset })
+  );
+}
+
 const views = {
   async main_menu(data) {
-    const zoom = h("span.value", { text: Math.round((data.zoom || 1) * 100) + "%" });
-    const zoomBy = async (dir) => {
-      const result = await call("tabs.zoom", { dir });
-      zoom.textContent = Math.round(result.zoom * 100) + "%";
-    };
-    const zoomRow = h(
-      "div.menu-zoom",
-      h("span.label", icon("zoom-in"), t("menu.zoom")),
-      h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => zoomBy("out") }, icon("minus")),
-      zoom,
-      h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => zoomBy("in") }, icon("plus")),
-      h("button.icon-btn", { title: t("menu.fullscreen"), onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
-    );
+    const zoomRow = zoomControls(data.zoom || 1, true);
     const node = menu([
       { icon: "plus", label: t("menu.new_tab"), hint: mod + "T", command: "new_tab" },
       { icon: "window", label: t("menu.new_window"), hint: mod + "N", command: "new_window" },
@@ -1232,23 +1246,7 @@ const views = {
 
   async zoom() {
     const state = await call("tabs.zoom", { dir: "none" });
-    const value = h("span.value", { text: Math.round(state.zoom * 100) + "%" });
-    const step = async (dir) => {
-      const result = await call("tabs.zoom", { dir });
-      value.textContent = Math.round(result.zoom * 100) + "%";
-    };
-    return h(
-      "div.menu",
-      { attrs: { role: "menu" } },
-      h(
-        "div.menu-zoom",
-        h("span.label", icon("zoom-in"), t("menu.zoom")),
-        h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => step("out") }, icon("minus")),
-        value,
-        h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => step("in") }, icon("plus")),
-        h("button.btn.small", { text: t("zoom.reset"), onclick: () => step("reset") })
-      )
-    );
+    return h("div.menu", { attrs: { role: "menu" } }, zoomControls(state.zoom, false));
   },
 
   async bookmark() {

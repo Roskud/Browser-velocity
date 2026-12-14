@@ -2462,3 +2462,14 @@ test("cut preserves selected text when the clipboard refuses the write", async (
   await expect(input).toHaveValue("keep this text");
   expect(errors).toEqual([]);
 });
+
+test("the main menu zoom percentage resets zoom without closing the menu", async ({ page }) => {
+  const errors = await openPopup(page, "main_menu", { zoom: 1.25 }, { "tabs.zoom": { zoom: 1 } });
+  const control = page.locator(".menu-zoom button.value");
+  await expect(control).toHaveText("125%");
+  await control.press("Enter");
+  await expect(control).toHaveText("100%");
+  expect(await page.evaluate(() => window.__mock.last("tabs.zoom"))).toEqual({ dir: "reset" });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  expect(errors).toEqual([]);
+});
