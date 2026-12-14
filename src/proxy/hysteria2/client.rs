@@ -83,6 +83,27 @@ impl Drop for DialGuard {
     }
 }
 
+/// Removes server slots that have no active caller, no dial in flight, and
+/// either no session or an already-closed QUIC connection, keeping the table
+/// bounded across proxy checks and subscription rotations.
+fn prune_idle_slots(slots: &mut HashMap<Hysteria2Config, Slot>) {
+    slots.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        let Ok(state) = slot.try_lock() else {
+            return true;
+        };
+        if state.dialing.is_some() {
+            return true;
+        }
+        state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.connection.close_reason().is_none())
+    });
+}
+
 /// The session slot of a server. Each server has its own: the connection to
 /// one server does not wait for the connection to another.
 fn slot(config: &Hysteria2Config) -> Slot {
@@ -94,6 +115,9 @@ fn slot(config: &Hysteria2Config) -> Slot {
     let mut slots = slots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slots.len() > 16 {
+        prune_idle_slots(&mut slots);
+    }
     slots.entry(key).or_default().clone()
 }
 
@@ -161,10 +185,11 @@ pub async fn connect(
 
 /// `host:port` for the request, with the brackets an IPv6 address needs.
 fn address(target: &Target) -> String {
-    if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
+    let host = target.host.trim_start_matches('[').trim_end_matches(']');
+    if host.contains(':') {
+        format!("[{host}]:{}", target.port)
     } else {
-        format!("{}:{}", target.host, target.port)
+        format!("{host}:{}", target.port)
     }
 }
 
@@ -543,5 +568,36 @@ mod tests {
             elapsed < Duration::from_millis(750),
             "expected shared timeout rather than 4x serialized delays, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn address_brackets_ipv6_once_and_prune_drops_idle_slots() {
+        assert_eq!(address(&Target::new("::1", 443)), "[::1]:443");
+        assert_eq!(address(&Target::new("[::1]", 443)), "[::1]:443");
+        assert_eq!(
+            address(&Target::new("example.com", 8443)),
+            "example.com:8443"
+        );
+
+        let mut map: HashMap<Hysteria2Config, Slot> = HashMap::new();
+        let make_cfg = |port: u16| Hysteria2Config {
+            host: "127.0.0.1".into(),
+            port,
+            auth: "pw".into(),
+            server_name: "localhost".into(),
+            verification: Verification::Unverified,
+            name: String::new(),
+        };
+        let idle = Arc::new(StdMutex::new(SlotState::default()));
+        let in_use = Arc::new(StdMutex::new(SlotState::default()));
+        let held = in_use.clone();
+        map.insert(make_cfg(1001), idle);
+        map.insert(make_cfg(1002), in_use);
+        prune_idle_slots(&mut map);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&make_cfg(1002)));
+        drop(held);
+        prune_idle_slots(&mut map);
+        assert!(map.is_empty());
     }
 }
