@@ -252,11 +252,18 @@ impl ProxyProfile {
     }
 }
 
+pub(crate) fn unbracket_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 pub fn format_endpoint(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
+    let bare = unbracket_host(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{bare}:{port}")
     }
 }
 

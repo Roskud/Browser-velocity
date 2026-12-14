@@ -28,7 +28,7 @@ use tokio::{
 
 use super::{
     hysteria2::Hysteria2Config,
-    model::{format_endpoint, CheckStatus, ProxyKind},
+    model::{format_endpoint, unbracket_host, CheckStatus, ProxyKind},
     vless::VlessConfig,
 };
 use crate::security::Secret;
@@ -314,7 +314,8 @@ impl TlsSettings {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        let bare = unbracket_host(host);
+        let name = rustls::pki_types::ServerName::try_from(bare.to_string())
             .map_err(|_| format!("'{host}' is not a valid TLS server name"))?;
         tokio_rustls::TlsConnector::from(self.config.clone())
             .connect(name, stream)
@@ -484,9 +485,10 @@ pub(super) async fn connect_tcp(
         ));
     }
     let work = async {
-        let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        let bare = unbracket_host(host);
+        let addrs: Vec<SocketAddr> = match bare.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => match tokio::net::lookup_host((host, port)).await {
+            Err(_) => match tokio::net::lookup_host((bare, port)).await {
                 Ok(found) => found.collect(),
                 Err(_) => Vec::new(),
             },
@@ -799,8 +801,10 @@ where
     }
 
     // Connect request. Names go to the proxy unresolved.
-    let mut request = vec![SOCKS_VERSION, 0x01, 0x00];
-    match target.host.parse::<IpAddr>() {
+    let bare = unbracket_host(&target.host);
+    let mut request = Vec::with_capacity(22);
+    request.extend_from_slice(&[SOCKS_VERSION, 0x01, 0x00]);
+    match bare.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => {
             request.push(0x01);
             request.extend_from_slice(&v4.octets());
@@ -810,7 +814,7 @@ where
             request.extend_from_slice(&v6.octets());
         }
         Err(_) => {
-            let name = target.host.as_bytes();
+            let name = bare.as_bytes();
             if name.is_empty() || name.len() > 255 {
                 return Err(ConnectError::target(
                     FailureKind::Dns,
@@ -843,8 +847,11 @@ where
         _ => return Err(not_socks()),
     };
     if address_len > 0 || reply[1] == 0 {
-        let mut bound = vec![0u8; address_len + 2];
-        stream.read_exact(&mut bound).await.map_err(io_error)?;
+        let mut bound = [0u8; 257];
+        stream
+            .read_exact(&mut bound[..address_len + 2])
+            .await
+            .map_err(io_error)?;
     }
     match reply[1] {
         0x00 => Ok(()),
@@ -1591,5 +1598,39 @@ mod tests {
         let header = up.proxy_authorization().unwrap();
         assert_eq!(header.expose(), "Basic YWxpY2U6aHVudGVyMg==");
         assert!(!format!("{header:?}").contains("YWxp"));
+    }
+
+    #[tokio::test]
+    async fn bracketed_ipv6_hosts_are_not_double_bracketed_or_sent_as_domains() {
+        assert_eq!(format_endpoint("::1", 443), "[::1]:443");
+        assert_eq!(format_endpoint("[::1]", 443), "[::1]:443");
+        assert_eq!(
+            Target::new("[2001:db8::1]", 8443).authority(),
+            "[2001:db8::1]:8443"
+        );
+
+        // Verify socks5_connect encodes `[2001:db8::1]` as ATYP=0x04 (IPv6),
+        // never ATYP=0x03 (domain name).
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let up = upstream(ProxyKind::Socks5, 1080, None);
+        let target = Target::new("[2001:db8::1]", 443);
+        let peer = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            server.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 22];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[0..4], [0x05, 0x01, 0x00, 0x04]);
+            let expected: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+            assert_eq!(&req[4..20], &expected.octets());
+            assert_eq!(&req[20..22], &443u16.to_be_bytes());
+            // Reply with success + IPv4 bound address 0.0.0.0:0.
+            server
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        socks5_connect(&mut client, &up, &target).await.unwrap();
+        peer.await.unwrap();
     }
 }
