@@ -456,6 +456,7 @@ pub fn create_ui_view(
             }
         }),
         net: Default::default(),
+        adopt_popup: None,
     };
     let view = cef_view::ContentView::create_with(
         hwnd_of(parent.window),
@@ -850,6 +851,7 @@ mod tests {
             navigation: Box::new(|_| false),
             shortcuts: Box::new(|_| false),
             net: Default::default(),
+            adopt_popup: None,
         };
         let page = cef_view::ContentView::prepare(owner, false);
         *state.page.borrow_mut() = page.downgrade();
@@ -938,11 +940,61 @@ pub fn create_content_view(
     create_page_view(parent, context, spec, sink, None, Vec::new())
 }
 
+thread_local! {
+    /// Popup views prepared synchronously inside CEF's `on_before_popup` and
+    /// waiting for `BrowserWindow` to attach them on the very next event turn.
+    static PENDING_POPUPS: RefCell<HashMap<u64, ContentView>> = RefCell::default();
+    static NEXT_POPUP_TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Claims a popup view stashed during `on_before_popup`.
+pub fn take_pending_popup(token: u64) -> Option<ContentView> {
+    PENDING_POPUPS.with(|pending| pending.borrow_mut().remove(&token))
+}
+
+/// Blueprint shared by a regular content tab so `window.open()` popups it
+/// spawns inherit the exact same context, scripts, and runtime style.
+#[derive(Clone)]
+struct PopupBlueprint {
+    context_name: String,
+    settings: ContentSettings,
+    flavor: UrlFlavor,
+    private: bool,
+    live: Rc<std::cell::Cell<usize>>,
+    options: Options,
+}
+
+fn client_bounds_of(hwnd: isize) -> Pixels {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::GetClientRect,
+    };
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is the parent window of the tab.
+    let ok = unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rect).is_ok() };
+    if ok && rect.right > rect.left && rect.bottom > rect.top {
+        Pixels {
+            x: 0,
+            y: 0,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        }
+    } else {
+        Pixels {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+}
+
 /// A popup shares tab downloads and network policy, but its main frame and
 /// IPC are restricted to the extension whose toolbar button opened it.
 /// Bind one document's navigation, downloads and network policy independently
 /// of who initiates browser creation. A web-initiated view must not inherit
 /// the opener's navigation attribution or pending callbacks.
+#[allow(clippy::too_many_arguments)]
 fn page_owner(
     parent_hwnd: isize,
     context_name: &str,
@@ -951,6 +1003,7 @@ fn page_owner(
     initial_url: Option<&str>,
     sink: ViewSink,
     extension: Option<&str>,
+    popup: Option<PopupBlueprint>,
 ) -> (Owner, Rc<ContentShared>, Rc<TabState>) {
     use crate::security::attribution::Attribution;
     let shared = Rc::new(ContentShared {
@@ -984,10 +1037,84 @@ fn page_owner(
         let nav_sink = sink.clone();
         let dl_shared = shared.clone();
         let dl_sink = sink.clone();
-        let keys_sink = sink;
+        let keys_sink = sink.clone();
+        let popup_sink = sink;
+        let popup_shared = shared.clone();
+        let popup_state = state.clone();
         let blocked = state.blocked.clone();
         let ipc_extension = extension.map(str::to_owned);
         let nav_extension = ipc_extension.clone();
+        let adopt_popup: Option<cef_view::AdoptPopup> = if extension.is_none() {
+            popup.map(|bp| -> cef_view::AdoptPopup {
+                Box::new(move |url, mode| {
+                    // Never give an external page a `window.opener` reference
+                    // back to an internal `velocity://` or local document.
+                    if !crate::navigation::is_web_url(&popup_shared.current_url.borrow()) {
+                        return None;
+                    }
+                    let parent_hwnd = popup_state.parent_hwnd.get();
+                    if parent_hwnd == 0 {
+                        return None;
+                    }
+                    if PENDING_POPUPS.with(|pending| pending.borrow().len() >= 4) {
+                        return None;
+                    }
+                    let child_id = crate::webview::events::next_view_id();
+                    let child_sink = popup_sink.fork_for_view(child_id)?;
+                    // Pass `initial_url: None` so the popup's navigation is
+                    // always attributed as page-initiated, never browser-initiated.
+                    let (child_owner, child_shared, child_state) = page_owner(
+                        parent_hwnd,
+                        &bp.context_name,
+                        &bp.settings,
+                        bp.flavor,
+                        None,
+                        child_sink,
+                        None,
+                        Some(bp.clone()),
+                    );
+                    let child_view = cef_view::ContentView::prepare(child_owner, false);
+                    *child_state.page.borrow_mut() = child_view.downgrade();
+                    let host_view = ContentView {
+                        id: child_id,
+                        view: child_view.clone(),
+                        shared: child_shared,
+                        _live: super::common::LiveView::new(&bp.live),
+                        state: child_state,
+                        visible: std::cell::Cell::new(false),
+                        layout_epoch: std::cell::Cell::new(0),
+                        _private: bp.private.then(PrivateTab::new),
+                    };
+                    let token = NEXT_POPUP_TOKEN.with(|next| {
+                        let current = next.get();
+                        next.set(current.wrapping_add(1).max(1));
+                        current
+                    });
+                    PENDING_POPUPS.with(|pending| {
+                        pending.borrow_mut().insert(token, host_view);
+                    });
+                    popup_sink.send(ViewEvent::PopupAttached {
+                        token,
+                        url: if url.is_empty() {
+                            "about:blank".to_string()
+                        } else {
+                            url.to_string()
+                        },
+                        mode,
+                    });
+                    let mut options = bp.options.clone();
+                    options.visible = false;
+                    Some(cef_view::AdoptedPopup {
+                        view: child_view,
+                        parent: parent_hwnd,
+                        bounds: client_bounds_of(parent_hwnd),
+                        options,
+                    })
+                })
+            })
+        } else {
+            None
+        };
         Owner {
             events: Box::new(move |event| {
                 if let (
@@ -1086,6 +1213,7 @@ fn page_owner(
                     && !crate::proxy::front::is_started(),
                 ..Default::default()
             }),
+            adopt_popup,
         }
     };
     (owner, shared, state)
@@ -1101,6 +1229,67 @@ fn create_page_view(
     // start (an extension window's `chrome.windows`).
     extra_scripts: Vec<String>,
 ) -> Result<ContentView> {
+    let options = Options {
+        // Chrome's runtime for an extension's window, and for the tabs
+        // of a profile where an extension runs: chrome.tabs, sendMessage
+        // and the rest of what an extension asks about tabs know only
+        // pages of Chrome's runtime. A private tab runs none. (What the
+        // self-test once took for such tabs going around a proxy was an
+        // ordinary tab's own icon request, counted with the proxy's, and
+        // WebRTC before its policy was the profile's.)
+        // Only where an extension runs: a tab of Chrome's runtime costs
+        // the browser more while idle (services of Chrome's per tab).
+        chrome_style: extension.is_some()
+            || (context.extensions && spec.settings.extensions_run && !spec.private),
+        visible: spec.visible,
+        background: if extension.is_some() {
+            EXTENSION_BACKGROUND
+        } else {
+            spec.settings.appearance.background()
+        },
+        player_exceptions: if extension.is_none() {
+            spec.settings.filter.player_exceptions()
+        } else {
+            None
+        },
+        document_scripts: {
+            let mut scripts = Vec::new();
+            if extension.is_some() {
+                scripts.push(extension_popup::FOCUS_SCRIPT.to_string());
+            }
+            scripts.extend(extra_scripts);
+            // WebRTC kept to the proxy where the context promises it
+            // (the engine's switch is the profile's, one for all).
+            if context.webrtc_guarded {
+                scripts.push(WEBRTC_GUARD.to_string());
+            }
+            // The password helper, from the document's start: it checks
+            // itself that it runs once, in a web page's top frame.
+            if spec.settings.password_assist {
+                scripts.push(crate::passwords::assist::page_script(!spec.private));
+            }
+            // Link Peek and Smart Selection, for an ordinary tab (not an
+            // extension's window): the script checks itself that it
+            // runs once, in a web page's top frame.
+            if extension.is_none() {
+                if let Some(script) = &spec.settings.page_tools {
+                    scripts.push(script.clone());
+                }
+            }
+            scripts
+        },
+    };
+    let popup = extension.is_none().then(|| PopupBlueprint {
+        context_name: context.name.clone(),
+        settings: spec.settings.clone(),
+        flavor: spec.flavor,
+        private: spec.private,
+        live: context.live.clone(),
+        options: Options {
+            visible: false,
+            ..options.clone()
+        },
+    });
     let (owner, shared, state) = page_owner(
         hwnd_of(parent.window),
         &context.name,
@@ -1109,6 +1298,7 @@ fn create_page_view(
         spec.url.as_deref(),
         sink,
         extension.as_deref(),
+        popup,
     );
     let url = spec.url.clone().unwrap_or_else(|| "about:blank".into());
     let request_context = context_of(context, spec.private)?;
@@ -1131,56 +1321,7 @@ fn create_page_view(
         &url,
         &request_context,
         owner,
-        Options {
-            // Chrome's runtime for an extension's window, and for the tabs
-            // of a profile where an extension runs: chrome.tabs, sendMessage
-            // and the rest of what an extension asks about tabs know only
-            // pages of Chrome's runtime. A private tab runs none. (What the
-            // self-test once took for such tabs going around a proxy was an
-            // ordinary tab's own icon request, counted with the proxy's, and
-            // WebRTC before its policy was the profile's.)
-            // Only where an extension runs: a tab of Chrome's runtime costs
-            // the browser more while idle (services of Chrome's per tab).
-            chrome_style: extension.is_some()
-                || (context.extensions && spec.settings.extensions_run && !spec.private),
-            visible: spec.visible,
-            background: if extension.is_some() {
-                EXTENSION_BACKGROUND
-            } else {
-                spec.settings.appearance.background()
-            },
-            player_exceptions: if extension.is_none() {
-                spec.settings.filter.player_exceptions()
-            } else {
-                None
-            },
-            document_scripts: {
-                let mut scripts = Vec::new();
-                if extension.is_some() {
-                    scripts.push(extension_popup::FOCUS_SCRIPT.to_string());
-                }
-                scripts.extend(extra_scripts);
-                // WebRTC kept to the proxy where the context promises it
-                // (the engine's switch is the profile's, one for all).
-                if context.webrtc_guarded {
-                    scripts.push(WEBRTC_GUARD.to_string());
-                }
-                // The password helper, from the document's start: it checks
-                // itself that it runs once, in a web page's top frame.
-                if spec.settings.password_assist {
-                    scripts.push(crate::passwords::assist::page_script(!spec.private));
-                }
-                // Link Peek and Smart Selection, for an ordinary tab (not an
-                // extension's window): the script checks itself that it
-                // runs once, in a web page's top frame.
-                if extension.is_none() {
-                    if let Some(script) = &spec.settings.page_tools {
-                        scripts.push(script.clone());
-                    }
-                }
-                scripts
-            },
-        },
+        options,
     );
     *state.page.borrow_mut() = view.downgrade();
     // A plan left before the context had a view is carried out now. A

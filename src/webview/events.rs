@@ -6,6 +6,14 @@ use crate::browser::Command;
 /// Identifier of a WebView, unique within the process.
 pub type ViewId = u64;
 
+/// Allocates a process-wide unique [`ViewId`], safe to call from both the
+/// shell and CEF's `on_before_popup` hook on the main thread.
+pub fn next_view_id() -> ViewId {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// How a page or user gesture asked to open a URL outside the current tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpenMode {
@@ -141,6 +149,14 @@ pub enum ViewEvent {
     NewWindow {
         url: String,
         user_gesture: bool,
+        mode: OpenMode,
+    },
+    /// A user-initiated `window.open()` popup was adopted directly as a child
+    /// browser so `window.opener` and `postMessage` keep working (OAuth, 3DS).
+    /// Claim the stashed view via `webview::host::take_pending_popup(token)`.
+    PopupAttached {
+        token: u64,
+        url: String,
         mode: OpenMode,
     },
     Favicon {

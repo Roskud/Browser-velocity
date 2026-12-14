@@ -329,6 +329,7 @@ impl Job {
                 proxy_login: Some(login),
                 ..NetPolicy::default()
             }),
+            adopt_popup: None,
         };
         let view = ContentView::create_with(
             self.parent,
@@ -364,6 +365,7 @@ impl Job {
             navigation: Box::new(|request| request.url.starts_with(MANAGER_URL)),
             shortcuts: Box::new(|_| false),
             net: std::sync::Arc::new(NetPolicy::default()),
+            adopt_popup: None,
         };
         let view = ContentView::create_with(
             self.parent,
@@ -671,6 +673,7 @@ impl Job {
             navigation: Box::new(move |request| request.url == own),
             shortcuts: Box::new(|_| false),
             net: std::sync::Arc::new(NetPolicy::default()),
+            adopt_popup: None,
         };
         let view = ContentView::create_with(
             self.parent,

@@ -252,6 +252,7 @@ pub fn run(report: &Path) -> i32 {
                 })),
                 ..Default::default()
             }),
+            adopt_popup: None,
         }
     };
     let url = format!("http://127.0.0.1:{port}/page");
@@ -372,6 +373,7 @@ pub fn run(report: &Path) -> i32 {
                 navigation: Box::new(|_| true),
                 shortcuts: Box::new(|_| false),
                 net: Default::default(),
+                adopt_popup: None,
             },
             super::view::Options {
                 chrome_style,
@@ -698,6 +700,7 @@ fn check_early_close(
                         refuse_network: true,
                         ..Default::default()
                     }),
+                    adopt_popup: None,
                 },
                 super::view::Options {
                     chrome_style,

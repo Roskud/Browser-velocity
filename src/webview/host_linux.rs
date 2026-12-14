@@ -965,6 +965,11 @@ impl ContentView {
     }
 }
 
+/// WebKitGTK does not adopt CEF-style `on_before_popup` views.
+pub fn take_pending_popup(_token: u64) -> Option<ContentView> {
+    None
+}
+
 /// Puts text on the system clipboard (the bar of a selection).
 pub fn copy_text(text: &str) {
     let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);

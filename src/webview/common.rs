@@ -70,15 +70,43 @@ pub struct Parent<'a> {
 
 /// Delivers a WebView's events to the browser.
 #[derive(Clone)]
-pub struct ViewSink(Rc<dyn Fn(ViewEvent)>);
+pub struct ViewSink {
+    deliver: Rc<dyn Fn(ViewEvent)>,
+    fork: Option<Rc<dyn Fn(ViewId) -> ViewSink>>,
+}
 
 impl ViewSink {
     pub fn new(deliver: impl Fn(ViewEvent) + 'static) -> ViewSink {
-        ViewSink(Rc::new(deliver))
+        ViewSink {
+            deliver: Rc::new(deliver),
+            fork: None,
+        }
+    }
+
+    /// Creates a sink for `view` that can also fork sibling sinks for child
+    /// popup views routed to the same window event loop.
+    pub fn for_window(view: ViewId, deliver_for: impl Fn(ViewId, ViewEvent) + 'static) -> ViewSink {
+        let shared: Rc<dyn Fn(ViewId, ViewEvent)> = Rc::new(deliver_for);
+        fn make(view: ViewId, shared: Rc<dyn Fn(ViewId, ViewEvent)>) -> ViewSink {
+            let deliver_shared = shared.clone();
+            let fork_shared = shared;
+            ViewSink {
+                deliver: Rc::new(move |event| (deliver_shared)(view, event)),
+                fork: Some(Rc::new(move |child_view| {
+                    make(child_view, fork_shared.clone())
+                })),
+            }
+        }
+        make(view, shared)
+    }
+
+    /// Creates a sibling sink for a newly adopted popup view, if supported.
+    pub fn fork_for_view(&self, view: ViewId) -> Option<ViewSink> {
+        self.fork.as_ref().map(|make| make(view))
     }
 
     pub fn send(&self, event: ViewEvent) {
-        (self.0)(event)
+        (self.deliver)(event)
     }
 }
 
@@ -591,5 +619,30 @@ mod tests {
                 user_initiated: false,
             }
         );
+    }
+
+    #[test]
+    fn view_sink_forks_sibling_views_recursively() {
+        let seen: Rc<RefCell<Vec<(ViewId, String)>>> = Rc::default();
+        let captured = seen.clone();
+        let parent = ViewSink::for_window(10, move |view, event| {
+            if let ViewEvent::TitleChanged(title) = event {
+                captured.borrow_mut().push((view, title));
+            }
+        });
+        let child = parent.fork_for_view(20).expect("window sink forks");
+        let grandchild = child.fork_for_view(30).expect("child sink forks too");
+        parent.send(ViewEvent::TitleChanged("parent".into()));
+        child.send(ViewEvent::TitleChanged("child".into()));
+        grandchild.send(ViewEvent::TitleChanged("grandchild".into()));
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (10, "parent".to_string()),
+                (20, "child".to_string()),
+                (30, "grandchild".to_string()),
+            ]
+        );
+        assert!(ViewSink::new(|_| {}).fork_for_view(99).is_none());
     }
 }

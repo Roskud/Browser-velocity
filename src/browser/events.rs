@@ -150,6 +150,9 @@ impl BrowserWindow {
     /// Entry point for everything a WebView of this window reports.
     pub fn on_view_event(&mut self, core: &mut Core, view: ViewId, event: ViewEvent) {
         let Some(role) = self.role_of(view) else {
+            if let ViewEvent::PopupAttached { token, .. } = event {
+                drop(crate::webview::host::take_pending_popup(token));
+            }
             return;
         };
         if role == ViewRole::ExtensionPopup {
@@ -525,6 +528,20 @@ impl BrowserWindow {
                     self.open_url(core, &url, disposition, Some(id));
                 } else if navigation::is_web_url(&url) {
                     self.note_blocked_popup(id, url);
+                }
+            }
+            ViewEvent::PopupAttached { token, url, mode } => {
+                let Some(popup_view) = crate::webview::host::take_pending_popup(token) else {
+                    return;
+                };
+                if self.popup_allowance(id) {
+                    let activate = mode != crate::webview::events::OpenMode::Background;
+                    self.open_attached_popup(core, &url, popup_view, activate, id);
+                } else {
+                    drop(popup_view);
+                    if navigation::is_web_url(&url) {
+                        self.note_blocked_popup(id, url);
+                    }
                 }
             }
             ViewEvent::Favicon { data_url } => {

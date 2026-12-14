@@ -488,18 +488,18 @@ impl Core {
     }
 
     pub fn allocate_view_id(&mut self) -> ViewId {
-        let id = self.next_view_id;
-        self.next_view_id += 1;
+        let id = crate::webview::events::next_view_id();
+        self.next_view_id = id + 1;
         id
     }
 
     /// Event sink for a WebView: posts its events to the event loop.
     pub fn sink(&self, window: WindowId, view: ViewId) -> ViewSink {
         let events = self.events.clone();
-        ViewSink::new(move |event: ViewEvent| {
+        ViewSink::for_window(view, move |view_id, event: ViewEvent| {
             let _ = events.send_event(UserEvent::View {
                 window,
-                view,
+                view: view_id,
                 event,
             });
         })

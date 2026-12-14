@@ -840,6 +840,8 @@ impl App {
                 }
                 if let Some(win) = self.windows.get_mut(&window) {
                     win.on_view_event(&mut self.core, view, event);
+                } else if let ViewEvent::PopupAttached { token, .. } = event {
+                    drop(crate::webview::host::take_pending_popup(token));
                 }
             }
             UserEvent::Reply {

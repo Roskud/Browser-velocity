@@ -1315,6 +1315,45 @@ impl BrowserWindow {
         id
     }
 
+    /// Attaches a CEF popup view adopted inside `on_before_popup` (preserving
+    /// `window.opener` and `postMessage` for OAuth/3DS flows) as a normal tab.
+    pub fn open_attached_popup(
+        &mut self,
+        core: &mut Core,
+        display_url: &str,
+        view: ContentView,
+        activate: bool,
+        opener: TabId,
+    ) -> TabId {
+        let context = self.context_of(Some(opener));
+        let id = self.strip.allocate_id();
+        let mut tab = Tab::new(id, display_url);
+        tab.opener = Some(opener);
+        tab.context = context;
+        tab.last_active_ms = now_ms();
+        if let Some(icon) = core.favicon_for_url(display_url) {
+            tab.favicon = Some(icon.clone());
+        }
+        let host = navigation::host_of(display_url);
+        let zoom = core.site_zoom.get(&host).copied().unwrap_or(1.0);
+        tab.zoom = zoom;
+        tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
+        self.strip.insert(tab, InsertAt::AfterOpener(opener), false);
+        core.metrics.count_tab_created();
+        core.view_windows.insert(view.id, self.window.id());
+        let content = self.layout_now().content();
+        view.set_bounds(content);
+        if !view.filters_settled() {
+            core.filter_work = true;
+        }
+        self.install_view(id, view, zoom, false, display_url);
+        if activate {
+            self.activate_tab(core, id);
+        }
+        self.tab_changed();
+        id
+    }
+
     pub fn activate_tab(&mut self, core: &mut Core, id: TabId) {
         if self.strip.get(id).is_none() {
             return;

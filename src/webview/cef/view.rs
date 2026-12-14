@@ -301,6 +301,18 @@ pub struct DownloadOffer {
 /// What becomes of a download the page started.
 pub type DownloadPath = Box<dyn Fn(&DownloadOffer) -> DownloadDecision>;
 
+/// Configuration supplied by the host to adopt a user-initiated `window.open()`
+/// popup directly as a child browser so `window.opener` and `postMessage` work.
+pub struct AdoptedPopup {
+    pub view: ContentView,
+    pub parent: isize,
+    pub bounds: Pixels,
+    pub options: Options,
+}
+
+/// Optional host hook called inside `on_before_popup` for eligible web popups.
+pub type AdoptPopup = Box<dyn Fn(&str, crate::webview::events::OpenMode) -> Option<AdoptedPopup>>;
+
 /// The browser's part: where events go and where downloads are saved.
 pub struct Owner {
     pub events: Box<dyn Fn(ViewEvent)>,
@@ -311,6 +323,8 @@ pub struct Owner {
     pub shortcuts: Shortcuts,
     /// The policy of the network thread: the content filter.
     pub net: Arc<NetPolicy>,
+    /// Optional hook to adopt user-initiated `window.open()` popups as child tabs.
+    pub adopt_popup: Option<AdoptPopup>,
 }
 
 /// A request the content filter stopped (reported from CEF's IO thread).
@@ -818,6 +832,20 @@ fn open_mode_of(disposition: WindowOpenDisposition) -> crate::webview::events::O
     }
 }
 
+/// Whether a CEF `on_before_popup` request is eligible to be adopted directly
+/// as a child browser preserving `window.opener` and `postMessage`.
+fn can_adopt_popup(
+    url: &str,
+    mode: crate::webview::events::OpenMode,
+    user_gesture: bool,
+    no_javascript_access: bool,
+) -> bool {
+    user_gesture
+        && !no_javascript_access
+        && mode != crate::webview::events::OpenMode::NewWindow
+        && (url.is_empty() || url == "about:blank" || crate::navigation::is_web_url(url))
+}
+
 wrap_life_span_handler! {
     struct LifeSpan {
         shared: Rc<Shared>,
@@ -835,17 +863,41 @@ wrap_life_span_handler! {
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
-            _extra_info: Option<&mut Option<DictionaryValue>>,
-            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
+            extra_info: Option<&mut Option<DictionaryValue>>,
+            no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            let url = text(target_url);
+            let mode = open_mode_of(target_disposition);
+            let no_js = no_javascript_access.as_deref().copied().unwrap_or(0) != 0;
+            if can_adopt_popup(&url, mode, user_gesture == 1, no_js) {
+                if let (Some(adopt), Some(win_info), Some(client_slot)) = (
+                    self.shared.owner.adopt_popup.as_ref(),
+                    window_info,
+                    client,
+                ) {
+                    if let Some(adopted) = adopt(&url, mode) {
+                        *win_info = adopted.options.child_window(adopted.parent, adopted.bounds);
+                        if let Some(browser_settings) = settings {
+                            let (r, g, b, a) = adopted.options.background;
+                            browser_settings.background_color = u32::from_be_bytes([a, r, g, b]);
+                        }
+                        if let Some(extra_slot) = extra_info {
+                            *extra_slot = document_scripts(&adopted.options);
+                        }
+                        let made = adopted.view.shared;
+                        *client_slot = Some(ViewClient::new(made.clone(), LifeSpan::new(made)));
+                        return 0;
+                    }
+                }
+            }
             // No window of the engine's: the browser opens the page itself.
             self.shared.send(ViewEvent::NewWindow {
-                url: text(target_url),
+                url,
                 user_gesture: user_gesture == 1,
-                mode: open_mode_of(target_disposition),
+                mode,
             });
             1
         }
@@ -2669,6 +2721,7 @@ mod tests {
             navigation: Box::new(|_| false),
             shortcuts: Box::new(|_| false),
             net: Default::default(),
+            adopt_popup: None,
         };
         ContentView::prepare(owner, false)
     }
@@ -2833,5 +2886,60 @@ mod tests {
             open_mode_of(WindowOpenDisposition::NEW_POPUP),
             OpenMode::Foreground
         );
+    }
+
+    #[test]
+    fn popup_adoption_requires_user_gesture_js_access_and_safe_url() {
+        use crate::webview::events::OpenMode;
+        assert!(can_adopt_popup(
+            "https://accounts.google.com/o/oauth2/auth",
+            OpenMode::Foreground,
+            true,
+            false
+        ));
+        assert!(can_adopt_popup("", OpenMode::Foreground, true, false));
+        assert!(can_adopt_popup(
+            "about:blank",
+            OpenMode::Foreground,
+            true,
+            false
+        ));
+        // Unasked popups, rel=noopener, Shift+click new windows, and internal/file URLs are not adopted.
+        assert!(!can_adopt_popup(
+            "https://accounts.google.com/",
+            OpenMode::Foreground,
+            false,
+            false
+        ));
+        assert!(!can_adopt_popup(
+            "https://accounts.google.com/",
+            OpenMode::Foreground,
+            true,
+            true
+        ));
+        assert!(!can_adopt_popup(
+            "https://accounts.google.com/",
+            OpenMode::NewWindow,
+            true,
+            false
+        ));
+        assert!(!can_adopt_popup(
+            "file:///C:/Windows/win.ini",
+            OpenMode::Foreground,
+            true,
+            false
+        ));
+        assert!(!can_adopt_popup(
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/options.html",
+            OpenMode::Foreground,
+            true,
+            false
+        ));
+        assert!(!can_adopt_popup(
+            "velocity://settings",
+            OpenMode::Foreground,
+            true,
+            false
+        ));
     }
 }
