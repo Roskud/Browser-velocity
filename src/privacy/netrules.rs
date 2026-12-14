@@ -252,7 +252,7 @@ fn host_span(url: &str) -> Option<(usize, usize)> {
 
 /// Does `host` match a `$domain=` entry (exact domain, subdomain, or an entity
 /// wildcard like `yandex.*` / `google.*`)?
-fn host_matches_domain(host: &str, domain: &str) -> bool {
+pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     if let Some(stem) = domain.strip_suffix(".*") {
         if stem.is_empty() || stem.contains('*') {
             return false;
@@ -278,7 +278,7 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
 
 /// Accepts a single-label TLD (`ru`, `com`) or a common two-label public
 /// suffix (`co.uk`, `com.tr`, `com.ua`, `org.ru`) for entity domains (`site.*`).
-fn is_entity_tld(tld: &str) -> bool {
+pub(crate) fn is_entity_tld(tld: &str) -> bool {
     if tld.is_empty() {
         return false;
     }

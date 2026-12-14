@@ -15,6 +15,8 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use super::netrules::{host_matches_domain, is_entity_tld};
+
 /// The longest selector kept.
 const MAX_SELECTOR: usize = 512;
 /// The most selectors kept, all sites together.
@@ -24,10 +26,14 @@ pub const MAX_COSMETIC: usize = 200_000;
 pub struct Cosmetic {
     /// Site -> selectors hidden on its pages.
     hide: HashMap<Box<str>, Vec<Box<str>>>,
+    /// Entity stem (`yandex` from `yandex.*`) -> selectors hidden on any TLD.
+    entity_hide: HashMap<Box<str>, Vec<Box<str>>>,
     /// Site -> selectors not hidden on its pages after all.
     unhide: HashMap<Box<str>, HashSet<Box<str>>>,
+    /// Entity stem (`yandex` from `yandex.*#@#...`) -> selectors not hidden.
+    entity_unhide: HashMap<Box<str>, HashSet<Box<str>>>,
     /// Selectors kept for a site, but not for some of its subdomains:
-    /// (selector, the subdomains it is not for).
+    /// (selector, the subdomains or entity domains it is not for).
     except_on: HashMap<Box<str>, Vec<Box<str>>>,
     count: usize,
 }
@@ -43,22 +49,44 @@ fn safe_selector(selector: &str) -> bool {
         && !selector.starts_with('+')
         && !selector.starts_with('^')
         && !selector.contains(":-abp-")
+        && !selector.contains(":contains(")
         && !selector.contains(":has-text(")
         && !selector.contains(":xpath(")
         && !selector.contains(":style(")
         && !selector.contains(":remove(")
+        && !selector.contains(":remove-attr(")
+        && !selector.contains(":remove-class(")
         && !selector.contains(":matches-")
         && !selector.contains(":upward(")
+        && !selector.contains(":nth-ancestor(")
+        && !selector.contains(":others(")
         && !selector.contains(":watch-attr(")
         && !selector.contains(":min-text-length(")
 }
 
 fn valid_site(site: &str) -> bool {
-    !site.is_empty()
-        && site.len() <= 253
-        && site
+    if site.is_empty() || site.len() > 253 {
+        return false;
+    }
+    let check = match site.strip_suffix(".*") {
+        Some(stem) if !stem.is_empty() => stem,
+        Some(_) => return false,
+        None => site,
+    };
+    !check.starts_with('.')
+        && !check.ends_with('.')
+        && check
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'*')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Entity stems (`yandex` from `music.yandex.ru`, `google` from `www.google.co.uk`)
+/// for matching `site.*` cosmetic rules without allocating.
+fn entity_stems(host: &str) -> impl Iterator<Item = &str> {
+    suffixes(host).filter_map(|suffix| {
+        let (stem, tld) = suffix.split_once('.')?;
+        (!stem.is_empty() && is_entity_tld(tld)).then_some(stem)
+    })
 }
 
 /// The site and each domain above it: `a.b.example` -> `a.b.example`,
@@ -116,14 +144,29 @@ impl Cosmetic {
             }
         }
         for site in on {
-            let site: Box<str> = site.into();
-            if exception {
-                self.unhide
-                    .entry(site)
-                    .or_default()
-                    .insert(selector.clone());
+            if let Some(stem) = site.strip_suffix(".*") {
+                let stem: Box<str> = stem.into();
+                if exception {
+                    self.entity_unhide
+                        .entry(stem)
+                        .or_default()
+                        .insert(selector.clone());
+                } else {
+                    self.entity_hide
+                        .entry(stem)
+                        .or_default()
+                        .push(selector.clone());
+                }
             } else {
-                self.hide.entry(site).or_default().push(selector.clone());
+                let site: Box<str> = site.into();
+                if exception {
+                    self.unhide
+                        .entry(site)
+                        .or_default()
+                        .insert(selector.clone());
+                } else {
+                    self.hide.entry(site).or_default().push(selector.clone());
+                }
             }
             self.count += 1;
         }
@@ -146,26 +189,32 @@ impl Cosmetic {
         } else {
             Cow::Borrowed(trimmed)
         };
-        if !suffixes(&host).any(|site| self.hide.contains_key(site)) {
+        let has_exact = suffixes(&host).any(|site| self.hide.contains_key(site));
+        let has_entity = !self.entity_hide.is_empty()
+            && entity_stems(&host).any(|stem| self.entity_hide.contains_key(stem));
+        if !has_exact && !has_entity {
             return Vec::new();
         }
-        let unhidden: HashSet<&str> = suffixes(&host)
+        let mut unhidden: HashSet<&str> = suffixes(&host)
             .filter_map(|site| self.unhide.get(site))
             .flat_map(|set| set.iter().map(|s| &**s))
             .collect();
+        if !self.entity_unhide.is_empty() {
+            unhidden.extend(
+                entity_stems(&host)
+                    .filter_map(|stem| self.entity_unhide.get(stem))
+                    .flat_map(|set| set.iter().map(|s| &**s)),
+            );
+        }
         let excepted = |selector: &str| {
-            self.except_on.get(selector).is_some_and(|sites| {
-                sites.iter().any(|site| {
-                    host.as_ref() == &**site
-                        || host
-                            .strip_suffix(&**site)
-                            .is_some_and(|rest| rest.ends_with('.'))
-                })
-            })
+            self.except_on
+                .get(selector)
+                .is_some_and(|sites| sites.iter().any(|site| host_matches_domain(&host, site)))
         };
         let mut seen = HashSet::new();
         suffixes(&host)
             .filter_map(|site| self.hide.get(site))
+            .chain(entity_stems(&host).filter_map(|stem| self.entity_hide.get(stem)))
             .flat_map(|selectors| selectors.iter().map(|s| &**s))
             .filter(|selector| !unhidden.contains(selector) && !excepted(selector))
             .filter(|selector| seen.insert(*selector))
@@ -293,5 +342,33 @@ mod tests {
         assert_eq!(c.except_on.get(".promo").map(Vec::len), Some(1));
         assert_eq!(c.selectors_for("a.example"), vec![".promo"]);
         assert!(c.selectors_for("sub.a.example").is_empty());
+    }
+
+    #[test]
+    fn entity_domains_and_procedural_filtering_work() {
+        let c = cosmetic(&[
+            "yandex.*##.direct-ad",
+            "yandex.*,~music.yandex.ru##.promo-bar",
+            "yandex.com.tr#@#.direct-ad",
+            "google.*##.commercial-unit",
+            // Invalid wildcards and AdGuard/uBlock procedural pseudo-classes are ignored.
+            "*##.generic",
+            "a*b.com##.bad",
+            "example.com##.ad:contains(Promo)",
+            "example.com##.ad:remove-attr(href)",
+            "example.com##.ad:nth-ancestor(2)",
+        ]);
+        assert_eq!(
+            c.selectors_for("yandex.ru"),
+            vec![".direct-ad", ".promo-bar"]
+        );
+        assert_eq!(c.selectors_for("music.yandex.ru"), vec![".direct-ad"]);
+        assert_eq!(c.selectors_for("yandex.com.tr"), vec![".promo-bar"]);
+        assert_eq!(
+            c.selectors_for("www.google.co.uk"),
+            vec![".commercial-unit"]
+        );
+        assert!(c.selectors_for("notyandex.ru").is_empty());
+        assert!(c.selectors_for("example.com").is_empty());
     }
 }
