@@ -156,10 +156,13 @@ pub async fn download_range(
 /// Does a `Content-Range` value (`bytes 100-199/1000`) name exactly the part
 /// asked for?
 fn content_range_is(value: &str, start: u64, len: usize) -> bool {
-    let Some(rest) = value.trim().strip_prefix("bytes ") else {
+    let Some((unit, rest)) = value.trim().split_once(char::is_whitespace) else {
         return false;
     };
-    let Some((range, _total)) = rest.split_once('/') else {
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return false;
+    }
+    let Some((range, total)) = rest.trim().split_once('/') else {
         return false;
     };
     let Some((first, last)) = range.split_once('-') else {
@@ -168,7 +171,16 @@ fn content_range_is(value: &str, start: u64, len: usize) -> bool {
     let (Ok(first), Ok(last)) = (first.trim().parse::<u64>(), last.trim().parse::<u64>()) else {
         return false;
     };
-    first == start && last.checked_sub(first).map(|n| n + 1) == Some(len as u64)
+    let total = total.trim();
+    if total != "*" {
+        let Ok(total_len) = total.parse::<u64>() else {
+            return false;
+        };
+        if last >= total_len {
+            return false;
+        }
+    }
+    first == start && last.checked_sub(first).and_then(|n| n.checked_add(1)) == Some(len as u64)
 }
 
 /// Like [`download`], for a file that must have the hash `pin` names - and
@@ -466,6 +478,13 @@ mod tests {
         assert!(!content_range_is("bytes */1000", 100, 100));
         assert!(!content_range_is("items 100-199/1000", 100, 100));
         assert!(!content_range_is("bytes 199-100/1000", 199, 1));
+        // RFC 9110: range unit is case-insensitive, total must be "*" or > last,
+        // and u64::MAX must not overflow.
+        assert!(content_range_is("Bytes 100-199/1000", 100, 100));
+        assert!(content_range_is("BYTES  0-0/1", 0, 1));
+        assert!(!content_range_is("bytes 100-199/150", 100, 100));
+        assert!(!content_range_is("bytes 100-199/not-a-number", 100, 100));
+        assert!(!content_range_is(&format!("bytes 0-{}/*", u64::MAX), 0, 1));
     }
 
     #[tokio::test]
