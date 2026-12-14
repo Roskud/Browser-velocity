@@ -23,6 +23,13 @@ pub const KINDS: &[&str] = &[
     "local_fonts",
     "midi",
     "window_management",
+    "protected_media",
+    "storage_access",
+    "top_level_storage_access",
+    "pointer_lock",
+    "keyboard_lock",
+    "local_network",
+    "loopback_network",
     "other",
 ];
 
@@ -131,6 +138,26 @@ mod tests {
         assert_eq!(list(&conn).unwrap().len(), 2);
         assert!(!set(&conn, "https://example.com", "external:", true).unwrap());
         assert!(!set(&conn, "https://example.com", "external:ms-msdt", true).unwrap());
+    }
+
+    #[test]
+    fn modern_compatibility_permissions_can_be_stored() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        for kind in [
+            "protected_media",
+            "storage_access",
+            "top_level_storage_access",
+            "pointer_lock",
+            "keyboard_lock",
+            "local_network",
+            "loopback_network",
+        ] {
+            assert!(
+                set(&conn, "https://cinema.example", kind, true).unwrap(),
+                "{kind}"
+            );
+        }
+        assert_eq!(list(&conn).unwrap().len(), 7);
     }
 
     #[test]
