@@ -23,6 +23,8 @@ use std::{
 use serde_json::{json, Value};
 
 use super::App;
+mod real_sites;
+use real_sites::{step_real_sites, RealSitesCheck, REAL_SITES, REAL_SITES_ENV};
 mod websocket;
 use crate::performance::memory::SystemMemory;
 use crate::{
@@ -5964,110 +5966,6 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
         ));
     }
     Poll::Pass(line)
-}
-
-/// The sites of `step_real_sites`: heavy pages of the kinds most used.
-const REAL_SITES: &[&str] = &[
-    "https://en.wikipedia.org/wiki/Web_browser",
-    "https://www.youtube.com/",
-    "https://github.com/",
-    "https://www.reddit.com/",
-];
-/// Set (to anything) where the web can be reached: `step_real_sites` runs.
-const REAL_SITES_ENV: &str = "VELOCITY_SELFTEST_REAL_SITES";
-
-struct RealSitesCheck {
-    index: usize,
-    tab: Option<TabId>,
-    front: TabId,
-    since: Instant,
-    stalls_before: usize,
-    done: Vec<String>,
-}
-
-/// Real, heavy sites open one after another in the tab in front, as a user
-/// opens them: each loads, no page's renderer goes down, and the browser
-/// keeps responding all along.
-fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
-    if std::env::var_os(REAL_SITES_ENV).is_none() {
-        return Poll::Skip(format!(
-            "{REAL_SITES_ENV} is not set: the web is not to be reached"
-        ));
-    }
-    let Some(window) = main_window_id(&app.windows, test.first_tab) else {
-        return Poll::Fail("no window".into());
-    };
-    let core = &mut app.core;
-    let Some(win) = app.windows.get_mut(&window) else {
-        return Poll::Fail("no window".into());
-    };
-    if first {
-        let Some(front) = win.strip.active_id() else {
-            return Poll::Fail("no tab in front".into());
-        };
-        test.real_sites = Some(RealSitesCheck {
-            index: 0,
-            tab: None,
-            front,
-            since: Instant::now(),
-            stalls_before: super::watchdog::stalls().len(),
-            done: Vec::new(),
-        });
-        return Poll::Pending;
-    }
-    let Some(check) = test.real_sites.as_mut() else {
-        return Poll::Fail("the step was not started".into());
-    };
-    let Some(tab) = check.tab else {
-        if check.index >= REAL_SITES.len() {
-            win.activate_tab(core, check.front);
-            let stalls = super::watchdog::stalls();
-            let new_stalls = &stalls[check.stalls_before.min(stalls.len())..];
-            let line = check.done.join("; ");
-            if !new_stalls.is_empty() {
-                return Poll::Fail(format!(
-                    "the browser stopped responding: {}; {line}",
-                    new_stalls.join("; ")
-                ));
-            }
-            return Poll::Pass(line);
-        }
-        check.tab = Some(win.open_tab(
-            core,
-            REAL_SITES[check.index],
-            crate::tabs::InsertAt::End,
-            true,
-            None,
-            crate::tabs::DEFAULT_CONTEXT,
-        ));
-        check.since = Instant::now();
-        return Poll::Pending;
-    };
-    let site = REAL_SITES[check.index];
-    let Some(shown) = win
-        .strip
-        .get(tab)
-        .map(|tab| (tab.loading, tab.state, tab.title.clone()))
-    else {
-        return Poll::Fail(format!("the tab of {site} went"));
-    };
-    if shown.1 == TabState::Crashed {
-        return Poll::Fail(format!("the page's renderer went down on {site}"));
-    }
-    let elapsed = check.since.elapsed();
-    if shown.0 && elapsed < Duration::from_secs(30) {
-        return Poll::Pending;
-    }
-    let host = site.split('/').nth(2).unwrap_or(site);
-    check.done.push(if shown.0 {
-        format!("{host} still loading after 30 s (\"{}\")", shown.2)
-    } else {
-        format!("{host} in {} ms (\"{}\")", elapsed.as_millis(), shown.2)
-    });
-    win.close_tab(core, tab);
-    check.tab = None;
-    check.index += 1;
-    Poll::Pending
 }
 
 struct AfterIdleCheck {
