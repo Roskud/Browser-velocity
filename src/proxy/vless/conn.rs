@@ -1318,7 +1318,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_is_not_there() {
-        let port = testkit::closed_port().await;
+        let (_reservation, port) = testkit::closed_port();
         let config = VlessConfig {
             id: ID,
             host: "127.0.0.1".into(),

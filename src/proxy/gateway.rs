@@ -1672,7 +1672,7 @@ mod tests {
     async fn kill_switch_refuses_instead_of_connecting_directly() {
         let origin = HttpOrigin::start(OriginBehavior::text("must not be reached")).await;
         let echo = testkit::echo_server().await;
-        let dead = testkit::closed_port().await;
+        let (_reservation, dead) = testkit::closed_port();
         let router = Router::new();
         let mut cfg = config(
             ProxyMode::Fixed,
@@ -1711,7 +1711,7 @@ mod tests {
     #[tokio::test]
     async fn without_kill_switch_the_gateway_falls_back_to_direct() {
         let origin = HttpOrigin::start(OriginBehavior::text("direct fallback")).await;
-        let dead = testkit::closed_port().await;
+        let (_reservation, dead) = testkit::closed_port();
         let router = Router::new();
         let mut cfg = config(
             ProxyMode::Fixed,
@@ -1736,7 +1736,7 @@ mod tests {
     #[tokio::test]
     async fn failover_happens_within_the_same_request() {
         let echo = testkit::echo_server().await;
-        let dead = testkit::closed_port().await;
+        let (_reservation, dead) = testkit::closed_port();
         let backup = MockProxy::http(ProxyBehavior::default()).await;
         let router = Router::new();
         let mut cfg = config(
@@ -1763,7 +1763,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_destination_does_not_trigger_failover() {
-        let dead_site = testkit::closed_port().await;
+        let (_reservation, dead_site) = testkit::closed_port();
         let proxy = MockProxy::http(ProxyBehavior::default()).await;
         let backup = MockProxy::http(ProxyBehavior::default()).await;
         let router = Router::new();

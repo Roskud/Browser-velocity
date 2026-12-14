@@ -1079,7 +1079,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_failures_are_attributed_to_the_target() {
-        let port = testkit::closed_port().await;
+        let (_reservation, port) = testkit::closed_port();
         let err = open_tunnel(None, &Target::new("127.0.0.1", port), &tls(), &options())
             .await
             .err()
@@ -1319,7 +1319,7 @@ mod tests {
 
     #[tokio::test]
     async fn dead_and_silent_proxies() {
-        let port = testkit::closed_port().await;
+        let (_reservation, port) = testkit::closed_port();
         let err = open_tunnel(
             Some(&upstream(ProxyKind::Http, port, None)),
             &Target::new("example.com", 443),

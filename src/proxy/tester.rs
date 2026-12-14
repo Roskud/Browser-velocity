@@ -854,7 +854,8 @@ mod tests {
         let origin = HttpOrigin::start(OriginBehavior::text(TRACE)).await;
         let url = "http://check.invalid/";
 
-        let dead = upstream(ProxyKind::Http, testkit::closed_port().await, None);
+        let (_reservation, port) = testkit::closed_port();
+        let dead = upstream(ProxyKind::Http, port, None);
         let result = check(Some(&dead), url, &tls(), TIMEOUT).await;
         assert_eq!((result.ok, result.status), (false, CheckStatus::Refused));
         assert!(result.connect_ms.is_none() && result.external_ip.is_none());
@@ -900,7 +901,7 @@ mod tests {
         assert_eq!(result.status, CheckStatus::ProtocolError);
 
         // The proxy works but cannot reach the service.
-        let dead_site = testkit::closed_port().await;
+        let (_reservation, dead_site) = testkit::closed_port();
         let working = MockProxy::socks5(ProxyBehavior {
             map_all_to: Some(dead_site),
             ..ProxyBehavior::default()

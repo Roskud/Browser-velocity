@@ -2686,11 +2686,11 @@ mod tests {
     fn failover_moves_to_the_backup_and_verifies_it() {
         let mut fx = fixture();
         fx.service.runtime_handle().unwrap();
-        let (echo, origin, backup, dead) = fx.block_on(async {
+        let (echo, origin, backup, (_reservation, dead)) = fx.block_on(async {
             let echo = testkit::echo_server().await;
             let origin = HttpOrigin::start(OriginBehavior::text("ip=203.0.113.50\nloc=SE\n")).await;
             let backup = MockProxy::http(ProxyBehavior::default()).await;
-            (echo, origin, backup, testkit::closed_port().await)
+            (echo, origin, backup, testkit::closed_port())
         });
         let primary = fx.add_proxy(ProxyKind::Http, dead, None);
         let second = fx.add_proxy(ProxyKind::Http, backup.port(), None);
@@ -2746,7 +2746,7 @@ mod tests {
     fn checks_update_the_list_and_the_database() {
         let mut fx = fixture();
         fx.service.runtime_handle().unwrap();
-        let (_origin, proxy, dead) = fx.block_on(async {
+        let (_origin, proxy, (_reservation, dead)) = fx.block_on(async {
             let origin =
                 HttpOrigin::start(OriginBehavior::text("ip=198.51.100.77\nloc=CA\n")).await;
             let proxy = MockProxy::http(ProxyBehavior {
@@ -2754,7 +2754,7 @@ mod tests {
                 ..ProxyBehavior::default()
             })
             .await;
-            (origin, proxy, testkit::closed_port().await)
+            (origin, proxy, testkit::closed_port())
         });
         let good = fx.add_proxy(ProxyKind::Http, proxy.port(), None);
         let bad = fx.add_proxy(ProxyKind::Http, dead, None);
@@ -2815,7 +2815,7 @@ mod tests {
     fn reliability_keeps_dropping_after_it_saturates_at_100_percent() {
         let mut fx = fixture();
         fx.service.runtime_handle().unwrap();
-        let dead = fx.block_on(testkit::closed_port());
+        let (_reservation, dead) = testkit::closed_port();
         let id = fx.add_proxy(ProxyKind::Http, dead, None);
         fx.start();
 

@@ -55,11 +55,15 @@ async fn listen() -> (TcpListener, u16) {
     (listener, port)
 }
 
-/// A port nothing listens on.
-pub async fn closed_port() -> u16 {
-    let (listener, port) = listen().await;
-    drop(listener);
-    port
+/// Keep the port bound but never listen. Dropping a listener before
+/// connecting lets an unrelated parallel test take the port.
+pub fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("create a loopback socket");
+    socket
+        .bind(([127, 0, 0, 1], 0).into())
+        .expect("reserve a port");
+    let port = socket.local_addr().expect("local address").port();
+    (socket, port)
 }
 
 /// Sends back whatever it receives.

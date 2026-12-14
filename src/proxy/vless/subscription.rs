@@ -589,7 +589,7 @@ mod tests {
             fetch(&address, None, &no_roots(), None, None).await,
             Err(FetchError::Status(404))
         );
-        let closed = crate::proxy::testkit::closed_port().await;
+        let (_reservation, closed) = crate::proxy::testkit::closed_port();
         let address = url::Url::parse(&format!("http://127.0.0.1:{closed}/sub")).unwrap();
         let failure = fetch(&address, None, &no_roots(), None, None)
             .await
