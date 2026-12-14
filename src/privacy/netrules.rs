@@ -26,7 +26,7 @@
 //! matches must hold whole), and an address is only tested against the
 //! rules of its own tokens.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::proxy::rules::site_key;
 
@@ -449,6 +449,14 @@ fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
 /// The most rules kept, all lists together.
 pub const MAX_NET_RULES: usize = 400_000;
 
+fn lower_cow(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 impl NetRules {
     /// Adds one line of a list.
     pub fn add_line(&mut self, line: &str) -> Parsed {
@@ -494,9 +502,12 @@ impl NetRules {
     /// Is nothing to be blocked on the page at `page_url` (an exception
     /// with `$document` for it)?
     pub fn page_allowed(&self, page_url: &str, page_host: &str) -> bool {
-        let page_url = page_url.to_ascii_lowercase();
+        if self.documents.is_empty() {
+            return false;
+        }
+        let page_url = lower_cow(page_url);
         self.documents.iter().any(|rule| {
-            rule.matches_url(&page_url) && rule.applies(Kind::Document, false, page_host)
+            rule.applies(Kind::Document, false, page_host) && rule.matches_url(&page_url)
         })
     }
 
@@ -524,7 +535,7 @@ impl NetRules {
         if self.rules.is_empty() {
             return false;
         }
-        let url = url.to_ascii_lowercase();
+        let url = lower_cow(url);
         let third_party = page_host.is_empty() || site_key(request_host) != site_key(page_host);
         let applies =
             |rule: &Rule| rule.applies(kind, third_party, page_host) && rule.matches_url(&url);
@@ -559,7 +570,7 @@ impl NetRules {
         if self.exceptions.is_empty() {
             return false;
         }
-        let url = url.to_ascii_lowercase();
+        let url = lower_cow(url);
         let third_party = page_host.is_empty() || site_key(request_host) != site_key(page_host);
         Self::first_match(
             &self.exceptions,
