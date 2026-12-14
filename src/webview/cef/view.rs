@@ -385,6 +385,20 @@ impl NetPolicy {
             .then_some(page_host)
     }
 
+    /// The effective top-level page URL for content filtering: uses the
+    /// request's `first_party_for_cookies` when present, falling back to the
+    /// tab's recorded `main_url` for sandboxed/opaque frames so per-site shield
+    /// exceptions still apply to them.
+    fn effective_page_url(&self, first_party: &str) -> String {
+        if !first_party.is_empty() {
+            return first_party.to_string();
+        }
+        self.main_url
+            .lock()
+            .map(|url| url.clone())
+            .unwrap_or_default()
+    }
+
     /// Whether a request is stopped. The page a tab opens never is: the user
     /// asked for it.
     pub fn blocks(&self, url: &str, page_url: &str, kind: Kind) -> bool {
@@ -1414,11 +1428,19 @@ wrap_resource_request_handler! {
             if self.net.refuse_network && networked {
                 return ReturnValue::CANCEL;
             }
+            if main_frame {
+                if let Ok(mut main_url) = self.net.main_url.lock() {
+                    *main_url = url.clone();
+                }
+            }
             if !self.net.filter_enabled() {
                 return ReturnValue::CONTINUE;
             }
-            // The top-level site, as the request itself carries it.
-            let page = CefString::from(&request.first_party_for_cookies()).to_string();
+            // The top-level site, as the request itself carries it (or the
+            // tab's main-frame URL for sandboxed/opaque frames).
+            let page = self
+                .net
+                .effective_page_url(&CefString::from(&request.first_party_for_cookies()).to_string());
             if !self.net.blocks(&url, &page, kind) {
                 return ReturnValue::CONTINUE;
             }
@@ -2941,5 +2963,23 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn site_exception_applies_when_first_party_is_empty() {
+        let filter = Arc::new(crate::privacy::FilterShared::default());
+        filter.set_enabled(true);
+        filter.set_site_protection("www.ivi.ru", false);
+        let net = NetPolicy {
+            filter: Some(filter),
+            main_url: std::sync::Mutex::new("https://www.ivi.ru/watch/123".into()),
+            ..Default::default()
+        };
+        let page = net.effective_page_url("");
+        assert_eq!(page, "https://www.ivi.ru/watch/123");
+        assert!(!net.would_block("https://doubleclick.net/pixel.js", &page, Kind::Script));
+        // On a protected page, the same request is still blocked.
+        let other = net.effective_page_url("https://news.example/");
+        assert!(net.would_block("https://doubleclick.net/pixel.js", &other, Kind::Script));
     }
 }
