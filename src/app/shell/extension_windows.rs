@@ -436,15 +436,13 @@ impl App {
     /// the windows asked for.
     pub(crate) fn extension_windows_work(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.open_extension_bridges(target);
-        for id in std::mem::take(&mut self.core.extension_action_clicks) {
-            let tab = self
-                .browser_window_for_extensions()
-                .and_then(|win| win.strip.active())
-                .filter(|tab| tab.url.starts_with("http://") || tab.url.starts_with("https://"))
-                .map(|tab| json!({ "url": tab.url, "title": tab.title, "active": true }))
-                .unwrap_or_else(|| json!({ "active": true }));
-            self.extension_windows
-                .tell(DEFAULT_CONTEXT, &id, "action.onClicked", json!([tab]));
+        for click in std::mem::take(&mut self.core.extension_action_clicks) {
+            self.extension_windows.tell(
+                &click.context,
+                &click.extension,
+                "action.onClicked",
+                json!([click.tab]),
+            );
         }
         for asked in std::mem::take(&mut self.extension_windows.asked) {
             let made = self.make_extension_window(target, &asked);
@@ -1084,18 +1082,19 @@ impl App {
         request: Request,
     ) -> Option<Result<Value, String>> {
         let windows = &self.extension_windows;
+        let belongs = |own: &OwnWindow| own.extension == extension && own.context == context;
         let own = |id: i64| {
             windows
                 .windows
                 .iter()
-                .find(|own| own.id == id && own.extension == extension)
+                .find(|own| own.id == id && belongs(own))
         };
         // Someone else's window: no business of this extension's.
         let others = |id: i64| {
             windows
                 .windows
                 .iter()
-                .any(|own| own.id == id && own.extension != extension)
+                .any(|own| own.id == id && !belongs(own))
         };
         let no_window = |id: i64| Err(format!("No window with id: {id}."));
         Some(match request {
@@ -1171,15 +1170,14 @@ impl App {
                     windows
                         .windows
                         .iter()
-                        .filter(|own| own.extension == extension && wanted(own.kind))
+                        .filter(|own| belongs(own) && wanted(own.kind))
                         .map(|own| rules::window_json(&own.facts(), populate)),
                 );
                 Ok(Value::Array(all))
             }
             Request::GetCurrent { populate, from } => {
                 let caller = windows.windows.iter().find(|own| {
-                    own.extension == extension
-                        && without_fragment(&own.view.url()) == without_fragment(&from)
+                    belongs(own) && without_fragment(&own.view.url()) == without_fragment(&from)
                 });
                 Ok(match caller {
                     Some(own) => rules::window_json(&own.facts(), populate),
@@ -1258,7 +1256,7 @@ impl App {
                 if !windows
                     .windows
                     .iter()
-                    .any(|own| own.tab == id && own.extension == extension) =>
+                    .any(|own| own.tab == id && belongs(own)) =>
             {
                 Err(format!("No tab with id: {id}."))
             }
@@ -1266,12 +1264,16 @@ impl App {
                 let tab = windows
                     .windows
                     .iter()
-                    .find(|own| own.tab == id)
+                    .find(|own| own.tab == id && belongs(own))
                     .and_then(|own| own.facts().tab);
                 Ok(tab.map(|tab| rules::tab_json(&tab)).unwrap_or(Value::Null))
             }
             Request::UpdateTab { id, active } => {
-                let Some(own) = windows.windows.iter().find(|own| own.tab == id) else {
+                let Some(own) = windows
+                    .windows
+                    .iter()
+                    .find(|own| own.tab == id && belongs(own))
+                else {
                     return Some(Err(format!("No tab with id: {id}.")));
                 };
                 if active {
@@ -1289,7 +1291,7 @@ impl App {
                 let window = windows
                     .windows
                     .iter()
-                    .find(|own| own.tab == id)
+                    .find(|own| own.tab == id && belongs(own))
                     .map(|own| own.id);
                 if let Some(window) = window {
                     self.extension_windows
@@ -1301,8 +1303,7 @@ impl App {
                 // A page of one of its windows: that window is its current
                 // one, and the engine's answer (the page itself) stands.
                 let in_own_window = windows.windows.iter().any(|own| {
-                    own.extension == extension
-                        && without_fragment(&own.view.url()) == without_fragment(&from)
+                    belongs(own) && without_fragment(&own.view.url()) == without_fragment(&from)
                 });
                 if in_own_window {
                     return Some(Ok(Value::Null));
@@ -1310,6 +1311,7 @@ impl App {
                 let tab = self
                     .browser_window_for_extensions()
                     .and_then(|win| win.strip.active())
+                    .filter(|tab| tab.context == context)
                     .filter(|tab| {
                         tab.url.starts_with("http://") || tab.url.starts_with("https://")
                     });
@@ -1318,11 +1320,8 @@ impl App {
                     .unwrap_or(Value::Null))
             }
             Request::Tabs { query } => {
-                let mine: Vec<&OwnWindow> = windows
-                    .windows
-                    .iter()
-                    .filter(|own| own.extension == extension)
-                    .collect();
+                let mine: Vec<&OwnWindow> =
+                    windows.windows.iter().filter(|own| belongs(own)).collect();
                 let tabs: Vec<Value> = mine
                     .iter()
                     .map(|own| (own.facts(), own.kind))

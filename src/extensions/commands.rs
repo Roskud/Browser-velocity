@@ -1066,7 +1066,12 @@ pub fn handle(
                     .iter()
                     .any(|ext| ext.id == popup.id && ext.enabled && ext.popup_page.is_none());
             if can_click_action {
-                core.extension_action_clicks.push(popup.id);
+                let Some(tab) = win.strip.active() else {
+                    return Some(Err(CmdError::not_found("no active tab")));
+                };
+                core.extension_action_clicks.push(
+                    crate::app::shell::state::ExtensionClick::from_tab(popup.id, tab),
+                );
                 core.queue(crate::app::shell::state::AppAction::ExtensionWindows);
                 return Some(Ok(Value::Null));
             }

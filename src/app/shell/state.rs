@@ -147,6 +147,28 @@ pub enum TabDestination {
     Window { id: WindowId, index: usize },
 }
 
+/// Capture the target before the event loop can change focus or switch tabs.
+pub struct ExtensionClick {
+    pub extension: String,
+    pub context: String,
+    pub tab: Value,
+}
+
+impl ExtensionClick {
+    pub fn from_tab(extension: String, tab: &crate::tabs::Tab) -> Self {
+        let details = if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
+            json!({ "url": tab.url, "title": tab.title, "active": true })
+        } else {
+            json!({ "active": true })
+        };
+        Self {
+            extension,
+            context: tab.context.clone(),
+            tab: details,
+        }
+    }
+}
+
 /// A download under way, as the toolbar's indicator counts it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveDownload {
@@ -280,7 +302,7 @@ pub struct Core {
     pub extension_icons_sent: u64,
     /// Extensions whose toolbar button was clicked without a `default_popup`,
     /// waiting for `extension_windows` to dispatch `action.onClicked`.
-    pub extension_action_clicks: Vec<String>,
+    pub extension_action_clicks: Vec<ExtensionClick>,
     /// The number the last download was recorded under: the next one is
     /// numbered at once, and written down without the window waiting.
     pub last_download_id: i64,
@@ -1025,6 +1047,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn extension_click_keeps_the_original_route_and_hides_internal_urls() {
+        let mut tab = crate::tabs::Tab::new(1, "https://example.org/");
+        tab.context = "proxy:7".into();
+        let click = ExtensionClick::from_tab("test".into(), &tab);
+        tab.context = crate::tabs::DEFAULT_CONTEXT.into();
+        tab.url = "velocity://settings".into();
+        assert_eq!(click.context, "proxy:7");
+        assert_eq!(click.tab["url"], "https://example.org/");
+        let internal = ExtensionClick::from_tab("test".into(), &tab);
+        assert_eq!(internal.tab, json!({ "active": true }));
+    }
 
     #[test]
     fn resolve_language_prefers_an_explicit_setting_over_the_system_locale() {
