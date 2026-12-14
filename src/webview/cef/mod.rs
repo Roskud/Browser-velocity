@@ -17,6 +17,7 @@ pub mod ipc;
 mod permissions;
 mod scheme;
 pub mod view;
+mod widevine;
 
 use std::{
     cell::Cell,
@@ -1085,6 +1086,7 @@ impl Runtime {
             return Err(StartError::CommandLine);
         }
         start_pump_timer(wake.clone());
+        widevine::ensure_staged(&settings.data_dir);
         let mut app = VelocityApp::new(wake, Arc::new(settings.switches.clone()));
         let cef_settings = Settings {
             // The browser and every sub-process are the same executable; the

@@ -1,0 +1,405 @@
+//! Widevine CDM discovery and staging for CEF on Windows.
+//!
+//! Chromium's `widevine_cdm_component_installer` registers any valid versioned
+//! package already present in `<root_cache_path>\WidevineCdm\<version>\` at
+//! startup without requiring background network traffic. Because Velocity keeps
+//! `--disable-background-networking` enabled for privacy and idle efficiency,
+//! a brand-new profile has no `WidevineCdm` folder of its own.
+//!
+//! On Windows, Microsoft Edge (and often Chrome, Brave, Vivaldi, or Yandex
+//! Browser) already ships a Google-signed `WidevineCdm` component on disk.
+//! Before `cef::initialize`, this module looks for the newest compatible
+//! `WidevineCdm` installed on the machine and stages it into
+//! `<data_dir>\WidevineCdm\<version>\` if that profile does not already have
+//! an equal or newer version.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Maximum `manifest.json` size accepted when inspecting a candidate CDM.
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+
+#[cfg(target_arch = "aarch64")]
+const PLATFORM_DIR: &str = "win_arm64";
+#[cfg(not(target_arch = "aarch64"))]
+const PLATFORM_DIR: &str = "win_x64";
+
+const CDM_BINARY: &str = "widevinecdm.dll";
+const CDM_SIG: &str = "widevinecdm.dll.sig";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Candidate {
+    version: [u32; 4],
+    version_text: String,
+    source_dir: PathBuf,
+}
+
+/// Ensures `<data_dir>\WidevineCdm\<version>\` contains a valid Widevine CDM
+/// package when one is installed on this Windows machine. Failures are logged
+/// and ignored so browser startup is never blocked.
+pub(super) fn ensure_staged(data_dir: &Path) {
+    let target_root = data_dir.join("WidevineCdm");
+    let existing = newest_in_version_dir(&target_root);
+    let mut best: Option<Candidate> = None;
+
+    for root in system_search_roots() {
+        let found = match root.layout {
+            SearchLayout::AppVersionWidevine => newest_in_app_dir(&root.path),
+            SearchLayout::ComponentVersions => newest_in_version_dir(&root.path),
+        };
+        if let Some(candidate) = found {
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.version > current.version)
+            {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    let Some(best) = best else {
+        tracing::debug!("no installed WidevineCdm package found on this system");
+        return;
+    };
+
+    if existing
+        .as_ref()
+        .is_some_and(|current| current.version >= best.version)
+    {
+        return;
+    }
+
+    match stage_candidate(&best, &target_root) {
+        Ok(true) => tracing::info!(
+            version = %best.version_text,
+            source = %best.source_dir.display(),
+            "staged Widevine CDM into CEF data directory"
+        ),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            version = %best.version_text,
+            error = %err,
+            "could not stage Widevine CDM"
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SearchLayout {
+    /// `<root>\<browser_version>\WidevineCdm` (Edge, Chrome, Brave, Vivaldi, Yandex installs).
+    AppVersionWidevine,
+    /// `<root>\<cdm_version>` (`User Data\WidevineCdm` component updater cache).
+    ComponentVersions,
+}
+
+struct SearchRoot {
+    path: PathBuf,
+    layout: SearchLayout,
+}
+
+fn system_search_roots() -> Vec<SearchRoot> {
+    let mut roots = Vec::new();
+    let mut push = |base: Option<PathBuf>, suffix: &str, layout: SearchLayout| {
+        if let Some(base) = base {
+            roots.push(SearchRoot {
+                path: base.join(suffix),
+                layout,
+            });
+        }
+    };
+
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+
+    // System-installed browsers (Edge is pre-installed on Windows 10/11).
+    for base in [pf86.clone(), pf.clone(), local.clone()] {
+        push(
+            base.clone(),
+            r"Microsoft\Edge\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+        push(
+            base.clone(),
+            r"Google\Chrome\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+        push(
+            base.clone(),
+            r"BraveSoftware\Brave-Browser\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+        push(
+            base,
+            r"Vivaldi\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+    }
+    push(
+        local.clone(),
+        r"Yandex\YandexBrowser\Application",
+        SearchLayout::AppVersionWidevine,
+    );
+
+    // Component-updated Widevine caches in user data folders.
+    for suffix in [
+        r"Microsoft\Edge\User Data\WidevineCdm",
+        r"Google\Chrome\User Data\WidevineCdm",
+        r"BraveSoftware\Brave-Browser\User Data\WidevineCdm",
+        r"Vivaldi\User Data\WidevineCdm",
+        r"Yandex\YandexBrowser\User Data\WidevineCdm",
+    ] {
+        push(local.clone(), suffix, SearchLayout::ComponentVersions);
+    }
+
+    roots
+}
+
+fn newest_in_app_dir(app_dir: &Path) -> Option<Candidate> {
+    let entries = fs::read_dir(app_dir).ok()?;
+    let mut best: Option<Candidate> = None;
+    for entry in entries.flatten() {
+        let widevine_dir = entry.path().join("WidevineCdm");
+        if let Some(candidate) = inspect_package(&widevine_dir) {
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.version > current.version)
+            {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+fn newest_in_version_dir(versions_dir: &Path) -> Option<Candidate> {
+    let entries = fs::read_dir(versions_dir).ok()?;
+    let mut best: Option<Candidate> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if let Some(candidate) = inspect_package(&path) {
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.version > current.version)
+            {
+                best = Some(candidate);
+            }
+        }
+    }
+    best
+}
+
+fn parse_version(text: &str) -> Option<[u32; 4]> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut out = [0u32; 4];
+    for (slot, part) in out.iter_mut().zip(parts.iter()) {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse::<u32>().ok()?;
+    }
+    Some(out)
+}
+
+fn inspect_package(dir: &Path) -> Option<Candidate> {
+    let manifest_path = dir.join("manifest.json");
+    let meta = fs::metadata(&manifest_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let binary_path = dir
+        .join("_platform_specific")
+        .join(PLATFORM_DIR)
+        .join(CDM_BINARY);
+    let bin_meta = fs::metadata(&binary_path).ok()?;
+    if !bin_meta.is_file() || bin_meta.len() == 0 {
+        return None;
+    }
+
+    let manifest_text = fs::read_to_string(&manifest_path).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_text).ok()?;
+    if let Some(name) = manifest.get("name").and_then(serde_json::Value::as_str) {
+        if name != "WidevineCdm" {
+            return None;
+        }
+    }
+    let version_text = manifest
+        .get("version")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    let version = parse_version(version_text)?;
+    let interface_versions = manifest
+        .get("x-cdm-interface-versions")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if interface_versions.trim().is_empty() {
+        return None;
+    }
+
+    Some(Candidate {
+        version,
+        version_text: version_text.to_string(),
+        source_dir: dir.to_path_buf(),
+    })
+}
+
+fn stage_candidate(candidate: &Candidate, target_root: &Path) -> std::io::Result<bool> {
+    let final_dir = target_root.join(&candidate.version_text);
+    if inspect_package(&final_dir).is_some() {
+        return Ok(false);
+    }
+    fs::create_dir_all(target_root)?;
+
+    let staging_dir = target_root.join(format!(
+        ".staging-{}-{}",
+        std::process::id(),
+        candidate.version_text
+    ));
+    let _ = fs::remove_dir_all(&staging_dir);
+    let copy_result = copy_package_files(&candidate.source_dir, &staging_dir);
+    if let Err(err) = copy_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    match fs::rename(&staging_dir, &final_dir) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if inspect_package(&final_dir).is_some() {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn copy_package_files(source_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
+    let dest_platform = dest_dir.join("_platform_specific").join(PLATFORM_DIR);
+    fs::create_dir_all(&dest_platform)?;
+
+    fs::copy(
+        source_dir.join("manifest.json"),
+        dest_dir.join("manifest.json"),
+    )?;
+
+    let src_platform = source_dir.join("_platform_specific").join(PLATFORM_DIR);
+    fs::copy(
+        src_platform.join(CDM_BINARY),
+        dest_platform.join(CDM_BINARY),
+    )?;
+
+    let src_sig = src_platform.join(CDM_SIG);
+    if src_sig.is_file() {
+        fs::copy(src_sig, dest_platform.join(CDM_SIG))?;
+    }
+
+    let src_license = source_dir.join("LICENSE");
+    if src_license.is_file() {
+        fs::copy(src_license, dest_dir.join("LICENSE"))?;
+    }
+
+    let src_verified = source_dir.join("_metadata").join("verified_contents.json");
+    if src_verified.is_file() {
+        let dest_meta = dest_dir.join("_metadata");
+        fs::create_dir_all(&dest_meta)?;
+        fs::copy(src_verified, dest_meta.join("verified_contents.json"))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_fake_package(dir: &Path, version: &str, with_sig: bool) {
+        let platform = dir.join("_platform_specific").join(PLATFORM_DIR);
+        fs::create_dir_all(&platform).unwrap();
+        let manifest = serde_json::json!({
+            "manifest_version": 2,
+            "name": "WidevineCdm",
+            "version": version,
+            "x-cdm-module-versions": "4",
+            "x-cdm-interface-versions": "10",
+            "x-cdm-host-versions": "10,11",
+            "x-cdm-codecs": "vp8,vp09,avc1,av01"
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(platform.join(CDM_BINARY), b"fake-cdm-binary").unwrap();
+        if with_sig {
+            fs::write(platform.join(CDM_SIG), b"fake-cdm-sig").unwrap();
+        }
+        fs::write(dir.join("LICENSE"), b"license").unwrap();
+    }
+
+    #[test]
+    fn parse_version_orders_numerically_and_rejects_paths() {
+        assert_eq!(parse_version("4.10.3112.1"), Some([4, 10, 3112, 1]));
+        assert!(parse_version("4.10.3112.1").unwrap() > parse_version("4.10.900.0").unwrap());
+        assert_eq!(parse_version("4.10"), Some([4, 10, 0, 0]));
+        for bad in ["", "4.10.3112.1.5", "../4.10.0.0", "4.10..1", "4.10.beta"] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn stages_newest_valid_widevine_into_data_dir_and_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("Edge").join("Application");
+        write_fake_package(
+            &app_dir.join("158.0.0.1").join("WidevineCdm"),
+            "4.10.2800.0",
+            false,
+        );
+        write_fake_package(
+            &app_dir.join("159.0.0.1").join("WidevineCdm"),
+            "4.10.3112.1",
+            true,
+        );
+        // Incomplete package without binary must be ignored.
+        let broken = app_dir.join("160.0.0.1").join("WidevineCdm");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(
+            broken.join("manifest.json"),
+            r#"{"name":"WidevineCdm","version":"4.10.9999.0","x-cdm-interface-versions":"10"}"#,
+        )
+        .unwrap();
+
+        let best = newest_in_app_dir(&app_dir).expect("finds newest valid package");
+        assert_eq!(best.version_text, "4.10.3112.1");
+
+        let target_root = temp.path().join("Profile").join("WidevineCdm");
+        assert!(stage_candidate(&best, &target_root).unwrap());
+        let staged = target_root.join("4.10.3112.1");
+        assert!(staged.join("manifest.json").is_file());
+        assert!(staged
+            .join("_platform_specific")
+            .join(PLATFORM_DIR)
+            .join(CDM_BINARY)
+            .is_file());
+        assert!(staged
+            .join("_platform_specific")
+            .join(PLATFORM_DIR)
+            .join(CDM_SIG)
+            .is_file());
+        assert!(staged.join("LICENSE").is_file());
+
+        // Second call sees the already-staged package and does nothing.
+        assert!(!stage_candidate(&best, &target_root).unwrap());
+        assert_eq!(
+            newest_in_version_dir(&target_root).unwrap().version_text,
+            "4.10.3112.1"
+        );
+    }
+}
