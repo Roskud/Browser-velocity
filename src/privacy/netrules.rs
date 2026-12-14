@@ -250,6 +250,46 @@ fn host_span(url: &str) -> Option<(usize, usize)> {
     Some((host_start, end))
 }
 
+/// Does `host` match a `$domain=` entry (exact domain, subdomain, or an entity
+/// wildcard like `yandex.*` / `google.*`)?
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if let Some(stem) = domain.strip_suffix(".*") {
+        if stem.is_empty() || stem.contains('*') {
+            return false;
+        }
+        let mut rest = host;
+        loop {
+            if let Some(after) = rest.strip_prefix(stem).and_then(|s| s.strip_prefix('.')) {
+                if is_entity_tld(after) {
+                    return true;
+                }
+            }
+            match rest.split_once('.') {
+                Some((_, next)) => rest = next,
+                None => return false,
+            }
+        }
+    }
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// Accepts a single-label TLD (`ru`, `com`) or a common two-label public
+/// suffix (`co.uk`, `com.tr`, `com.ua`, `org.ru`) for entity domains (`site.*`).
+fn is_entity_tld(tld: &str) -> bool {
+    if tld.is_empty() {
+        return false;
+    }
+    match tld.split_once('.') {
+        None => true,
+        Some((first, second)) => {
+            !first.is_empty() && first.len() <= 3 && second.len() == 2 && !second.contains('.')
+        }
+    }
+}
+
 impl Rule {
     fn matches_url(&self, url: &str) -> bool {
         let pattern = self.pattern.as_bytes();
@@ -300,12 +340,7 @@ impl Rule {
             Party::Third if !third_party => return false,
             _ => {}
         }
-        let on = |domain: &str| {
-            page_host == domain
-                || page_host
-                    .strip_suffix(domain)
-                    .is_some_and(|rest| rest.ends_with('.'))
-        };
+        let on = |domain: &str| host_matches_domain(page_host, domain);
         if self.not_domains.iter().any(|domain| on(domain)) {
             return false;
         }
@@ -324,6 +359,11 @@ fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
         || line.contains("#?#")
         || line.contains("#$#")
         || line.contains("#%#")
+        || line.contains("#@$#")
+        || line.contains("#@?#")
+        || line.contains("#@%#")
+        || line.contains("$$")
+        || line.contains("$@$")
     {
         return Ok(None);
     }
@@ -331,15 +371,15 @@ fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
         Some(rest) => (rest, true),
         None => (line, false),
     };
-    // A regular expression rule: not done here.
-    if body.starts_with('/') && body.len() > 1 && body.ends_with('/') {
-        return Err(());
-    }
     let (pattern, options) = match body.rfind('$') {
         // `$` inside a pattern is rare; an option list has no `/`.
         Some(at) if !body[at + 1..].contains('/') => (&body[..at], &body[at + 1..]),
         _ => (body, ""),
     };
+    // A regular expression rule (with or without `$options`): not done here.
+    if pattern.starts_with('/') && pattern.len() > 1 && pattern.ends_with('/') {
+        return Err(());
+    }
     let mut kinds = 0u16;
     let mut not_kinds = 0u16;
     let mut party = Party::Any;
@@ -469,8 +509,11 @@ impl NetRules {
             return Parsed::Unsupported;
         }
         if exception && rule.kinds & Kind::Document as u16 != 0 {
-            self.documents.push(rule);
-            return Parsed::Rule;
+            if rule.kinds & ALL_BUT_DOCUMENT == 0 {
+                self.documents.push(rule);
+                return Parsed::Rule;
+            }
+            self.documents.push(rule.clone());
         }
         let token = best_token(&rule.pattern, rule.start, rule.end).map(Box::<str>::from);
         let (list, index, untokened) = if exception {
@@ -865,5 +908,136 @@ mod tests {
         // A long address with many near misses ends in time.
         let text = "a".repeat(5000);
         assert!(!matches_at(b"*a*a*a*b", text.as_bytes(), false));
+    }
+
+    #[test]
+    fn all_and_document_exceptions_also_allow_subresources() {
+        let r = rules(&[
+            "||cdn.example^",
+            "@@||cdn.example^$all,domain=ivi.ru",
+            "@@||api.example^$document,script",
+            "||api.example^",
+        ]);
+        // `$all` whitelists subresources requested from ivi.ru without disabling
+        // blocking on ivi.ru itself.
+        assert!(!r.page_allowed("https://www.ivi.ru/watch/1", "www.ivi.ru"));
+        assert!(!blocked(
+            &r,
+            "https://cdn.example/player.js",
+            "www.ivi.ru",
+            Kind::Script
+        ));
+        assert!(r.excepts(
+            "https://cdn.example/player.js",
+            "cdn.example",
+            "www.ivi.ru",
+            Kind::Script
+        ));
+        // Still blocked on unrelated pages.
+        assert!(blocked(
+            &r,
+            "https://cdn.example/player.js",
+            "other.example",
+            Kind::Script
+        ));
+        // `$document,script` allows both the document and script subresources.
+        assert!(r.page_allowed("https://api.example/", "api.example"));
+        assert!(!blocked(
+            &r,
+            "https://api.example/sdk.js",
+            "news.example",
+            Kind::Script
+        ));
+        assert!(blocked(
+            &r,
+            "https://api.example/pixel.gif",
+            "news.example",
+            Kind::Image
+        ));
+    }
+
+    #[test]
+    fn entity_domains_match_tlds_and_negations() {
+        let r = rules(&[
+            "||tracker.example^$domain=yandex.*|google.*",
+            "||player-cdn.example^$domain=~ivi.*",
+        ]);
+        assert!(blocked(
+            &r,
+            "https://tracker.example/a.js",
+            "music.yandex.ru",
+            Kind::Script
+        ));
+        assert!(blocked(
+            &r,
+            "https://tracker.example/a.js",
+            "yandex.com.tr",
+            Kind::Script
+        ));
+        assert!(blocked(
+            &r,
+            "https://tracker.example/a.js",
+            "www.google.co.uk",
+            Kind::Script
+        ));
+        assert!(!blocked(
+            &r,
+            "https://tracker.example/a.js",
+            "notyandex.ru",
+            Kind::Script
+        ));
+        assert!(!blocked(
+            &r,
+            "https://tracker.example/a.js",
+            "yandex.evil.example.com",
+            Kind::Script
+        ));
+        // Negated entity domain must protect ivi.ru and ivi.tv.
+        assert!(!blocked(
+            &r,
+            "https://player-cdn.example/drm.js",
+            "www.ivi.ru",
+            Kind::Script
+        ));
+        assert!(!blocked(
+            &r,
+            "https://player-cdn.example/drm.js",
+            "www.ivi.tv",
+            Kind::Script
+        ));
+        assert!(blocked(
+            &r,
+            "https://player-cdn.example/drm.js",
+            "other.example",
+            Kind::Script
+        ));
+    }
+
+    #[test]
+    fn regex_with_options_and_adguard_extended_rules_are_not_misread() {
+        let mut r = NetRules::default();
+        assert_eq!(
+            r.add_line("/ads[0-9]+\\.js/$script,3p"),
+            Parsed::Unsupported
+        );
+        assert_eq!(
+            r.add_line("/^https:\\/\\/ad\\.example\\//$script"),
+            Parsed::Unsupported
+        );
+        assert_eq!(r.add_line("ivi.ru$$script"), Parsed::NotNetwork);
+        assert_eq!(r.add_line("ivi.ru$@$script"), Parsed::NotNetwork);
+        assert_eq!(
+            r.add_line("ivi.ru#@%#//scriptlet('set-constant','a','1')"),
+            Parsed::NotNetwork
+        );
+        assert_eq!(
+            r.add_line("ivi.ru#@$#body{overflow:auto!important}"),
+            Parsed::NotNetwork
+        );
+        assert_eq!(
+            r.add_line("ivi.ru#@?#.ad:contains(promo)"),
+            Parsed::NotNetwork
+        );
+        assert!(r.is_empty());
     }
 }
