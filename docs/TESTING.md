@@ -561,3 +561,10 @@ across both themes and all six accents. A manual CI run without publication
 also captures the mock browser with `node screenshots.js` in `ui-tests`.
 Review the `velocity-ui-screenshots` artifact before updating the PNGs in
 `docs/`. These images exercise the web interface, not native CEF composition.
+
+### Окна расширений
+
+При запуске с `--allow-extensions` и `VELOCITY_SELFTEST_EXTENSIONS_FROM` шаг
+`the_users_extensions_run_and_go` проверяет отрисовку окон независимо от Dark Reader
+и доступа к внешним сайтам. Для CYBERSHOKE Enhancer 1.0.60 проверьте число элементов
+в отчёте и отсутствие предупреждения `did not say its size` в журнале этого окна.
