@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::{db, done, to_value, unknown, Caller, Handled};
 use crate::{
     app::shell::{
-        state::{AppAction, Responder},
+        state::{AppAction, LiveDownload, Responder},
         App, Core, UserEvent,
     },
     bookmarks,
@@ -1032,6 +1032,9 @@ pub fn handle(
                 id: i64,
             }
             let id: Id = parse!(raw);
+            if !live_in_mode(core.downloads_live.get(&id.id), win.private) {
+                return Some(Err(CmdError::not_found("download not found")));
+            }
             let action = match command {
                 "downloads.pause" => crate::webview::host::DownloadAction::Pause,
                 "downloads.resume" => crate::webview::host::DownloadAction::Resume,
@@ -1046,7 +1049,7 @@ pub fn handle(
                 id: i64,
             }
             let id: Id = parse!(raw);
-            if core.downloads_live.contains_key(&id.id) {
+            if live_in_mode(core.downloads_live.get(&id.id), win.private) {
                 return Some(Err(CmdError::invalid("the download is still running")));
             }
             let window = win.id();
@@ -1107,7 +1110,7 @@ pub fn handle(
                 id: i64,
             }
             let id: Id = parse!(raw);
-            if core.downloads_live.contains_key(&id.id) {
+            if live_in_mode(core.downloads_live.get(&id.id), win.private) {
                 return Some(Err(CmdError::invalid("the download is still running")));
             }
             let private = win.private;
@@ -1239,6 +1242,12 @@ fn clear_finished_for_mode(
     )?)
 }
 
+// A window may control transfers from other windows of its own mode.
+// A foreign live row must be indistinguishable from a missing one.
+fn live_in_mode(transfer: Option<&LiveDownload>, private: bool) -> bool {
+    transfer.is_some_and(|item| item.private == private)
+}
+
 /// The reply to a request the shell answered. A file or folder that is not
 /// there is said so with `missing` (the code the page has words for);
 /// anything else that went wrong, as the shell put it.
@@ -1262,6 +1271,19 @@ mod download_tests {
         downloads::{self, DownloadState},
         storage::{open_memory_connection, PROFILE_SCHEMA},
     };
+
+    #[test]
+    fn download_controls_only_see_transfers_in_the_callers_mode() {
+        for private in [false, true] {
+            let item = super::LiveDownload {
+                private,
+                ..Default::default()
+            };
+            assert!(super::live_in_mode(Some(&item), private));
+            assert!(!super::live_in_mode(Some(&item), !private));
+            assert!(!super::live_in_mode(None, private));
+        }
+    }
 
     #[test]
     fn what_the_shell_says_reaches_the_page() {
