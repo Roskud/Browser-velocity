@@ -956,4 +956,57 @@ mod tests {
             LifecycleAction::Sleep
         );
     }
+
+    #[test]
+    fn pressure_and_timers_scale_across_10_to_100_tabs_and_protect_active_work() {
+        use crate::performance::memory::{is_short, reserve_mb, SystemMemory};
+
+        // Verify memory-pressure thresholds for 4, 8, 16 and 32 GB machines.
+        for (total_gb, expected_reserve_mb) in [(4u64, 400), (8, 409), (16, 819), (32, 1024)] {
+            let total_mb = total_gb * 1024;
+            assert_eq!(reserve_mb(total_mb), expected_reserve_mb);
+            let low = SystemMemory {
+                total_mb,
+                available_mb: expected_reserve_mb - 1,
+                commit_limit_mb: total_mb * 2,
+                commit_available_mb: total_mb,
+            };
+            assert!(is_short(low), "{total_gb} GB should trigger pressure");
+        }
+
+        let policy = LifecyclePolicy {
+            sleep_minutes: 15,
+            discard_minutes: 60,
+            can_suspend: true,
+        };
+        let now = 200 * MIN;
+        for count in [10usize, 30, 50, 100] {
+            let mut protected = 0;
+            let mut candidates = 0;
+            for i in 0..count {
+                let mut tab = Tab::new(i as u64 + 1, format!("https://site{i}.example/"));
+                tab.state = TabState::Sleeping;
+                tab.last_active_ms = 10 * MIN + (i as i64) * 1_000;
+                tab.sleep_asked_ms = now - PRESSURE_SLEEP_MS - 1_000;
+                tab.input_check = InputCheck::Clean;
+                let mut activity = idle();
+                match i {
+                    0 => activity.is_active = true,
+                    1 => tab.audible = true,
+                    2 => activity.is_capturing = true,
+                    3 => activity.has_active_download = true,
+                    4 => tab.pinned = true,
+                    5 => tab.input_check = InputCheck::Unsaved,
+                    _ => {}
+                }
+                match under_pressure(policy, &tab, activity, now) {
+                    LifecycleAction::Keep => protected += 1,
+                    LifecycleAction::Discard => candidates += 1,
+                    other => panic!("unexpected action {other:?} for tab {i}"),
+                }
+            }
+            assert_eq!(protected, 6, "count={count}");
+            assert_eq!(candidates, count - 6, "count={count}");
+        }
+    }
 }

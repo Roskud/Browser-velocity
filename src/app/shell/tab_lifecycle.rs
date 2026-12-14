@@ -127,10 +127,14 @@ impl App {
         }
         let policy = self.lifecycle_policy();
         let now = now_ms();
+        // Limit how many background renderers are woken for input probes /
+        // sleep in one pass so a 50-100 tab session on a 4-8 GB machine does
+        // not cause a swap/IPC storm while relieving memory.
+        const MAX_PRESSURE_ACTIONS_PER_PASS: usize = 8;
         // The tab to unload: left the longest ago, of all windows.
         let mut oldest: Option<(i64, WindowId, TabId)> = None;
-        let mut pending = Vec::new();
-        for (&window_id, win) in &mut self.windows {
+        let mut pending: Vec<(i64, WindowId, TabId, bool)> = Vec::new();
+        for (&window_id, win) in &self.windows {
             for tab in win.strip.tabs() {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
                     continue;
@@ -143,11 +147,21 @@ impl App {
                             oldest = Some((tab.last_active_ms, window_id, tab.id));
                         }
                     }
-                    LifecycleAction::CheckInput => pending.push((tab.id, false)),
-                    LifecycleAction::Sleep => pending.push((tab.id, true)),
+                    LifecycleAction::CheckInput => {
+                        pending.push((tab.last_active_ms, window_id, tab.id, false))
+                    }
+                    LifecycleAction::Sleep => {
+                        pending.push((tab.last_active_ms, window_id, tab.id, true))
+                    }
                 }
             }
-            for (tab, sleep) in pending.drain(..) {
+        }
+        if pending.len() > MAX_PRESSURE_ACTIONS_PER_PASS {
+            pending.sort_by_key(|(last_active_ms, _, _, _)| *last_active_ms);
+            pending.truncate(MAX_PRESSURE_ACTIONS_PER_PASS);
+        }
+        for (_, window_id, tab, sleep) in pending {
+            if let Some(win) = self.windows.get_mut(&window_id) {
                 if sleep {
                     win.sleep_tab(&mut self.core, tab);
                 } else {
