@@ -31,10 +31,26 @@ while ($watch.Elapsed.TotalSeconds -lt 60) {
     }
     if ($ready -and $running.Where({ $_.MainWindowHandle -ne 0 }).Count) {
         Write-Host "Updated browser opened a window in process tree $($root.Id)"
-        $root.Kill($true)
-        foreach ($process in $running) {
-            if (!$process.HasExited -and !$process.WaitForExit(10000)) {
-                throw "Browser process $($process.Id) did not exit"
+        try { $root.Kill($true) } catch {}
+        $teardown = [Diagnostics.Stopwatch]::StartNew()
+        while ($teardown.Elapsed.TotalSeconds -lt 15) {
+            $left = @(Get-RelaunchedProcess)
+            if (!$left.Count) {
+                return
+            }
+            foreach ($process in $left) {
+                try {
+                    if (!$process.HasExited) {
+                        $process.Kill($true)
+                    }
+                } catch {}
+            }
+            foreach ($process in $left) {
+                try {
+                    if (!$process.HasExited) {
+                        [void]$process.WaitForExit(1000)
+                    }
+                } catch {}
             }
         }
         $left = @(Get-RelaunchedProcess)
