@@ -10,7 +10,10 @@
 //! What lists write with other markers (`#?#`, `#$#`, `##+js(...)`,
 //! `##^`...) is not CSS and is left out.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 /// The longest selector kept.
 const MAX_SELECTOR: usize = 512;
@@ -104,6 +107,14 @@ impl Cosmetic {
             return false;
         }
         let selector: Box<str> = selector.into();
+        if !exception && !not_on.is_empty() {
+            let list = self.except_on.entry(selector.clone()).or_default();
+            for not in &not_on {
+                if !list.iter().any(|existing| &**existing == not.as_str()) {
+                    list.push(not.as_str().into());
+                }
+            }
+        }
         for site in on {
             let site: Box<str> = site.into();
             if exception {
@@ -112,16 +123,7 @@ impl Cosmetic {
                     .or_default()
                     .insert(selector.clone());
             } else {
-                self.hide
-                    .entry(site.clone())
-                    .or_default()
-                    .push(selector.clone());
-                for not in &not_on {
-                    self.except_on
-                        .entry(selector.clone())
-                        .or_default()
-                        .push(not.as_str().into());
-                }
+                self.hide.entry(site).or_default().push(selector.clone());
             }
             self.count += 1;
         }
@@ -138,7 +140,15 @@ impl Cosmetic {
 
     /// The selectors hidden on the pages of `host`.
     pub fn selectors_for(&self, host: &str) -> Vec<&str> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let trimmed = host.trim_end_matches('.');
+        let host: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        if !suffixes(&host).any(|site| self.hide.contains_key(site)) {
+            return Vec::new();
+        }
         let unhidden: HashSet<&str> = suffixes(&host)
             .filter_map(|site| self.unhide.get(site))
             .flat_map(|set| set.iter().map(|s| &**s))
@@ -146,7 +156,7 @@ impl Cosmetic {
         let excepted = |selector: &str| {
             self.except_on.get(selector).is_some_and(|sites| {
                 sites.iter().any(|site| {
-                    host == **site
+                    host.as_ref() == &**site
                         || host
                             .strip_suffix(&**site)
                             .is_some_and(|rest| rest.ends_with('.'))
@@ -165,10 +175,16 @@ impl Cosmetic {
     /// The style sheet that hides them: a rule of its own for each, so that
     /// one the engine does not know takes none of the others with it.
     pub fn style_for(&self, host: &str) -> String {
-        let mut css = String::new();
-        for selector in self.selectors_for(host) {
+        const RULE_SUFFIX: &str = "{display:none!important}\n";
+        let selectors = self.selectors_for(host);
+        if selectors.is_empty() {
+            return String::new();
+        }
+        let capacity: usize = selectors.iter().map(|s| s.len() + RULE_SUFFIX.len()).sum();
+        let mut css = String::with_capacity(capacity);
+        for selector in selectors {
             css.push_str(selector);
-            css.push_str("{display:none!important}\n");
+            css.push_str(RULE_SUFFIX);
         }
         css
     }
@@ -266,5 +282,16 @@ mod tests {
             ".a{display:none!important}\n.b{display:none!important}\n"
         );
         assert_eq!(c.style_for("x.org"), "");
+    }
+
+    #[test]
+    fn multi_site_negations_are_not_duplicated_in_except_on() {
+        let c = cosmetic(&[
+            "a.example,b.example,c.example,~sub.a.example##.promo",
+            "d.example,~sub.a.example##.promo",
+        ]);
+        assert_eq!(c.except_on.get(".promo").map(Vec::len), Some(1));
+        assert_eq!(c.selectors_for("a.example"), vec![".promo"]);
+        assert!(c.selectors_for("sub.a.example").is_empty());
     }
 }
