@@ -31,15 +31,16 @@ pub enum FrameError {
 
 /// A message carrying `data`, in gRPC's framing.
 pub fn frame(data: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(data.len() + 16);
+    let mut framed = Vec::with_capacity(data.len() + 21);
+    // Reserve the 5-byte gRPC prefix (uncompressed flag + 4-byte length),
+    // encode the protobuf Hunk directly after it, then backfill the length.
+    framed.extend_from_slice(&[0u8; 5]);
     // Field 1 (`data`), wire type 2: a tag, the length, the bytes.
-    message.push(0x0a);
-    push_varint(&mut message, data.len() as u64);
-    message.extend_from_slice(data);
-    let mut framed = Vec::with_capacity(message.len() + 5);
-    framed.push(0);
-    framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
-    framed.extend_from_slice(&message);
+    framed.push(0x0a);
+    push_varint(&mut framed, data.len() as u64);
+    framed.extend_from_slice(data);
+    let message_len = (framed.len() - 5) as u32;
+    framed[1..5].copy_from_slice(&message_len.to_be_bytes());
     framed
 }
 
@@ -47,36 +48,47 @@ pub fn frame(data: &[u8]) -> Vec<u8> {
 #[derive(Default)]
 pub struct Frames {
     buffer: Vec<u8>,
+    offset: usize,
 }
 
 impl Frames {
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 && self.offset * 2 >= self.buffer.len() {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
         self.buffer.extend_from_slice(bytes);
     }
 
     /// The data of the next complete message, if one is complete. An empty
     /// message has no data.
     pub fn next_data(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        if self.buffer.len() < 5 {
+        let pending = &self.buffer[self.offset..];
+        if pending.len() < 5 {
             return Ok(None);
         }
-        if self.buffer[0] != 0 {
+        if pending[0] != 0 {
             return Err(FrameError::Compressed);
         }
-        let length = u32::from_be_bytes([
-            self.buffer[1],
-            self.buffer[2],
-            self.buffer[3],
-            self.buffer[4],
-        ]) as usize;
+        let length = u32::from_be_bytes([pending[1], pending[2], pending[3], pending[4]]) as usize;
         if length > MAX_MESSAGE {
             return Err(FrameError::TooLarge(length));
         }
-        if self.buffer.len() < 5 + length {
+        if pending.len() < 5 + length {
             return Ok(None);
         }
-        let data = hunk_data(&self.buffer[5..5 + length])?;
-        self.buffer.drain(..5 + length);
+        let data = hunk_data(&pending[5..5 + length])?;
+        self.offset += 5 + length;
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 && self.offset * 2 >= self.buffer.len() {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
         Ok(Some(data))
     }
 }
@@ -240,5 +252,22 @@ mod tests {
         let mut frames = Frames::default();
         frames.push(&wire);
         assert_eq!(frames.next_data(), Err(FrameError::NotHunk));
+    }
+
+    #[test]
+    fn batched_frames_drain_and_compact_cleanly() {
+        let mut wire = Vec::new();
+        for i in 0u32..200 {
+            wire.extend(frame(&[i as u8; 64]));
+        }
+        let mut frames = Frames::default();
+        frames.push(&wire);
+        for i in 0u32..200 {
+            let payload = frames.next_data().unwrap().expect("frame present");
+            assert_eq!(payload, vec![i as u8; 64]);
+        }
+        assert_eq!(frames.next_data().unwrap(), None);
+        assert!(frames.buffer.is_empty());
+        assert_eq!(frames.offset, 0);
     }
 }
