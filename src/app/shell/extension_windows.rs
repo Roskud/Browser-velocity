@@ -91,7 +91,10 @@ pub struct ExtensionWindows {
     /// What `close` found of the focus (the self-test's report).
     closed_focus: Vec<String>,
     /// Per-extension `chrome.action` / `chrome.browserAction` badge & title state.
-    actions: std::collections::HashMap<String, crate::extensions::toolbar::ActionState>,
+    actions: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, crate::extensions::toolbar::ActionState>,
+    >,
 }
 
 impl Default for ExtensionWindows {
@@ -416,9 +419,14 @@ impl App {
         for id in gone {
             windows.close(id, "its extension does not run any more");
         }
-        windows
+        let removed = windows
             .actions
-            .retain(|id, _| wanted.iter().any(|w| w == id));
+            .get_mut(DEFAULT_CONTEXT)
+            .is_some_and(|actions| {
+                let count = actions.len();
+                actions.retain(|id, _| wanted.contains(id));
+                count != actions.len()
+            });
         windows
             .bridges
             .retain(|bridge| wanted.contains(&bridge.extension));
@@ -429,6 +437,9 @@ impl App {
             );
         }
         windows.wanted = wanted;
+        if removed {
+            self.send_extension_actions(DEFAULT_CONTEXT);
+        }
         self.core.queue(AppAction::ExtensionWindows);
     }
 
@@ -875,7 +886,7 @@ impl App {
                             .map(|own| own.context.clone())
                     });
                 if let Some(context) = context {
-                    self.extension_windows.forget_context(&context);
+                    self.forget_extension_context(&context);
                 }
                 return;
             }
@@ -993,7 +1004,12 @@ impl App {
                     return;
                 }
                 let answer = if call.method.starts_with("action.") {
-                    Some(self.handle_extension_action(&extension, &call.method, &call.args))
+                    Some(self.handle_extension_action(
+                        &context,
+                        &extension,
+                        &call.method,
+                        &call.args,
+                    ))
                 } else {
                     match Request::parse(&call.method, &call.args, &call.from) {
                         Ok(request) => {
@@ -1031,16 +1047,18 @@ impl App {
 
     fn handle_extension_action(
         &mut self,
+        context: &str,
         extension: &str,
         method: &str,
         args: &[Value],
     ) -> Result<Value, String> {
         let details = args.first().unwrap_or(&Value::Null);
-        let entry = self
+        let actions = self
             .extension_windows
             .actions
-            .entry(extension.to_string())
+            .entry(context.to_owned())
             .or_default();
+        let entry = actions.entry(extension.to_string()).or_default();
         let before = entry.clone();
         // A tab named (`tabId`): the address of its page, as the
         // extension's side found it.
@@ -1056,20 +1074,36 @@ impl App {
         // hear) changes nothing on the toolbar: it is not redrawn for it.
         if *entry == before {
             if entry.is_empty() {
-                self.extension_windows.actions.remove(extension);
+                actions.remove(extension);
             }
             return Ok(Value::Null);
         }
         if entry.is_empty() {
-            self.extension_windows.actions.remove(extension);
+            actions.remove(extension);
         }
-        let payload = crate::extensions::toolbar::actions_json(&self.extension_windows.actions);
+        self.send_extension_actions(context);
+        Ok(Value::Null)
+    }
+
+    pub(super) fn forget_extension_context(&mut self, context: &str) {
+        self.extension_windows.forget_context(context);
+        if self.extension_windows.actions.remove(context).is_some() {
+            self.send_extension_actions(context);
+        }
+    }
+
+    fn send_extension_actions(&self, context: &str) {
+        let actions = self
+            .extension_windows
+            .actions
+            .get(context)
+            .map(crate::extensions::toolbar::actions_json);
+        let payload = serde_json::json!({"context":context, "actions":actions});
         for win in self.windows.values() {
             if !win.private {
                 win.chrome_event("extension_actions", &payload);
             }
         }
-        Ok(Value::Null)
     }
 
     /// Carries out a call; `None` when it is answered later (a window to

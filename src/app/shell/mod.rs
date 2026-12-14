@@ -905,7 +905,7 @@ impl App {
         self.core.contexts.remove(context);
         // The bridges and windows of extensions in it went with it; the
         // bridges are opened again once it runs (`check_extension_bridges`).
-        self.extension_windows.forget_context(context);
+        self.forget_extension_context(context);
         if context == DEFAULT_CONTEXT {
             self.core.spare_wanted = true;
         }

@@ -58,7 +58,7 @@ let extensionIcons = {};
 /** Counts the icon maps received, so a new one redraws the pins. */
 let extensionIconsRev = 0;
 /** Extension action badges and titles by id, pushed on change. */
-let extensionActions = {};
+const actionsByContext = new Map();
 let extensionActionsRev = 0;
 /** Buttons of the pinned extensions by id, reused across renders. */
 const pinNodes = new Map();
@@ -899,7 +899,9 @@ function renderExtensions() {
   // front, as in Chrome.
   const activeTab = state.tabs && state.tabs.find((tab) => tab.id === state.active);
   const page = activeTab && typeof activeTab.url === "string" ? activeTab.url : "";
-  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev, page]);
+  const context = activeTab?.context || "default";
+  const extensionActions = actionsByContext.get(context) || {};
+  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev, context, page]);
   if (els.extPins.dataset.sig === signature) return;
   els.extPins.dataset.sig = signature;
   const seen = new Set();
@@ -1720,7 +1722,9 @@ on("extension_icons", (data) => {
   fitToolbar();
 });
 on("extension_actions", (data) => {
-  extensionActions = data && typeof data === "object" ? data : {};
+  if (typeof data?.context !== "string") return;
+  if (data.actions) actionsByContext.set(data.context, data.actions);
+  else actionsByContext.delete(data.context);
   extensionActionsRev += 1;
   if (!state) return;
   renderExtensions();

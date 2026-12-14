@@ -2221,11 +2221,22 @@ test("an extension's badge set for a tab is shown while its page is in front, th
   const behind = state.tabs.find((tab) => tab.id !== state.active);
   await page.evaluate(
     ({ id, here, there }) =>
-      window.__mock.emit("extension_actions", {
+      window.__mock.emit("extension_actions", { context: "default", actions: {
         [id]: { badge: "", color: null, title: null, pages: { [here]: { badge: "12", color: "#d00000", title: null }, [there]: { badge: "3", color: null, title: null } } },
-      }),
+      }}),
     { id: UBLOCK, here: front.url, there: behind.url },
   );
+  await expect(pin.locator(".ext-badge")).toHaveText("12");
+  // The very same URL in another network context has its own badge.
+  front.context = "proxy:7";
+  await page.evaluate((next) => window.__mock.emit("state", next), state);
+  await expect(pin.locator(".ext-badge")).toHaveCount(0);
+  await page.evaluate((id) => window.__mock.emit("extension_actions", {
+    context: "proxy:7", actions: { [id]: { badge: "7" } },
+  }), UBLOCK);
+  await expect(pin.locator(".ext-badge")).toHaveText("7");
+  front.context = "default";
+  await page.evaluate((next) => window.__mock.emit("state", next), state);
   await expect(pin.locator(".ext-badge")).toHaveText("12");
   // The other tab in front: its own count.
   await page.evaluate(
