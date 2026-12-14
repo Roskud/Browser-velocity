@@ -113,6 +113,7 @@ fn system_search_roots() -> Vec<SearchRoot> {
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
 
     // System-installed browsers (Edge is pre-installed on Windows 10/11).
     for base in [pf86.clone(), pf.clone(), local.clone()] {
@@ -123,7 +124,17 @@ fn system_search_roots() -> Vec<SearchRoot> {
         );
         push(
             base.clone(),
+            r"Microsoft\Edge Beta\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+        push(
+            base.clone(),
             r"Google\Chrome\Application",
+            SearchLayout::AppVersionWidevine,
+        );
+        push(
+            base.clone(),
+            r"Google\Chrome Beta\Application",
             SearchLayout::AppVersionWidevine,
         );
         push(
@@ -137,21 +148,31 @@ fn system_search_roots() -> Vec<SearchRoot> {
             SearchLayout::AppVersionWidevine,
         );
     }
-    push(
-        local.clone(),
+    for suffix in [
         r"Yandex\YandexBrowser\Application",
-        SearchLayout::AppVersionWidevine,
-    );
+        r"Programs\Opera",
+        r"Programs\Opera GX",
+    ] {
+        push(local.clone(), suffix, SearchLayout::AppVersionWidevine);
+    }
 
     // Component-updated Widevine caches in user data folders.
     for suffix in [
         r"Microsoft\Edge\User Data\WidevineCdm",
+        r"Microsoft\Edge Beta\User Data\WidevineCdm",
         r"Google\Chrome\User Data\WidevineCdm",
+        r"Google\Chrome Beta\User Data\WidevineCdm",
         r"BraveSoftware\Brave-Browser\User Data\WidevineCdm",
         r"Vivaldi\User Data\WidevineCdm",
         r"Yandex\YandexBrowser\User Data\WidevineCdm",
     ] {
         push(local.clone(), suffix, SearchLayout::ComponentVersions);
+    }
+    for suffix in [
+        r"Opera Software\Opera Stable\WidevineCdm",
+        r"Opera Software\Opera GX Stable\WidevineCdm",
+    ] {
+        push(roaming.clone(), suffix, SearchLayout::ComponentVersions);
     }
 
     roots
