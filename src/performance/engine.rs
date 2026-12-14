@@ -96,6 +96,41 @@ pub(crate) fn process_table() -> Vec<(u32, u32, String)> {
 }
 
 /// (pid, parent pid) of every process visible to us.
+#[cfg(windows)]
+pub fn process_parents() -> Vec<(u32, u32)> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+    let mut table = Vec::new();
+    // SAFETY: the snapshot handle is closed before returning and the entry
+    // structure carries its size as the API requires.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return table;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                table.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    table
+}
+
+/// (pid, parent pid) of every process visible to us.
+#[cfg(not(windows))]
 pub fn process_parents() -> Vec<(u32, u32)> {
     process_table()
         .into_iter()
@@ -112,12 +147,12 @@ pub fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
     if pid == ancestor {
         return false;
     }
-    let table = process_table();
+    let table = process_parents();
     let parent_of = |pid: u32| {
         table
             .iter()
-            .find(|(candidate, _, _)| *candidate == pid)
-            .map(|(_, parent, _)| *parent)
+            .find(|(candidate, _)| *candidate == pid)
+            .map(|(_, parent)| *parent)
     };
     let mut current = pid;
     // Engine processes are at most a few levels below the host.

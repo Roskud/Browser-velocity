@@ -124,10 +124,8 @@ impl Metrics {
     }
 
     pub fn mark_ms(&self, name: &str) -> Option<f64> {
-        self.marks()
-            .into_iter()
-            .find(|m| m.name == name)
-            .map(|m| m.at_ms)
+        self.with(|inner| inner.marks.iter().find(|m| m.name == name).map(|m| m.at_ms))
+            .flatten()
     }
 
     pub fn uptime_ms(&self) -> f64 {
