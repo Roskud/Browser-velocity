@@ -4,6 +4,14 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.3.7
+
+<!-- highlight-ru: Ускорение VLESS gRPC, WebSocket и XHTTP без лишних копий -->
+<!-- highlight-en: Faster VLESS gRPC, WebSocket and XHTTP transports -->
+
+- Устранены двойные копирования пакетов и пофреймовые сдвиги буферов в транспортах VLESS gRPC, WebSocket и HTTP/2 (XHTTP).
+- В `OuterIo` переиспользуется буфер чтения сокета (16 КБ) вместо выделения памяти на каждый вызов `poll_read`, включая `Poll::Pending`.
+
 ## 0.3.6
 
 <!-- highlight-ru: Ускорение прокси, закладок и перевода, исправление IPv6 -->

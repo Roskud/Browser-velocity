@@ -24,7 +24,7 @@
 - **Обновление по воздуху.** Браузер сам находит новую версию, проверяет её
   контрольную сумму и ставит по вашему согласию.
 
-Версия 0.3.6. [Скачать](https://github.com/Roskud/Browser-velocity/releases/latest) ·
+Версия 0.3.7. [Скачать](https://github.com/Roskud/Browser-velocity/releases/latest) ·
 [Сайт браузера](https://roskud.github.io/Browser-velocity/) ·
 [Как устроен движок](docs/CEF.md).
 
