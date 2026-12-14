@@ -112,7 +112,9 @@ input.addEventListener("blur", () => {
 // that drifts.
 const clockTime = h("div.nt-time");
 const clockGreeting = h("div.nt-greeting");
-const clock = h("div.nt-clock", { attrs: { "aria-hidden": "true" } }, clockTime, clockGreeting);
+const clockDate = h("span.nt-date");
+const clock = h("div.nt-clock", clockTime, h("div.nt-caption", clockGreeting, clockDate));
+const dateFormat = new Intl.DateTimeFormat(lang, { weekday: "long", day: "numeric", month: "long" });
 const timeFormat = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit" });
 
 function greeting(hour) {
@@ -125,7 +127,10 @@ function greeting(hour) {
 function tick() {
   const now = new Date();
   clockTime.textContent = timeFormat.format(now);
-  clockGreeting.textContent = greeting(now.getHours());
+  const hello = greeting(now.getHours());
+  if (clockGreeting.textContent !== hello) clockGreeting.textContent = hello;
+  const today = dateFormat.format(now);
+  if (clockDate.textContent !== today) clockDate.textContent = today;
   setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
 }
 

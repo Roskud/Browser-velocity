@@ -177,7 +177,7 @@ html[data-surfaces="off"] .nt-search-box {
   border: 1px solid transparent;
   border-radius: var(--radius-l);
   color: var(--text-2);
-  transition: transform var(--fast) var(--ease);
+  transition: background-color var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
 .nt-site:hover {
   border-color: var(--line);
@@ -185,8 +185,16 @@ html[data-surfaces="off"] .nt-search-box {
   color: var(--text-1);
   text-decoration: none;
 }
-html[data-animations="on"][data-page-motion="on"] .nt-site:hover {
-  transform: translateY(-2px);
+@media (prefers-reduced-motion: no-preference) {
+  html[data-animations="on"][data-page-motion="on"] .nt-site-icon {
+    transition: transform var(--medium) var(--ease-out), border-color var(--fast) var(--ease);
+  }
+  html[data-animations="on"][data-page-motion="on"] .nt-site:not(.dragging):hover .nt-site-icon {
+    transform: translateY(-3px) scale(1.05);
+  }
+  html[data-animations="on"][data-page-motion="on"] .nt-site:not(.dragging):active .nt-site-icon {
+    transform: scale(0.96);
+  }
 }
 .nt-site-icon {
   display: flex;
@@ -688,9 +696,35 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   letter-spacing: -0.03em;
   line-height: 1.05;
 }
-.nt-greeting {
+.nt-caption {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 6px;
   color: var(--text-2);
-  font-size: var(--font-size-l);
+  font-size: var(--font-size);
+}
+.nt-greeting {
+  font-weight: 500;
+  color: var(--text-1);
+}
+.nt-date {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.nt-date::before {
+  content: "";
+  width: 4px;
+  height: 4px;
+  background: var(--accent);
+  border-radius: 50%;
+}
+@media (max-width: 440px) {
+  .nt-caption { flex-direction: column; }
+  .nt-date::before { display: none; }
 }
 /* With the clock shown, the logo steps back to a small mark beside it. */
 :root[data-nt-clock="on"] .nt-logo {

@@ -192,6 +192,7 @@ test("the new tab shows the time and a greeting, and hides them when asked", asy
   await installMockHost(page, {});
   await page.goto("/pages/newtab.html?theme=dark&lang=ru");
   await expect(page.locator(".nt-time")).toHaveText("09:41");
+  await expect(page.locator(".nt-date")).toHaveText("четверг, 3 декабря");
   await expect(page.locator(".nt-greeting")).toHaveText("Доброе утро");
   await expect(page.locator(".nt-logo")).toBeHidden();
   // The minute turns on time.
@@ -260,3 +261,18 @@ test("primary actions and muted labels meet AA in both themes and every accent",
     expect(Math.min(sample.primary, sample.muted), JSON.stringify(sample)).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+for (const lang of ["en", "ru", "uk"]) {
+  test("the new tab date changes at midnight in " + lang, async ({ page }) => {
+    await page.clock.install({ time: new Date(2026, 11, 31, 23, 59, 45) });
+    await page.setViewportSize({ width: 360, height: 640 });
+    await installMockHost(page, {});
+    await page.goto("/pages/newtab.html?lang=" + lang);
+    const date = page.locator(".nt-date");
+    const format = new Intl.DateTimeFormat(lang, { weekday: "long", day: "numeric", month: "long" });
+    await expect(date).toHaveText(format.format(new Date(2026, 11, 31)));
+    await page.clock.runFor(16000);
+    await expect(date).toHaveText(format.format(new Date(2027, 0, 1)));
+    expect(await date.evaluate((node) => node.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  });
+}
