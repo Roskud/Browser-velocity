@@ -1457,9 +1457,17 @@ fn tab_event(
                 engine_error_page: false,
             });
         }
-        Cef::NewWindow { url, user_gesture } => {
-            tracing::debug!(user_gesture, "a tab's page asks for a window");
-            sink.send(ViewEvent::NewWindow { url, user_gesture })
+        Cef::NewWindow {
+            url,
+            user_gesture,
+            mode,
+        } => {
+            tracing::debug!(user_gesture, ?mode, "a tab's page asks for a window");
+            sink.send(ViewEvent::NewWindow {
+                url,
+                user_gesture,
+                mode,
+            })
         }
         Cef::DownloadAsk {
             request,

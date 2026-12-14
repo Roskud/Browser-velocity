@@ -77,6 +77,7 @@ pub enum ViewEvent {
     NewWindow {
         url: String,
         user_gesture: bool,
+        mode: crate::webview::events::OpenMode,
     },
     /// Where is this download to be saved? (The browser asks the user.)
     DownloadAsk {
@@ -807,6 +808,16 @@ wrap_load_handler! {
     }
 }
 
+fn open_mode_of(disposition: WindowOpenDisposition) -> crate::webview::events::OpenMode {
+    if disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB {
+        crate::webview::events::OpenMode::Background
+    } else if disposition == WindowOpenDisposition::NEW_WINDOW {
+        crate::webview::events::OpenMode::NewWindow
+    } else {
+        crate::webview::events::OpenMode::Foreground
+    }
+}
+
 wrap_life_span_handler! {
     struct LifeSpan {
         shared: Rc<Shared>,
@@ -821,7 +832,7 @@ wrap_life_span_handler! {
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
+            target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
@@ -834,6 +845,7 @@ wrap_life_span_handler! {
             self.shared.send(ViewEvent::NewWindow {
                 url: text(target_url),
                 user_gesture: user_gesture == 1,
+                mode: open_mode_of(target_disposition),
             });
             1
         }
@@ -1484,6 +1496,25 @@ wrap_request_handler! {
             });
             // 1 cancels the navigation.
             i32::from(!allowed)
+        }
+
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if target_disposition == WindowOpenDisposition::CURRENT_TAB {
+                return 0;
+            }
+            self.shared.send(ViewEvent::NewWindow {
+                url: text(target_url),
+                user_gesture: user_gesture == 1,
+                mode: open_mode_of(target_disposition),
+            });
+            1
         }
 
         // Called on CEF's IO thread: only `net` is touched here. The
@@ -2781,5 +2812,26 @@ mod tests {
             "Memory.forciblyPurgeJavaScriptMemory",
             &serde_json::json!({})
         ));
+    }
+
+    #[test]
+    fn open_mode_maps_background_window_and_foreground_dispositions() {
+        use crate::webview::events::OpenMode;
+        assert_eq!(
+            open_mode_of(WindowOpenDisposition::NEW_BACKGROUND_TAB),
+            OpenMode::Background
+        );
+        assert_eq!(
+            open_mode_of(WindowOpenDisposition::NEW_WINDOW),
+            OpenMode::NewWindow
+        );
+        assert_eq!(
+            open_mode_of(WindowOpenDisposition::NEW_FOREGROUND_TAB),
+            OpenMode::Foreground
+        );
+        assert_eq!(
+            open_mode_of(WindowOpenDisposition::NEW_POPUP),
+            OpenMode::Foreground
+        );
     }
 }

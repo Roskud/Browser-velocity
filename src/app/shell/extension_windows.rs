@@ -970,7 +970,9 @@ impl App {
             // A link to a site the user followed: a tab, in the browser's
             // window. What its script asks for on its own goes nowhere, as
             // in an extension's toolbar window.
-            ViewEvent::NewWindow { url, user_gesture } => {
+            ViewEvent::NewWindow {
+                url, user_gesture, ..
+            } => {
                 if !(user_gesture && crate::navigation::is_web_url(&url)) {
                     tracing::info!(
                         user_gesture,

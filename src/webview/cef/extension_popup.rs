@@ -33,6 +33,7 @@ pub(super) fn navigate(
         sink.send(ViewEvent::NewWindow {
             url: request.url.clone(),
             user_gesture: request.user_gesture,
+            mode: crate::webview::events::OpenMode::Foreground,
         });
     }
     own
@@ -229,6 +230,7 @@ mod tests {
                 Some(ViewEvent::NewWindow {
                     url: request.url.clone(),
                     user_gesture: gesture,
+                    mode: crate::webview::events::OpenMode::Foreground,
                 })
             );
         }

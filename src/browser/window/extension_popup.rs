@@ -949,9 +949,9 @@ impl BrowserWindow {
             }
             // "See All Options" in the window's own menu: the options page, as
             // a tab. Not for a script that asks on its own.
-            ViewEvent::NewWindow { url, user_gesture }
-                if crate::extensions::id::options_request_of(&url).is_some() =>
-            {
+            ViewEvent::NewWindow {
+                url, user_gesture, ..
+            } if crate::extensions::id::options_request_of(&url).is_some() => {
                 if let (true, Some(extension)) = (
                     user_gesture,
                     crate::extensions::id::options_request_of(&url),
@@ -967,7 +967,9 @@ impl BrowserWindow {
                 }
             }
             // A link to a site: a tab, next to the one it was opened over.
-            ViewEvent::NewWindow { url, user_gesture } => match site_request(&url, user_gesture) {
+            ViewEvent::NewWindow {
+                url, user_gesture, ..
+            } => match site_request(&url, user_gesture) {
                 SiteRequest::Nothing => {}
                 SiteRequest::Refused => {
                     open.refused = open.refused.saturating_add(1);

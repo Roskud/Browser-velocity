@@ -479,9 +479,9 @@ impl BrowserWindow {
             }
             // "See All Options" of an extension's menu: its options page, as a
             // tab of this window, in the engine the tab belongs to.
-            ViewEvent::NewWindow { url, user_gesture }
-                if crate::extensions::id::options_request_of(&url).is_some() =>
-            {
+            ViewEvent::NewWindow {
+                url, user_gesture, ..
+            } if crate::extensions::id::options_request_of(&url).is_some() => {
                 if let (true, Some(extension)) = (
                     user_gesture,
                     crate::extensions::id::options_request_of(&url),
@@ -499,8 +499,14 @@ impl BrowserWindow {
                     );
                 }
             }
-            ViewEvent::NewWindow { url, user_gesture } => {
+            ViewEvent::NewWindow {
+                url,
+                user_gesture,
+                mode,
+            } => {
                 // Popups open as tabs next to their opener, in its context.
+                // Middle-click / Ctrl+click opens in the background; Shift+click
+                // opens a new window (when not bound to a tab proxy context).
                 // The address is the page's choice: only a web address (or
                 // the blank page) is opened for it.
                 if !(navigation::is_web_url(&url) || url == "about:blank") {
@@ -511,7 +517,12 @@ impl BrowserWindow {
                 // opened; the user is told and can open it. And even with
                 // gestures, a page gets only a few tabs in a row.
                 if user_gesture && self.popup_allowance(id) {
-                    self.open_url(core, &url, Disposition::Foreground, Some(id));
+                    let disposition = match mode {
+                        crate::webview::events::OpenMode::Foreground => Disposition::Foreground,
+                        crate::webview::events::OpenMode::Background => Disposition::Background,
+                        crate::webview::events::OpenMode::NewWindow => Disposition::NewWindow,
+                    };
+                    self.open_url(core, &url, disposition, Some(id));
                 } else if navigation::is_web_url(&url) {
                     self.note_blocked_popup(id, url);
                 }

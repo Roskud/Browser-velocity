@@ -401,7 +401,9 @@ impl BrowserWindow {
             }
             // A link of the preview that opens a window: a tab, as a page's
             // popup would be, next to the tab the preview is over.
-            ViewEvent::NewWindow { url, user_gesture } => {
+            ViewEvent::NewWindow {
+                url, user_gesture, ..
+            } => {
                 let opener = peek.opener;
                 if user_gesture && navigation::is_web_url(&url) {
                     let display = core.to_display_url(&url);

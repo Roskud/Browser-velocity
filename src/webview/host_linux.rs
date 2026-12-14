@@ -552,6 +552,7 @@ pub fn create_content_view(
             new_window_sink.send(ViewEvent::NewWindow {
                 url,
                 user_gesture: true,
+                mode: super::events::OpenMode::Foreground,
             });
             NewWindowResponse::Deny
         });

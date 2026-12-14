@@ -6,6 +6,15 @@ use crate::browser::Command;
 /// Identifier of a WebView, unique within the process.
 pub type ViewId = u64;
 
+/// How a page or user gesture asked to open a URL outside the current tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    #[default]
+    Foreground,
+    Background,
+    NewWindow,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadEvent {
     Started {
@@ -127,10 +136,12 @@ pub enum ViewEvent {
     NavigationDenied {
         url: String,
     },
-    /// The page asked for a new window (link with a target, `window.open`).
+    /// The page asked for a new window (link with a target, `window.open`,
+    /// middle-click / Ctrl+click / Shift+click).
     NewWindow {
         url: String,
         user_gesture: bool,
+        mode: OpenMode,
     },
     Favicon {
         data_url: Option<String>,
