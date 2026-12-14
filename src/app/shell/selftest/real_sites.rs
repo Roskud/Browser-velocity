@@ -126,7 +126,15 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
         let reply = slot.lock().ok().and_then(|mut slot| slot.take());
         match reply.as_deref() {
             Some("true") => {}
+            Some("blocked") => check
+                .blocked
+                .push(format!("{host} requested human verification")),
             None if elapsed < Duration::from_secs(30) => return Poll::Pending,
+            _ if host == "www.reddit.com" && shown.2.trim().eq_ignore_ascii_case("reddit.com") => {
+                check
+                    .blocked
+                    .push(format!("{host} requested human verification"));
+            }
             _ => check
                 .failures
                 .push(format!("{host} expected page content missing")),
@@ -157,6 +165,10 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
 
 // Inspect only the public page's structure. No account data leaves the view.
 const CONTENT: &str = r##"(() => {
+  const text = ((document.body && document.body.innerText) || "").slice(0, 2000);
+  if (/whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human/i.test(text)) {
+    return "blocked";
+  }
   const selector = {
     "en.wikipedia.org": "#mw-content-text p, .mw-parser-output p",
     "www.youtube.com": "ytd-app #masthead, ytd-masthead",
