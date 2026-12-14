@@ -2259,3 +2259,18 @@ test("an extension's badge set for a tab is shown while its page is in front, th
   await expect(pin.locator(".ext-badge")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("new tab motion keeps the button still and follows reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const errors = await open(page);
+  const button = page.locator("#new-tab");
+  const glyph = button.locator(".icon");
+  const before = await button.boundingBox();
+  await button.hover();
+  await expect(glyph).not.toHaveCSS("transform", "none");
+  await expect(button).toHaveCSS("transform", "none");
+  expect(await button.boundingBox()).toEqual(before);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(glyph).toHaveCSS("transform", "none");
+  expect(errors).toEqual([]);
+});

@@ -157,7 +157,7 @@ body.chrome {
   color: var(--text-1);
 }
 .tab.active {
-  background: var(--bg-2);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-2));
   box-shadow: var(--rim);
   color: var(--text-1);
   font-weight: 600;
@@ -427,9 +427,9 @@ body.chrome {
   flex: 1 1 auto;
   min-width: 120px;
   height: calc(var(--toolbar-height) - 12px);
-  padding: 0 4px 0 4px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-m);
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: calc(15px * var(--round));
   background: var(--bg-0);
   cursor: text;
 }
@@ -1031,8 +1031,10 @@ html[data-floating-tabs="on"] .tab.active {
   box-shadow: var(--shadow-1);
 }
 html[data-floating-tabs="on"] .tab.active::after {
-  left: 12px;
-  right: 12px;
+  width: min(44px, 42%);
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   border-radius: 2px;
 }
 
@@ -1135,6 +1137,22 @@ html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
    selected tab and the one under the pointer. */
 :root[data-tab-close="always"] .tab .tab-close {
   opacity: 1;
+}
+
+/* Keep the pointer target fixed. Only the glyph moves. */
+@media (prefers-reduced-motion: no-preference) {
+  html[data-animations="on"] .omnibox {
+    transition: border-color var(--fast) var(--ease), box-shadow var(--medium) var(--ease);
+  }
+  html[data-animations="on"] .new-tab .icon {
+    transition: transform var(--medium) var(--ease-out);
+  }
+  html[data-animations="on"] .new-tab:hover .icon {
+    transform: rotate(90deg);
+  }
+  html[data-animations="on"] .new-tab.icon-btn:not(:disabled):active > .icon {
+    transform: rotate(90deg) scale(0.82);
+  }
 }
 
 /* ---- Response to the pointer (Settings > Appearance > animations) ------- */
