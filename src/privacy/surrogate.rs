@@ -32,12 +32,20 @@ pub fn for_url(url: &str) -> Option<&'static str> {
     if (host_is("mc.yandex.ru") || host_is("mc.yandex.com"))
         && matches!(
             path,
-            "/metrika/tag.js" | "/metrika/tag_ww.js" | "/metrika/watch.js"
+            "/metrika/tag.js"
+                | "/metrika/tag_ww.js"
+                | "/metrika/tag_turbo.js"
+                | "/metrika/watch.js"
         )
     {
         return Some(YANDEX_METRIKA);
     }
-    if host_is("imasdk.googleapis.com") && path == "/js/sdkloader/ima3.js" {
+    if host_is("imasdk.googleapis.com")
+        && matches!(
+            path,
+            "/js/sdkloader/ima3.js" | "/js/sdkloader/ima3_debug.js"
+        )
+    {
         return Some(GOOGLE_IMA);
     }
     if (host_is("doubleclick.net") || host_is("googletagservices.com")) && path == "/tag/js/gpt.js"
@@ -45,10 +53,21 @@ pub fn for_url(url: &str) -> Option<&'static str> {
         return Some(GOOGLE_GPT);
     }
     if (host_is("yastatic.net") && path.starts_with("/pcode/adfox/"))
-        || (host_is("an.yandex.ru") && path == "/system/context.js")
-        || (host_is("yandex.ru") && path == "/ads/system/context.js")
+        || (host_is("an.yandex.ru")
+            && matches!(path, "/system/context.js" | "/system/header-bidding.js"))
+        || (host_is("yandex.ru")
+            && matches!(
+                path,
+                "/ads/system/context.js" | "/ads/system/header-bidding.js"
+            ))
     {
         return Some(ADFOX);
+    }
+    if (host_is("top-fwz1.mail.ru") || host_is("top.mail.ru")) && path == "/js/code.js" {
+        return Some(TOP_MAIL_RU);
+    }
+    if host_is("connect.facebook.net") && path.ends_with("/fbevents.js") {
+        return Some(FB_EVENTS);
     }
     None
 }
@@ -296,6 +315,9 @@ const ADFOX: &str = r#"(function () {
   window.Ya.Context.AdvManager = window.Ya.Context.AdvManager || {
     render: notifyStub, renderWidget: notifyStub, destroy: noop, getPlatform: function () { return 'desktop'; }
   };
+  window.Ya.headerBidding = window.Ya.headerBidding || {
+    pushAdUnits: noop, setSettings: noop, getBidsReceived: function () { return []; }
+  };
   var run = function (fn) { if (typeof fn === 'function') { try { fn(); } catch (e) {} } };
   var existing = Array.isArray(window.yaContextCb) ? window.yaContextCb.slice() : [];
   var cb = window.yaContextCb = [];
@@ -304,6 +326,35 @@ const ADFOX: &str = r#"(function () {
     return cb.length;
   };
   for (var i = 0; i < existing.length; i++) run(existing[i]);
+})();"#;
+
+/// `top-fwz1.mail.ru/js/code.js` (VK Pixel / Top.Mail.Ru): keeps `_tmr` queue
+/// callers working without sending telemetry.
+const TOP_MAIL_RU: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var existing = Array.isArray(window._tmr) ? window._tmr : [];
+  var tmr = window._tmr = {
+    push: function () { return 0; },
+    unload: noop,
+    pageView: noop,
+    reachGoal: noop
+  };
+  if (existing.length) tmr.push.apply(tmr, existing);
+})();"#;
+
+/// `connect.facebook.net/*/fbevents.js`: keeps Facebook Pixel `fbq()` callers
+/// from throwing when blocked.
+const FB_EVENTS: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var fbq = window.fbq = window.fbq || function () {};
+  fbq.callMethod = fbq.callMethod || noop;
+  fbq.queue = [];
+  fbq.push = noop;
+  fbq.loaded = true;
+  fbq.version = '2.0';
+  window._fbq = window._fbq || fbq;
 })();"#;
 
 #[cfg(test)]
@@ -346,10 +397,30 @@ mod tests {
         for url in [
             "https://yastatic.net/pcode/adfox/loader.js",
             "https://an.yandex.ru/system/context.js",
+            "https://an.yandex.ru/system/header-bidding.js",
             "https://yandex.ru/ads/system/context.js",
+            "https://yandex.ru/ads/system/header-bidding.js",
         ] {
             assert_eq!(for_url(url), Some(ADFOX), "{url}");
         }
+        for url in [
+            "https://top-fwz1.mail.ru/js/code.js",
+            "https://top.mail.ru/js/code.js",
+        ] {
+            assert_eq!(for_url(url), Some(TOP_MAIL_RU), "{url}");
+        }
+        assert_eq!(
+            for_url("https://connect.facebook.net/en_US/fbevents.js"),
+            Some(FB_EVENTS)
+        );
+        assert_eq!(
+            for_url("https://mc.yandex.ru/metrika/tag_turbo.js"),
+            Some(YANDEX_METRIKA)
+        );
+        assert_eq!(
+            for_url("https://imasdk.googleapis.com/js/sdkloader/ima3_debug.js"),
+            Some(GOOGLE_IMA)
+        );
         for url in [
             // Other requests to the same hosts are just blocked.
             "https://www.google-analytics.com/collect?v=1",
@@ -374,6 +445,8 @@ mod tests {
             GOOGLE_IMA,
             GOOGLE_GPT,
             ADFOX,
+            TOP_MAIL_RU,
+            FB_EVENTS,
         ] {
             // Nothing that loads or sends anything.
             for word in [
