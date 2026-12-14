@@ -1,6 +1,6 @@
 // The script the browser runs in an extension's window to learn how large
 // its page is (MEASURE_SCRIPT in src/browser/window/extension_popup.rs). It
-// runs in WebView2, which is Chromium, so it is checked here in Chromium,
+// runs in CEF, so it is checked here in Chromium,
 // the way the browser measures: the view is made as wide as an extension's
 // window may be (800 px) and as low (25 px), measured, given the width the
 // page asked for - still 25 px high - and measured again; then it is shown
@@ -10,7 +10,7 @@ const { test, expect } = require("@playwright/test");
 const fs = require("fs");
 const path = require("path");
 
-// WebView2 draws scroll bars that take room, as Chromium does on a desktop:
+// Desktop CEF draws scroll bars that take room, as Chromium does on a desktop:
 // not the overlay ones of a headless run.
 test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
 
@@ -123,4 +123,20 @@ test("an empty page answers with nothing to go by, and with its size once it has
     document.getElementById("root").innerHTML = '<div style="width:300px;height:150px">x</div>';
   });
   expect(await page.evaluate(script)).toEqual([300, 150]);
+});
+
+test("a hidden popup waiting for frames requests visibility before mounting", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: LEAST });
+  await page.setContent('<!doctype html><body style="margin:0"><div id="root"></div></body>');
+  // Playwright's page stays foregrounded. Simulate only the hidden child view.
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+  expect(await page.evaluate(script)).toEqual({ needsFrame: true });
+  await page.evaluate(async () => {
+    delete document.hidden;
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    document.getElementById("root").style.cssText = "width:320px;height:210px";
+  });
+  expect(await page.evaluate(script)).toEqual([320, 210]);
+  await page.evaluate(() => Object.defineProperty(document, "hidden", { value: true }));
+  expect(await page.evaluate(script)).toEqual([320, 210]);
 });
