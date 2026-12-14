@@ -4785,7 +4785,7 @@ fn step_site_switch(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         zip::testkit::{archive, File},
     };
     if !cfg!(windows) {
-        return Poll::Skip("extensions run in WebView2 only".into());
+        return Poll::Skip("extension tests require Windows CEF".into());
     }
     if !app.core.extensions_allowed {
         return Poll::Skip("the engine of this run runs no extensions".into());
@@ -7401,6 +7401,7 @@ const WINDOWS_PROBE: &str = "document.documentElement.getAttribute('data-velocit
 /// Progress of `step_extension_windows`.
 #[derive(Default)]
 struct WindowsCheck {
+    proxy_tab: Option<TabId>,
     phase: u8,
     id: String,
     /// The engine's word after the extension was installed (or removed).
@@ -7435,7 +7436,7 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
         zip::testkit::{archive, File},
     };
     if !cfg!(windows) {
-        return Poll::Skip("extensions run in WebView2 only".into());
+        return Poll::Skip("extension tests require Windows CEF".into());
     }
     if !app.core.extensions_allowed {
         return Poll::Skip("the engine of this run runs no extensions".into());
@@ -7546,9 +7547,33 @@ fn step_extension_windows(test: &mut SelfTest, app: &mut App, first: bool) -> Po
         // Its bridge page opens and says it is there; then the web page
         // asks for a passkey, as far as the extension is concerned.
         1 => {
-            let bridges = app.extension_windows.bridges();
-            if !bridges.contains(&(id.clone(), true)) {
+            if !app.extension_windows.bridge_ready(DEFAULT_CONTEXT, &id) {
                 return Poll::Pending;
+            }
+            // The previous proxy failure check left the mock offline. A local
+            // extension bridge must still start in that isolated context.
+            if let Some(proxy) = &test.proxy {
+                let context = format!("proxy:{}", proxy.id);
+                let Some(win) = main_window_id(&app.windows, test.first_tab)
+                    .and_then(|id| app.windows.get_mut(&id))
+                else {
+                    return Poll::Fail("no browser window for the proxy bridge".into());
+                };
+                let Some(proxy_tab) = check.proxy_tab else {
+                    check.proxy_tab = Some(win.open_tab(
+                        &mut app.core,
+                        "about:blank",
+                        InsertAt::End,
+                        true,
+                        None,
+                        &context,
+                    ));
+                    return Poll::Pending;
+                };
+                if !app.extension_windows.bridge_ready(&context, &id) {
+                    return Poll::Pending;
+                }
+                win.close_tab(&mut app.core, proxy_tab);
             }
             let core = &mut app.core;
             if let Some(win) =

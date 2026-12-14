@@ -278,10 +278,10 @@ pub struct Core {
     /// What the engine would not do with an extension at the last time it
     /// was told what to run, by identifier, in its own words.
     pub extension_problems: HashMap<String, String>,
-    /// Extensions of the engine of ordinary tabs that have their bridge
+    /// Extensions by network context that have their bridge
     /// page for windows of their own (`crate::extensions::windows`): their
     /// pages in Velocity's views get `chrome.windows`.
-    pub windowed_extensions: std::collections::HashSet<String>,
+    pub windowed_extensions: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// Views of tabs moved to another window than the one they were made
     /// in, and that window: their events, still posted under the old one,
     /// are taken there.
@@ -453,7 +453,7 @@ impl Core {
             cookie_job: None,
             extensions_allowed: false,
             extension_problems: HashMap::new(),
-            windowed_extensions: std::collections::HashSet::new(),
+            windowed_extensions: std::collections::HashMap::new(),
             view_windows: HashMap::new(),
             window_list: Vec::new(),
             http_only_hosts: std::collections::HashSet::new(),

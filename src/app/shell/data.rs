@@ -107,6 +107,7 @@ impl Core {
                 // Dropping the context lets go of its engine environment; a
                 // later tab for this proxy starts a fresh one.
                 self.contexts.remove(&name);
+                self.windowed_extensions.remove(&name);
                 Some(folder)
             })
             .collect()

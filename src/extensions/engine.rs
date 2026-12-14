@@ -242,13 +242,20 @@ impl App {
                 );
             }
         }
-        if context == DEFAULT_CONTEXT && report.unavailable.is_none() {
+        if !report.late
+            && report.unavailable.is_none()
+            && self
+                .core
+                .contexts
+                .get(context)
+                .is_some_and(|engine| engine.extensions)
+        {
             // What runs there now: the extensions among these that open
             // windows of their own get their bridge pages.
-            self.extension_bridges_wanted(&report.present);
+            self.extension_bridges_wanted(context, &report.present);
             // What the engine was told to do sets every extension's APIs
             // again in its pages: Velocity's go back in their place.
-            self.extension_windows.apis_may_have_been_reset();
+            self.extension_windows.apis_may_have_been_reset(context);
         }
         if context == DEFAULT_CONTEXT {
             let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();

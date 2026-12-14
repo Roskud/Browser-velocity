@@ -3,7 +3,7 @@
 //! for that, and the rules a call is answered by, are in
 //! `crate::extensions::windows`.
 //!
-//! For each extension that runs in the engine of ordinary tabs and has
+//! For each extension that runs in a network context and has
 //! Velocity's files for windows, Velocity keeps its bridge page open,
 //! unseen, in a window of its own that is never shown. A call that comes
 //! through it is answered here. The browser's window is described as it is;
@@ -13,8 +13,8 @@
 //! it. A website asked for goes to a tab, as any other; the address of
 //! another extension, a file or the browser's own pages, nowhere.
 //!
-//! The engines of proxy-bound tabs run extensions as well, but have no
-//! bridge: there the calls fail as they did before (docs/LIMITATIONS.md).
+//! Each proxy context has separate bridges for its running extensions.
+//! A bridge never starts an engine or borrows the default route.
 
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use crate::{
         id::extension_of_url,
         windows::{self as rules, Bounds, Kind, Placement, Request, TabFacts, Target, WindowFacts},
     },
-    tabs::{InsertAt, DEFAULT_CONTEXT},
+    tabs::InsertAt,
     webview::{
         events::{ViewEvent, ViewId},
         host::{create_extension_popup_view, ExtensionPopupSpec, ExtensionPopupView},
@@ -74,9 +74,6 @@ pub struct ExtensionWindows {
     windows: Vec<OwnWindow>,
     /// Windows asked for and not made yet: they need the event loop.
     asked: Vec<Asked>,
-    /// The extensions that run in the engine of ordinary tabs and have
-    /// Velocity's files for windows: a bridge each.
-    wanted: Vec<String>,
     next_window: i64,
     next_tab: i64,
     /// Windows opened and calls answered since the start (the self-test).
@@ -104,7 +101,6 @@ impl Default for ExtensionWindows {
             bridges: Vec::new(),
             windows: Vec::new(),
             asked: Vec::new(),
-            wanted: Vec::new(),
             next_window: rules::FIRST_WINDOW_ID,
             next_tab: rules::FIRST_TAB_ID,
             opened: 0,
@@ -122,6 +118,7 @@ struct Bridge {
     context: String,
     view: ExtensionPopupView,
     /// Its page said it is there.
+    pending_click: Option<Value>,
     ready: bool,
     opened: Instant,
     /// It was reported in the log as not there yet.
@@ -277,6 +274,10 @@ impl ExtensionWindows {
             .collect()
     }
 
+    pub fn bridge_ready(&self, context: &str, id: &str) -> bool {
+        self.bridge(context, id).is_some_and(|bridge| bridge.ready)
+    }
+
     /// The bridges, as `(extension, whether its page said it is there)`
     /// (the self-test).
     pub fn bridges(&self) -> Vec<(String, bool)> {
@@ -321,8 +322,12 @@ impl ExtensionWindows {
     /// APIs again in the extension's pages - it does whenever any extension
     /// loads or goes, or one's permissions change - so that Velocity's are
     /// put back in their place (`windows_shim.js`, `reinstall`).
-    pub fn apis_may_have_been_reset(&self) {
-        for bridge in self.bridges.iter().filter(|bridge| bridge.ready) {
+    pub fn apis_may_have_been_reset(&self, context: &str) {
+        for bridge in self
+            .bridges
+            .iter()
+            .filter(|bridge| bridge.context == context && bridge.ready)
+        {
             bridge
                 .view
                 .eval("window.__velocityWindowsEvent(\"__velocityReinstall\", []);");
@@ -387,12 +392,12 @@ impl ExtensionWindows {
 }
 
 impl App {
-    /// What runs in the engine of ordinary tabs changed (`present`, as it
+    /// What runs in a network context changed (`present`, as it
     /// reported it): each extension of these that has Velocity's files for
     /// windows gets its bridge, and those that went lose theirs, and their
     /// windows.
-    pub(crate) fn extension_bridges_wanted(&mut self, present: &[(String, bool)]) {
-        let wanted: Vec<String> = present
+    pub(crate) fn extension_bridges_wanted(&mut self, context: &str, present: &[(String, bool)]) {
+        let wanted: std::collections::HashSet<String> = present
             .iter()
             .filter(|(_, running)| *running)
             .filter_map(|(id, _)| {
@@ -408,37 +413,39 @@ impl App {
                     .then(|| id.clone())
             })
             .collect();
-        self.core.windowed_extensions = wanted.iter().cloned().collect();
         let windows = &mut self.extension_windows;
         let gone: Vec<i64> = windows
             .windows
             .iter()
-            .filter(|own| !wanted.contains(&own.extension))
+            .filter(|own| own.context == context && !wanted.contains(&own.extension))
             .map(|own| own.id)
             .collect();
         for id in gone {
             windows.close(id, "its extension does not run any more");
         }
-        let removed = windows
-            .actions
-            .get_mut(DEFAULT_CONTEXT)
-            .is_some_and(|actions| {
-                let count = actions.len();
-                actions.retain(|id, _| wanted.contains(id));
-                count != actions.len()
-            });
+        let removed = windows.actions.get_mut(context).is_some_and(|actions| {
+            let count = actions.len();
+            actions.retain(|id, _| wanted.contains(id));
+            count != actions.len()
+        });
         windows
             .bridges
-            .retain(|bridge| wanted.contains(&bridge.extension));
-        if wanted != windows.wanted {
-            tracing::info!(
-                extensions = wanted.len(),
-                "extensions with windows of their own"
-            );
+            .retain(|bridge| bridge.context != context || wanted.contains(&bridge.extension));
+        windows.asked.retain(|ask| {
+            ask.context != context
+                || present
+                    .iter()
+                    .any(|(id, running)| *running && *id == ask.extension)
+        });
+        if wanted.is_empty() {
+            self.core.windowed_extensions.remove(context);
+        } else {
+            self.core
+                .windowed_extensions
+                .insert(context.to_owned(), wanted);
         }
-        windows.wanted = wanted;
         if removed {
-            self.send_extension_actions(DEFAULT_CONTEXT);
+            self.send_extension_actions(context);
         }
         self.core.queue(AppAction::ExtensionWindows);
     }
@@ -448,6 +455,16 @@ impl App {
     pub(crate) fn extension_windows_work(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.open_extension_bridges(target);
         for click in std::mem::take(&mut self.core.extension_action_clicks) {
+            if let Some(bridge) =
+                self.extension_windows.bridges.iter_mut().find(|b| {
+                    b.context == click.context && b.extension == click.extension && !b.ready
+                })
+            {
+                // A toolbar click can be what first created this bridge. Keep
+                // only the latest activation until its listener is installed.
+                bridge.pending_click = Some(click.tab);
+                continue;
+            }
             self.extension_windows.tell(
                 &click.context,
                 &click.extension,
@@ -520,43 +537,56 @@ impl App {
     /// again are opened.
     pub(crate) fn check_extension_bridges(&mut self) {
         let windows = &mut self.extension_windows;
+        // A hidden bridge must not keep an idle proxy store in use.
+        windows.bridges.retain(|bridge| {
+            bridge.context == crate::tabs::DEFAULT_CONTEXT
+                || windows
+                    .windows
+                    .iter()
+                    .any(|own| own.context == bridge.context)
+                || self.windows.values().any(|win| {
+                    !win.private
+                        && win
+                            .strip
+                            .tabs()
+                            .iter()
+                            .any(|tab| tab.context == bridge.context)
+                })
+        });
         for bridge in &mut windows.bridges {
             if !bridge.ready && !bridge.late && bridge.opened.elapsed() >= BRIDGE_PATIENCE {
                 bridge.late = true;
                 tracing::warn!(extension = %bridge.extension, "an extension's bridge page did not start");
             }
         }
-        let missing = windows
-            .wanted
-            .iter()
-            .any(|extension| windows.bridge(DEFAULT_CONTEXT, extension).is_none());
-        if missing {
+        if self.missing_extension_bridges().next().is_some() {
             self.core.queue(AppAction::ExtensionWindows);
         }
     }
 
-    fn open_extension_bridges(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
-        let missing: Vec<String> = self
-            .extension_windows
-            .wanted
+    fn missing_extension_bridges(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.core
+            .windowed_extensions
             .iter()
-            .filter(|extension| {
-                self.extension_windows
-                    .bridge(DEFAULT_CONTEXT, extension)
-                    .is_none()
+            .filter(|(name, _)| {
+                (*name == crate::tabs::DEFAULT_CONTEXT
+                    || self.windows.values().any(|win| {
+                        !win.private && win.strip.tabs().iter().any(|tab| tab.context == **name)
+                    }))
+                    && self
+                        .core
+                        .contexts
+                        .get(*name)
+                        .is_some_and(|engine| engine.extensions && engine.is_started())
             })
-            .cloned()
-            .collect();
+            .flat_map(|(name, ids)| ids.iter().map(move |id| (name, id)))
+            .filter(|(name, id)| self.extension_windows.bridge(name, id).is_none())
+            .map(|(name, id)| (name.clone(), id.clone()))
+    }
+
+    fn open_extension_bridges(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        let missing: Vec<_> = self.missing_extension_bridges().collect();
         if missing.is_empty() {
-            return;
-        }
-        // Only into an engine that runs: a bridge does not start one.
-        if !self
-            .core
-            .contexts
-            .get(DEFAULT_CONTEXT)
-            .is_some_and(|context| context.extensions && context.is_started())
-        {
             return;
         }
         if self.extension_windows.host.is_none() {
@@ -578,7 +608,7 @@ impl App {
                 }
             }
         }
-        for extension in missing {
+        for (name, extension) in missing {
             let id = self.core.allocate_view_id();
             let Some(host) = self.extension_windows.host.as_ref() else {
                 return;
@@ -595,7 +625,7 @@ impl App {
                 download_dir: self.core.download_dir(),
                 windows: false,
             };
-            let Some(context) = self.core.contexts.get_mut(DEFAULT_CONTEXT) else {
+            let Some(context) = self.core.contexts.get_mut(&name) else {
                 return;
             };
             match make_view(host, context, spec, sink) {
@@ -603,8 +633,9 @@ impl App {
                     tracing::debug!(%extension, "an extension's bridge page opens");
                     self.extension_windows.bridges.push(Bridge {
                         extension,
-                        context: DEFAULT_CONTEXT.to_string(),
+                        context: name,
                         view,
+                        pending_click: None,
                         ready: false,
                         opened: Instant::now(),
                         late: false,
@@ -987,6 +1018,11 @@ impl App {
                         tracing::debug!(extension = %bridge.extension, "an extension's bridge page is there");
                     }
                     bridge.ready = true;
+                    if let Some(tab) = bridge.pending_click.take() {
+                        bridge.view.eval(&format!(
+                            r#"window.__velocityWindowsEvent("action.onClicked", [{tab}]);"#
+                        ));
+                    }
                     return;
                 }
                 let (context, extension) = (bridge.context.clone(), bridge.extension.clone());
@@ -1086,6 +1122,7 @@ impl App {
     }
 
     pub(super) fn forget_extension_context(&mut self, context: &str) {
+        self.core.windowed_extensions.remove(context);
         self.extension_windows.forget_context(context);
         if self.extension_windows.actions.remove(context).is_some() {
             self.send_extension_actions(context);

@@ -41,8 +41,9 @@
   пустые закрывает (`src/webview/cef/mod.rs`, `SecondaryClient`).
 - **Окна расширений** (`chrome.windows` из страниц расширения) даёт
   Velocity, через свою страницу-мост в расширении
-  (`src/extensions/windows.rs`, `src/app/shell/extension_windows.rs`). Мост
-  есть только в контексте обычных вкладок, не во вкладках с прокси.
+  (`src/extensions/windows.rs`, `src/app/shell/extension_windows.rs`). У каждого сетевого
+  контекста свой мост. Для прокси он работает, пока есть вкладки или
+  окна расширений этого контекста.
 
 ## Архитектура
 
