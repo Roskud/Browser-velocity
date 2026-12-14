@@ -124,7 +124,8 @@
     const player = document.querySelector(".html5-video-player");
     const video = player && player.querySelector("video");
     if (!player || !video) return;
-    if (enforcement && video.paused && video.currentTime > 0 && !video.ended) {
+    if (enforcement && !enforcement.dataset.velocityResumed && video.paused && video.currentTime > 0 && !video.ended) {
+      enforcement.dataset.velocityResumed = "1";
       video.play().catch(() => {});
     }
     if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")) {

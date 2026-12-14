@@ -100,12 +100,17 @@
   // 2. Neutralize AdFox / Ya callbacks on Rutube
   try {
     const noop = () => {};
+    const notifyStub = (opts) => {
+      if (!opts || typeof opts !== "object") return;
+      if (typeof opts.onStub === "function") setTimeout(() => { try { opts.onStub(); } catch (e) {} }, 0);
+      else if (typeof opts.onError === "function") setTimeout(() => { try { opts.onError(); } catch (e) {} }, 0);
+    };
     window.Ya = window.Ya || {};
     if (!window.Ya.adfoxCode) {
       window.Ya.adfoxCode = {
-        create: noop,
-        createAdaptive: noop,
-        createScroll: noop,
+        create: notifyStub,
+        createAdaptive: notifyStub,
+        createScroll: notifyStub,
         destroy: noop,
         reload: noop,
       };
@@ -139,25 +144,24 @@
   if (document.documentElement) addStyle();
   else document.addEventListener("readystatechange", addStyle, { once: true });
 
-  const SKIP_TEXT = /пропустить|skip ad/i;
+  const SKIP_AD_TEXT = /пропустить\s+реклам|skip\s+ad/i;
+  const AD_CONTAINER =
+    "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i], [class*='advertising' i]";
   let wasMuted = null;
   let prevRate = null;
   function check() {
     addStyle();
+    const adOverlay = document.querySelector(AD_CONTAINER);
+    let adActive = Boolean(adOverlay && adOverlay.offsetParent !== null);
     const buttons = document.querySelectorAll("button, [role='button']");
-    let adActive = false;
     for (const btn of buttons) {
+      if (btn.offsetParent === null) continue;
       const label = (btn.textContent || btn.getAttribute("aria-label") || "").trim();
-      if (label && SKIP_TEXT.test(label) && btn.offsetParent !== null) {
+      const inAd = Boolean(btn.closest(AD_CONTAINER));
+      if ((label && SKIP_AD_TEXT.test(label)) || (inAd && /пропустить|skip/i.test(label))) {
         adActive = true;
         btn.click();
       }
-    }
-    const adOverlay = document.querySelector(
-      "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i]"
-    );
-    if (adOverlay && adOverlay.offsetParent !== null) {
-      adActive = true;
     }
     const video = document.querySelector("video");
     if (!video) return;
