@@ -100,9 +100,13 @@ pub fn candidate_sites(site: &str) -> Vec<String> {
     let Ok(url) = url::Url::parse(site) else {
         return Vec::new();
     };
-    let Some(host) = url.host_str() else {
+    let Some(raw_host) = url.host_str() else {
         return Vec::new();
     };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() {
+        return Vec::new();
+    }
     let port = url
         .port()
         .map(|port| format!(":{port}"))
@@ -173,15 +177,22 @@ const PAGE_SCRIPT: &str = r#"(() => {
       if (passwords(document).length) { announced = true; send({ kind: "form" }); }
     };
     const TEXTUAL = ["text", "email", "tel", ""];
+    const notSearch = (el) => {
+      if (el.readOnly) return false;
+      if ((el.getAttribute("role") || "").toLowerCase() === "searchbox") return false;
+      const hint = ((el.name || "") + " " + (el.id || "")).toLowerCase();
+      return !/(^|[\s_-])(search|query|q)($|[\s_-])/.test(hint);
+    };
     const userField = (pw) => {
       const scope = pw.form || document;
+      const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
+      if (named && named.value && shown(named)) return named;
       const inputs = Array.prototype.slice.call(scope.querySelectorAll("input"));
       for (let i = inputs.indexOf(pw) - 1; i >= 0; i--) {
         const el = inputs[i];
-        if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && el.value && shown(el)) return el;
+        if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && el.value && shown(el) && notSearch(el)) return el;
       }
-      const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
-      return named && named.value ? named : null;
+      return null;
     };
     let lastSent = "";
     const capture = (scope) => {
@@ -265,16 +276,22 @@ pub fn fill_script(site: &str, username: &str, password: &Secret) -> String {
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }};
   const TEXTUAL = ["text", "email", "tel", ""];
+  const notSearch = (el) => {{
+    if ((el.getAttribute("role") || "").toLowerCase() === "searchbox") return false;
+    const hint = ((el.name || "") + " " + (el.id || "")).toLowerCase();
+    return !/(^|[\s_-])(search|query|q)($|[\s_-])/.test(hint);
+  }};
   const userFor = (pw) => {{
     const scope = (pw && pw.form) || document;
+    const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email],input[type=email]");
+    if (shown(named)) return named;
     const inputs = Array.prototype.slice.call(scope.querySelectorAll("input"));
     const start = pw ? inputs.indexOf(pw) - 1 : inputs.length - 1;
     for (let i = start; i >= 0; i--) {{
       const el = inputs[i];
-      if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && shown(el)) return el;
+      if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && shown(el) && notSearch(el)) return el;
     }}
-    const named = document.querySelector("input[autocomplete~=username],input[autocomplete~=email],input[type=email]");
-    return shown(named) ? named : null;
+    return null;
   }};
   const username = {username};
   const password = {password};
@@ -523,5 +540,22 @@ mod tests {
         assert!(script.contains("window.ipc"));
         assert!(script.contains("window.chrome.webview"));
         assert!(!script.contains("if (!wv || typeof wv.postMessage !== \"function\") return;"));
+    }
+
+    #[test]
+    fn candidate_sites_strips_trailing_dot_and_never_offers_https_to_http() {
+        assert_eq!(
+            candidate_sites("https://www.example.com."),
+            vec![
+                "https://www.example.com",
+                "https://example.com",
+                "http://www.example.com",
+                "http://example.com",
+            ]
+        );
+        assert_eq!(
+            candidate_sites("http://example.com."),
+            vec!["http://example.com", "http://www.example.com"]
+        );
     }
 }
