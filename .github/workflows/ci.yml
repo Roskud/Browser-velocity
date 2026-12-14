@@ -876,16 +876,7 @@ jobs:
           if (-not (Test-Path "$licenses.velocity-old")) { Fail 'the replaced file was not set aside' }
           if (Test-Path $staging) { Fail 'the staging folder is still there' }
           if ((Get-ItemProperty $key).DisplayVersion -ne '99.0.0') { Fail 'the list of installed programs does not show the new version' }
-          $deadline = (Get-Date).AddSeconds(60)
-          $relaunched = $null
-          while (-not $relaunched -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-            $relaunched = Get-Process velocity -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.StartTime -gt $applyStarted -and $_.Id -ne $apply.Id }
-          }
-          if (-not $relaunched) { Fail 'the browser was not started again after the update' }
-          Start-Sleep -Seconds 5
-          Get-Process velocity -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$target*" } | Stop-Process -Force
-          Start-Sleep -Seconds 2
+          ./scripts/check-relaunch.ps1 -Executable $exe -StartedAfter $applyStarted
           Write-Host 'an update by changed files was put in place and the browser started again'
 
           # Browsing data must survive an uninstall that was not asked to remove it.
@@ -894,11 +885,12 @@ jobs:
           $marker = Join-Path $userData 'ci-marker.txt'
           Set-Content -Path $marker -Value 'user data'
 
-          Start-Process -FilePath (Join-Path $target 'uninstall.exe') -ArgumentList '/S' -Wait
-          # The uninstaller continues from a temporary copy of itself.
-          $deadline = (Get-Date).AddSeconds(60)
-          while ((Test-Path $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          Start-Sleep -Seconds 2
+          # Run a temporary NSIS copy directly so its exit code belongs to
+          # the process doing the removal. _?= must be last and unquoted.
+          $uninstaller = Join-Path $env:RUNNER_TEMP 'velocity-test-uninstall.exe'
+          Copy-Item (Join-Path $target 'uninstall.exe') $uninstaller
+          $removed = Start-Process -FilePath $uninstaller -ArgumentList "/S _?=$target" -PassThru -Wait
+          if ($removed.ExitCode -ne 0) { Fail "uninstallation exited with code $($removed.ExitCode)" }
           if (Test-Path $exe) { Fail 'velocity.exe is still there after the uninstall' }
           if (Test-Path $key) { Fail 'the entry in the list of installed applications is still there' }
           if (Test-Path $shortcut) { Fail 'the Start menu shortcut is still there' }
