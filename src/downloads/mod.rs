@@ -291,7 +291,7 @@ pub fn reserve_unique_path(dir: &Path, filename: &str) -> PathBuf {
 
 /// The download that had `path` reserved has ended (or saves elsewhere).
 pub fn release_path(path: &Path) {
-    reserved().retain(|taken| taken != path);
+    reserved().retain(|taken| !same_destination(taken, path));
 }
 
 /// Owns the final name even when the engine reports a temporary path.
@@ -497,7 +497,9 @@ pub fn update_progress(
     interrupted: Option<&str>,
 ) -> Result<()> {
     conn.prepare_cached(
-        "UPDATE downloads SET received_bytes = ?2, total_bytes = ?3, state = ?4, error = ?5
+        "UPDATE downloads SET received_bytes = MAX(0, ?2),
+             total_bytes = CASE WHEN ?3 > 0 THEN ?3 ELSE total_bytes END,
+             state = ?4, error = ?5
          WHERE id = ?1 AND state IN ('in_progress', 'paused')",
     )?
     .execute(params![
@@ -1573,5 +1575,40 @@ mod tests {
 
     fn file_name_of(path: &str) -> String {
         path.rsplit('\\').next().unwrap_or(path).to_string()
+    }
+
+    #[test]
+    fn release_path_matches_case_insensitively_and_avoids_reservation_leak() {
+        let dir = std::env::temp_dir().join(format!("velocity-dl-rel-{}", std::process::id()));
+        let first = reserve_unique_path(&dir, "Отчёт.pdf");
+        assert_eq!(first, dir.join("Отчёт.pdf"));
+        // Release using different casing (as Windows/CEF can report).
+        #[cfg(windows)]
+        release_path(&dir.join("отчёт.pdf"));
+        #[cfg(not(windows))]
+        release_path(&first);
+        let again = reserve_unique_path(&dir, "Отчёт.pdf");
+        release_path(&again);
+        assert_eq!(again, dir.join("Отчёт.pdf"));
+    }
+
+    #[test]
+    fn update_progress_preserves_known_total_bytes_and_clamps_negative_received() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let id = insert(
+            &conn,
+            "https://site.example/big.bin",
+            "big.bin",
+            "",
+            1024,
+            false,
+        )
+        .unwrap();
+        update_progress(&conn, id, -50, -1, DownloadState::Paused, Some("net_reset")).unwrap();
+        let dl = get(&conn, id).unwrap().unwrap();
+        assert_eq!(dl.received_bytes, 0);
+        assert_eq!(dl.total_bytes, 1024);
+        assert_eq!(dl.state, DownloadState::Paused);
+        assert_eq!(dl.error.as_deref(), Some("net_reset"));
     }
 }
