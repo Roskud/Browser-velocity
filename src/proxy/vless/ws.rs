@@ -254,17 +254,25 @@ pub struct TooLarge;
 #[derive(Default)]
 pub struct Frames {
     buffer: Vec<u8>,
+    offset: usize,
 }
 
 impl Frames {
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 && self.offset * 2 >= self.buffer.len() {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
         self.buffer.extend_from_slice(bytes);
     }
 
     /// The next complete frame, if one is complete; `Err` for a frame
     /// larger than accepted.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, TooLarge> {
-        let b = &self.buffer;
+        let b = &self.buffer[self.offset..];
         if b.len() < 2 {
             return Ok(None);
         }
@@ -310,7 +318,14 @@ impl Frames {
                 *byte ^= mask[i % 4];
             }
         }
-        self.buffer.drain(..end);
+        self.offset += end;
+        if self.offset == self.buffer.len() {
+            self.buffer.clear();
+            self.offset = 0;
+        } else if self.offset >= 4096 && self.offset * 2 >= self.buffer.len() {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
         Ok(Some(match opcode {
             0x0..=0x2 => Frame::Data(payload),
             0x8 => Frame::Close,
@@ -328,11 +343,11 @@ struct ResponseHeader {
 }
 
 impl ResponseHeader {
-    fn payload(&mut self, bytes: &[u8]) -> Result<Vec<u8>, codec::CodecError> {
+    fn payload(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>, codec::CodecError> {
         if self.done {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
-        self.buffer.extend_from_slice(bytes);
+        self.buffer.extend_from_slice(&bytes);
         match codec::response_len(&self.buffer)? {
             Some(length) => {
                 self.done = true;
@@ -374,7 +389,7 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
                             }
                             Ok(Some(Frame::Close)) | Err(TooLarge) => {
                                 for payload in data {
-                                    let Ok(out) = header.payload(&payload) else {
+                                    let Ok(out) = header.payload(payload) else {
                                         return;
                                     };
                                     let _ = to_app.write_all(&out).await;
@@ -390,7 +405,7 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
                 }
             };
             for payload in data {
-                let Ok(out) = header.payload(&payload) else {
+                let Ok(out) = header.payload(payload) else {
                     return;
                 };
                 if !out.is_empty() && to_app.write_all(&out).await.is_err() {
@@ -534,5 +549,26 @@ mod tests {
             panic!("a 404 opened the WebSocket");
         };
         assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[test]
+    fn batched_server_frames_drain_and_compact_cleanly() {
+        let mut wire = Vec::new();
+        for i in 0u32..200 {
+            wire.push(0x82);
+            wire.push(64);
+            wire.extend(std::iter::repeat_n(i as u8, 64));
+        }
+        let mut frames = Frames::default();
+        frames.push(&wire);
+        for i in 0u32..200 {
+            assert_eq!(
+                frames.next_frame(),
+                Ok(Some(Frame::Data(vec![i as u8; 64])))
+            );
+        }
+        assert_eq!(frames.next_frame(), Ok(None));
+        assert!(frames.buffer.is_empty());
+        assert_eq!(frames.offset, 0);
     }
 }
