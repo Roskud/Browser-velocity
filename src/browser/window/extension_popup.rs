@@ -131,6 +131,9 @@ pub const MEASURE_SCRIPT: &str = r#"(() => {
       if (getComputedStyle(all[i]).position === 'absolute') low = Math.max(low, all[i].getBoundingClientRect().bottom + scrollY);
     }
     const h = Math.ceil(Math.max(d.getBoundingClientRect().height, b.scrollHeight + margins, low));
+    // A framework may wait for animation frames before mounting its UI.
+    if ((!w || !h) && document.readyState === 'complete' && document.hidden)
+      return { needsFrame: true };
     return [w, h];
   } finally {
     if (!widthBack) restore(width);
@@ -440,6 +443,15 @@ impl Sizing {
         if generation != self.generation {
             return Measured::Nothing;
         }
+        if self.shown.is_none()
+            && answer.contains("needsFrame")
+            && serde_json::from_str::<serde_json::Value>(answer)
+                .is_ok_and(|v| v["needsFrame"] == true)
+        {
+            // Hidden Chromium pages cannot reliably receive animation frames.
+            // Reveal at bounded dimensions and keep measuring after the first paint.
+            return Measured::Reveal(self.initial_bounds(window));
+        }
         let Some((width, height)) = parse_size(answer) else {
             // Nothing to go by - a page with nothing in it yet, say: it is
             // asked again, shown or not, as it may fill up.
@@ -487,6 +499,15 @@ impl Sizing {
         self.next_measure = Some(now + REMEASURE);
     }
 
+    fn initial_bounds(&mut self, window: (f64, f64)) -> Rect {
+        let largest = largest(window, self.anchor);
+        self.size = (
+            FALLBACK_SIZE.0.min(largest.0),
+            FALLBACK_SIZE.1.min(largest.1),
+        );
+        self.bounds(window)
+    }
+
     /// What is due at `now`.
     fn tick(&mut self, now: Instant, window: (f64, f64)) -> Due {
         if self.shown.is_none() && now.duration_since(self.opened) >= LOAD_LIMIT {
@@ -497,12 +518,7 @@ impl Sizing {
                 .measuring_since
                 .is_some_and(|since| now.duration_since(since) >= MEASURE_LIMIT)
         {
-            let largest = largest(window, self.anchor);
-            self.size = (
-                FALLBACK_SIZE.0.min(largest.0),
-                FALLBACK_SIZE.1.min(largest.1),
-            );
-            return Due::Fallback(self.bounds(window));
+            return Due::Fallback(self.initial_bounds(window));
         }
         if self.next_measure.is_some_and(|due| now >= due) {
             self.next_measure = None;
@@ -1236,6 +1252,23 @@ mod tests {
         assert!(matches!(
             sizing.answered(second, "[300, 180]", WINDOW, now),
             Measured::MeasureAgain(_)
+        ));
+    }
+
+    #[test]
+    fn hidden_loaded_popup_can_paint_before_reporting_its_size() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let first = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(first, r#"{"needsFrame":true}"#, WINDOW, now),
+            Measured::Reveal(_)
+        ));
+        sizing.revealed(now);
+        let next = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(next, "[310,410]", WINDOW, now),
+            Measured::Resize(_)
         ));
     }
 
