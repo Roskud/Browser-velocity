@@ -62,7 +62,7 @@ pub fn start(runtime: &tokio::runtime::Handle) -> std::io::Result<u16> {
     let secret = new_secret()?;
     let routes: Routes = Arc::default();
     let serving = routes.clone();
-    let key = secret.clone();
+    let key: Arc<str> = Arc::from(secret.as_str());
     let _enter = runtime.enter();
     let listener = TcpListener::from_std(listener)?;
     runtime.spawn(async move { serve(listener, key, serving).await });
@@ -119,7 +119,7 @@ fn new_secret() -> std::io::Result<String> {
 /// The size of each direction's buffer of a connection let through.
 const RELAY_BUFFER: usize = 64 * 1024;
 
-async fn serve(listener: TcpListener, secret: String, routes: Routes) {
+async fn serve(listener: TcpListener, secret: Arc<str>, routes: Routes) {
     loop {
         let Ok((client, peer)) = listener.accept().await else {
             continue;
@@ -131,7 +131,7 @@ async fn serve(listener: TcpListener, secret: String, routes: Routes) {
         // the gateway's sockets: Nagle's algorithm would hold the second
         // until the first is acknowledged.
         let _ = client.set_nodelay(true);
-        let secret = secret.clone();
+        let secret = Arc::clone(&secret);
         let routes = routes.clone();
         tokio::spawn(async move {
             let _ = handle(client, &secret, &routes).await;
