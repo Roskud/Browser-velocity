@@ -381,8 +381,8 @@ pub fn browser_may_load(display_url: &str, allow_file_urls: bool) -> bool {
     if let Some(inner) = display_url.strip_prefix("view-source:") {
         return is_web_url(inner);
     }
-    if let Some(page) = display_url.strip_prefix("edge://") {
-        return omnibox::EDGE_PAGES.contains(&page);
+    if let Some(page) = display_url.strip_prefix("chrome://") {
+        return omnibox::ENGINE_PAGES.contains(&page);
     }
     allow_file_urls && is_local_file_url(display_url)
 }
@@ -482,7 +482,9 @@ mod tests {
             "https://example.com/a?b#c",
             "http://127.0.0.1:8080/",
             "view-source:https://example.com/",
-            "edge://gpu",
+            "chrome://gpu",
+            "chrome://version",
+            "chrome://components",
         ] {
             assert!(browser_may_load(display, false), "{display}");
         }
@@ -497,8 +499,9 @@ mod tests {
             "javascript:alert(1)",
             "blob:https://example.com/uuid",
             "edge://settings",
-            "edge://gpu/../settings",
-            "chrome://version",
+            "chrome://settings",
+            "chrome://gpu/../settings",
+            "edge://gpu",
             "devtools://devtools/bundled/inspector.html",
             "view-source:file:///C:/a.html",
             "view-source:https://velocity-internal.localhost/pages/settings.html",

@@ -56,8 +56,14 @@ impl Default for ResolveOptions {
     }
 }
 
-/// `edge://` pages that are useful for diagnostics and safe to open by hand.
-pub(crate) const EDGE_PAGES: &[&str] = &["gpu", "version", "webrtc-internals", "media-internals"];
+/// Engine diagnostic pages (`chrome://...`) that are safe to open by hand.
+pub(crate) const ENGINE_PAGES: &[&str] = &[
+    "gpu",
+    "version",
+    "webrtc-internals",
+    "media-internals",
+    "components",
+];
 
 /// Removes characters browsers strip from URLs (tab, CR, LF) and trims.
 fn sanitize(input: &str) -> String {
@@ -339,10 +345,13 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
             "javascript" | "vbscript" => NavTarget::Blocked(BlockReason::JavascriptUrl),
             "data" => NavTarget::Blocked(BlockReason::DataUrl),
             "edge" | "chrome" => {
-                let page = rest.trim_start_matches('/').trim_end_matches('/');
-                if EDGE_PAGES.contains(&page.to_ascii_lowercase().as_str()) {
+                let page = rest
+                    .trim_start_matches('/')
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                if ENGINE_PAGES.contains(&page.as_str()) {
                     NavTarget::Url {
-                        url: format!("edge://{}", page.to_ascii_lowercase()),
+                        url: format!("chrome://{page}"),
                         https_upgraded: false,
                     }
                 } else {
@@ -792,8 +801,12 @@ mod tests {
             resolve("edge://settings"),
             NavTarget::Blocked(BlockReason::UnsupportedScheme(_))
         ));
-        assert_eq!(resolve("edge://gpu"), url("edge://gpu", false));
-        assert_eq!(resolve("chrome://version/"), url("edge://version", false));
+        assert_eq!(resolve("edge://gpu"), url("chrome://gpu", false));
+        assert_eq!(resolve("chrome://version/"), url("chrome://version", false));
+        assert_eq!(
+            resolve("chrome://components"),
+            url("chrome://components", false)
+        );
         assert_eq!(resolve(""), NavTarget::Blocked(BlockReason::Empty));
         assert_eq!(resolve(" \n\t "), NavTarget::Blocked(BlockReason::Empty));
     }
