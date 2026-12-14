@@ -221,12 +221,58 @@ fn without_comments(text: &str) -> String {
     out
 }
 
+/// Removes trailing commas before `]` or `}` outside string literals, as
+/// Chromium's `JSON_ALLOW_TRAILING_COMMAS` parser allows in extension manifests
+/// and `_locales/*/messages.json`.
+fn strip_trailing_commas(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            i += len;
+            if ch == '\\' && i < bytes.len() {
+                let next = text[i..].chars().next().unwrap();
+                out.push(next);
+                i += next.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += len;
+            continue;
+        }
+        if ch == ',' {
+            let next_non_ws = bytes[i + 1..]
+                .iter()
+                .copied()
+                .find(|b| !b.is_ascii_whitespace());
+            if matches!(next_non_ws, Some(b']' | b'}')) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += len;
+    }
+    out
+}
+
 fn parse_json(bytes: &[u8]) -> Option<Map<String, Value>> {
     if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
         return Some(map);
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    match serde_json::from_str::<Value>(&without_comments(text)) {
+    let cleaned = strip_trailing_commas(&without_comments(text));
+    match serde_json::from_str::<Value>(&cleaned) {
         Ok(Value::Object(map)) => Some(map),
         _ => None,
     }
@@ -380,21 +426,35 @@ impl Manifest {
     }
 
     /// The message files worth looking at for a text in one of `languages`
-    /// ("ru", "en"), best first: those languages, then the extension's own
-    /// default.
+    /// ("ru", "en", "pt-BR"), best first: those languages (normalized to
+    /// Chromium's `_locales/` underscore convention, plus base language), then
+    /// the extension's own default and `"en"`.
     pub fn locale_files(&self, languages: &[&str]) -> Vec<String> {
         let mut locales: Vec<String> = Vec::new();
+        let mut push_locale = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let underscored = trimmed.replace('-', "_");
+            if valid_locale(&underscored) && !locales.contains(&underscored) {
+                locales.push(underscored.clone());
+            }
+            if let Some((base, _)) = underscored.split_once('_') {
+                if valid_locale(base) && !locales.iter().any(|existing| existing == base) {
+                    locales.push(base.to_string());
+                }
+            }
+        };
         for language in languages {
-            locales.push((*language).to_string());
+            push_locale(language);
         }
         if let Some(default) = &self.default_locale {
-            locales.push(default.clone());
+            push_locale(default);
         }
-        locales.push("en".into());
-        locales.dedup();
+        push_locale("en");
         locales
             .into_iter()
-            .filter(|locale| valid_locale(locale))
             .map(|locale| format!("_locales/{locale}/messages.json"))
             .collect()
     }
@@ -813,5 +873,39 @@ mod tests {
         assert!(with("content_scripts", serde_json::json!(scripts)).is_err());
         let matches = serde_json::json!([{ "matches": padded("<all_urls>"), "js": ["a.js"] }]);
         assert!(with("content_scripts", matches).is_err());
+    }
+
+    #[test]
+    fn trailing_commas_and_hyphenated_locales_are_handled_as_in_chromium() {
+        let manifest_bytes = br#"{
+            // comment with comma,
+            "manifest_version": 3,
+            "name": "Comma, Test",
+            "version": "1.2.3",
+            "default_locale": "ru",
+            "permissions": ["storage", "tabs",],
+        }"#;
+        let parsed = Manifest::parse(manifest_bytes).expect("trailing commas accepted");
+        assert_eq!(parsed.name, "Comma, Test");
+        assert_eq!(parsed.permissions, vec!["storage", "tabs"]);
+
+        let messages_bytes = br#"{
+            "extName": { "message": "Hello, world!", },
+        }"#;
+        assert_eq!(
+            message_from(messages_bytes, "extName").as_deref(),
+            Some("Hello, world!")
+        );
+
+        let files = parsed.locale_files(&["pt-BR", "en", "ru"]);
+        assert_eq!(
+            files,
+            vec![
+                "_locales/pt_BR/messages.json",
+                "_locales/pt/messages.json",
+                "_locales/en/messages.json",
+                "_locales/ru/messages.json",
+            ]
+        );
     }
 }
