@@ -49,12 +49,21 @@ impl PageText {
         if answer.len() > MAX_ANSWER {
             return None;
         }
-        let inner = match serde_json::from_str::<serde_json::Value>(answer).ok()? {
-            serde_json::Value::String(text) => text,
-            serde_json::Value::Object(_) => answer.to_string(),
-            _ => return None,
-        };
+        parse_engine_json(answer)
+    }
+}
+
+/// Parses a value returned by a script that `JSON.stringify`s its result:
+/// either a JSON string containing the encoded value (as CEF/WebView2 return
+/// it) or the JSON value directly (as engines that unwrap it return it),
+/// without building an intermediate `serde_json::Value` tree.
+fn parse_engine_json<T: serde::de::DeserializeOwned>(answer: &str) -> Option<T> {
+    let trimmed = answer.trim_start();
+    if trimmed.starts_with('"') {
+        let inner: String = serde_json::from_str(trimmed).ok()?;
         serde_json::from_str(&inner).ok()
+    } else {
+        serde_json::from_str(trimmed).ok()
     }
 }
 
@@ -295,14 +304,7 @@ pub fn parse_collected(answer: &str) -> Option<Vec<String>> {
     if answer.len() > 16 * 1024 * 1024 {
         return None;
     }
-    let inner = match serde_json::from_str::<serde_json::Value>(answer).ok()? {
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Array(_) => answer.to_string(),
-        _ => return None,
-    };
-    serde_json::from_str::<Vec<String>>(&inner)
-        .ok()
-        .filter(|texts| !texts.is_empty())
+    parse_engine_json::<Vec<String>>(answer).filter(|texts| !texts.is_empty())
 }
 
 /// Puts each translation [`COLLECT_SCRIPT`] (or [`FOLLOW_SCRIPT`]) asked for
@@ -354,12 +356,7 @@ pub fn parse_followed(answer: &str) -> Option<(usize, Vec<String>)> {
     if answer.len() > 16 * 1024 * 1024 {
         return None;
     }
-    let inner = match serde_json::from_str::<serde_json::Value>(answer).ok()? {
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Object(_) => answer.to_string(),
-        _ => return None,
-    };
-    let followed: Followed = serde_json::from_str(&inner).ok()?;
+    let followed: Followed = parse_engine_json(answer)?;
     let start = usize::try_from(followed.start).ok()?;
     (!followed.texts.is_empty()).then_some((start, followed.texts))
 }
