@@ -24,6 +24,7 @@ use super::{
 };
 use crate::proxy::{
     certs,
+    model::unbracket_host,
     upstream::{BoxIo, ConnectError, ConnectOptions, FailureKind, Target, Timings, TlsSettings},
 };
 
@@ -142,38 +143,70 @@ pub async fn connect(
         )
     })?;
 
-    // A connection that has gone since it was last used is replaced, once.
+    // A cached connection that died since it was last used (sleep/wake, Wi-Fi
+    // switch, NAT timeout) is replaced once. QUIC can buffer `open_bi` +
+    // `write_all` locally before noticing the peer is gone, so a transport
+    // drop observed during `read_answer` on a reused session also retries once.
     let mut attempt = 0;
-    let (connect, send, mut recv) = loop {
+    let (connect, send, recv) = loop {
         let (connection, connect) = live_connection(config, tls, options).await?;
-        match open_stream(&connection, &request).await {
-            Ok((send, recv)) => break (connect, send, recv),
-            Err(_) if attempt == 0 => {
+        let reused = connect.is_zero();
+        let opened = tokio::time::timeout(
+            options.handshake_timeout,
+            open_stream(&connection, &request),
+        )
+        .await
+        .map_err(|_| {
+            ConnectError::proxy(
+                FailureKind::Timeout,
+                "opening a stream through the server took too long",
+            )
+        })
+        .and_then(|res| res);
+        let (send, mut recv) = match opened {
+            Ok(pair) => pair,
+            Err(_) if attempt == 0 && reused => {
                 connection.close(0u32.into(), b"the stream could not be opened");
                 attempt += 1;
+                continue;
+            }
+            Err(err) => {
+                if connection.close_reason().is_none() && err.kind == FailureKind::Timeout {
+                    connection.close(0u32.into(), b"stream open timed out");
+                }
+                return Err(err);
+            }
+        };
+
+        let answer = tokio::time::timeout(options.handshake_timeout, frame::read_answer(&mut recv))
+            .await
+            .map_err(|_| {
+                ConnectError::target(FailureKind::Timeout, "no answer through the server in time")
+            })
+            .and_then(|res| {
+                res.map_err(|err| {
+                    ConnectError::target(
+                        FailureKind::Closed,
+                        format!("the server's answer could not be read: {err}"),
+                    )
+                })
+            });
+        match answer {
+            Ok(Answer::Connected) => break (connect, send, recv),
+            Ok(Answer::Refused(message)) => {
+                let message: String = message.chars().take(200).collect();
+                return Err(ConnectError::target(
+                    FailureKind::Unreachable,
+                    format!("the server could not reach the destination: {message}"),
+                ));
+            }
+            Err(_) if attempt == 0 && reused && connection.close_reason().is_some() => {
+                attempt += 1;
+                continue;
             }
             Err(err) => return Err(err),
         }
     };
-
-    let answer = tokio::time::timeout(options.handshake_timeout, frame::read_answer(&mut recv))
-        .await
-        .map_err(|_| {
-            ConnectError::target(FailureKind::Timeout, "no answer through the server in time")
-        })?
-        .map_err(|err| {
-            ConnectError::target(
-                FailureKind::Closed,
-                format!("the server's answer could not be read: {err}"),
-            )
-        })?;
-    if let Answer::Refused(message) = answer {
-        let message: String = message.chars().take(200).collect();
-        return Err(ConnectError::target(
-            FailureKind::Unreachable,
-            format!("the server could not reach the destination: {message}"),
-        ));
-    }
     Ok((
         Box::new(tokio::io::join(recv, send)),
         Timings {
@@ -323,12 +356,16 @@ async fn dial(
         })?;
     let connection = match tokio::time::timeout(options.connect_timeout, connecting).await {
         Ok(Ok(connection)) => connection,
-        Ok(Err(err)) => return Err(handshake_error(err)),
+        Ok(Err(err)) => {
+            endpoint.close(0u32.into(), b"");
+            return Err(handshake_error(err));
+        }
         Err(_) => {
+            endpoint.close(0u32.into(), b"");
             return Err(ConnectError::proxy(
                 FailureKind::Timeout,
                 "the server did not answer in time",
-            ))
+            ));
         }
     };
 
@@ -359,10 +396,12 @@ async fn dial(
         }),
         Ok(Err(err)) => {
             connection.close(0u32.into(), b"the password was not accepted");
+            endpoint.close(0u32.into(), b"");
             Err(err)
         }
         Err(_) => {
             connection.close(0u32.into(), b"no answer to the password");
+            endpoint.close(0u32.into(), b"");
             Err(ConnectError::proxy(
                 FailureKind::Timeout,
                 "the server did not answer the password in time",
@@ -443,7 +482,11 @@ fn padding_header() -> Result<HeaderValue, ConnectError> {
 
 /// The address of the server: an IPv4 one if there is one, else the first.
 async fn resolve(host: &str, port: u16) -> Result<SocketAddr, ConnectError> {
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let bare = unbracket_host(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
         .await
         .map_err(|err| {
             ConnectError::proxy(
@@ -599,5 +642,18 @@ mod tests {
         drop(held);
         prune_idle_slots(&mut map);
         assert!(map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_accepts_bracketed_ipv6_and_ip_literals() {
+        let v6 = resolve("[::1]", 8443).await.unwrap();
+        assert_eq!(v6, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443));
+        let v6_bare = resolve("::1", 443).await.unwrap();
+        assert_eq!(
+            v6_bare,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)
+        );
+        let v4 = resolve("127.0.0.1", 443).await.unwrap();
+        assert_eq!(v4, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443));
     }
 }
