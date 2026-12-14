@@ -126,24 +126,16 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
             .push(format!("{host} requested human verification"));
     } else if let Some(slot) = &check.probe {
         let reply = slot.lock().ok().and_then(|mut slot| slot.take());
-        match reply.as_deref() {
-            Some("true") => {}
-            Some("blocked") => check
+        match reply.as_deref().map(probe_result) {
+            Some(Probe::Loaded) => {}
+            Some(Probe::Blocked) => check
                 .blocked
                 .push(format!("{host} requested human verification")),
-            Some("false") if elapsed < Duration::from_secs(8) => {
+            Some(Probe::Missing) if elapsed < Duration::from_secs(8) => {
                 check.probe = None;
                 return Poll::Pending;
             }
             None if elapsed < Duration::from_secs(30) => return Poll::Pending,
-            _ if host == "www.reddit.com"
-                && (shown.2.trim().eq_ignore_ascii_case("reddit.com")
-                    || shown.2.trim().eq_ignore_ascii_case(host)) =>
-            {
-                check
-                    .blocked
-                    .push(format!("{host} requested human verification"));
-            }
             _ => check
                 .failures
                 .push(format!("{host} expected page content missing")),
@@ -182,7 +174,8 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
 // Inspect only the public page's structure. No account data leaves the view.
 const CONTENT: &str = r##"(() => {
   const text = ((document.body && document.body.innerText) || "").slice(0, 2000);
-  if (!text.trim() || /whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human|confirm you.?re not a bot|before you continue to youtube/i.test(text)) {
+  if (!text.trim()) return false;
+  if (/whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human|confirm you.?re not a bot|before you continue to youtube/i.test(text)) {
     return "blocked";
   }
   const selector = {
@@ -194,6 +187,24 @@ const CONTENT: &str = r##"(() => {
   return !!selector && !!document.querySelector(selector);
 })()"##;
 
+#[derive(Debug, PartialEq)]
+enum Probe {
+    Loaded,
+    Blocked,
+    Missing,
+    Invalid,
+}
+
+// CEF returns JSON.stringify of the script result, including string quotes.
+fn probe_result(reply: &str) -> Probe {
+    match serde_json::from_str::<serde_json::Value>(reply) {
+        Ok(serde_json::Value::Bool(true)) => Probe::Loaded,
+        Ok(serde_json::Value::Bool(false)) => Probe::Missing,
+        Ok(serde_json::Value::String(reason)) if reason == "blocked" => Probe::Blocked,
+        _ => Probe::Invalid,
+    }
+}
+
 fn challenge(title: &str) -> bool {
     let title = title.trim().to_ascii_lowercase();
     title.ends_with("prove your humanity")
@@ -203,6 +214,17 @@ fn challenge(title: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cef_probe_preserves_json_types() {
+        use super::{probe_result, Probe};
+        assert_eq!(probe_result(r#""blocked""#), Probe::Blocked);
+        assert_eq!(probe_result("true"), Probe::Loaded);
+        assert_eq!(probe_result("false"), Probe::Missing);
+        for invalid in ["", "blocked", "null", r#""true""#, r#""blocked"#] {
+            assert_eq!(probe_result(invalid), Probe::Invalid);
+        }
+    }
+
     #[test]
     fn challenge_pages_do_not_count_as_loaded_content() {
         assert!(super::challenge("Reddit - Prove your humanity"));
