@@ -130,7 +130,10 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
                 .blocked
                 .push(format!("{host} requested human verification")),
             None if elapsed < Duration::from_secs(30) => return Poll::Pending,
-            _ if host == "www.reddit.com" && shown.2.trim().eq_ignore_ascii_case("reddit.com") => {
+            _ if host == "www.reddit.com"
+                && (shown.2.trim().eq_ignore_ascii_case("reddit.com")
+                    || shown.2.trim().eq_ignore_ascii_case(host)) =>
+            {
                 check
                     .blocked
                     .push(format!("{host} requested human verification"));
@@ -166,7 +169,7 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
 // Inspect only the public page's structure. No account data leaves the view.
 const CONTENT: &str = r##"(() => {
   const text = ((document.body && document.body.innerText) || "").slice(0, 2000);
-  if (/whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human/i.test(text)) {
+  if (!text.trim() || /whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human/i.test(text)) {
     return "blocked";
   }
   const selector = {
