@@ -805,6 +805,41 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn cancellation_never_publishes_a_partial_file_as_complete() {
+        use crate::webview::events::DownloadEvent;
+        let mut item = cef_view::DownloadState {
+            id: 8,
+            url: String::new(),
+            path: "video.mp4.crdownload".into(),
+            mime: String::new(),
+            received: 128,
+            total: 512,
+            complete: false,
+            canceled: true,
+            paused: false,
+            interrupted: None,
+        };
+        assert_eq!(
+            super::download_update(&item),
+            DownloadEvent::Finished {
+                key: 8,
+                path: None,
+                success: false,
+                cancelled: true,
+                error: None,
+                received_bytes: 128,
+                total_bytes: 512,
+            }
+        );
+        item.canceled = false;
+        item.interrupted = Some(21);
+        assert!(matches!(
+            super::download_update(&item),
+            DownloadEvent::Progress { interrupted: Some(reason), .. } if reason == "timeout"
+        ));
+    }
+
+    #[test]
     fn failed_creation_releases_tab_callbacks_without_a_close_event() {
         let state = Rc::new(TabState::default());
         let observer = Rc::downgrade(&state);
@@ -1197,6 +1232,55 @@ fn download_decision(
     cef_view::DownloadDecision::Save(crate::downloads::DownloadTarget::reserve(&dir, &name))
 }
 
+fn download_update(download: &cef_view::DownloadState) -> super::events::DownloadEvent {
+    use super::events::DownloadEvent;
+    let key = u64::from(download.id);
+    if download.complete || download.canceled {
+        // CEF can report a partial file even on cancellation. Only a
+        // completed transfer has a final path suitable for opening.
+        return DownloadEvent::Finished {
+            key,
+            path: download
+                .complete
+                .then(|| download.path.to_string_lossy().into_owned()),
+            success: download.complete,
+            cancelled: download.canceled,
+            error: None,
+            received_bytes: download.received,
+            total_bytes: download.total,
+        };
+    }
+    let interrupted = download.interrupted.map(|reason| {
+        // CEF uses Chromium's codes. Translate to the keys
+        // shared by the downloads page and toolbar popup.
+        match reason {
+            1 | 10 | 13..=15 => "file",
+            2 => "access_denied",
+            3 => "disk_full",
+            5 => "name_too_long",
+            6 => "too_large",
+            7 => "virus",
+            11 => "policy",
+            12 => "security_check",
+            20 | 22 | 24 => "network",
+            21 => "timeout",
+            23 | 30 | 31 => "server",
+            33 | 38 => "server_file",
+            34 | 36 => "no_permission",
+            35 => "certificate",
+            _ => return format!("cef_interrupt_reason_{reason}"),
+        }
+        .to_owned()
+    });
+    DownloadEvent::Progress {
+        key,
+        received_bytes: download.received,
+        total_bytes: download.total,
+        paused: download.paused,
+        interrupted,
+    }
+}
+
 /// What a tab's page reports, as the browser takes it.
 fn tab_event(
     shared: &ContentShared,
@@ -1395,7 +1479,6 @@ fn tab_event(
         Cef::DownloadRefused { .. } => {}
         Cef::Download(download) => {
             let key = u64::from(download.id);
-            let path = download.path.to_string_lossy().into_owned();
             if state.downloads.borrow_mut().insert(download.id) {
                 shared
                     .active_downloads
@@ -1403,57 +1486,19 @@ fn tab_event(
                 sink.send(ViewEvent::Download(DownloadEvent::Started {
                     key,
                     url: download.url.clone(),
-                    path: path.clone(),
+                    path: download.path.to_string_lossy().into_owned(),
                     mime: download.mime.clone(),
                     total_bytes: download.total,
                 }));
             }
-            let interrupted = download.interrupted.map(|reason| {
-                // CEF uses Chromium's codes. Translate to the keys
-                // shared by the downloads page and toolbar popup.
-                match reason {
-                    1 | 10 | 13..=15 => "file",
-                    2 => "access_denied",
-                    3 => "disk_full",
-                    5 => "name_too_long",
-                    6 => "too_large",
-                    7 => "virus",
-                    11 => "policy",
-                    12 => "security_check",
-                    20 | 22 | 24 => "network",
-                    21 => "timeout",
-                    23 | 30 | 31 => "server",
-                    33 | 38 => "server_file",
-                    34 | 36 => "no_permission",
-                    35 => "certificate",
-                    _ => return format!("cef_interrupt_reason_{reason}"),
-                }
-                .to_owned()
-            });
-            if download.complete || download.canceled {
+            let update = download_update(&download);
+            if matches!(update, DownloadEvent::Finished { .. }) {
                 state.downloads.borrow_mut().remove(&download.id);
                 shared
                     .active_downloads
                     .set(shared.active_downloads.get().saturating_sub(1));
-                sink.send(ViewEvent::Download(DownloadEvent::Finished {
-                    key,
-                    path: Some(path),
-                    success: download.complete,
-                    cancelled: download.canceled,
-                    error: (!download.complete && !download.canceled)
-                        .then(|| interrupted.clone().unwrap_or_else(|| "failed".into())),
-                    received_bytes: download.received,
-                    total_bytes: download.total,
-                }));
-            } else {
-                sink.send(ViewEvent::Download(DownloadEvent::Progress {
-                    key,
-                    received_bytes: download.received,
-                    total_bytes: download.total,
-                    paused: download.paused,
-                    interrupted,
-                }));
             }
+            sink.send(ViewEvent::Download(update));
         }
         Cef::Permission { id, origin, kind } => sink.send(ViewEvent::Permission {
             request: id,

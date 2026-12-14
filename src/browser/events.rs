@@ -1310,6 +1310,8 @@ impl BrowserWindow {
                 } else {
                     DownloadState::Interrupted
                 };
+                // A failed transfer may still have a temporary path.
+                let path = path.filter(|_| success);
                 let (final_received, final_total) =
                     if success && received_bytes <= 0 && total_bytes <= 0 {
                         let size = path
