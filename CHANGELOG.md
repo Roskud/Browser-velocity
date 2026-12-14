@@ -4,6 +4,14 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.3.11
+
+<!-- highlight-ru: Диагностические страницы chrome:// и стабильность релизов -->
+<!-- highlight-en: Fix chrome:// diagnostic pages and update relaunch check -->
+
+- Исправлено открытие диагностических страниц движка (`chrome://gpu`, `chrome://version`, `chrome://media-internals`, `chrome://webrtc-internals`) и добавлена `chrome://components` для проверки Widevine CDM (раньше адреса переписывались в `edge://`, который CEF не поддерживает).
+- Исправлена остановка дочерних процессов CEF в проверке перезапуска после дельта-обновления (`scripts/check-relaunch.ps1`), из-за которой срывалась публикация релизов на Windows.
+
 ## 0.3.10
 
 <!-- highlight-ru: Двухшаговый вход, исправления Rutube/YouTube и загрузок -->
