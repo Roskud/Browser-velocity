@@ -15,7 +15,7 @@
 //! `||domain^` subset of Adblock syntax can be loaded on top of the built-in
 //! list.
 
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use crate::proxy::rules::site_key;
 
@@ -443,10 +443,27 @@ impl FilterSet {
         }
     }
 
+    fn normalize_host(host: &str) -> Cow<'_, str> {
+        let trimmed = host.trim_end_matches('.');
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        }
+    }
+
+    fn should_block_normalized(&self, request_host: &str, page_host: &str) -> bool {
+        // First-party requests are never blocked.
+        if !page_host.is_empty() && site_key(request_host) == site_key(page_host) {
+            return false;
+        }
+        Self::listed(&self.blocked, request_host) && !Self::listed(&self.allowed, request_host)
+    }
+
     /// Is the host on the block list (regardless of where it is requested
     /// from)?
     pub fn is_listed(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host = Self::normalize_host(host);
         Self::listed(&self.blocked, &host) && !Self::listed(&self.allowed, &host)
     }
 
@@ -466,9 +483,9 @@ impl FilterSet {
         if kind == Kind::Document || request_host.is_empty() {
             return false;
         }
-        let request_host = request_host.trim_end_matches('.').to_ascii_lowercase();
-        let page_host = page_host.trim_end_matches('.').to_ascii_lowercase();
-        let by_host = self.should_block(&request_host, &page_host, RequestKind::Subresource);
+        let request_host = Self::normalize_host(request_host);
+        let page_host = Self::normalize_host(page_host);
+        let by_host = self.should_block_normalized(&request_host, &page_host);
         let by_rule = !by_host && self.net.blocks(url, &request_host, &page_host, kind);
         if !(by_host || by_rule) {
             return false;
@@ -487,13 +504,9 @@ impl FilterSet {
         if kind == RequestKind::MainFrame || request_host.is_empty() {
             return false;
         }
-        let request_host = request_host.trim_end_matches('.').to_ascii_lowercase();
-        let page_host = page_host.trim_end_matches('.').to_ascii_lowercase();
-        // First-party requests are never blocked.
-        if !page_host.is_empty() && site_key(&request_host) == site_key(&page_host) {
-            return false;
-        }
-        Self::listed(&self.blocked, &request_host) && !Self::listed(&self.allowed, &request_host)
+        let request_host = Self::normalize_host(request_host);
+        let page_host = Self::normalize_host(page_host);
+        self.should_block_normalized(&request_host, &page_host)
     }
 }
 
