@@ -31,10 +31,17 @@ pub struct OuterIo {
     layer: Connection,
     /// Raw TLS bytes from the socket that the layer has not taken yet.
     inbound: Vec<u8>,
+    /// How much of `inbound` has been handed to `layer`.
+    inbound_offset: usize,
+    /// Reusable buffer for socket reads so `poll_read` does not allocate on
+    /// every poll (including `Poll::Pending`).
+    read_buf: Box<[u8]>,
     /// Raw TLS bytes the layer has produced that the socket has not taken.
     outbound: Vec<u8>,
     /// How much of `outbound` has been written to the socket.
     sent: usize,
+    /// Whether `send_close_notify` has already been queued.
+    close_sent: bool,
 }
 
 impl OuterIo {
@@ -45,8 +52,21 @@ impl OuterIo {
             socket,
             layer,
             inbound,
+            inbound_offset: 0,
+            read_buf: vec![0u8; CHUNK].into_boxed_slice(),
             outbound: Vec::new(),
             sent: 0,
+            close_sent: false,
+        }
+    }
+
+    fn compact_inbound(&mut self) {
+        if self.inbound_offset == self.inbound.len() {
+            self.inbound.clear();
+            self.inbound_offset = 0;
+        } else if self.inbound_offset >= 4096 && self.inbound_offset * 2 >= self.inbound.len() {
+            self.inbound.drain(..self.inbound_offset);
+            self.inbound_offset = 0;
         }
     }
 
@@ -55,8 +75,8 @@ impl OuterIo {
     /// after each part the layer takes: its buffer holds only so much.
     fn feed(&mut self) -> io::Result<bool> {
         let mut progressed = false;
-        while !self.inbound.is_empty() {
-            let mut slice: &[u8] = &self.inbound;
+        while self.inbound_offset < self.inbound.len() {
+            let mut slice: &[u8] = &self.inbound[self.inbound_offset..];
             let before = slice.len();
             let read = match self.layer.read_tls(&mut slice) {
                 Ok(read) => read,
@@ -66,7 +86,7 @@ impl OuterIo {
                 Err(err) => return Err(err),
             };
             let consumed = before - slice.len();
-            self.inbound.drain(..consumed);
+            self.inbound_offset += consumed;
             if read == 0 {
                 break;
             }
@@ -76,6 +96,7 @@ impl OuterIo {
             self.take_records()?;
             progressed = true;
         }
+        self.compact_inbound();
         Ok(progressed)
     }
 
@@ -128,7 +149,7 @@ impl AsyncRead for OuterIo {
                 Err(err) => return Poll::Ready(Err(err)),
             }
             // Then whatever came from the socket and is not taken yet.
-            if !this.inbound.is_empty() {
+            if this.inbound_offset < this.inbound.len() {
                 match this.feed() {
                     Ok(true) => continue,
                     // Nothing taken: the rest of a record has to come first.
@@ -144,8 +165,7 @@ impl AsyncRead for OuterIo {
                 }
             }
             // Then more from the socket.
-            let mut chunk = vec![0u8; CHUNK];
-            let mut chunk_buf = ReadBuf::new(&mut chunk);
+            let mut chunk_buf = ReadBuf::new(&mut this.read_buf);
             match Pin::new(&mut this.socket).poll_read(cx, &mut chunk_buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -201,8 +221,11 @@ impl AsyncWrite for OuterIo {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.layer.send_close_notify();
-        this.take_records()?;
+        if !this.close_sent {
+            this.close_sent = true;
+            this.layer.send_close_notify();
+            this.take_records()?;
+        }
         if let Poll::Ready(Err(err)) = this.poll_flush_outbound(cx) {
             return Poll::Ready(Err(err));
         }
