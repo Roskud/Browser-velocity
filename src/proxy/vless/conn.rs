@@ -675,15 +675,19 @@ pub(super) async fn downlink(
             absorb(link, &mut header, &mut unpadder, &inbound, &mut out)?;
             inbound.clear();
         } else {
-            while let Some(length) = record_length(&inbound)? {
+            let mut offset = 0;
+            while let Some(length) = record_length(&inbound[offset..])? {
                 plain.clear();
-                let (closed, wants_write) = link.open(&inbound[..length], &mut plain)?;
-                inbound.drain(..length);
+                let (closed, wants_write) =
+                    link.open(&inbound[offset..offset + length], &mut plain)?;
+                offset += length;
                 answer |= wants_write;
                 if absorb(link, &mut header, &mut unpadder, &plain, &mut out)? {
                     // The server has left the outer connection. Whatever
                     // else was read is content already.
-                    out.append(&mut inbound);
+                    out.extend_from_slice(&inbound[offset..]);
+                    inbound.clear();
+                    offset = 0;
                     direct = true;
                     link.note_receiving_direct();
                     break;
@@ -691,6 +695,13 @@ pub(super) async fn downlink(
                 if closed {
                     ended = true;
                     break;
+                }
+            }
+            if offset > 0 {
+                if offset == inbound.len() {
+                    inbound.clear();
+                } else {
+                    inbound.drain(..offset);
                 }
             }
         }
