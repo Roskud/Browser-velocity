@@ -536,12 +536,12 @@ pub fn finish_with_bytes(
         "UPDATE downloads SET state = ?2, error = ?3, ended_at = ?4,
              path = COALESCE(?5, path),
              danger = CASE WHEN ?5 IS NULL THEN danger ELSE ?6 END,
-             total_bytes = CASE WHEN ?2 = 'completed' AND ?7 > 0 THEN ?7
+             total_bytes = CASE WHEN ?7 > 0 THEN ?7
                                 WHEN ?2 = 'completed' AND total_bytes <= 0 AND ?8 > 0 THEN ?8
                                 ELSE total_bytes END,
              received_bytes = CASE WHEN ?2 = 'completed'
                                    THEN MAX(received_bytes, total_bytes, ?7, ?8)
-                                   ELSE received_bytes END
+                                   ELSE MAX(received_bytes, ?8) END
          WHERE id = ?1",
     )?
     .execute(params![
@@ -1157,6 +1157,24 @@ mod tests {
         let fast_row = get(&conn, fast).unwrap().unwrap();
         assert_eq!(fast_row.state, DownloadState::Completed);
         assert_eq!((fast_row.received_bytes, fast_row.total_bytes), (512, 512));
+    }
+
+    #[test]
+    fn stopped_downloads_keep_final_counts_without_claiming_the_whole_file() {
+        let conn = conn();
+        for state in [DownloadState::Cancelled, DownloadState::Interrupted] {
+            let id = insert(&conn, "https://example.com/a", "/d/a", "", -1, false).unwrap();
+            finish_with_bytes(&conn, id, state, None, None, 128, 512).unwrap();
+            let row = get(&conn, id).unwrap().unwrap();
+            assert_eq!((row.received_bytes, row.total_bytes), (128, 512));
+            assert_eq!(open_decision(&row), OpenDecision::Refuse);
+
+            let id = insert(&conn, "https://example.com/b", "/d/b", "", 512, false).unwrap();
+            update_progress(&conn, id, 256, 512, DownloadState::InProgress, None).unwrap();
+            finish_with_bytes(&conn, id, state, None, None, -1, -1).unwrap();
+            let row = get(&conn, id).unwrap().unwrap();
+            assert_eq!((row.received_bytes, row.total_bytes), (256, 512));
+        }
     }
 
     #[test]
