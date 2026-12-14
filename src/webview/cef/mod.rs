@@ -1160,6 +1160,7 @@ impl Runtime {
 
     /// Stops CEF: every browser must have closed (`on_before_close`).
     pub fn shutdown(self) -> bool {
+        view::close_held_manager();
         stop_pump_timer();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut idle_since = None;

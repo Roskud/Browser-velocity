@@ -96,17 +96,25 @@ impl Task {
 
 thread_local! {
     /// Pages to close once the handler that decided it has returned.
-    static TO_CLOSE: RefCell<Vec<ContentView>> = RefCell::default();
+    static TO_CLOSE: RefCell<Vec<(ContentView, bool)>> = RefCell::default();
 }
 
 /// Closes a page in a task of its own: never from inside one of its own
 /// handlers, where the page is still in the middle of telling something.
 fn close_later(view: ContentView) {
-    TO_CLOSE.with_borrow_mut(|pages| pages.push(view));
+    schedule_close(view, false);
+}
+
+fn schedule_close(view: ContentView, manager: bool) {
+    TO_CLOSE.with_borrow_mut(|pages| pages.push((view, manager)));
     super::on_main_thread(|| {
         let pages = TO_CLOSE.with_borrow_mut(std::mem::take);
-        for page in pages {
-            page.close();
+        for (page, manager) in pages {
+            if manager {
+                super::view::retire_manager(page);
+            } else {
+                page.close();
+            }
         }
     });
 }
@@ -820,7 +828,7 @@ impl Job {
             close_later(removal.view.clone());
         }
         if let Some(view) = self.view.borrow_mut().take() {
-            close_later(view);
+            schedule_close(view, true);
         }
         if let Some(done) = self.done.borrow_mut().take() {
             done(std::mem::take(&mut *self.report.borrow_mut()));

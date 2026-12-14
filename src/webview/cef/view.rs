@@ -555,6 +555,57 @@ thread_local! {
     /// The pages of this process by CEF's browser id, for what CEF asks on
     /// other threads and the main thread answers (a site's login).
     static PAGES: RefCell<HashMap<i32, std::rc::Weak<Shared>>> = RefCell::default();
+    static HELD_MANAGER: RefCell<Option<ContentView>> = const { RefCell::new(None) };
+}
+
+// Chromium can cancel every transfer with USER_SHUTDOWN when its last
+// Chrome window closes. Alloy tabs do not count as Chrome windows. Hold
+// at most one hidden manager, including the gap before the first progress
+// event, while a destination is reserved or a file dialog is outstanding.
+fn transfers_pending() -> bool {
+    PAGES.with_borrow(|pages| {
+        pages
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .any(|page| {
+                !page.download_targets.borrow().is_empty()
+                    || !page.downloads.borrow().is_empty()
+                    || page
+                        .waiting
+                        .borrow()
+                        .values()
+                        .any(|w| matches!(w, Waiting::Download(..)))
+            })
+    })
+}
+
+pub(super) fn retire_manager(view: ContentView) {
+    if transfers_pending() {
+        let previous = HELD_MANAGER.with_borrow_mut(|held| held.replace(view));
+        if let Some(previous) = previous {
+            previous.close();
+        }
+    } else {
+        view.close();
+    }
+}
+
+fn revisit_manager() {
+    if HELD_MANAGER.with_borrow(Option::is_some) {
+        // Never close from inside a CEF callback. Recheck in case another
+        // download has started by the time the task runs.
+        super::on_main_thread(|| {
+            if !transfers_pending() {
+                close_held_manager();
+            }
+        });
+    }
+}
+
+pub(super) fn close_held_manager() {
+    if let Some(view) = HELD_MANAGER.with_borrow_mut(Option::take) {
+        view.close();
+    }
 }
 
 /// Whether CEF's frame is the page's own (not one of its iframes).
@@ -840,6 +891,7 @@ wrap_life_span_handler! {
             self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
+                revisit_manager();
             }
             if self.shared.browser.borrow_mut().take().is_some() {
                 super::browser_gone();
@@ -978,6 +1030,7 @@ wrap_download_handler! {
             if complete || canceled {
                 self.shared.download_targets.borrow_mut().remove(&id);
                 self.shared.downloads.borrow_mut().remove(&id);
+                revisit_manager();
             } else if let Some(callback) = callback {
                 self.shared.downloads.borrow_mut().insert(id, callback.clone());
             }
@@ -2345,6 +2398,8 @@ impl ContentView {
                     let target = download_target(path.path());
                     self.shared.download_targets.borrow_mut().insert(id, path);
                     callback.cont(Some(&target), 0);
+                } else {
+                    revisit_manager();
                 }
             }
             Some(other) => {
@@ -2571,26 +2626,49 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 mod tests {
     use super::*;
 
+    fn prepared_view() -> ContentView {
+        let owner = Owner {
+            events: Box::new(|_| {}),
+            download_path: Box::new(|_| DownloadDecision::Refuse),
+            navigation: Box::new(|_| false),
+            shortcuts: Box::new(|_| false),
+            net: Default::default(),
+        };
+        ContentView::prepare(owner, false)
+    }
+
+    #[test]
+    fn manager_survives_the_gap_before_download_progress() {
+        let tab = prepared_view();
+        PAGES.with_borrow_mut(|pages| pages.insert(42, Rc::downgrade(&tab.shared)));
+        tab.shared
+            .download_targets
+            .borrow_mut()
+            .insert(7, DownloadTarget::selected("download.bin".into()));
+        let manager = prepared_view();
+        retire_manager(manager.clone());
+        assert!(!manager.shared.pending.borrow().close);
+        let next = prepared_view();
+        retire_manager(next.clone());
+        assert!(manager.shared.pending.borrow().close);
+        assert!(!next.shared.pending.borrow().close);
+        tab.shared.download_targets.borrow_mut().remove(&7);
+        assert!(!transfers_pending());
+        close_held_manager();
+        assert!(next.shared.pending.borrow().close);
+        PAGES.with_borrow_mut(|pages| pages.remove(&42));
+    }
+
     #[test]
     fn a_script_close_is_distinct_from_discarding_the_view() {
-        let make = || {
-            let owner = Owner {
-                events: Box::new(|_| {}),
-                download_path: Box::new(|_| DownloadDecision::Refuse),
-                navigation: Box::new(|_| false),
-                shortcuts: Box::new(|_| false),
-                net: Default::default(),
-            };
-            ContentView::prepare(owner, false)
-        };
-        let discarded = make();
+        let discarded = prepared_view();
         discarded.close();
         let handler = LifeSpan::new(discarded.shared.clone());
         assert_eq!(handler.do_close(None), 1);
         assert!(!discarded.closed_by_page());
         assert!(discarded.shared.pending.borrow().close);
 
-        let popup = make();
+        let popup = prepared_view();
         assert!(!popup.closed_by_page());
         let handler = LifeSpan::new(popup.shared.clone());
         assert_eq!(handler.do_close(None), 1);
