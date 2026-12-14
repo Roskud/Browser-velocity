@@ -763,6 +763,7 @@ jobs:
       # installed, and a silent uninstall that removes the program but never
       # the user's data.
       - name: Install, run the installed browser, uninstall
+        timeout-minutes: 18
         shell: pwsh
         run: |
           function Fail([string]$message) { Write-Host "::error::$message"; exit 1 }
@@ -784,6 +785,20 @@ jobs:
               Fail "Installed $file differs from the build that passed the self-test"
             }
           }
+          # Simulate a running browser without starting a second user profile.
+          # The silent installer must report a sharing violation without a dialog.
+          $locked = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+          try {
+            $busy = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru
+            if (-not $busy.WaitForExit(60000)) {
+              $busy.Kill()
+              Fail 'silent installer hung on a locked executable'
+            }
+            if ($busy.ExitCode -ne 32) { Fail "expected sharing violation, got $($busy.ExitCode)" }
+          } finally {
+            $locked.Dispose()
+          }
+          Write-Host 'silent installer refused a locked browser without waiting for input'
           # A signed build installs signed files: the browser, and the
           # uninstaller that the installer writes out.
           if ((Get-Content dist\signing.json -Raw | ConvertFrom-Json).signed) {

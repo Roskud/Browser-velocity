@@ -101,6 +101,11 @@ LangString MsgKeepData ${LANG_ENGLISH} "Also delete your browsing data (profiles
       ClearErrors
       FileOpen $1 "$INSTDIR\${EXE}" a
       ${If} ${Errors}
+        ; Silent updates and removals must never wait for an invisible prompt.
+        ${If} ${Silent}
+          SetErrorLevel 32 ; ERROR_SHARING_VIOLATION
+          Quit
+        ${EndIf}
         MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(MsgRunning)" IDRETRY retry_open
         Abort
       ${EndIf}
