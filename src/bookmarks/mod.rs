@@ -348,29 +348,43 @@ pub fn children(conn: &Connection, parent_id: i64) -> Result<Vec<Bookmark>> {
 
 /// The whole tree: the two roots with nested children.
 pub fn tree(conn: &Connection) -> Result<Vec<BookmarkNode>> {
+    use std::collections::HashMap;
+
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM bookmarks ORDER BY parent_id IS NOT NULL, parent_id, position, id"
     ))?;
-    let all: Vec<Bookmark> = stmt
-        .query_map([], row_to_bookmark)?
-        .collect::<rusqlite::Result<_>>()?;
-    fn build(all: &[Bookmark], parent: Option<i64>, depth: usize) -> Vec<BookmarkNode> {
+    let mut by_parent: HashMap<Option<i64>, Vec<Bookmark>> = HashMap::new();
+    for row in stmt.query_map([], row_to_bookmark)? {
+        let bookmark = row?;
+        by_parent
+            .entry(bookmark.parent_id)
+            .or_default()
+            .push(bookmark);
+    }
+    fn build(
+        by_parent: &mut HashMap<Option<i64>, Vec<Bookmark>>,
+        parent: Option<i64>,
+        depth: usize,
+    ) -> Vec<BookmarkNode> {
         if depth > 64 {
             return Vec::new();
         }
-        all.iter()
-            .filter(|b| b.parent_id == parent)
-            .map(|b| BookmarkNode {
-                bookmark: b.clone(),
-                children: if b.is_folder {
-                    build(all, Some(b.id), depth + 1)
+        let Some(entries) = by_parent.remove(&parent) else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .map(|bookmark| {
+                let children = if bookmark.is_folder {
+                    build(by_parent, Some(bookmark.id), depth + 1)
                 } else {
                     Vec::new()
-                },
+                };
+                BookmarkNode { bookmark, children }
             })
             .collect()
     }
-    Ok(build(&all, None, 0))
+    Ok(build(&mut by_parent, None, 0))
 }
 
 /// Bookmarks (not folders) pointing at `url`.
@@ -786,5 +800,43 @@ mod tests {
         );
         assert_eq!(search(&conn, "new.example", 10).unwrap().len(), 1);
         assert_eq!(search(&conn, "old", 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn large_tree_preserves_order_and_nesting() {
+        let conn = conn();
+        let folder_titles: Vec<String> = (0..100).map(|i| format!("Folder {i:03}")).collect();
+        let new_folders: Vec<NewBookmark<'_>> = folder_titles
+            .iter()
+            .map(|t| NewBookmark {
+                title: t,
+                url: None,
+            })
+            .collect();
+        let folder_ids = append(&conn, BAR_ID, &new_folders).unwrap();
+        let item_data: Vec<(String, String)> = (0..20)
+            .map(|j| (format!("Item {j:02}"), format!("https://example.test/{j}")))
+            .collect();
+        let new_items: Vec<NewBookmark<'_>> = item_data
+            .iter()
+            .map(|(t, u)| NewBookmark {
+                title: t,
+                url: Some(u),
+            })
+            .collect();
+        for &fid in &folder_ids {
+            append(&conn, fid, &new_items).unwrap();
+        }
+
+        let roots = tree(&conn).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].bookmark.id, BAR_ID);
+        assert_eq!(roots[0].children.len(), 100);
+        for (i, folder) in roots[0].children.iter().enumerate() {
+            assert_eq!(folder.bookmark.title, format!("Folder {i:03}"));
+            assert_eq!(folder.children.len(), 20);
+            assert_eq!(folder.children[0].bookmark.title, "Item 00");
+            assert_eq!(folder.children[19].bookmark.title, "Item 19");
+        }
     }
 }
