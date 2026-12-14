@@ -17,20 +17,37 @@ pub fn for_url(url: &str) -> Option<&'static str> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let path = parsed.path();
-    let host_is = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    let host_is = |domain: &str| {
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|rest| rest.ends_with('.'))
+    };
     if host_is("google-analytics.com") && matches!(path, "/analytics.js" | "/ga.js") {
         return Some(ANALYTICS);
     }
     if host_is("googletagmanager.com") && matches!(path, "/gtag/js" | "/gtm.js") {
         return Some(TAG_MANAGER);
     }
-    if host_is("mc.yandex.ru") && matches!(path, "/metrika/tag.js" | "/metrika/watch.js") {
+    if (host_is("mc.yandex.ru") || host_is("mc.yandex.com"))
+        && matches!(
+            path,
+            "/metrika/tag.js" | "/metrika/tag_ww.js" | "/metrika/watch.js"
+        )
+    {
         return Some(YANDEX_METRIKA);
     }
     if host_is("imasdk.googleapis.com") && path == "/js/sdkloader/ima3.js" {
         return Some(GOOGLE_IMA);
     }
-    if host_is("yastatic.net") && path.starts_with("/pcode/adfox/") {
+    if (host_is("doubleclick.net") || host_is("googletagservices.com")) && path == "/tag/js/gpt.js"
+    {
+        return Some(GOOGLE_GPT);
+    }
+    if (host_is("yastatic.net") && path.starts_with("/pcode/adfox/"))
+        || (host_is("an.yandex.ru") && path == "/system/context.js")
+        || (host_is("yandex.ru") && path == "/ads/system/context.js")
+    {
         return Some(ADFOX);
     }
     None
@@ -109,27 +126,78 @@ const TAG_MANAGER: &str = r#"(function () {
 const YANDEX_METRIKA: &str = r#"(function () {
   'use strict';
   var noop = function () {};
-  var metrika = function () { return { reachGoal: noop, hit: noop, params: noop, userParams: noop, extLink: noop, file: noop, notBounce: noop }; };
+  var metrika = function () { return { reachGoal: noop, hit: noop, params: noop, userParams: noop, extLink: noop, file: noop, notBounce: noop, getClientID: function () { return '0'; } }; };
   window.Ya = window.Ya || {};
   window.Ya.Metrika = window.Ya.Metrika || metrika;
   window.Ya.Metrika2 = window.Ya.Metrika2 || metrika;
-  if (typeof window.ym !== 'function') {
-    window.ym = function () {
-      var last = arguments[arguments.length - 1];
-      if (typeof last === 'function') { try { last(); } catch (e) {} }
-      var opts = arguments[2];
-      if (opts && typeof opts === 'object' && typeof opts.callback === 'function') {
-        try { opts.callback.call(opts.ctx || null); } catch (e) {}
-      }
-    };
+  var invoke = function (args) {
+    if (!args || !args.length) return;
+    var last = args[args.length - 1];
+    if (typeof last === 'function') { try { last(); } catch (e) {} }
+    var opts = args[2];
+    if (opts && typeof opts === 'object' && typeof opts.callback === 'function') {
+      try { opts.callback.call(opts.ctx || null); } catch (e) {}
+    }
+  };
+  var queued = window.ym && window.ym.a;
+  var ym = function () { invoke(arguments); };
+  ym.a = [];
+  ym.l = Date.now();
+  window.ym = ym;
+  if (Array.isArray(queued)) {
+    for (var i = 0; i < queued.length; i++) invoke(queued[i]);
   }
 })();"#;
 
 /// `imasdk.googleapis.com/js/sdkloader/ima3.js`: video players that wait for
-/// Google IMA before starting playback get a harmless stub instead of hanging.
+/// Google IMA before starting playback receive an immediate `adError` event
+/// so they skip straight to the main video instead of hanging on a spinner.
 const GOOGLE_IMA: &str = r#"(function () {
   'use strict';
   var noop = function () {};
+  var AdError = function (msg) { this._msg = msg || 'Ad blocked'; };
+  AdError.prototype = {
+    getErrorCode: function () { return 1009; },
+    getInnerError: function () { return null; },
+    getMessage: function () { return this._msg; },
+    getType: function () { return 'adLoadError'; },
+    getVastErrorCode: function () { return 400; },
+    toString: function () { return this._msg; }
+  };
+  var AdErrorEvent = function (err) { this._err = err; this.type = 'adError'; };
+  AdErrorEvent.Type = { AD_ERROR: 'adError' };
+  AdErrorEvent.prototype = { getError: function () { return this._err; }, getUserRequestContext: function () { return null; } };
+  var AdsLoader = function () { this._listeners = {}; };
+  AdsLoader.prototype = {
+    addEventListener: function (type, fn) {
+      if (typeof fn !== 'function') return;
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    removeEventListener: function (type, fn) {
+      var list = this._listeners[type];
+      if (!list) return;
+      var i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+    requestAds: function () {
+      var list = (this._listeners.adError || []).slice();
+      var ev = new AdErrorEvent(new AdError('Ad blocked'));
+      setTimeout(function () {
+        for (var i = 0; i < list.length; i++) {
+          try { list[i](ev); } catch (e) {}
+        }
+      }, 0);
+    },
+    contentComplete: noop,
+    destroy: noop,
+    getSettings: function () { return settings; }
+  };
+  var settings = {
+    setVpaidMode: noop, setLocale: noop, setDisableCustomPlaybackForIOS10Plus: noop,
+    setAutoPlayAdBreaks: noop, setNumRedirects: noop, setPlayerType: noop,
+    setPlayerVersion: noop, setCookiesEnabled: noop, getLocale: function () { return 'en'; },
+    VpaidMode: { ENABLED: 1, INSECURE: 2, DISABLED: 0 }
+  };
   var Ctor = function () {};
   Ctor.prototype = {
     initialize: noop, destroy: noop, requestAds: noop, addEventListener: noop,
@@ -141,33 +209,101 @@ const GOOGLE_IMA: &str = r#"(function () {
   };
   window.google = window.google || {};
   window.google.ima = window.google.ima || {
+    VERSION: '3.0',
     AdDisplayContainer: Ctor,
-    AdsLoader: Ctor,
+    AdsLoader: AdsLoader,
     AdsManager: Ctor,
     AdsRequest: Ctor,
     AdsRenderingSettings: Ctor,
-    ImaSdkSettings: { setVpaidMode: noop, setLocale: noop, VpaidMode: { ENABLED: 1, INSECURE: 2, DISABLED: 0 } },
-    AdErrorEvent: { Type: { AD_ERROR: 'adError' } },
+    ImaSdkSettings: settings,
+    settings: settings,
+    AdError: AdError,
+    AdErrorEvent: AdErrorEvent,
     AdsManagerLoadedEvent: { Type: { ADS_MANAGER_LOADED: 'adsManagerLoaded' } },
-    AdEvent: { Type: { CONTENT_PAUSE_REQUESTED: 'contentPauseRequested', CONTENT_RESUME_REQUESTED: 'contentResumeRequested', ALL_ADS_COMPLETED: 'allAdsCompleted' } },
+    AdEvent: { Type: { CONTENT_PAUSE_REQUESTED: 'contentPauseRequested', CONTENT_RESUME_REQUESTED: 'contentResumeRequested', ALL_ADS_COMPLETED: 'allAdsCompleted', COMPLETE: 'complete', LOADED: 'loaded', STARTED: 'started' } },
     ViewMode: { NORMAL: 'normal', FULLSCREEN: 'fullscreen' }
   };
 })();"#;
 
-/// `yastatic.net/pcode/adfox/loader.js`: keeps pages using AdFox callbacks
-/// from stalling when AdFox is blocked.
+/// `doubleclick.net/tag/js/gpt.js` and `googletagservices.com/tag/js/gpt.js`:
+/// drains `googletag.cmd` so pages relying on GPT setup callbacks keep working.
+const GOOGLE_GPT: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var self = function () { return this; };
+  var slot = {
+    addService: self, clearCategoryExclusions: self, clearTargeting: self,
+    defineSizeMapping: self, get: function () { return null; }, getAdUnitPath: function () { return ''; },
+    getAttributeKeys: function () { return []; }, getCategoryExclusions: function () { return []; },
+    getDomId: function () { return ''; }, getSlotElementId: function () { return ''; },
+    getTargeting: function () { return []; }, getTargetingKeys: function () { return []; },
+    set: self, setCategoryExclusion: self, setClickUrl: self, setCollapseEmptyDiv: self,
+    setForceSafeFrame: self, setSafeFrameConfig: self, setTargeting: self, updateTargetingFromMap: self
+  };
+  var pubads = {
+    addEventListener: self, clear: noop, clearCategoryExclusions: self, clearTargeting: self,
+    collapseEmptyDivs: noop, defineOutOfPagePassback: function () { return slot; },
+    definePassback: function () { return slot; }, disableInitialLoad: noop,
+    display: noop, enableAsyncRendering: noop, enableLazyLoad: noop, enableSingleRequest: noop,
+    enableSyncRendering: noop, enableVideoAds: noop, get: function () { return null; },
+    getAttributeKeys: function () { return []; }, getSlots: function () { return []; },
+    getTargeting: function () { return []; }, getTargetingKeys: function () { return []; },
+    isInitialLoadDisabled: function () { return true; }, refresh: noop,
+    removeEventListener: function () { return false; }, set: self, setCategoryExclusion: self,
+    setCentering: noop, setCookieOptions: self, setForceSafeFrame: self, setLocation: self,
+    setPrivacySettings: self, setPublisherProvidedId: self, setRequestNonPersonalizedAds: self,
+    setSafeFrameConfig: self, setTagForChildDirectedTreatment: self,
+    setTagForUnderAgeOfConsent: self, setTargeting: self, setVideoContent: self,
+    updateCorrelator: self
+  };
+  var sizeMapping = { addSize: self, build: function () { return []; } };
+  var gt = window.googletag = window.googletag || {};
+  gt.apiReady = true;
+  gt.pubadsReady = true;
+  gt.defineSlot = gt.defineSlot || function () { return slot; };
+  gt.defineOutOfPageSlot = gt.defineOutOfPageSlot || function () { return slot; };
+  gt.destroySlots = gt.destroySlots || function () { return true; };
+  gt.display = gt.display || noop;
+  gt.enableServices = gt.enableServices || noop;
+  gt.pubads = gt.pubads || function () { return pubads; };
+  gt.companionAds = gt.companionAds || function () { return { setRefreshUnfilledSlots: noop }; };
+  gt.content = gt.content || function () { return { setContent: noop }; };
+  gt.sizeMapping = gt.sizeMapping || function () { return sizeMapping; };
+  gt.openConsole = gt.openConsole || noop;
+  gt.setAdIframeTitle = gt.setAdIframeTitle || noop;
+  var run = function (fn) { if (typeof fn === 'function') { try { fn(); } catch (e) {} } };
+  var queued = Array.isArray(gt.cmd) ? gt.cmd.slice() : [];
+  gt.cmd = { push: function () { for (var i = 0; i < arguments.length; i++) run(arguments[i]); return 0; } };
+  for (var i = 0; i < queued.length; i++) run(queued[i]);
+})();"#;
+
+/// `yastatic.net/pcode/adfox/*` and `an.yandex.ru/system/context.js`: keeps
+/// pages and players using AdFox / RSYA callbacks from stalling when blocked.
 const ADFOX: &str = r#"(function () {
   'use strict';
   var noop = function () {};
+  var notifyStub = function (opts) {
+    if (!opts || typeof opts !== 'object') return;
+    if (typeof opts.onStub === 'function') setTimeout(function () { try { opts.onStub(); } catch (e) {} }, 0);
+    else if (typeof opts.onError === 'function') setTimeout(function () { try { opts.onError(); } catch (e) {} }, 0);
+  };
   window.Ya = window.Ya || {};
   window.Ya.adfoxCode = window.Ya.adfoxCode || {
-    create: noop, createAdaptive: noop, createScroll: noop, destroy: noop, reload: noop
+    create: notifyStub, createAdaptive: notifyStub, createScroll: notifyStub,
+    destroy: noop, reload: noop
   };
-  var cb = window.yaContextCb = window.yaContextCb || [];
-  cb.push = function (fn) {
-    if (typeof fn === 'function') { try { fn(); } catch (e) {} }
+  window.Ya.Context = window.Ya.Context || {};
+  window.Ya.Context.AdvManager = window.Ya.Context.AdvManager || {
+    render: notifyStub, renderWidget: notifyStub, destroy: noop, getPlatform: function () { return 'desktop'; }
+  };
+  var run = function (fn) { if (typeof fn === 'function') { try { fn(); } catch (e) {} } };
+  var existing = Array.isArray(window.yaContextCb) ? window.yaContextCb.slice() : [];
+  var cb = window.yaContextCb = [];
+  cb.push = function () {
+    for (var i = 0; i < arguments.length; i++) run(arguments[i]);
     return cb.length;
   };
+  for (var i = 0; i < existing.length; i++) run(existing[i]);
 })();"#;
 
 #[cfg(test)]
@@ -191,6 +327,30 @@ mod tests {
             assert_eq!(for_url(url), Some(TAG_MANAGER), "{url}");
         }
         for url in [
+            "https://mc.yandex.ru/metrika/tag.js",
+            "https://mc.yandex.com/metrika/tag_ww.js",
+            "https://mc.yandex.ru/metrika/watch.js",
+        ] {
+            assert_eq!(for_url(url), Some(YANDEX_METRIKA), "{url}");
+        }
+        assert_eq!(
+            for_url("https://imasdk.googleapis.com/js/sdkloader/ima3.js"),
+            Some(GOOGLE_IMA)
+        );
+        for url in [
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://www.googletagservices.com/tag/js/gpt.js",
+        ] {
+            assert_eq!(for_url(url), Some(GOOGLE_GPT), "{url}");
+        }
+        for url in [
+            "https://yastatic.net/pcode/adfox/loader.js",
+            "https://an.yandex.ru/system/context.js",
+            "https://yandex.ru/ads/system/context.js",
+        ] {
+            assert_eq!(for_url(url), Some(ADFOX), "{url}");
+        }
+        for url in [
             // Other requests to the same hosts are just blocked.
             "https://www.google-analytics.com/collect?v=1",
             "https://www.google-analytics.com/g/collect",
@@ -207,7 +367,14 @@ mod tests {
 
     #[test]
     fn the_stand_ins_are_plain_scripts_of_their_own() {
-        for script in [ANALYTICS, TAG_MANAGER, YANDEX_METRIKA, GOOGLE_IMA, ADFOX] {
+        for script in [
+            ANALYTICS,
+            TAG_MANAGER,
+            YANDEX_METRIKA,
+            GOOGLE_IMA,
+            GOOGLE_GPT,
+            ADFOX,
+        ] {
             // Nothing that loads or sends anything.
             for word in [
                 "fetch(",
