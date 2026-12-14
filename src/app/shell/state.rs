@@ -177,6 +177,10 @@ pub struct LiveDownload {
     pub total: i64,
     /// Made in a private window: counted only in private windows.
     pub private: bool,
+    /// Last time progress was persisted to SQLite (throttled for active transfers).
+    pub last_persisted: Option<Instant>,
+    /// Last persisted state so transitions (pause/resume/interrupt) write immediately.
+    pub last_state: Option<crate::downloads::DownloadState>,
 }
 
 pub struct Core {

@@ -28,6 +28,30 @@ use crate::{
     webview::events::{DownloadEvent, ViewEvent, ViewId},
 };
 
+/// Minimum interval between SQLite progress writes for an active download
+/// whose state and known total size have not changed.
+const DOWNLOAD_PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+
+fn should_persist_download_progress(
+    prev: Option<&LiveDownload>,
+    total_bytes: i64,
+    state: DownloadState,
+    interrupted: bool,
+    now: Instant,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if interrupted || prev.last_state != Some(state) {
+        return true;
+    }
+    if prev.total <= 0 && total_bytes > 0 {
+        return true;
+    }
+    prev.last_persisted
+        .is_none_or(|at| now.saturating_duration_since(at) >= DOWNLOAD_PROGRESS_PERSIST_INTERVAL)
+}
+
 /// How long an aborted navigation waits for a download to claim it before
 /// it is treated as a failed page load.
 const ABORT_GRACE: Duration = Duration::from_millis(400);
@@ -1210,6 +1234,8 @@ impl BrowserWindow {
                         received: 0,
                         total: total_bytes,
                         private: self.private,
+                        last_persisted: Some(Instant::now()),
+                        last_state: Some(DownloadState::InProgress),
                     },
                 );
                 if core.settings.notify_on_download_start {
@@ -1265,29 +1291,50 @@ impl BrowserWindow {
                 // CEF reports interruption separately from a user pause.
                 // Both wait for Resume, and interruption carries an error.
                 let paused = paused || interrupted.is_some();
+                let state = if paused {
+                    DownloadState::Paused
+                } else {
+                    DownloadState::InProgress
+                };
+                let now = Instant::now();
+                let prev = core.downloads_live.get(&row).copied();
+                let persist = should_persist_download_progress(
+                    prev.as_ref(),
+                    total_bytes,
+                    state,
+                    interrupted.is_some(),
+                    now,
+                );
+                let (last_persisted, last_state) = if persist {
+                    (Some(now), Some(state))
+                } else {
+                    (
+                        prev.and_then(|p| p.last_persisted),
+                        prev.and_then(|p| p.last_state),
+                    )
+                };
                 core.downloads_live.insert(
                     row,
                     LiveDownload {
                         received: received_bytes,
                         total: total_bytes,
                         private: self.private,
+                        last_persisted,
+                        last_state,
                     },
                 );
-                let state = if paused {
-                    DownloadState::Paused
-                } else {
-                    DownloadState::InProgress
-                };
-                core.db.execute("download progress", move |conn| {
-                    downloads::update_progress(
-                        conn,
-                        row,
-                        received_bytes,
-                        total_bytes,
-                        state,
-                        interrupted.as_deref(),
-                    )
-                });
+                if persist {
+                    core.db.execute("download progress", move |conn| {
+                        downloads::update_progress(
+                            conn,
+                            row,
+                            received_bytes,
+                            total_bytes,
+                            state,
+                            interrupted.as_deref(),
+                        )
+                    });
+                }
                 core.queue(AppAction::DownloadsChanged);
             }
             DownloadEvent::Finished {
@@ -2931,6 +2978,57 @@ mod tests {
             true,
             "https://example.com/get",
             "https://example.com.attacker.test/get",
+        ));
+    }
+
+    #[test]
+    fn download_progress_db_writes_are_throttled_except_on_state_or_total_changes() {
+        let t0 = Instant::now();
+        let prev = LiveDownload {
+            received: 1024,
+            total: -1,
+            private: false,
+            last_persisted: Some(t0),
+            last_state: Some(DownloadState::InProgress),
+        };
+        // Within 250 ms with unchanged state and unknown total: skip SQLite write.
+        assert!(!should_persist_download_progress(
+            Some(&prev),
+            -1,
+            DownloadState::InProgress,
+            false,
+            t0 + Duration::from_millis(50),
+        ));
+        // Total size newly discovered: persist immediately.
+        assert!(should_persist_download_progress(
+            Some(&prev),
+            10_000,
+            DownloadState::InProgress,
+            false,
+            t0 + Duration::from_millis(50),
+        ));
+        // State transition (pause) or interruption: persist immediately.
+        assert!(should_persist_download_progress(
+            Some(&prev),
+            -1,
+            DownloadState::Paused,
+            false,
+            t0 + Duration::from_millis(50),
+        ));
+        assert!(should_persist_download_progress(
+            Some(&prev),
+            -1,
+            DownloadState::InProgress,
+            true,
+            t0 + Duration::from_millis(50),
+        ));
+        // After interval elapses: persist again.
+        assert!(should_persist_download_progress(
+            Some(&prev),
+            -1,
+            DownloadState::InProgress,
+            false,
+            t0 + DOWNLOAD_PROGRESS_PERSIST_INTERVAL,
         ));
     }
 }
