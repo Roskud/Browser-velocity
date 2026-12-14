@@ -101,10 +101,11 @@ pub struct Tab {
 impl Tab {
     pub fn new(id: TabId, url: impl Into<String>) -> Tab {
         let url = url.into();
+        let (title, security) = crate::navigation::fallback_title_and_security(&url);
         Tab {
             id,
-            title: crate::navigation::fallback_title(&url),
-            security: crate::navigation::display_url(&url).security,
+            title,
+            security,
             url,
             favicon: None,
             loading: false,
@@ -186,10 +187,20 @@ impl TabStrip {
     pub fn allocate_id(&mut self) -> TabId {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .fetch_max(self.next_id.max(1), Ordering::Relaxed)
-            .max(self.next_id.max(1));
-        NEXT.store(id + 1, Ordering::Relaxed);
+        let floor = self.next_id.max(1);
+        let mut cur = NEXT.load(Ordering::Relaxed);
+        let id = loop {
+            let candidate = cur.max(floor);
+            match NEXT.compare_exchange_weak(
+                cur,
+                candidate + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break candidate,
+                Err(observed) => cur = observed,
+            }
+        };
         self.next_id = id + 1;
         id
     }
@@ -773,5 +784,24 @@ mod tests {
         // Inserting a tab with an externally chosen id bumps the allocator.
         strip.insert(Tab::new(100, "https://x.example/"), InsertAt::End, true);
         assert!(strip.allocate_id() > 100);
+    }
+
+    #[test]
+    fn allocate_id_is_unique_across_threads() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut strip = TabStrip::new();
+                    (0..250).map(|_| strip.allocate_id()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all = std::collections::HashSet::with_capacity(1000);
+        for handle in handles {
+            for id in handle.join().unwrap() {
+                assert!(all.insert(id), "duplicate tab id {id}");
+            }
+        }
+        assert_eq!(all.len(), 1000);
     }
 }

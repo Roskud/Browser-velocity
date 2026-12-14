@@ -387,20 +387,27 @@ pub fn browser_may_load(display_url: &str, allow_file_urls: bool) -> bool {
     allow_file_urls && is_local_file_url(display_url)
 }
 
-/// Title to show for a tab that has not reported one yet.
-pub fn fallback_title(url: &str) -> String {
+/// Title and address-bar security to show for a tab that has not reported a
+/// title yet. Computes both from a single URL parse.
+pub fn fallback_title_and_security(url: &str) -> (String, Security) {
     if url.is_empty() || url == "about:blank" {
-        return String::new();
+        return (String::new(), Security::Neutral);
     }
     if let Some(page) = internal::parse_display(url).map(|(page, _)| page) {
-        return page.default_title().to_string();
+        return (page.default_title().to_string(), Security::Internal);
     }
-    let short = display_url(url).short;
-    if short.is_empty() {
+    let display = display_url(url);
+    let title = if display.short.is_empty() {
         url.to_string()
     } else {
-        short
-    }
+        display.short
+    };
+    (title, display.security)
+}
+
+/// Title to show for a tab that has not reported one yet.
+pub fn fallback_title(url: &str) -> String {
+    fallback_title_and_security(url).0
 }
 
 #[cfg(test)]

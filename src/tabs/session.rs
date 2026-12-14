@@ -444,4 +444,36 @@ mod tests {
         }
         assert_eq!(fresh.pop_closed().unwrap().url, "https://b.example/page");
     }
+
+    #[test]
+    fn hundred_tab_session_restores_lazily_with_unique_ids() {
+        let mut strip = TabStrip::new();
+        for i in 0..100 {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, format!("https://site-{i}.example/article/{i}"));
+            tab.title = format!("Article {i}");
+            tab.pinned = i % 25 == 0;
+            tab.last_active_ms = 1_000_000 + i as i64;
+            strip.insert(tab, InsertAt::End, false);
+        }
+        let chosen = strip.ids()[57];
+        let chosen_url = strip.get(chosen).unwrap().url.clone();
+        strip.activate(chosen);
+
+        let window = snapshot_window(&strip, None);
+        assert_eq!(window.tabs.len(), 100);
+
+        let restored = restore_window(&window);
+        assert_eq!(restored.len(), 100);
+        assert_eq!(restored.active().unwrap().url, chosen_url);
+        assert!(restored.tabs()[..4].iter().all(|t| t.pinned));
+        assert!(restored.tabs()[4..].iter().all(|t| !t.pinned));
+        assert!(restored
+            .tabs()
+            .iter()
+            .all(|t| t.state == crate::tabs::TabState::Unloaded));
+
+        let unique: std::collections::HashSet<_> = restored.ids().into_iter().collect();
+        assert_eq!(unique.len(), 100);
+    }
 }
