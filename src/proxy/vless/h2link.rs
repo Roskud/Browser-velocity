@@ -33,10 +33,10 @@ pub enum Framing {
 }
 
 impl Framing {
-    fn encode(self, data: &[u8]) -> Vec<u8> {
+    fn encode(self, data: &[u8]) -> Bytes {
         match self {
-            Framing::Grpc => grpc::frame(data),
-            Framing::Raw => data.to_vec(),
+            Framing::Grpc => Bytes::from(grpc::frame(data)),
+            Framing::Raw => Bytes::copy_from_slice(data),
         }
     }
 }
@@ -82,7 +82,7 @@ async fn uplink(
     framing: Framing,
     header: Vec<u8>,
 ) {
-    if send_bytes(&mut send, &framing.encode(&header))
+    if send_bytes(&mut send, framing.encode(&header))
         .await
         .is_err()
     {
@@ -93,7 +93,7 @@ async fn uplink(
         match from_app.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                if send_bytes(&mut send, &framing.encode(&buffer[..read]))
+                if send_bytes(&mut send, framing.encode(&buffer[..read]))
                     .await
                     .is_err()
                 {
@@ -105,9 +105,8 @@ async fn uplink(
     let _ = send.send_data(Bytes::new(), true);
 }
 
-/// Sends `bytes` through the stream, waiting for the window to allow it.
-async fn send_bytes(send: &mut SendStream<Bytes>, bytes: &[u8]) -> std::io::Result<()> {
-    let mut rest = Bytes::copy_from_slice(bytes);
+/// Sends `rest` through the stream, waiting for the window to allow it.
+async fn send_bytes(send: &mut SendStream<Bytes>, mut rest: Bytes) -> std::io::Result<()> {
     while !rest.is_empty() {
         send.reserve_capacity(rest.len());
         let available = std::future::poll_fn(|cx| send.poll_capacity(cx))
@@ -131,11 +130,10 @@ struct ResponseHeader {
 }
 
 impl ResponseHeader {
-    /// The payload in `bytes`, once the header is complete; nothing until then.
-    fn payload(&mut self, bytes: &[u8]) -> Result<Vec<u8>, codec::CodecError> {
-        if self.done {
-            return Ok(bytes.to_vec());
-        }
+    /// Buffers bytes until the VLESS response header is complete, then returns
+    /// any trailing payload bytes from the header chunk. Once `self.done` is
+    /// true, callers can forward slices directly without copying.
+    fn consume_header(&mut self, bytes: &[u8]) -> Result<Vec<u8>, codec::CodecError> {
         self.buffer.extend_from_slice(bytes);
         match codec::response_len(&self.buffer)? {
             Some(length) => {
@@ -147,6 +145,20 @@ impl ResponseHeader {
             None => Ok(Vec::new()),
         }
     }
+}
+
+async fn write_payload(
+    header: &mut ResponseHeader,
+    to_app: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> bool {
+    if header.done {
+        return bytes.is_empty() || to_app.write_all(bytes).await.is_ok();
+    }
+    let Ok(payload) = header.consume_header(bytes) else {
+        return false;
+    };
+    payload.is_empty() || to_app.write_all(&payload).await.is_ok()
 }
 
 /// The server's side: what it sends, without the VLESS response header and
@@ -165,27 +177,25 @@ async fn downlink(response: ResponseFuture, mut to_app: impl AsyncWrite + Unpin,
     while let Some(next) = body.data().await {
         let Ok(chunk) = next else { return };
         let _ = body.flow_control().release_capacity(chunk.len());
-        let messages: Vec<Vec<u8>> = match framing {
-            Framing::Raw => vec![chunk.to_vec()],
+        match framing {
+            Framing::Raw => {
+                if !write_payload(&mut header, &mut to_app, &chunk).await {
+                    return;
+                }
+            }
             Framing::Grpc => {
                 frames.push(&chunk);
-                let mut messages = Vec::new();
                 loop {
                     match frames.next_data() {
-                        Ok(Some(data)) => messages.push(data),
+                        Ok(Some(data)) => {
+                            if !write_payload(&mut header, &mut to_app, &data).await {
+                                return;
+                            }
+                        }
                         Ok(None) => break,
                         Err(_) => return,
                     }
                 }
-                messages
-            }
-        };
-        for message in messages {
-            let Ok(payload) = header.payload(&message) else {
-                return;
-            };
-            if !payload.is_empty() && to_app.write_all(&payload).await.is_err() {
-                return;
             }
         }
     }
