@@ -144,9 +144,21 @@ pub async fn connect(
         let stream = match outer {
             Some(layer) => {
                 let secured = OuterIo::new(socket, layer, inbound);
-                grpc::connect(secured, "https", &authority, service_name, request).await?
+                finish_transport(
+                    options.handshake_timeout,
+                    grpc::connect(secured, "https", &authority, service_name, request),
+                    "gRPC",
+                )
+                .await?
             }
-            None => grpc::connect(socket, "http", &authority, service_name, request).await?,
+            None => {
+                finish_transport(
+                    options.handshake_timeout,
+                    grpc::connect(socket, "http", &authority, service_name, request),
+                    "gRPC",
+                )
+                .await?
+            }
         };
         return Ok((
             stream,
@@ -174,7 +186,12 @@ pub async fn connect(
             ));
         };
         let secured = OuterIo::new(socket, layer, inbound);
-        let stream = xhttp::connect(secured, &authority, path, *no_grpc_header, request).await?;
+        let stream = finish_transport(
+            options.handshake_timeout,
+            xhttp::connect(secured, &authority, path, *no_grpc_header, request),
+            "XHTTP",
+        )
+        .await?;
         return Ok((
             stream,
             Timings {
@@ -197,9 +214,21 @@ pub async fn connect(
         let stream = match outer {
             Some(layer) => {
                 let secured = OuterIo::new(socket, layer, inbound);
-                ws::connect(secured, &host, path, mode, request).await?
+                finish_transport(
+                    options.handshake_timeout,
+                    ws::connect(secured, &host, path, mode, request),
+                    "WebSocket",
+                )
+                .await?
             }
-            None => ws::connect(socket, &host, path, mode, request).await?,
+            None => {
+                finish_transport(
+                    options.handshake_timeout,
+                    ws::connect(socket, &host, path, mode, request),
+                    "WebSocket",
+                )
+                .await?
+            }
         };
         return Ok((
             stream,
@@ -222,6 +251,26 @@ pub async fn connect(
             ready: started.elapsed(),
         },
     ))
+}
+
+/// Bounds an inner transport handshake (`gRPC`, `XHTTP`, `WebSocket`) so a
+/// silent or stalling proxy/CDN cannot hang a VLESS connection indefinitely.
+async fn finish_transport<F>(
+    limit: Duration,
+    connect: F,
+    transport: &str,
+) -> Result<BoxIo, ConnectError>
+where
+    F: std::future::Future<Output = Result<BoxIo, ConnectError>>,
+{
+    match tokio::time::timeout(limit, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectError::new(
+            FailureKind::Timeout,
+            Stage::Proxy,
+            format!("the server did not complete the {transport} handshake in time"),
+        )),
+    }
 }
 
 /// The TLS layer of the outer connection, with the bytes to send first if
@@ -1374,5 +1423,68 @@ mod tests {
             ),
             "{failure:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stalling_ws_and_httpupgrade_transports_time_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept connections and keep them open silently without replying.
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let opts = ConnectOptions {
+            connect_timeout: Duration::from_secs(2),
+            handshake_timeout: Duration::from_millis(120),
+        };
+        let transports = [
+            Transport::Ws {
+                path: "/ws".into(),
+                host: Some("vpn.example".into()),
+            },
+            Transport::HttpUpgrade {
+                path: "/up".into(),
+                host: Some("vpn.example".into()),
+            },
+        ];
+
+        for transport in transports {
+            let cfg = VlessConfig {
+                id: ID,
+                host: "127.0.0.1".into(),
+                port,
+                flow: Flow::Plain,
+                security: Security::None,
+                transport,
+                name: String::new(),
+            };
+            let started = Instant::now();
+            let err = connect(&cfg, &Target::new("a.example", 80), &no_roots(), &opts)
+                .await
+                .err()
+                .expect("stalling transport must time out");
+            assert_eq!(err.kind, FailureKind::Timeout, "{err:?}");
+            assert_eq!(err.stage, Stage::Proxy);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout took too long: {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Also verify the shared timeout guard used by gRPC/XHTTP/WebSocket.
+        let pending = std::future::pending::<Result<BoxIo, ConnectError>>();
+        let err = finish_transport(Duration::from_millis(40), pending, "gRPC")
+            .await
+            .err()
+            .expect("pending transport future must time out");
+        assert_eq!(err.kind, FailureKind::Timeout);
+        assert!(err.detail.contains("gRPC"), "{err:?}");
+
+        holder.abort();
     }
 }

@@ -95,6 +95,11 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if host.contains(['\r', '\n']) || path.contains(['\r', '\n']) {
+        return Err(failed(
+            "the WebSocket host or path contains a disallowed line break",
+        ));
+    }
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|err| failed(format!("no random numbers: {err}")))?;
     let key = base64::engine::general_purpose::STANDARD.encode(nonce);
@@ -570,5 +575,34 @@ mod tests {
         assert_eq!(frames.next_frame(), Ok(None));
         assert!(frames.buffer.is_empty());
         assert_eq!(frames.offset, 0);
+    }
+
+    #[tokio::test]
+    async fn crlf_in_host_or_path_is_rejected_before_writing() {
+        let (client, _server) = tokio::io::duplex(256);
+        let err = connect(
+            client,
+            "a.example\r\nX-Evil: 1",
+            "/ws",
+            Mode::Framed,
+            Vec::new(),
+        )
+        .await
+        .err()
+        .expect("CRLF in host must be rejected");
+        assert_eq!(err.kind, FailureKind::Protocol);
+
+        let (client, _server) = tokio::io::duplex(256);
+        let err = connect(
+            client,
+            "a.example",
+            "/ws\r\nX-Evil: 1",
+            Mode::Framed,
+            Vec::new(),
+        )
+        .await
+        .err()
+        .expect("CRLF in path must be rejected");
+        assert_eq!(err.kind, FailureKind::Protocol);
     }
 }
