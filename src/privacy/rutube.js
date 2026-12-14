@@ -146,14 +146,18 @@
 
   const SKIP_AD_TEXT = /пропустить\s+реклам|skip\s+ad/i;
   const AD_CONTAINER =
-    "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i], [class*='advertising' i]";
+    "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i], [class*='video-ad' i], [class*='player-ad' i]";
   let wasMuted = null;
   let prevRate = null;
   function check() {
     addStyle();
-    const adOverlay = document.querySelector(AD_CONTAINER);
+    const video = document.querySelector("video");
+    const playerRoot =
+      (video && video.closest("[class*='player' i], [data-testid*='player' i], main")) ||
+      document;
+    const adOverlay = playerRoot.querySelector(AD_CONTAINER);
     let adActive = Boolean(adOverlay && adOverlay.offsetParent !== null);
-    const buttons = document.querySelectorAll("button, [role='button']");
+    const buttons = playerRoot.querySelectorAll("button, [role='button']");
     for (const btn of buttons) {
       if (btn.offsetParent === null) continue;
       const label = (btn.textContent || btn.getAttribute("aria-label") || "").trim();
@@ -163,7 +167,6 @@
         btn.click();
       }
     }
-    const video = document.querySelector("video");
     if (!video) return;
     if (adActive) {
       if (wasMuted === null) wasMuted = video.muted;
