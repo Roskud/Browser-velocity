@@ -471,6 +471,19 @@ CREATE TABLE notes (
 CREATE INDEX notes_created ON notes (created_at DESC);
 "#,
     },
+    Migration {
+        version: 16,
+        name: "indexes for downloads and saved_passwords hot queries",
+        // downloads::list runs on every progress update filtered by `private`
+        // and ordered by (started_at DESC, id DESC); active_count and cleanup
+        // filter by `state`; passwords::store::list/for_sites order by
+        // (site, username COLLATE NOCASE, id).
+        sql: r#"
+CREATE INDEX downloads_private_started ON downloads(private, started_at DESC, id DESC);
+CREATE INDEX downloads_state ON downloads(state);
+CREATE INDEX saved_passwords_site ON saved_passwords(site, username COLLATE NOCASE, id);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -848,5 +861,35 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn hot_queries_use_migration_16_indexes_without_temp_sort() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let dl_list = plan(
+            "SELECT id FROM downloads WHERE private = 0 ORDER BY started_at DESC, id DESC LIMIT 50",
+        );
+        assert!(dl_list.contains("downloads_private_started"), "{dl_list}");
+        assert!(!dl_list.contains("TEMP B-TREE"), "{dl_list}");
+
+        let dl_active =
+            plan("SELECT COUNT(*) FROM downloads WHERE state IN ('in_progress', 'paused')");
+        assert!(dl_active.contains("downloads_state"), "{dl_active}");
+
+        let pw_site = plan(
+            "SELECT id, site, username, created_ms FROM saved_passwords \
+             WHERE site = 'https://a.example' ORDER BY username COLLATE NOCASE, id",
+        );
+        assert!(pw_site.contains("saved_passwords_site"), "{pw_site}");
+        assert!(!pw_site.contains("TEMP B-TREE"), "{pw_site}");
     }
 }
