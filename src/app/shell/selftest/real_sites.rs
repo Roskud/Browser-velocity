@@ -22,6 +22,7 @@ pub(super) struct RealSitesCheck {
     blocked: Vec<String>,
     failures: Vec<String>,
     probe: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    last_probe: Option<Instant>,
 }
 
 /// Real, heavy sites open one after another in the tab in front, as a user
@@ -54,6 +55,7 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
             blocked: Vec::new(),
             failures: Vec::new(),
             probe: None,
+            last_probe: None,
         });
         return Poll::Pending;
     }
@@ -129,6 +131,10 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
             Some("blocked") => check
                 .blocked
                 .push(format!("{host} requested human verification")),
+            Some("false") if elapsed < Duration::from_secs(8) => {
+                check.probe = None;
+                return Poll::Pending;
+            }
             None if elapsed < Duration::from_secs(30) => return Poll::Pending,
             _ if host == "www.reddit.com"
                 && (shown.2.trim().eq_ignore_ascii_case("reddit.com")
@@ -142,9 +148,15 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
                 .failures
                 .push(format!("{host} expected page content missing")),
         }
+    } else if check
+        .last_probe
+        .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+    {
+        return Poll::Pending;
     } else if let Some(view) = win.view(tab) {
         let slot = Arc::new(std::sync::Mutex::new(None));
         check.probe = Some(slot.clone());
+        check.last_probe = Some(Instant::now());
         view.eval_with_result(CONTENT, move |result| {
             if let Ok(mut reply) = slot.lock() {
                 *reply = Some(result);
@@ -155,6 +167,7 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
         check.failures.push(format!("{host} has no view"));
     }
     check.probe = None;
+    check.last_probe = None;
     check.done.push(format!(
         "{host} in {} ms ({:?})",
         elapsed.as_millis(),
@@ -169,12 +182,12 @@ pub(super) fn step_real_sites(test: &mut SelfTest, app: &mut App, first: bool) -
 // Inspect only the public page's structure. No account data leaves the view.
 const CONTENT: &str = r##"(() => {
   const text = ((document.body && document.body.innerText) || "").slice(0, 2000);
-  if (!text.trim() || /whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human/i.test(text)) {
+  if (!text.trim() || /whoa there, pardner|you've been blocked|network security|prove your humanity|verify you are human|confirm you.?re not a bot|before you continue to youtube/i.test(text)) {
     return "blocked";
   }
   const selector = {
     "en.wikipedia.org": "#mw-content-text p, .mw-parser-output p",
-    "www.youtube.com": "ytd-app #masthead, ytd-masthead",
+    "www.youtube.com": "ytd-app, ytd-masthead, #masthead-container",
     "github.com": "main h1, main [data-hpc]",
     "www.reddit.com": "shreddit-post, article, reddit-feed"
   }[location.hostname];
