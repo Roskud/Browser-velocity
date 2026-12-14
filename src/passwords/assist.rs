@@ -171,10 +171,11 @@ const PAGE_SCRIPT: &str = r#"(() => {
     const CAPTURE = __CAPTURE__;
     const shown = (el) => !!el && !el.disabled && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
     const passwords = (root) => Array.prototype.filter.call((root || document).querySelectorAll("input[type=password]"), shown);
+    const usernames = (root) => Array.prototype.filter.call((root || document).querySelectorAll("input[autocomplete~=username]"), shown);
     let announced = false;
     const announce = () => {
       if (announced || !document.documentElement) return;
-      if (passwords(document).length) { announced = true; send({ kind: "form" }); }
+      if (passwords(document).length || usernames(document).length) { announced = true; send({ kind: "form" }); }
     };
     const TEXTUAL = ["text", "email", "tel", ""];
     const notSearch = (el) => {
@@ -183,6 +184,13 @@ const PAGE_SCRIPT: &str = r#"(() => {
       const hint = ((el.name || "") + " " + (el.id || "")).toLowerCase();
       return !/(^|[\s_-])(search|query|q)($|[\s_-])/.test(hint);
     };
+    let lastUser = "";
+    const rememberUser = (el) => {
+      if (!el || el.tagName !== "INPUT" || !el.value) return;
+      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+      if (ac.indexOf("username") >= 0 || ac.indexOf("email") >= 0) lastUser = el.value;
+    };
+    document.addEventListener("change", (e) => rememberUser(e.target), true);
     const userField = (pw) => {
       const scope = pw.form || document;
       const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
@@ -197,14 +205,17 @@ const PAGE_SCRIPT: &str = r#"(() => {
     let lastSent = "";
     const capture = (scope) => {
       if (!CAPTURE) return;
-      const filled = passwords(scope || document).filter((el) => el.value);
+      const root = scope || document;
+      const named = root.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
+      if (named && named.value && shown(named)) lastUser = named.value;
+      const filled = passwords(root).filter((el) => el.value);
       if (!filled.length) return;
       // A form to change the password (old, new, repeated): the new one.
       let pw = filled[0];
       if (filled.length >= 3) pw = filled[1];
       else if (filled.length === 2 && filled[0].value !== filled[1].value) pw = filled[1];
       const user = userField(filled[0]);
-      const username = user ? user.value : "";
+      const username = user ? user.value : lastUser;
       const key = username + "\u0000" + pw.value;
       if (key === lastSent) return;
       lastSent = key;
@@ -272,7 +283,11 @@ pub fn fill_script(site: &str, username: &str, password: &Secret) -> String {
     const desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
     el.focus();
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
-    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    try {{
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText", data: value }}));
+    }} catch (_) {{
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }};
   const TEXTUAL = ["text", "email", "tel", ""];
@@ -381,7 +396,11 @@ pub fn fill_new_password_script(site: &str, password: &Secret) -> String {
     const proto = Object.getPrototypeOf(el);
     const desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
     if (desc && desc.set) desc.set.call(el, password); else el.value = password;
-    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    try {{
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText", data: password }}));
+    }} catch (_) {{
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }}
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }}
   return "filled";
@@ -557,5 +576,16 @@ mod tests {
             candidate_sites("http://example.com."),
             vec!["http://example.com", "http://www.example.com"]
         );
+    }
+
+    #[test]
+    fn scripts_support_two_step_logins_and_input_events() {
+        let page = page_script(true);
+        assert!(page.contains("input[autocomplete~=username]"));
+        assert!(page.contains("lastUser"));
+        let fill = fill_script("https://example.com", "alice", &Secret::new("pw"));
+        assert!(fill.contains("new InputEvent("));
+        let new_pw = fill_new_password_script("https://example.com", &Secret::new("pw"));
+        assert!(new_pw.contains("new InputEvent("));
     }
 }
