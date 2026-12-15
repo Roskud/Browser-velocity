@@ -36,9 +36,9 @@
     "nav.faq": "FAQ",
     "nav.download": "Download",
     "hero.badge": "What's new in this version",
-    "hero.l1": "One tab uses VPN.",
-    "hero.l2": "Others go direct.",
-    "hero.lead": "Watch YouTube through your own server while your email and banking sites connect directly. Choose a connection for one tab or save it for a site.",
+    "hero.l1": "VPN for",
+    "hero.l2": "one tab",
+    "hero.lead": "Use your own server for YouTube and connect directly to your email. Save a rule to use the same connection next time.",
     "hero.cta": "Download for Windows",
     "hero.cta_sub": "latest version",
     "hero.demo": "Try the demo",
@@ -48,7 +48,7 @@
     "float.left": "27 days left",
     "float.blocked": "trackers blocked",
     "inside.title": "Try it here",
-    "inside.lead": "Choose a tab, change its server and volume, then switch away and back. This demo leaves your actual connection unchanged.",
+    "inside.lead": "Set the server and volume, then switch tabs. This demo leaves your connection unchanged.",
     "b.servers.t": "Tab connection",
     "b.servers.d": "In Velocity, right-click a tab and choose its proxy. Here, just pick a server.",
     "b.servers.via": "Selected",
@@ -78,13 +78,13 @@
     "b.theme.d": "Dark, light or as Windows. Six accents.",
     "b.theme.flip": "Switch theme",
     "b.tabs.t": "Tabs fall asleep",
-    "b.tabs.d": "A background tab falls asleep after 10 minutes and gives its memory back after two hours, sooner when memory runs short. What you typed is not lost.",
+    "b.tabs.d": "Background tabs can free up memory. You choose how long they wait.",
     "b.tabs.group": "Tabs",
     "b.start.add": "Add a site",
     "b.ext.t": "Chrome and Edge extensions",
     "b.ext.d": "From the Chrome Web Store and Edge Add-ons — permissions shown first.",
-    "b.start.t": "A start page that's yours",
-    "b.start.d": "A clock, search and the sites you added. No tiles from your history.",
+    "b.start.t": "Shortcuts and widgets",
+    "b.start.d": "Add your favourite sites, the weather, exchange rates or a note.",
     "vpn.title": "Connect your own VPN",
     "vpn.s1.t": "Open the proxy manager",
     "vpn.s1.d": "Press Alt + P and paste your key or subscription link. Your VPN provider supplies the servers.",
@@ -96,7 +96,11 @@
     "demo.refresh": "Update",
     "demo.left": "⏱ 27 days left · 259 MB of ∞",
     "demo.new": "new",
-    "screens.title": "How it looks",
+    "screens.title": "Inside Velocity",
+    "shot.rules": "Site rules",
+    "shot.prev": "Previous screenshot",
+    "shot.next": "Next screenshot",
+    "shot.zoom": "Full size",
     "shot.newtab": "New tab",
     "shot.proxy": "Proxies",
     "shot.privacy": "Privacy",
@@ -104,8 +108,7 @@
     "shot.settings": "Settings",
     "shot.performance": "Performance",
     "honest.title": "What sites can see",
-    "honest.text":
-      "Proxies and VPNs hide your network address, but they do not make you anonymous: signing in and cookies still tell sites who you are. Velocity does not promise the impossible — it shows where each site really goes and never sends traffic directly without your consent.",
+    "honest.text": "A site sees the address of your chosen server. Signing in or keeping cookies can still identify you.",
     "dl.loading": "The latest version on GitHub",
     "dl.installer": "Installer",
     "dl.portable": "Portable version",
@@ -115,8 +118,8 @@
     "dl.github": "Source code",
     "dl.s1.t": "Download the installer",
     "dl.s1.d": "For Windows 10 and 11 (x64). If you chose ZIP, extract the entire archive and run velocity.exe.",
-    "dl.s2.t": "Confirm the start",
-    "dl.s2.d": "The files are not signed with a certificate, so SmartScreen warns about an unknown publisher: “More info” → “Run anyway”.",
+    "dl.s2.t": "Check the download",
+    "dl.s2.d": "If Windows warns about an unknown publisher, check the file against SHA256SUMS.txt on the release page.",
     "dl.s3.t": "Take the short setup",
     "dl.s3.d": "On the first start a wizard offers a theme and the basic connection settings — skip it and come back any time.",
     "faq.title": "Questions",
@@ -134,13 +137,12 @@
     "faq.q5": "How does the browser update?",
     "faq.a5": "Velocity tells you about a new version and updates with “Update now”. You can also install a new version over the old one — your profile stays.",
     "faq.q6": "Is there a macOS or Linux version?",
-    "faq.a6": "Not yet: Velocity runs on Windows 10 and 11 (x64) on its own engine, a bundled Chromium.",
+    "faq.a6": "The main release is for Windows 10 and 11 (x64).",
     "faq.q7": "Does Velocity collect data about me?",
     "faq.a7":
       "No: the browser has no telemetry and no usage statistics. On its own it only goes online to look for a new version on GitHub and to refresh your subscriptions; page translation, leak checks, extension stores and an error report — only when you ask, and you see the whole report before it goes. The background services of Chromium that go online on their own are turned off in Velocity.",
     "faq.q8": "Do DNS lookups or WebRTC leak around the VPN?",
-    "faq.a8":
-      "Not with the mandatory proxy: the proxy resolves site names, the engine may not ask DNS itself, and WebRTC calls go only through the proxy without revealing your real address. This is checked on the real engine in every build. You can check your own connection on the browser's Privacy page.",
+    "faq.a8": "Mandatory proxy mode restricts DNS and WebRTC. Check your connection on the Privacy page.",
     "faq.q9": "Where are my passwords kept?",
     "faq.a9":
       "Only on your computer, in the browser's profile, encrypted by Windows: only your Windows account can read them. They are sent nowhere, and a site gets a password only after you picked the sign-in yourself.",
@@ -308,7 +310,10 @@ void main(){
       gl.viewport(0, 0, canvas.width, canvas.height);
     };
     resize();
-    addEventListener("resize", resize);
+    addEventListener("resize", () => {
+      resize();
+      if (reduced) requestAnimationFrame(frame);
+    });
     addEventListener(
       "pointermove",
       (event) => {
@@ -321,7 +326,7 @@ void main(){
     let last = 0;
     const frame = (now) => {
       if (!reduced) requestAnimationFrame(frame);
-      if (document.hidden || now - last < 33) return;
+      if (document.hidden || (!reduced && now - last < 33)) return;
       last = now;
       mouse.x += (mouse.tx - mouse.x) * 0.05;
       mouse.y += (mouse.ty - mouse.y) * 0.05;
@@ -332,6 +337,9 @@ void main(){
       gl.uniform1f(uScroll, scroll);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
+    if (reduced) document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) requestAnimationFrame(frame);
+    });
     requestAnimationFrame((now) => {
       frame(now + 40);
       canvas.classList.add("ready");
@@ -797,13 +805,16 @@ void main(){
 
   // ------------------------------------------------------------- gallery --
 
+  // The Pages build gives the script and its screenshots the same revision.
+  const revision = new URL(document.currentScript.src).search;
   const shots = {
-    newtab: { url: "velocity://newtab", width: 1180, height: 760 },
-    proxy: { url: "velocity://proxy", width: 1180, height: 519 },
-    privacy: { url: "velocity://privacy", width: 1180, height: 760 },
-    extensions: { url: "velocity://extensions", width: 1180, height: 572 },
-    settings: { url: "velocity://settings", width: 1180, height: 760 },
-    performance: { url: "velocity://performance", width: 1180, height: 760 },
+    newtab: ["newtab", "Выберите город, валюты и сайты для быстрого доступа.", "Pick a city, currencies and shortcuts to your favourite sites."],
+    proxy: ["proxy", "Сравните задержку и добавьте сервер в избранное.", "Compare latency and save a server to your favourites."],
+    rules: ["proxy", "Укажите адрес и проверьте, через какой сервер откроется сайт.", "Enter an address to see which server the site will use."],
+    privacy: ["privacy", "Проверьте подключение и настройте разрешения сайтов.", "Check your connection and manage site permissions."],
+    extensions: ["extensions", "Выберите, какие расширения показывать на панели.", "Choose which extensions appear on the toolbar."],
+    settings: ["settings", "Смените тему, цвет и размер элементов интерфейса.", "Change the theme, accent colour and spacing."],
+    performance: ["performance", "Посмотрите, сколько памяти используют процессы браузера.", "See how much memory browser processes use."],
   };
   const seg = document.querySelector(".seg");
   const thumb = document.createElement("span");
@@ -830,41 +841,49 @@ void main(){
       if (selected && focus) tab.focus();
     }
     placeThumb();
-    urlLabel.textContent = shots[name].url;
-    const swap = () => {
-      image.width = shots[name].width;
-      image.height = shots[name].height;
-      image.src = `img/screenshot-${name}.png`;
-      image.alt = tabs.find((tab) => tab.dataset.shot === name).textContent;
-    };
-    if (reduced) return swap();
-    image.classList.add("swap");
-    setTimeout(() => {
-      swap();
-      const done = () => image.classList.remove("swap");
-      if (image.complete) requestAnimationFrame(done);
-      else image.addEventListener("load", done, { once: true });
-    }, 200);
+    const [page, ruNote, enNote] = shots[name];
+    urlLabel.textContent = "velocity://" + page;
+    document.querySelector(".shot-note").textContent = lang === "ru" ? ruNote : enNote;
+    const url = `img/screenshot-${name}.png${revision}`;
+    image.alt = t("shot." + name);
+    const counter = document.createElement("small");
+    counter.textContent = (tabs.findIndex(tab => tab.dataset.shot === name) + 1) + " / " + tabs.length;
+    document.querySelector(".shot-current").replaceChildren(image.alt, counter);
+    if (image.getAttribute("src") === url) return;
+    image.src = url;
+    for (const link of document.querySelectorAll(".frame-body, .full-size")) link.href = url;
+    if (!reduced) image.animate([{ opacity: 0.3, transform: "scale(.985)" }, { opacity: 1, transform: "scale(1)" }], { duration: 280 });
+  }
+  function moveShot(step, focus) {
+    const index = tabs.findIndex(tab => tab.dataset.shot === shot);
+    selectShot(tabs[(index + step + tabs.length) % tabs.length].dataset.shot, focus);
   }
   for (const tab of tabs) {
     tab.addEventListener("click", () => selectShot(tab.dataset.shot, false));
     tab.addEventListener("keydown", (event) => {
-      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      const step = { ArrowRight: 1, ArrowLeft: -1, ArrowUp: -1, ArrowDown: 1 }[event.key];
       if (!step) return;
       event.preventDefault();
-      const at = tabs.indexOf(tab);
-      selectShot(tabs[(at + step + tabs.length) % tabs.length].dataset.shot, true);
+      moveShot(step, true);
     });
   }
-  addEventListener("resize", placeThumb);
-  listeners.push(() => requestAnimationFrame(placeThumb));
-  selectShot("newtab", false);
-  addEventListener("load", () => {
-    placeThumb();
-    setTimeout(() => {
-      for (const name of Object.keys(shots)) new Image().src = `img/screenshot-${name}.png`;
-    }, 1200);
+  document.querySelector(".shot-controls .previous").onclick = () => moveShot(-1, false);
+  document.querySelector(".shot-controls .next").onclick = () => moveShot(1, false);
+  let start;
+  image.addEventListener("touchstart", event => {
+    start = event.touches.length === 1 ? event.touches[0] : null;
+  }, { passive: true });
+  image.addEventListener("touchend", event => {
+    if (!start) return;
+    const dx = event.changedTouches[0].clientX - start.clientX;
+    const dy = event.changedTouches[0].clientY - start.clientY;
+    start = null;
+    if (Math.abs(dx) > Math.max(50, Math.abs(dy) * 2)) moveShot(dx < 0 ? 1 : -1, false);
   });
+  seg.setAttribute("aria-orientation", "vertical");
+  addEventListener("resize", placeThumb);
+  listeners.push(() => selectShot(shot, false));
+  addEventListener("load", placeThumb);
 
   // ------------------------------------------- the release and the stars --
   // From GitHub's API, kept for half an hour (it answers a visitor only so

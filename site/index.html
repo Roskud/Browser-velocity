@@ -61,10 +61,10 @@
           <svg class="chip-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
         </a>
         <h1 class="rise">
-          <span class="line" data-i18n="hero.l1">Одна вкладка</span>
-          <span class="line line-2" data-i18n="hero.l2">через VPN</span>
+          <span class="line" data-i18n="hero.l1">VPN для одной</span>
+          <span class="line line-2" data-i18n="hero.l2">вкладки</span>
         </h1>
-        <p class="lead rise" data-i18n="hero.lead">Смотрите YouTube через свой сервер, а почту и интернет-банк открывайте напрямую. В Velocity можно выбрать подключение для одной вкладки или запомнить его для сайта.</p>
+        <p class="lead rise" data-i18n="hero.lead">Откройте YouTube через свой сервер, а почту оставьте на прямом подключении. Velocity запомнит ваш выбор для сайта.</p>
         <div class="cta rise">
           <a class="btn btn-accent btn-lg glass-btn download-installer" data-liquid="16" href="https://github.com/Roskud/Browser-velocity/releases/latest">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10 4.5v7H3zm8-1.1L21 3v8.5H11zM3 12.5h7v7l-7-1zm8 0h10V21l-10-1.4z"/></svg>
@@ -97,11 +97,44 @@
       </div>
     </div>
 
+    <!-- --------------------------------------------------------- screens -->
+    <section class="section" id="screens">
+      <header class="head rise">
+        <h2 data-i18n="screens.title">Velocity изнутри</h2>
+      </header>
+      <div class="gallery rise">
+        <div class="shot-controls glass">
+          <button type="button" class="previous" aria-label="Предыдущий скриншот" data-i18n-label="shot.prev">‹</button>
+          <div class="shot-current" aria-live="polite"></div>
+          <button type="button" class="next" aria-label="Следующий скриншот" data-i18n-label="shot.next">›</button>
+        </div>
+        <div class="seg glass" role="tablist">
+          <button type="button" role="tab" data-shot="newtab" data-i18n="shot.newtab">Новая вкладка</button>
+          <button type="button" role="tab" data-shot="proxy" data-i18n="shot.proxy">Прокси</button>
+          <button type="button" role="tab" data-shot="rules" data-i18n="shot.rules">Правила сайтов</button>
+          <button type="button" role="tab" data-shot="privacy" data-i18n="shot.privacy">Приватность</button>
+          <button type="button" role="tab" data-shot="extensions" data-i18n="shot.extensions">Расширения</button>
+          <button type="button" role="tab" data-shot="settings" data-i18n="shot.settings">Настройки</button>
+          <button type="button" role="tab" data-shot="performance" data-i18n="shot.performance">Производительность</button>
+        </div>
+        <div class="gallery-preview">
+          <div class="frame glass">
+            <div class="frame-bar"><span></span><span></span><span></span><em class="frame-url">velocity://newtab</em></div>
+            <a class="frame-body" href="img/screenshot-newtab.png" target="_blank" rel="noopener"><img class="gallery-img" src="img/screenshot-newtab.png" alt="Новая вкладка" width="1180" height="760"></a>
+          </div>
+          <div class="gallery-info">
+            <p aria-live="polite" class="shot-note">Выберите город, валюты и сайты для быстрого доступа.</p>
+            <a class="full-size" href="img/screenshot-newtab.png" target="_blank" rel="noopener" data-i18n="shot.zoom">Увеличить</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ----------------------------------------------------------- bento -->
     <section class="section" id="inside">
       <header id="demo" class="head rise">
         <h2 data-i18n="inside.title">Попробуйте на сайте</h2>
-        <p data-i18n="inside.lead">Выберите вкладку, смените сервер и громкость. Переключитесь на другую вкладку и вернитесь. Это демо, ваше подключение не изменится.</p>
+        <p data-i18n="inside.lead">Смените сервер и громкость, затем переключите вкладку. Это демо не меняет ваше подключение.</p>
       </header>
 
       <div class="demo-picker glass rise" role="group" data-i18n-label="demo.choose" aria-label="Выберите вкладку">
@@ -189,7 +222,7 @@
 
         <!-- Tabs -->
         <article class="tile glass t-tabs rise">
-          <div class="tile-head"><h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновая вкладка засыпает через 10 минут, а через два часа отдаёт память; если памяти мало — раньше. Набранный текст при этом не теряется.</p></div>
+          <div class="tile-head"><h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновые вкладки освобождают память. Время ожидания можно настроить.</p></div>
           <div class="tabs-demo" role="group" aria-label="Вкладки"><button type="button" class="tab-live" aria-pressed="true">●</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button></div>
         </article>
 
@@ -201,7 +234,7 @@
 
         <!-- Start page -->
         <article class="tile glass t-start rise">
-          <div class="tile-head"><h3 data-i18n="b.start.t">Стартовая — только ваша</h3><p data-i18n="b.start.d">Часы, поиск и сайты, которые вы добавили сами. Без плиток из истории.</p></div>
+          <div class="tile-head"><h3 data-i18n="b.start.t">Свои ярлыки и виджеты</h3><p data-i18n="b.start.d">Добавьте избранные сайты, погоду, курсы валют или заметку.</p></div>
           <div class="start-demo"><span aria-hidden="true">G</span><span aria-hidden="true">D</span><span aria-hidden="true">Y</span><button type="button" class="plus" aria-label="Добавить сайт" data-i18n-label="b.start.add">+</button></div>
         </article>
       </div>
@@ -232,32 +265,11 @@
       </div>
     </section>
 
-    <!-- --------------------------------------------------------- screens -->
-    <section class="section" id="screens">
-      <header class="head rise">
-        <h2 data-i18n="screens.title">Как это выглядит</h2>
-      </header>
-      <div class="gallery rise">
-        <div class="seg glass" role="tablist">
-          <button type="button" role="tab" data-shot="newtab" data-i18n="shot.newtab">Новая вкладка</button>
-          <button type="button" role="tab" data-shot="proxy" data-i18n="shot.proxy">Прокси</button>
-          <button type="button" role="tab" data-shot="privacy" data-i18n="shot.privacy">Приватность</button>
-          <button type="button" role="tab" data-shot="extensions" data-i18n="shot.extensions">Расширения</button>
-          <button type="button" role="tab" data-shot="settings" data-i18n="shot.settings">Настройки</button>
-          <button type="button" role="tab" data-shot="performance" data-i18n="shot.performance">Производительность</button>
-        </div>
-        <div class="frame glass">
-          <div class="frame-bar"><span></span><span></span><span></span><em class="frame-url">velocity://newtab</em></div>
-          <div class="frame-body"><img class="gallery-img" src="img/screenshot-newtab.png" alt="" width="1180" height="760"></div>
-        </div>
-      </div>
-    </section>
-
     <!-- --------------------------------------------------------- honesty -->
     <section class="section">
       <div class="honest glass rise">
         <h2 data-i18n="honest.title">Что видят сайты</h2>
-        <p data-i18n="honest.text">Прокси и VPN скрывают ваш сетевой адрес, но не делают вас анонимным: вход на сайты и cookie по-прежнему позволяют узнать, кто вы. Velocity не обещает невозможного — он показывает, куда на самом деле идёт каждый сайт, и не отправляет трафик напрямую без вашего согласия.</p>
+        <p data-i18n="honest.text">Сайт видит адрес выбранного сервера. Если вы вошли в аккаунт или сохранили cookie, сайт всё равно может вас узнать.</p>
       </div>
     </section>
 
@@ -285,7 +297,7 @@
         </div>
         <ol class="steps install">
           <li><b data-i18n="dl.s1.t">Скачайте установщик</b><span data-i18n="dl.s1.d">Для Windows 10 и 11 (x64). Если выбрали ZIP, распакуйте архив целиком и запустите velocity.exe.</span></li>
-          <li><b data-i18n="dl.s2.t">Подтвердите запуск</b><span data-i18n="dl.s2.d">Файлы не подписаны сертификатом, поэтому SmartScreen предупредит о неизвестном издателе: «Подробнее» → «Выполнить в любом случае».</span></li>
+          <li><b data-i18n="dl.s2.t">Проверьте файл</b><span data-i18n="dl.s2.d">Если Windows предупреждает о неизвестном издателе, сверьте контрольную сумму с SHA256SUMS.txt на странице выпуска.</span></li>
           <li><b data-i18n="dl.s3.t">Пройдите короткую настройку</b><span data-i18n="dl.s3.d">При первом запуске мастер предложит тему и базовые параметры подключения — пропустить и вернуться к нему можно в любой момент.</span></li>
         </ol>
       </div>
@@ -300,9 +312,9 @@
         <details class="glass rise"><summary data-i18n="faq.q3">Почему Windows предупреждает при установке?</summary><p data-i18n="faq.a3">Файлы пока не подписаны платным сертификатом, поэтому SmartScreen показывает «неизвестный издатель». Сверить файл можно по контрольной сумме из SHA256SUMS.txt на странице релиза.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q4">Что будет, если VPN перестанет работать?</summary><p data-i18n="faq.a4">По умолчанию сайты не откроются напрямую: включён обязательный прокси (kill switch). Браузер попробует резервный сервер и сообщит о проблеме. Прямое подключение — только если вы сами это разрешили.</p></details>
         <details class="glass rise"><summary data-i18n="faq.q5">Как обновляется браузер?</summary><p data-i18n="faq.a5">Velocity сам сообщает о новой версии и обновляется по кнопке «Обновить сейчас». Можно поставить новую версию поверх старой — данные профиля сохраняются.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q6">Есть ли версия для macOS или Linux?</summary><p data-i18n="faq.a6">Пока нет: Velocity работает на Windows 10 и 11 (x64) на собственном движке — комплектном Chromium.</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q6">Есть ли версия для macOS или Linux?</summary><p data-i18n="faq.a6">Основная версия рассчитана на Windows 10 и 11 (x64).</p></details>
         <details class="glass rise"><summary data-i18n="faq.q7">Собирает ли Velocity данные обо мне?</summary><p data-i18n="faq.a7">Нет: в браузере нет телеметрии и статистики использования. Сам он выходит в сеть, только чтобы узнать о новой версии на GitHub и обновить ваши подписки; перевод страниц, проверки утечек, магазины расширений и отчёт об ошибке — только по вашему действию, а отчёт вы видите целиком до отправки. Фоновые службы Chromium, которые сами ходят в сеть, в Velocity выключены.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы и WebRTC мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси — нет: имена сайтов разрешает прокси, движку запрещено самому обращаться к DNS, а звонки WebRTC идут только через прокси и не раскрывают настоящий адрес. Это проверяется на настоящем движке при каждой сборке. Проверить своё подключение можно на странице «Приватность» в браузере.</p></details>
+        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы и WebRTC мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси действуют ограничения для DNS и WebRTC. Проверьте своё подключение в разделе «Приватность».</p></details>
         <details class="glass rise"><summary data-i18n="faq.q9">Где хранятся мои пароли?</summary><p data-i18n="faq.a9">Только на вашем компьютере, в профиле браузера, зашифрованные средствами Windows: прочитать их может лишь ваша учётная запись. Никуда они не отправляются, а сайту пароль подставляется, только когда вы сами выбрали логин.</p></details>
       </div>
     </section>

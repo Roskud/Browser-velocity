@@ -36,7 +36,8 @@ jobs:
           mkdir -p _site/img
           cp -r site/. _site/
           cp docs/screenshot-*.png _site/img/
-          ls -R _site
+          # A new deployment must not reuse a previous JS/CSS or gallery image.
+          sed -i -E "s@(styles[.]css|app[.]js|screenshot-newtab[.]png)@\\1?v=${GITHUB_SHA}@g" _site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
