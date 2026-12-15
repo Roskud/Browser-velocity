@@ -202,8 +202,13 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
   const MAX = 2500;
   const LETTER = /\p{L}/u;
   const state = {
-    entries: [], byNode: new WeakMap(), index: new Map(), texts: [], translations: [],
+    entries: [], byNode: new WeakMap(), observed: new WeakSet(), index: new Map(), texts: [], translations: [],
     dirty: false, stopped: false, observer: null,
+  };
+  const observe = (root) => {
+    if (!root || !state.observer || state.observed.has(root)) return;
+    state.observed.add(root);
+    state.observer.observe(root, { childList: true, subtree: true, characterData: true });
   };
   const isBad = (el) => {
     for (; el; el = el.parentElement) {
@@ -221,7 +226,10 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
     let node;
     while ((node = walker.nextNode())) {
       if (node.nodeType === Node.ELEMENT_NODE) {
-        if (node.shadowRoot && !isBad(node)) state.collect(node.shadowRoot, fresh);
+        if (node.shadowRoot && !isBad(node)) {
+          observe(node.shadowRoot);
+          state.collect(node.shadowRoot, fresh);
+        }
         continue;
       }
       if (state.byNode.has(node)) continue;
@@ -269,7 +277,7 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
       state.dirty = true;
     }
   });
-  state.observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  observe(document.documentElement);
   window.__velocityTranslate = state;
   const fresh = [];
   state.collect(document.body || document.documentElement, fresh);
@@ -435,7 +443,19 @@ pub fn translate_batch_url(texts: &[String], from: Option<&str>, to: &str) -> Op
     let from = from
         .and_then(primary_language)
         .unwrap_or_else(|| "auto".into());
-    let joined = texts.join(&format!("\n{SPLIT_MARKER}\n"));
+    // Strip any stray U+0001 from page text so no page string can forge a split marker.
+    let sep = format!("\n{SPLIT_MARKER}\n");
+    let mut joined = String::new();
+    for (i, text) in texts.iter().enumerate() {
+        if i > 0 {
+            joined.push_str(&sep);
+        }
+        if text.contains('\u{1}') {
+            joined.push_str(&text.replace('\u{1}', ""));
+        } else {
+            joined.push_str(text);
+        }
+    }
     let mut address = url::Url::parse(TRANSLATE_API).ok()?;
     address
         .query_pairs_mut()
@@ -476,7 +496,14 @@ fn parse_segments(answer: &[u8]) -> Option<Vec<(String, String)>> {
 /// the caller leaves that batch untranslated instead of risking a
 /// translation under the wrong text.
 pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>> {
+    if count == 0 {
+        return None;
+    }
     let segments = parse_segments(answer)?;
+    if count == 1 {
+        let joined: String = segments.iter().map(|(t, _)| t.as_str()).collect();
+        return Some(vec![joined.trim().to_string()]);
+    }
     let mut out = Vec::with_capacity(count);
     let mut current = String::new();
     for (translated, original) in &segments {
@@ -487,7 +514,25 @@ pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>
         }
     }
     out.push(current.trim().to_string());
-    (out.len() == count).then_some(out)
+    if out.len() == count {
+        return Some(out);
+    }
+    // Google sometimes merges a short text and the adjacent SPLIT_MARKER into
+    // one segment. Only recover when both the echoed originals and the
+    // translations carry the exact `count - 1` untouched markers.
+    let orig_markers: usize = segments
+        .iter()
+        .map(|(_, o)| o.matches(SPLIT_MARKER).count())
+        .sum();
+    if orig_markers != count - 1 {
+        return None;
+    }
+    let full_translated: String = segments.iter().map(|(t, _)| t.as_str()).collect();
+    let pieces: Vec<String> = full_translated
+        .split(SPLIT_MARKER)
+        .map(|part| part.trim().to_string())
+        .collect();
+    (pieces.len() == count).then_some(pieces)
 }
 
 #[cfg(test)]
@@ -785,5 +830,33 @@ mod tests {
         assert!(!should_offer(&en, &["en-US".to_string()]));
         assert!(should_offer(&en, &["de".to_string()]));
         assert!(should_offer(&Offer { from: None }, &["en".to_string()]));
+    }
+
+    #[test]
+    fn split_recovers_merged_marker_segments_and_strips_forged_markers() {
+        // Short menu labels merged by Google into a single segment containing SPLIT_MARKER.
+        let merged = r#"[[["Главная\n\u0001VELOCITY-SPLIT\u0001\nО нас","Home\n\u0001VELOCITY-SPLIT\u0001\nAbout",null,null,10]],null,"en"]"#.as_bytes();
+        assert_eq!(
+            split_translated_batch(merged, 2),
+            Some(vec!["Главная".to_string(), "О нас".to_string()])
+        );
+        // If Google translated the marker inside a merged segment, still refuse rather than misalign.
+        let mangled = r#"[[["Главная\nСКОРОСТЬ-РАЗДЕЛ\nО нас","Home\n\u0001VELOCITY-SPLIT\u0001\nAbout",null,null,10]],null,"en"]"#.as_bytes();
+        assert_eq!(split_translated_batch(mangled, 2), None);
+        // Forged U+0001 characters in page text are stripped before joining.
+        let url = translate_batch_url(
+            &[format!("Hello {SPLIT_MARKER} world"), "Bye".to_string()],
+            Some("en"),
+            "ru",
+        )
+        .unwrap();
+        let q = url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(q.matches(SPLIT_MARKER).count(), 1);
+        assert!(COLLECT_SCRIPT.contains("observe(node.shadowRoot)"));
     }
 }
