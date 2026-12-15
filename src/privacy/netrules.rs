@@ -126,6 +126,12 @@ pub struct NetRules {
     exception_untokened: Vec<u32>,
     /// Exceptions with `$document`: nothing is blocked on pages they match.
     documents: Vec<Rule>,
+    /// Token -> indices into `documents`, avoiding a linear scan over thousands
+    /// of `$document` exceptions on every blocked request.
+    document_index: HashMap<Box<str>, Vec<u32>>,
+    document_untokened: Vec<u32>,
+    /// True once at least one blocking rule with `$important` has been added.
+    has_important: bool,
 }
 
 fn is_token_char(c: u8) -> bool {
@@ -136,19 +142,32 @@ fn is_separator(c: u8) -> bool {
     !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%'))
 }
 
-/// The tokens of an address: its runs of letters, digits and `%`.
+/// The tokens of an address (capped to [`MAX_MATCHED`] bytes so megabyte
+/// `data:` URLs are never scanned past the matched prefix): runs of letters,
+/// digits and `%`.
 fn tokens(url: &str) -> impl Iterator<Item = &str> {
-    url.split(|c: char| !(c.is_ascii_alphanumeric() || c == '%'))
+    let prefix = if url.len() > MAX_MATCHED {
+        let mut end = MAX_MATCHED;
+        while end > 0 && !url.is_char_boundary(end) {
+            end -= 1;
+        }
+        &url[..end]
+    } else {
+        url
+    };
+    prefix
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '%'))
         .filter(|token| token.len() >= 2)
 }
 
 /// The best token of a pattern to file its rule under: the longest run of
 /// token characters that an address it matches must hold whole - bounded on
 /// both sides by something other than `*` and a token character (or by an
-/// anchor). None when it has no such run.
+/// anchor). Falls back to a common token before leaving a rule untokened.
 fn best_token(pattern: &str, start: Start, end: bool) -> Option<&str> {
     let bytes = pattern.as_bytes();
     let mut best: Option<&str> = None;
+    let mut fallback: Option<&str> = None;
     let mut i = 0;
     while i < bytes.len() {
         if !is_token_char(bytes[i]) {
@@ -170,18 +189,19 @@ fn best_token(pattern: &str, start: Start, end: bool) -> Option<&str> {
             bytes[i] != b'*'
         };
         let token = &pattern[from..i];
-        // Too common to narrow anything down.
-        let common = matches!(token, "http" | "https" | "www" | "com" | "js");
-        if left_ok
-            && right_ok
-            && token.len() >= 2
-            && !common
-            && best.is_none_or(|b| token.len() > b.len())
-        {
-            best = Some(token);
+        if left_ok && right_ok && token.len() >= 2 {
+            // Too common to narrow anything down when a better token exists.
+            let common = matches!(token, "http" | "https" | "www" | "com" | "js");
+            if !common {
+                if best.is_none_or(|b| token.len() > b.len()) {
+                    best = Some(token);
+                }
+            } else if fallback.is_none_or(|b| token.len() > b.len()) {
+                fallback = Some(token);
+            }
         }
     }
-    best
+    best.or(fallback)
 }
 
 /// Does `pattern` (with `*` and `^`) match `text` from its start? With
@@ -508,14 +528,27 @@ impl NetRules {
         if self.len() >= MAX_NET_RULES {
             return Parsed::Unsupported;
         }
+        let token = best_token(&rule.pattern, rule.start, rule.end).map(Box::<str>::from);
         if exception && rule.kinds & Kind::Document as u16 != 0 {
-            if rule.kinds & ALL_BUT_DOCUMENT == 0 {
+            let doc_id = self.documents.len() as u32;
+            let doc_only = rule.kinds & ALL_BUT_DOCUMENT == 0;
+            if doc_only {
                 self.documents.push(rule);
+                match token {
+                    Some(token) => self.document_index.entry(token).or_default().push(doc_id),
+                    None => self.document_untokened.push(doc_id),
+                }
                 return Parsed::Rule;
             }
             self.documents.push(rule.clone());
+            match token.clone() {
+                Some(token) => self.document_index.entry(token).or_default().push(doc_id),
+                None => self.document_untokened.push(doc_id),
+            }
         }
-        let token = best_token(&rule.pattern, rule.start, rule.end).map(Box::<str>::from);
+        if !exception && rule.important {
+            self.has_important = true;
+        }
         let (list, index, untokened) = if exception {
             (
                 &mut self.exceptions,
@@ -549,9 +582,14 @@ impl NetRules {
             return false;
         }
         let page_url = lower_cow(page_url);
-        self.documents.iter().any(|rule| {
-            rule.applies(Kind::Document, false, page_host) && rule.matches_url(&page_url)
-        })
+        Self::first_match(
+            &self.documents,
+            &self.document_index,
+            &self.document_untokened,
+            &page_url,
+            |rule| rule.applies(Kind::Document, false, page_host) && rule.matches_url(&page_url),
+        )
+        .is_some()
     }
 
     fn first_match<'a>(
@@ -561,15 +599,32 @@ impl NetRules {
         url: &str,
         test: impl Fn(&Rule) -> bool,
     ) -> Option<&'a Rule> {
-        let check = |id: &u32| {
-            let rule = &rules[*id as usize];
-            test(rule).then_some(rule)
-        };
-        tokens(url)
-            .filter_map(|token| index.get(token))
-            .flat_map(|ids| ids.iter())
-            .chain(untokened.iter())
-            .find_map(check)
+        let mut seen = [""; 16];
+        let mut seen_len = 0usize;
+        for token in tokens(url) {
+            if seen[..seen_len].contains(&token) {
+                continue;
+            }
+            if seen_len < seen.len() {
+                seen[seen_len] = token;
+                seen_len += 1;
+            }
+            if let Some(ids) = index.get(token) {
+                for &id in ids {
+                    let rule = &rules[id as usize];
+                    if test(rule) {
+                        return Some(rule);
+                    }
+                }
+            }
+        }
+        for &id in untokened {
+            let rule = &rules[id as usize];
+            if test(rule) {
+                return Some(rule);
+            }
+        }
+        None
     }
 
     /// Does a rule block this request (and no exception let it through)?
@@ -590,12 +645,6 @@ impl NetRules {
         if rule.important {
             return true;
         }
-        let important = || {
-            Self::first_match(&self.rules, &self.index, &self.untokened, &url, |rule| {
-                rule.important && applies(rule)
-            })
-            .is_some()
-        };
         let excepted = Self::first_match(
             &self.exceptions,
             &self.exception_index,
@@ -604,7 +653,14 @@ impl NetRules {
             applies,
         )
         .is_some();
-        !excepted || important()
+        if !excepted {
+            return true;
+        }
+        self.has_important
+            && Self::first_match(&self.rules, &self.index, &self.untokened, &url, |rule| {
+                rule.important && applies(rule)
+            })
+            .is_some()
     }
 
     /// Does an exception let this request through, whatever blocks it
@@ -1039,5 +1095,30 @@ mod tests {
             Parsed::NotNetwork
         );
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn document_exceptions_are_token_indexed_and_long_urls_stay_bounded() {
+        let mut r = NetRules::default();
+        for i in 0..3000 {
+            assert_eq!(
+                r.add_line(&format!("@@||site{i:04}.org^$document")),
+                Parsed::Rule
+            );
+        }
+        assert!(r.document_untokened.is_empty());
+        assert_eq!(r.document_index.len(), 3000);
+        assert!(r.page_allowed("https://site2499.org/watch", "site2499.org"));
+        assert!(!r.page_allowed("https://other.org/watch", "other.org"));
+
+        // A rule containing only common tokens still gets indexed via fallback.
+        assert_eq!(r.add_line("||www.com/js^$script"), Parsed::Rule);
+        assert!(r.untokened.is_empty());
+
+        // Megabyte data: URLs never scan tokens past MAX_MATCHED.
+        let mut huge = String::from("data:text/plain;base64,");
+        huge.push_str(&"A".repeat(MAX_MATCHED + 64 * 1024));
+        huge.push_str("/never-scanned-token/");
+        assert!(!tokens(&huge).any(|t| t == "scanned"));
     }
 }
