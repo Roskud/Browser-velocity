@@ -125,9 +125,9 @@ fn page_reference(text: &str) -> Result<Reference, ReferenceError> {
     }
     let store = if CHROME_HOSTS.contains(&host.as_str()) {
         Store::ChromeWebStore
-    } else if host == EDGE_HOST && url.path().starts_with("/addons/detail/") {
-        // ".../addons/detail/<name>/<id>": the pages of extensions; the
-        // site's other pages name none.
+    } else if host == EDGE_HOST && is_edge_detail_path(url.path()) {
+        // ".../addons/detail/<name>/<id>" or ".../<locale>/addons/detail/<name>/<id>":
+        // the pages of extensions; the site's other pages name none.
         Store::EdgeAddons
     } else {
         return Err(ReferenceError::NotAReference);
@@ -147,6 +147,27 @@ fn page_reference(text: &str) -> Result<Reference, ReferenceError> {
             store: Some(store),
         })
         .ok_or(ReferenceError::NotAReference)
+}
+
+/// Whether `path` on `microsoftedge.microsoft.com` is an extension detail page,
+/// with or without a leading locale segment such as `/ru-ru/addons/detail/...`.
+fn is_edge_detail_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("/addons/detail/") {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix('/') else {
+        return false;
+    };
+    let Some((locale, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    let valid_locale = (2..=12).contains(&locale.len())
+        && locale.bytes().take(2).all(|b| b.is_ascii_lowercase())
+        && locale
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    valid_locale && tail.starts_with("addons/detail/")
 }
 
 /// The engine's version as a store is told it ("157.0.4341.60"), or
@@ -957,6 +978,8 @@ mod tests {
             (format!("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/{EDGE_ID}"), edge(EDGE_ID)),
             (format!("https://microsoftedge.microsoft.com/addons/detail/ublock-origin/{EDGE_ID}?hl=ru-RU"), edge(EDGE_ID)),
             (format!("https://microsoftedge.microsoft.com/addons/detail/{EDGE_ID}"), edge(EDGE_ID)),
+            (format!("https://microsoftedge.microsoft.com/ru-ru/addons/detail/ublock-origin/{EDGE_ID}"), edge(EDGE_ID)),
+            (format!("https://microsoftedge.microsoft.com/en-US/addons/detail/bitwarden/{EDGE_ID}"), edge(EDGE_ID)),
         ] {
             assert_eq!(parse_reference(&text), Ok(expected), "{text}");
         }
