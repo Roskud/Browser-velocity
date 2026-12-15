@@ -173,7 +173,7 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
     let Some((context, key)) = credentials else {
         return Door::Challenge;
     };
-    if key != secret {
+    if !constant_time_eq(key.as_bytes(), secret.as_bytes()) {
         return Door::Challenge;
     }
     let Some(&port) = routes.get(&context) else {
@@ -229,7 +229,24 @@ fn basic(value: &str) -> Option<(String, String)> {
     Some((user.to_string(), password.to_string()))
 }
 
-async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io::Result<()> {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Reads the initial proxy request head, authenticates it, and opens the
+/// routed gateway socket so all handshake buffers are dropped before relaying.
+async fn open_gateway(
+    client: &mut TcpStream,
+    secret: &str,
+    routes: &Routes,
+) -> std::io::Result<Option<TcpStream>> {
     let mut head = Vec::with_capacity(1024);
     let mut buffer = [0u8; 4096];
     let read = async {
@@ -280,29 +297,36 @@ async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io
     match decided {
         Door::Challenge => {
             client.write_all(CHALLENGE).await?;
-            client.shutdown().await
+            client.shutdown().await?;
+            Ok(None)
         }
         Door::Primed { .. } => {
             client.write_all(PRIMED).await?;
-            client.shutdown().await
+            client.shutdown().await?;
+            Ok(None)
         }
         Door::Through { port, head, .. } => {
             let mut gateway = TcpStream::connect(("127.0.0.1", port)).await?;
             let _ = gateway.set_nodelay(true);
             gateway.write_all(&head).await?;
-            gateway.write_all(rest).await?;
-            // Every byte of the pages passes here: in 64 KiB pieces, as the
-            // gateway copies, not tokio's default 8 KiB.
-            tokio::io::copy_bidirectional_with_sizes(
-                &mut client,
-                &mut gateway,
-                RELAY_BUFFER,
-                RELAY_BUFFER,
-            )
-            .await?;
-            Ok(())
+            if !rest.is_empty() {
+                gateway.write_all(rest).await?;
+            }
+            Ok(Some(gateway))
         }
     }
+}
+
+async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io::Result<()> {
+    let Some(mut gateway) = open_gateway(&mut client, secret, routes).await? else {
+        return Ok(());
+    };
+    // Every byte of the pages passes here: in 64 KiB pieces, as the
+    // gateway copies, not tokio's default 8 KiB. Handshake buffers have
+    // already been released by `open_gateway`.
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut gateway, RELAY_BUFFER, RELAY_BUFFER)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

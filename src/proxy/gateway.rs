@@ -597,6 +597,7 @@ async fn handle_connect(
     if !leftover.is_empty() && stream.write_all(&leftover).await.is_err() {
         return;
     }
+    drop(leftover);
     guard.touch();
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = tokio::io::split(stream);
