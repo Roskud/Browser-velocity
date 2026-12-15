@@ -1723,6 +1723,9 @@ fn tab_event(
         Cef::CertificateError { url, .. } => sink.send(ViewEvent::CertificateError { url }),
         Cef::RendererGone { status, code, text } => {
             tracing::warn!(status, code, %text, "a tab's renderer ended");
+            if state.clear_audible() {
+                sink.send(ViewEvent::Audio { audible: false });
+            }
             sink.send(ViewEvent::ProcessFailed {
                 kind: "renderer".into(),
             });
@@ -2876,12 +2879,51 @@ mod policy_tests {
             state.update_audible("https://player.example/embed", false),
             Some(false)
         );
-        // Navigation commit clears remaining audible sources.
+        // Navigation commit or renderer termination clears remaining audible sources.
         assert_eq!(
             state.update_audible("https://site.example/", true),
             Some(true)
         );
-        assert!(state.clear_audible());
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let sink = super::ViewSink::new(move |event| seen.borrow_mut().push(event));
+        let shared = super::ContentShared {
+            current_url: std::cell::RefCell::new(String::new()),
+            pending_url: std::cell::RefCell::new(String::new()),
+            frame_navigations: crate::privacy::FrameNavigations::default(),
+            filter: std::sync::Arc::default(),
+            attribution: crate::security::attribution::Attribution::new(
+                UrlFlavor::CustomScheme,
+                None,
+            ),
+            focus_requested: std::cell::Cell::new(None),
+            file_urls_enabled: std::cell::Cell::new(false),
+            rejected_messages: std::cell::Cell::new(0),
+            denied_navigations: std::cell::Cell::new(0),
+            download_dir: std::rc::Rc::new(std::cell::RefCell::new(std::path::PathBuf::new())),
+            ask_download_location: std::rc::Rc::new(std::cell::Cell::new(false)),
+            active_downloads: std::cell::Cell::new(0),
+            flavor: UrlFlavor::CustomScheme,
+        };
+        super::tab_event(
+            &shared,
+            &state,
+            &sink,
+            0,
+            super::cef_view::ViewEvent::RendererGone {
+                status: 1,
+                code: -1,
+                text: "crashed".into(),
+            },
+        );
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, super::ViewEvent::Audio { audible: false })));
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, super::ViewEvent::ProcessFailed { .. })));
         assert!(!state.clear_audible());
     }
 }
