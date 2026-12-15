@@ -242,7 +242,10 @@ function itemRow(item) {
   );
 }
 
+const visibleRows = new Map();
+
 function render() {
+  visibleRows.clear();
   const path = find(tree, folder, []) || find(tree, 1, []) || [];
   mount(
     crumbs,
@@ -272,10 +275,11 @@ function render() {
   } else {
     mount(
       list,
-      [...items, ...extra].map((item) => {
+      [...items, ...extra].map((item, index) => {
         const row = itemRow(item);
+        visibleRows.set(item.id, row);
         // Only the rows of the folder on screen are in an order to change.
-        if (!found && current && !ROOTS.has(item.id) && items.includes(item)) {
+        if (!found && current && !ROOTS.has(item.id) && index < items.length) {
           row.tabIndex = 0;
           draggable(row, item, items, current.id);
           dropTarget(row, item, items, current.id);
@@ -418,23 +422,26 @@ function sameSiteHost(url, host) {
   }
 }
 
-function applyFavicon(nodes, host, data) {
-  let changed = false;
+function applyFavicon(nodes, host, data, changed) {
   for (const node of nodes || []) {
-    if (!node.is_folder && node.url && sameSiteHost(node.url, host) && node.favicon !== data) {
+    if (!node.is_folder && node.url && node.favicon !== data && sameSiteHost(node.url, host)) {
       node.favicon = data;
-      changed = true;
+      changed.set(node.id, node.url);
     }
-    if (node.children && applyFavicon(node.children, host, data)) changed = true;
+    if (node.children) applyFavicon(node.children, host, data, changed);
   }
-  return changed;
 }
 
 on("bookmarks.changed", () => load());
 on("favicons.changed", (payload) => {
   if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
-  const changedTree = applyFavicon(tree, payload.host, payload.data);
-  const changedFound = found ? applyFavicon(found, payload.host, payload.data) : false;
-  if (changedTree || changedFound) render();
+  const { host, data } = payload;
+  const changed = new Map();
+  applyFavicon(tree, host, data, changed);
+  applyFavicon(found, host, data, changed);
+  for (const [id, url] of changed) {
+    const current = visibleRows.get(id)?.querySelector(".favicon");
+    if (current) current.replaceWith(favicon(data, url));
+  }
 });
 await load();

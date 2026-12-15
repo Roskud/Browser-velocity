@@ -869,3 +869,15 @@ test("bookmarks: a late search cannot replace a folder opened while waiting", as
   await expect(page.locator(".list-item .title")).toHaveText("Tracker");
   expect(errors).toEqual([]);
 });
+
+test("bookmarks: a favicon update preserves the focused row", async ({ page }) => {
+  const errors = await open(page, "bookmarks");
+  const row = page.locator('.list-item[data-id="10"]');
+  await row.focus();
+  await page.evaluate(() => window.__mock.emit("favicons.changed", {
+    host: "www.docs.rs", data: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/%3E",
+  }));
+  await expect(row.locator("img.favicon")).toHaveCount(1);
+  await expect(row).toBeFocused();
+  expect(errors).toEqual([]);
+});
