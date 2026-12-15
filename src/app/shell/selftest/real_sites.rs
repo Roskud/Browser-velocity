@@ -8,6 +8,8 @@ pub(super) const REAL_SITES: &[&str] = &[
     "https://www.youtube.com/",
     "https://github.com/",
     "https://www.reddit.com/",
+    "https://developer.mozilla.org/en-US/docs/Web/HTML",
+    "https://news.ycombinator.com/",
 ];
 /// Set (to anything) where the web can be reached: `step_real_sites` runs.
 pub(super) const REAL_SITES_ENV: &str = "VELOCITY_SELFTEST_REAL_SITES";
@@ -182,7 +184,9 @@ const CONTENT: &str = r##"(() => {
     "en.wikipedia.org": "#mw-content-text p, .mw-parser-output p",
     "www.youtube.com": "ytd-app, ytd-masthead, #masthead-container",
     "github.com": "main h1, main [data-hpc]",
-    "www.reddit.com": "shreddit-post, article, reddit-feed"
+    "www.reddit.com": "shreddit-post, article, reddit-feed",
+    "developer.mozilla.org": "main h1, article h1",
+    "news.ycombinator.com": "#hnmain .athing .titleline a"
   }[location.hostname];
   return !!selector && !!document.querySelector(selector);
 })()"##;

@@ -1632,7 +1632,7 @@ impl SelfTest {
                 },
                 Step {
                     name: "real_sites_load_without_a_stall",
-                    timeout: second(150),
+                    timeout: second(210),
                     run: step_real_sites,
                 },
                 Step {
