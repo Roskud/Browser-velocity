@@ -209,6 +209,9 @@ pub struct Core {
     /// Hosts in `favicons`, oldest-remembered first: what `remember_favicon`
     /// evicts from once the cache is full.
     favicon_order: VecDeque<String>,
+    /// Hosts already probed in the background for `/favicon.ico` this session
+    /// (bounded so each missing bookmark/shortcut host is tried at most once).
+    favicon_probed: std::collections::HashSet<String>,
     /// Cached children of the bookmarks bar.
     pub bookmarks_bar: Vec<Value>,
     /// Counts changes of the bookmarks bar - its items or their sites'
@@ -427,6 +430,7 @@ impl Core {
             language,
             favicons: HashMap::new(),
             favicon_order: VecDeque::new(),
+            favicon_probed: std::collections::HashSet::new(),
             bookmarks_bar: Vec::new(),
             bookmarks_rev: 0,
             bookmarks_loaded: false,
@@ -861,9 +865,13 @@ impl Core {
         );
     }
 
-    pub fn remember_favicon(&mut self, host: &str, data_url: &str, persist: bool) {
+    /// Remembers a favicon for `host`. Returns `(changed, bar_changed)`:
+    /// `changed` is true when the icon is new or different from what was
+    /// cached, and `bar_changed` is true when a bookmark on the bookmarks bar
+    /// matches `host` (so toolbars need a fresh snapshot).
+    pub fn remember_favicon(&mut self, host: &str, data_url: &str, persist: bool) -> (bool, bool) {
         if host.is_empty() || data_url.len() > 200_000 {
-            return;
+            return (false, false);
         }
         let previous = remember_in_favicon_cache(
             &mut self.favicons,
@@ -872,15 +880,16 @@ impl Core {
             host,
             data_url,
         );
+        let changed = previous.as_deref() != Some(data_url);
         // A site on the bookmarks bar has a new icon: the bar is sent again,
         // by every window that shows it (see `BrowserWindow::flush`).
-        if previous.as_deref() != Some(data_url)
+        let bar_changed = changed
             && self.bookmarks_bar.iter().any(|item| {
-                item["url"]
-                    .as_str()
-                    .is_some_and(|url| crate::navigation::host_of(url) == host)
-            })
-        {
+                item["url"].as_str().is_some_and(|url| {
+                    crate::history::favicon_hosts_match(&crate::navigation::host_of(url), host)
+                })
+            });
+        if bar_changed {
             self.bookmarks_rev += 1;
         }
         if persist {
@@ -894,6 +903,7 @@ impl Core {
                 Ok(())
             });
         }
+        (changed, bar_changed)
     }
 
     /// Drops every favicon except those `keep` approves of.
@@ -904,8 +914,17 @@ impl Core {
             .retain(|host| favicons.contains_key(host));
     }
 
+    pub fn favicon_for_host(&self, host: &str) -> Option<&String> {
+        if host.is_empty() {
+            return None;
+        }
+        self.favicons.get(host).or_else(|| {
+            crate::history::favicon_host_alternate(host).and_then(|alt| self.favicons.get(&alt))
+        })
+    }
+
     pub fn favicon_for_url(&self, url: &str) -> Option<&String> {
-        self.favicons.get(&crate::navigation::host_of(url))
+        self.favicon_for_host(&crate::navigation::host_of(url))
     }
 
     /// The icons of the sites on the bookmarks bar, by host.
@@ -916,11 +935,73 @@ impl Core {
             .filter_map(|item| item["url"].as_str())
             .filter_map(|url| {
                 let host = crate::navigation::host_of(url);
-                let icon = self.favicons.get(&host)?.clone();
+                let icon = self.favicon_for_host(&host)?.clone();
                 Some((host, Value::String(icon)))
             })
             .collect();
         Value::Object(icons)
+    }
+
+    /// Probes `/favicon.ico` in the background for bookmarked / New Tab web
+    /// URLs that have no cached icon yet, strictly through the default proxy
+    /// context (honoring site rules and kill switch) and at most once per host
+    /// per session.
+    pub fn prefetch_missing_favicons(&mut self, urls: impl IntoIterator<Item = String>) {
+        const MAX_BATCH: usize = 12;
+        const MAX_PROBED: usize = 256;
+
+        let mut queued = 0usize;
+        for raw_url in urls {
+            if queued >= MAX_BATCH || self.favicon_probed.len() >= MAX_PROBED {
+                break;
+            }
+            let host = crate::navigation::host_of(&raw_url);
+            if host.is_empty()
+                || self.favicon_for_host(&host).is_some()
+                || self.favicon_probed.contains(&host)
+            {
+                continue;
+            }
+            let Some(ico_str) = crate::webview::icons::site_favicon_url(&raw_url) else {
+                continue;
+            };
+            let Ok(ico_url) = url::Url::parse(&ico_str) else {
+                continue;
+            };
+            self.favicon_probed.insert(host.clone());
+            queued += 1;
+            let events = self.events.clone();
+            self.proxy.download_in(
+                DEFAULT_CONTEXT,
+                ico_url,
+                "Velocity-Browser",
+                crate::webview::icons::MAX_ICON_BYTES,
+                std::time::Duration::from_secs(5),
+                move |answer| {
+                    let Some(data_url) = answer
+                        .ok()
+                        .and_then(|bytes| crate::webview::icons::icon_data_url_from_bytes(&bytes))
+                    else {
+                        return;
+                    };
+                    let _ = events.send_event(UserEvent::Task(Box::new(
+                        move |app: &mut super::App| {
+                            let (changed, bar_changed) =
+                                app.core.remember_favicon(&host, &data_url, true);
+                            if changed {
+                                let payload = serde_json::json!({ "host": host, "data": data_url });
+                                for win in app.windows.values_mut() {
+                                    if bar_changed {
+                                        win.mark_dirty();
+                                    }
+                                    win.broadcast_page_event("favicons.changed", &payload);
+                                }
+                            }
+                        },
+                    )));
+                },
+            );
+        }
     }
 
     pub fn queue(&mut self, action: AppAction) {

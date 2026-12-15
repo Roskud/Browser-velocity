@@ -1177,6 +1177,34 @@ test("bookmarks: a row is dragged to another place or into a folder, and moved w
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: site rows render favicons and update live on favicons.changed", async ({ page }) => {
+  const iconA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const iconB = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+PGNpcmNsZSBjeD0iOCIgY3k9IjgiIHI9IjYiLz48L3N2Zz4=";
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.tree": [
+      {
+        id: 1,
+        parent_id: null,
+        position: 0,
+        is_folder: true,
+        title: "Bookmarks bar",
+        url: null,
+        created_at: 1,
+        children: [
+          { id: 10, parent_id: 1, position: 0, is_folder: false, title: "Docs", url: "https://docs.rs/", favicon: iconA, created_at: 1, children: [] },
+          { id: 11, parent_id: 1, position: 1, is_folder: false, title: "Gemini", url: "https://gemini.google.com/", favicon: null, created_at: 1, children: [] },
+        ],
+      },
+      { id: 2, parent_id: null, position: 1, is_folder: true, title: "Other bookmarks", url: null, created_at: 1, children: [] },
+    ],
+  });
+  await expect(page.locator('.list-item[data-id="10"] img.favicon')).toHaveAttribute("src", iconA);
+  await expect(page.locator('.list-item[data-id="11"] span.favicon.letter')).toBeVisible();
+  await page.evaluate((data) => window.__mock.emit("favicons.changed", { host: "gemini.google.com", data }), iconB);
+  await expect(page.locator('.list-item[data-id="11"] img.favicon')).toHaveAttribute("src", iconB);
+  expect(errors).toEqual([]);
+});
+
 test("a slash puts the cursor in the page's search field, and is typed as is in a field", async ({ page }) => {
   const errors = await open(page, "history");
   const search = page.locator('input[type="search"]');

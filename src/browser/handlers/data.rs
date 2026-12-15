@@ -67,6 +67,45 @@ fn bookmark_error(err: bookmarks::BookmarkError) -> CmdError {
     }
 }
 
+fn collect_bookmark_tree_hosts(nodes: &[bookmarks::BookmarkNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if let Some(url) = node.bookmark.url.as_deref() {
+            let host = crate::navigation::host_of(url);
+            if !host.is_empty() {
+                out.push(host);
+            }
+        }
+        collect_bookmark_tree_hosts(&node.children, out);
+    }
+}
+
+fn attach_bookmark_tree_favicons(
+    value: &mut Value,
+    core: &Core,
+    stored: &std::collections::HashMap<String, String>,
+    missing_urls: &mut Vec<String>,
+) {
+    let Some(list) = value.as_array_mut() else {
+        return;
+    };
+    for node in list {
+        if let Some(url) = node["url"].as_str() {
+            let host = crate::navigation::host_of(url);
+            let favicon = core
+                .favicon_for_host(&host)
+                .or_else(|| stored.get(&host))
+                .cloned();
+            if favicon.is_none() {
+                missing_urls.push(url.to_string());
+            }
+            node["favicon"] = json!(favicon);
+        }
+        if let Some(children) = node.get_mut("children") {
+            attach_bookmark_tree_favicons(children, core, stored, missing_urls);
+        }
+    }
+}
+
 /// Applies a settings change: validate, persist, update the running state.
 /// Returns whether a restart is needed for it to take effect.
 /// Tells every New Tab page that is open that the shortcuts changed: the
@@ -493,28 +532,33 @@ pub fn handle(
                 },
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|(sites, icons)| {
-                        Value::Array(
-                            sites
-                                .into_iter()
-                                .map(|site| {
-                                    // What a page reported this run is the
-                                    // newest; the stored one otherwise.
-                                    let favicon = app
-                                        .core
-                                        .favicons
-                                        .get(&site.host)
-                                        .or_else(|| icons.get(&site.host));
-                                    json!({
-                                        "id": site.id,
-                                        "title": site.title,
-                                        "url": site.url,
-                                        "host": site.host,
-                                        "position": site.position,
-                                        "favicon": favicon,
-                                    })
+                        let mut missing_urls = Vec::new();
+                        let items = sites
+                            .into_iter()
+                            .map(|site| {
+                                // What a page reported this run is the
+                                // newest; the stored one otherwise.
+                                let favicon = app
+                                    .core
+                                    .favicon_for_host(&site.host)
+                                    .or_else(|| icons.get(&site.host));
+                                if favicon.is_none() {
+                                    missing_urls.push(site.url.clone());
+                                }
+                                json!({
+                                    "id": site.id,
+                                    "title": site.title,
+                                    "url": site.url,
+                                    "host": site.host,
+                                    "position": site.position,
+                                    "favicon": favicon,
                                 })
-                                .collect(),
-                        )
+                            })
+                            .collect();
+                        if !missing_urls.is_empty() {
+                            app.core.prefetch_missing_favicons(missing_urls);
+                        }
+                        Value::Array(items)
                     }))
                 },
             );
@@ -537,10 +581,24 @@ pub fn handle(
             let title = add.title;
             let now = now_ms();
             core.db_then(
-                move |conn| history::add_newtab_site(conn, &title, &normalized, now),
+                move |conn| {
+                    let site = history::add_newtab_site(conn, &title, &normalized, now)?;
+                    let stored = match &site {
+                        Some(s) => history::favicons_of(conn, std::slice::from_ref(&s.host))?,
+                        None => std::collections::HashMap::new(),
+                    };
+                    Ok((site, stored))
+                },
                 move |app, result| match result {
-                    Ok(Some(site)) => {
-                        let favicon = app.core.favicons.get(&site.host).cloned();
+                    Ok((Some(site), stored)) => {
+                        let favicon = app
+                            .core
+                            .favicon_for_host(&site.host)
+                            .or_else(|| stored.get(&site.host))
+                            .cloned();
+                        if favicon.is_none() {
+                            app.core.prefetch_missing_favicons([site.url.clone()]);
+                        }
                         newtab_changed(app);
                         responder.send(Ok(json!({
                             "id": site.id,
@@ -551,7 +609,7 @@ pub fn handle(
                             "favicon": favicon,
                         })));
                     }
-                    Ok(None) => responder.send(Err(CmdError::new(
+                    Ok((None, _)) => responder.send(Err(CmdError::new(
                         "url_not_allowed",
                         "please enter a valid web address",
                     ))),
@@ -731,7 +789,7 @@ pub fn handle(
                             visits
                                 .into_iter()
                                 .map(|visit| {
-                                    let favicon = app.core.favicons.get(&visit.host).cloned();
+                                    let favicon = app.core.favicon_for_host(&visit.host).cloned();
                                     let mut value =
                                         serde_json::to_value(&visit).unwrap_or(Value::Null);
                                     value["favicon"] = json!(favicon);
@@ -796,9 +854,41 @@ pub fn handle(
 
         // ---- bookmarks ---------------------------------------------------
         "bookmarks.bar" => Some(Ok(Value::Array(core.bookmarks_bar.clone()))),
-        "bookmarks.tree" => db(core, responder, |conn| {
-            to_value(bookmarks::tree(conn).map_err(bookmark_error)?)
-        }),
+        "bookmarks.tree" => {
+            core.db_then(
+                |conn| {
+                    let tree = match bookmarks::tree(conn) {
+                        Ok(tree) => tree,
+                        Err(err) => return Ok(Err(bookmark_error(err))),
+                    };
+                    let mut hosts = Vec::new();
+                    collect_bookmark_tree_hosts(&tree, &mut hosts);
+                    let icons = history::favicons_of(conn, &hosts)?;
+                    Ok(Ok((tree, icons)))
+                },
+                move |app, result| {
+                    let reply = match result {
+                        Ok(Ok((tree, icons))) => to_value(tree).map(|mut value| {
+                            let mut missing_urls = Vec::new();
+                            attach_bookmark_tree_favicons(
+                                &mut value,
+                                &app.core,
+                                &icons,
+                                &mut missing_urls,
+                            );
+                            if !missing_urls.is_empty() {
+                                app.core.prefetch_missing_favicons(missing_urls);
+                            }
+                            value
+                        }),
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(err.into()),
+                    };
+                    responder.send(reply);
+                },
+            );
+            None
+        }
         "bookmarks.children" => {
             #[derive(Deserialize)]
             struct Id {
@@ -807,16 +897,41 @@ pub fn handle(
             let id: Id = parse!(raw);
             // With the icons of the sites, as the bookmarks bar has them.
             core.db_then(
-                move |conn| Ok(bookmarks::children(conn, id.id).map_err(bookmark_error)),
+                move |conn| {
+                    let children = match bookmarks::children(conn, id.id) {
+                        Ok(children) => children,
+                        Err(err) => return Ok(Err(bookmark_error(err))),
+                    };
+                    let hosts: Vec<String> = children
+                        .iter()
+                        .filter_map(|item| item.url.as_deref())
+                        .map(crate::navigation::host_of)
+                        .filter(|host| !host.is_empty())
+                        .collect();
+                    let icons = history::favicons_of(conn, &hosts)?;
+                    Ok(Ok((children, icons)))
+                },
                 move |app, result| {
                     let reply = match result {
-                        Ok(Ok(children)) => to_value(children).map(|mut list| {
+                        Ok(Ok((children, icons))) => to_value(children).map(|mut list| {
+                            let mut missing_urls = Vec::new();
                             for item in list.as_array_mut().into_iter().flatten() {
-                                let favicon = item["url"]
-                                    .as_str()
-                                    .and_then(|url| app.core.favicon_for_url(url))
-                                    .cloned();
+                                let favicon = item["url"].as_str().and_then(|url| {
+                                    let host = crate::navigation::host_of(url);
+                                    app.core
+                                        .favicon_for_host(&host)
+                                        .or_else(|| icons.get(&host))
+                                        .cloned()
+                                });
+                                if favicon.is_none() {
+                                    if let Some(url) = item["url"].as_str() {
+                                        missing_urls.push(url.to_string());
+                                    }
+                                }
                                 item["favicon"] = json!(favicon);
+                            }
+                            if !missing_urls.is_empty() {
+                                app.core.prefetch_missing_favicons(missing_urls);
                             }
                             list
                         }),
@@ -943,9 +1058,43 @@ pub fn handle(
                 text: String,
             }
             let search: Search = parse!(raw);
-            db(core, responder, move |conn| {
-                to_value(bookmarks::search(conn, &search.text, 200).map_err(bookmark_error)?)
-            })
+            core.db_then(
+                move |conn| {
+                    let items = match bookmarks::search(conn, &search.text, 200) {
+                        Ok(items) => items,
+                        Err(err) => return Ok(Err(bookmark_error(err))),
+                    };
+                    let hosts: Vec<String> = items
+                        .iter()
+                        .filter_map(|item| item.url.as_deref())
+                        .map(crate::navigation::host_of)
+                        .filter(|host| !host.is_empty())
+                        .collect();
+                    let icons = history::favicons_of(conn, &hosts)?;
+                    Ok(Ok((items, icons)))
+                },
+                move |app, result| {
+                    let reply = match result {
+                        Ok(Ok((items, icons))) => to_value(items).map(|mut list| {
+                            for item in list.as_array_mut().into_iter().flatten() {
+                                let favicon = item["url"].as_str().and_then(|url| {
+                                    let host = crate::navigation::host_of(url);
+                                    app.core
+                                        .favicon_for_host(&host)
+                                        .or_else(|| icons.get(&host))
+                                        .cloned()
+                                });
+                                item["favicon"] = json!(favicon);
+                            }
+                            list
+                        }),
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(err.into()),
+                    };
+                    responder.send(reply);
+                },
+            );
+            None
         }
 
         // ---- downloads ---------------------------------------------------

@@ -825,10 +825,34 @@ pub fn move_newtab_site(conn: &mut Connection, id: i64, index: usize) -> Result<
     Ok(true)
 }
 
-/// The stored icons of these hosts. The New Tab page asks for its
-/// shortcuts' icons here: the browser keeps only the most recent ones in
-/// memory, and a shortcut to a site last visited long ago must still show
-/// its own.
+/// Alternate host toggling a leading `www.` prefix (`example.com` <->
+/// `www.example.com`), so bookmarks and New Tab shortcuts match icons cached
+/// under either variant without conflating distinct subdomains like
+/// `mail.google.com` and `gemini.google.com`.
+pub fn favicon_host_alternate(host: &str) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(bare) = host.strip_prefix("www.") {
+        (!bare.is_empty()).then(|| bare.to_string())
+    } else {
+        Some(format!("www.{host}"))
+    }
+}
+
+/// Whether two hosts refer to the same site for favicon lookup (identical or
+/// differing only by a leading `www.`).
+pub fn favicon_hosts_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.strip_prefix("www.").unwrap_or(a) == b.strip_prefix("www.").unwrap_or(b)
+}
+
+/// The stored icons of these hosts. The New Tab and Bookmarks pages ask for
+/// their sites' icons here: the browser keeps only the most recent ones in
+/// memory, and a bookmark or shortcut to a site last visited long ago must
+/// still show its own (including `www.` / bare-host equivalents).
 pub fn favicons_of(
     conn: &Connection,
     hosts: &[String],
@@ -844,6 +868,15 @@ pub fn favicons_of(
             .optional()?
         {
             out.insert(host.clone(), data);
+            continue;
+        }
+        if let Some(alt) = favicon_host_alternate(host) {
+            if let Some(data) = stmt
+                .query_row([&alt], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                out.insert(host.clone(), data);
+            }
         }
     }
     Ok(out)
@@ -1912,6 +1945,11 @@ mod tests {
         .unwrap();
         assert_eq!(icons.len(), 1);
         assert_eq!(icons["old.example"], "data:image/png;base64,AA==");
+        // Matching toggles `www.` so `www.old.example` finds `old.example`.
+        let www = favicons_of(&conn, &["www.old.example".to_string()]).unwrap();
+        assert_eq!(www["www.old.example"], "data:image/png;base64,AA==");
+        assert!(favicon_hosts_match("youtube.com", "www.youtube.com"));
+        assert!(!favicon_hosts_match("mail.google.com", "gemini.google.com"));
     }
 
     #[test]

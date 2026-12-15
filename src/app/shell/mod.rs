@@ -1241,10 +1241,28 @@ impl App {
                     |e: bookmarks::BookmarkError| crate::storage::Error::Invalid(e.to_string());
                 let bar = bookmarks::children(conn, bookmarks::BAR_ID).map_err(invalid)?;
                 let other = bookmarks::children(conn, bookmarks::OTHER_ID).map_err(invalid)?;
-                Ok((bar, !other.is_empty()))
+                let hosts: Vec<String> = bar
+                    .iter()
+                    .filter_map(|item| item.url.as_deref())
+                    .map(crate::navigation::host_of)
+                    .filter(|host| !host.is_empty())
+                    .collect();
+                let icons = crate::history::favicons_of(conn, &hosts)?;
+                Ok((bar, !other.is_empty(), icons))
             },
             |app, result| {
-                let Ok((items, other)) = result else { return };
+                let Ok((items, other, icons)) = result else {
+                    return;
+                };
+                for (host, data) in icons {
+                    app.core.remember_loaded_favicon(host, data);
+                }
+                let missing_urls: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| item.url.as_ref())
+                    .filter(|url| app.core.favicon_for_url(url).is_none())
+                    .cloned()
+                    .collect();
                 app.core.bookmarks_other = other;
                 app.core.bookmarks_loaded = true;
                 // The sites' icons go apart from the items (see
@@ -1259,6 +1277,9 @@ impl App {
                     })
                     .collect();
                 app.core.bookmarks_rev += 1;
+                if !missing_urls.is_empty() {
+                    app.core.prefetch_missing_favicons(missing_urls);
+                }
                 let ids: Vec<WindowId> = app.windows.keys().copied().collect();
                 for id in ids {
                     if let Some(win) = app.windows.get_mut(&id) {

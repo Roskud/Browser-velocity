@@ -1,6 +1,6 @@
 // velocity://bookmarks
 import { call, on } from "../lib/bridge.js";
-import { h, icon, mount, debounce } from "../lib/dom.js";
+import { h, icon, favicon, mount, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import {
   initPage,
@@ -228,7 +228,7 @@ function itemRow(item) {
   return h(
     "div.list-item",
     { dataset: { id: item.id } },
-    icon(item.is_folder ? "folder" : "bookmark"),
+    item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
     h(
       "div.grow",
       title,
@@ -406,5 +406,33 @@ async function exportFile() {
   }
 }
 
+function sameSiteHost(url, host) {
+  try {
+    const a = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    const b = host.toLowerCase().replace(/^www\./, "");
+    return Boolean(a) && a === b;
+  } catch {
+    return false;
+  }
+}
+
+function applyFavicon(nodes, host, data) {
+  let changed = false;
+  for (const node of nodes || []) {
+    if (!node.is_folder && node.url && sameSiteHost(node.url, host) && node.favicon !== data) {
+      node.favicon = data;
+      changed = true;
+    }
+    if (node.children && applyFavicon(node.children, host, data)) changed = true;
+  }
+  return changed;
+}
+
 on("bookmarks.changed", () => load());
+on("favicons.changed", (payload) => {
+  if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
+  const changedTree = applyFavicon(tree, payload.host, payload.data);
+  const changedFound = found ? applyFavicon(found, payload.host, payload.data) : false;
+  if (changedTree || changedFound) render();
+});
 await load();

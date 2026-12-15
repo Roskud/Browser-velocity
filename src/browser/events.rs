@@ -2802,7 +2802,20 @@ impl BrowserWindow {
         tab.favicon = Some(data.clone());
         let host = navigation::host_of(&tab.url);
         if !self.private {
-            core.remember_favicon(&host, &data, true);
+            let (changed, bar_changed) = core.remember_favicon(&host, &data, true);
+            if changed {
+                let host_owned = host;
+                let data_owned = data.clone();
+                core.post(move |app| {
+                    let payload = json!({ "host": host_owned, "data": data_owned });
+                    for win in app.windows.values_mut() {
+                        if bar_changed {
+                            win.mark_dirty();
+                        }
+                        win.broadcast_page_event("favicons.changed", &payload);
+                    }
+                });
+            }
         }
         self.chrome_event("favicon", &json!({ "id": id, "data": data }));
     }

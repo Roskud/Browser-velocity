@@ -366,6 +366,13 @@ async function loadSites() {
 
 // Added, changed or deleted in another tab or window.
 on("newtab.changed", () => loadSites().catch(() => {}));
+on("favicons.changed", (payload) => {
+  const changed = payload && typeof payload.host === "string" ? payload.host.toLowerCase().replace(/^www\./, "") : "";
+  if (!changed) return;
+  if (siteList.some((site) => String(site.host || "").toLowerCase().replace(/^www\./, "") === changed)) {
+    loadSites().catch(() => {});
+  }
+});
 
 // --------------------------------------------------------------- Widgets ----
 // Cards under the sites, none until the user adds one ("Widgets" in the
