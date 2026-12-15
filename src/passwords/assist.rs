@@ -169,15 +169,34 @@ const PAGE_SCRIPT: &str = r#"(() => {
       } catch (e) {}
     };
     const CAPTURE = __CAPTURE__;
+    const queryAll = (root, sel, depth) => {
+      const out = [];
+      if (!root || (depth || 0) > 8) return out;
+      try {
+        const direct = root.querySelectorAll(sel);
+        for (let i = 0; i < direct.length; i++) out.push(direct[i]);
+        const all = root.querySelectorAll("*");
+        for (let i = 0; i < all.length; i++) {
+          if (all[i].shadowRoot) {
+            const inner = queryAll(all[i].shadowRoot, sel, (depth || 0) + 1);
+            for (let j = 0; j < inner.length; j++) out.push(inner[j]);
+          }
+        }
+      } catch (_) {}
+      return out;
+    };
+    const targetOf = (e) => (e && typeof e.composedPath === "function" && e.composedPath()[0]) || (e && e.target) || null;
     const shown = (el) => !!el && !el.disabled && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
-    const passwords = (root) => Array.prototype.filter.call((root || document).querySelectorAll("input[type=password]"), shown);
-    const usernames = (root) => Array.prototype.filter.call((root || document).querySelectorAll("input[autocomplete~=username]"), shown);
+    const passwords = (root) => queryAll(root || document, "input[type=password]").filter(shown);
+    const usernames = (root) => queryAll(root || document, "input[autocomplete~=username]").filter(shown);
     let announced = false;
     const announce = () => {
       if (announced || !document.documentElement) return;
-      if (passwords(document).length || usernames(document).length) { announced = true; send({ kind: "form" }); }
+      const fastPw = Array.prototype.some.call(document.querySelectorAll("input[type=password],input[autocomplete~=username]"), shown);
+      if (fastPw || passwords(document).length || usernames(document).length) { announced = true; send({ kind: "form" }); }
     };
     const TEXTUAL = ["text", "email", "tel", ""];
+    const USER_HINT = /(user|login|email|e-mail|mail|phone|tel|account|логин|почт|телефон)/i;
     const notSearch = (el) => {
       if (el.readOnly) return false;
       if ((el.getAttribute("role") || "").toLowerCase() === "searchbox") return false;
@@ -187,18 +206,28 @@ const PAGE_SCRIPT: &str = r#"(() => {
     let lastUser = "";
     const rememberUser = (el) => {
       if (!el || el.tagName !== "INPUT" || !el.value) return;
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (TEXTUAL.indexOf(type) < 0 || !notSearch(el)) return;
       const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-      if (ac.indexOf("username") >= 0 || ac.indexOf("email") >= 0) lastUser = el.value;
+      const hint = (el.name || "") + " " + (el.id || "") + " " + (el.placeholder || "");
+      if (type === "email" || ac.indexOf("username") >= 0 || ac.indexOf("email") >= 0 || USER_HINT.test(hint)) {
+        lastUser = el.value;
+      }
     };
-    document.addEventListener("change", (e) => rememberUser(e.target), true);
+    document.addEventListener("change", (e) => rememberUser(targetOf(e)), true);
+    document.addEventListener("focusout", (e) => rememberUser(targetOf(e)), true);
     const userField = (pw) => {
-      const scope = pw.form || document;
-      const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
-      if (named && named.value && shown(named)) return named;
-      const inputs = Array.prototype.slice.call(scope.querySelectorAll("input"));
+      const scope = pw.form || (typeof pw.getRootNode === "function" ? pw.getRootNode() : null) || document;
+      const named = queryAll(scope, "input[autocomplete~=username],input[autocomplete~=email],input[type=email]").find((el) => el.value && shown(el));
+      if (named) return named;
+      const inputs = queryAll(scope, "input");
       for (let i = inputs.indexOf(pw) - 1; i >= 0; i--) {
         const el = inputs[i];
         if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && el.value && shown(el) && notSearch(el)) return el;
+      }
+      if (scope !== document) {
+        const fallback = queryAll(document, "input[autocomplete~=username],input[autocomplete~=email],input[type=email]").find((el) => el.value && shown(el));
+        if (fallback) return fallback;
       }
       return null;
     };
@@ -206,8 +235,8 @@ const PAGE_SCRIPT: &str = r#"(() => {
     const capture = (scope) => {
       if (!CAPTURE) return;
       const root = scope || document;
-      const named = root.querySelector("input[autocomplete~=username],input[autocomplete~=email]");
-      if (named && named.value && shown(named)) lastUser = named.value;
+      const named = queryAll(root, "input[autocomplete~=username],input[autocomplete~=email],input[type=email]").find((el) => el.value && shown(el));
+      if (named) lastUser = named.value;
       const filled = passwords(root).filter((el) => el.value);
       if (!filled.length) return;
       // A form to change the password (old, new, repeated): the new one.
@@ -222,9 +251,10 @@ const PAGE_SCRIPT: &str = r#"(() => {
       send({ kind: "submit", username, password: pw.value });
     };
     const SIGN_IN = /(log ?in|sign ?in|log ?on|continue|next|submit|войти|вход|далее|продолжить|увійти|вхід|далі|продовжити)/i;
-    document.addEventListener("submit", (e) => capture(e.target), true);
+    document.addEventListener("submit", (e) => capture(targetOf(e)), true);
     document.addEventListener("click", (e) => {
-      const t = e.target && e.target.closest ? e.target.closest("button,input[type=submit],input[type=image],[role=button],a") : null;
+      const origin = targetOf(e);
+      const t = origin && origin.closest ? origin.closest("button,input[type=submit],input[type=image],[role=button],a") : null;
       if (!t) return;
       const type = (t.getAttribute("type") || "").toLowerCase();
       const form = t.form || t.closest("form");
@@ -232,7 +262,11 @@ const PAGE_SCRIPT: &str = r#"(() => {
       if (submits || SIGN_IN.test((t.textContent || t.value || t.getAttribute("aria-label") || "").slice(0, 60))) capture(form || document);
     }, true);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && e.target && e.target.tagName === "INPUT") capture(e.target.form || document);
+      const el = targetOf(e);
+      if (e.key === "Enter" && el && el.tagName === "INPUT") {
+        rememberUser(el);
+        capture(el.form || document);
+      }
     }, true);
     // A field for a new password: one the page marks so, or one of two or
     // more empty password fields of a form (new and repeated).
@@ -246,7 +280,8 @@ const PAGE_SCRIPT: &str = r#"(() => {
     let offeredNew = false;
     document.addEventListener("focusin", (e) => {
       announce();
-      if (!offeredNew && isNew(e.target)) { offeredNew = true; send({ kind: "signup" }); }
+      const el = targetOf(e);
+      if (!offeredNew && isNew(el)) { offeredNew = true; send({ kind: "signup" }); }
     }, true);
     document.addEventListener("DOMContentLoaded", () => {
       announce();
@@ -276,19 +311,35 @@ pub fn fill_script(site: &str, username: &str, password: &Secret) -> String {
   const site = {site};
   const here = location.protocol + "//" + location.host;
   if (here !== site) return "moved";
+  const queryAll = (root, sel, depth) => {{
+    const out = [];
+    if (!root || (depth || 0) > 8) return out;
+    try {{
+      const direct = root.querySelectorAll(sel);
+      for (let i = 0; i < direct.length; i++) out.push(direct[i]);
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {{
+        if (all[i].shadowRoot) {{
+          const inner = queryAll(all[i].shadowRoot, sel, (depth || 0) + 1);
+          for (let j = 0; j < inner.length; j++) out.push(inner[j]);
+        }}
+      }}
+    }} catch (_) {{}}
+    return out;
+  }};
   const shown = (el) => !!el && !el.disabled && !el.readOnly && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
-  const pws = Array.prototype.filter.call(document.querySelectorAll("input[type=password]"), shown);
+  const pws = queryAll(document, "input[type=password]").filter(shown);
   const set = (el, value) => {{
     const proto = Object.getPrototypeOf(el);
     const desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
     el.focus();
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
     try {{
-      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText", data: value }}));
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, composed: true, inputType: "insertText", data: value }}));
     }} catch (_) {{
-      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
     }}
-    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true, composed: true }}));
   }};
   const TEXTUAL = ["text", "email", "tel", ""];
   const notSearch = (el) => {{
@@ -297,14 +348,18 @@ pub fn fill_script(site: &str, username: &str, password: &Secret) -> String {
     return !/(^|[\s_-])(search|query|q)($|[\s_-])/.test(hint);
   }};
   const userFor = (pw) => {{
-    const scope = (pw && pw.form) || document;
-    const named = scope.querySelector("input[autocomplete~=username],input[autocomplete~=email],input[type=email]");
-    if (shown(named)) return named;
-    const inputs = Array.prototype.slice.call(scope.querySelectorAll("input"));
+    const scope = (pw && (pw.form || (typeof pw.getRootNode === "function" ? pw.getRootNode() : null))) || document;
+    const named = queryAll(scope, "input[autocomplete~=username],input[autocomplete~=email],input[type=email]").find(shown);
+    if (named) return named;
+    const inputs = queryAll(scope, "input");
     const start = pw ? inputs.indexOf(pw) - 1 : inputs.length - 1;
     for (let i = start; i >= 0; i--) {{
       const el = inputs[i];
       if (TEXTUAL.indexOf((el.getAttribute("type") || "").toLowerCase()) >= 0 && shown(el) && notSearch(el)) return el;
+    }}
+    if (scope !== document) {{
+      const fallback = queryAll(document, "input[autocomplete~=username],input[autocomplete~=email],input[type=email]").find(shown);
+      if (fallback) return fallback;
     }}
     return null;
   }};
@@ -380,10 +435,30 @@ pub fn fill_new_password_script(site: &str, password: &Secret) -> String {
         r#"(() => {{
   const site = {site};
   if (location.protocol + "//" + location.host !== site) return "moved";
+  const queryAll = (root, sel, depth) => {{
+    const out = [];
+    if (!root || (depth || 0) > 8) return out;
+    try {{
+      const direct = root.querySelectorAll(sel);
+      for (let i = 0; i < direct.length; i++) out.push(direct[i]);
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {{
+        if (all[i].shadowRoot) {{
+          const inner = queryAll(all[i].shadowRoot, sel, (depth || 0) + 1);
+          for (let j = 0; j < inner.length; j++) out.push(inner[j]);
+        }}
+      }}
+    }} catch (_) {{}}
+    return out;
+  }};
+  let active = document.activeElement;
+  for (let d = 0; d < 8 && active && active.shadowRoot && active.shadowRoot.activeElement; d++) {{
+    active = active.shadowRoot.activeElement;
+  }}
   const shown = (el) => !!el && !el.disabled && !el.readOnly && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
-  const all = Array.prototype.filter.call(document.querySelectorAll("input[type=password]"), shown);
+  const all = queryAll(document, "input[type=password]").filter(shown);
   const marked = all.filter((el) => (el.getAttribute("autocomplete") || "").toLowerCase().indexOf("new-password") >= 0);
-  const focused = document.activeElement && all.indexOf(document.activeElement) >= 0 ? document.activeElement : null;
+  const focused = active && all.indexOf(active) >= 0 ? active : null;
   let targets = marked;
   if (!targets.length) {{
     const scope = (focused && focused.form) || document;
@@ -397,11 +472,11 @@ pub fn fill_new_password_script(site: &str, password: &Secret) -> String {
     const desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
     if (desc && desc.set) desc.set.call(el, password); else el.value = password;
     try {{
-      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "insertText", data: password }}));
+      el.dispatchEvent(new InputEvent("input", {{ bubbles: true, composed: true, inputType: "insertText", data: password }}));
     }} catch (_) {{
-      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      el.dispatchEvent(new Event("input", {{ bubbles: true, composed: true }}));
     }}
-    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true, composed: true }}));
   }}
   return "filled";
 }})()"#,
@@ -583,9 +658,16 @@ mod tests {
         let page = page_script(true);
         assert!(page.contains("input[autocomplete~=username]"));
         assert!(page.contains("lastUser"));
+        assert!(page.contains("shadowRoot"));
+        assert!(page.contains("composedPath"));
+        assert!(page.contains("focusout"));
         let fill = fill_script("https://example.com", "alice", &Secret::new("pw"));
         assert!(fill.contains("new InputEvent("));
+        assert!(fill.contains("composed: true"));
+        assert!(fill.contains("shadowRoot"));
         let new_pw = fill_new_password_script("https://example.com", &Secret::new("pw"));
         assert!(new_pw.contains("new InputEvent("));
+        assert!(new_pw.contains("composed: true"));
+        assert!(new_pw.contains("shadowRoot.activeElement"));
     }
 }
