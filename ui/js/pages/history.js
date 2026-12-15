@@ -159,8 +159,9 @@ async function deleteSelected(ids) {
 function afterRemoval() {
   render();
   refreshStats();
-  // The last loaded row was also our cursor. Start again at the first remaining visit.
-  if (!visits.length && !exhausted) load(true);
+  // An outstanding query may still contain the deleted visits. Supersede
+  // its snapshot, or restart if deleting the last loaded row lost the cursor.
+  if (loading || (!visits.length && !exhausted)) load(true);
 }
 
 function render() {
@@ -229,12 +230,16 @@ async function load(reset) {
   }
 }
 
+let statsRevision = 0;
 async function refreshStats() {
+  const revision = ++statsRevision;
   try {
-    stats = await call("history.stats");
+    const next = await call("history.stats");
+    if (revision !== statsRevision) return;
+    stats = next;
     showStats();
   } catch (error) {
-    showError(error);
+    if (revision === statsRevision) showError(error);
   }
 }
 
@@ -268,9 +273,15 @@ async function clearDialog() {
     toast(t("hist.cleared"), "ok");
   } catch (error) {
     showError(error);
+    return;
   }
-  await load(true);
-  await refreshStats();
+  // Do not keep cleared history on screen if the follow-up read fails.
+  visits = [];
+  selected.clear();
+  stats = { urls: 0, visits: 0 };
+  exhausted = false;
+  render();
+  await Promise.all([load(true), refreshStats()]);
 }
 
 await refreshStats();

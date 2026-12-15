@@ -910,3 +910,28 @@ test("dialog: Escape and backdrop cannot dismiss an unacknowledged save", async 
   await expect(dialog).toHaveCount(0);
   expect(errors.filter(line => !line.includes("failed:"))).toEqual([]);
 });
+
+test("history: a search begun before removal cannot resurrect the deleted visit", async ({ page }) => {
+  const errors = await open(page, "history", {
+    init: () => {
+      const post = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = text => {
+        const msg = JSON.parse(text);
+        if (msg.cmd !== "history.query" || !msg.args.text || window.oldHistory) return post(text);
+        const data = window.__mock.fixtures["history.query"];
+        window.oldHistory = () => window["__vb_" + msg.t]({ id: msg.id, ok: true, data });
+      };
+    },
+  });
+  await page.getByRole("searchbox").fill("rust");
+  await page.waitForFunction(() => !!window.oldHistory);
+  await page.evaluate(() => { window.__mock.fixtures["history.query"] = []; });
+  const first = page.locator(".list-item").first();
+  await first.hover();
+  await first.getByTitle("More").click();
+  await page.locator('[data-action="delete-visit"]').click();
+  await expect(page.locator(".empty-state")).toBeVisible();
+  await page.evaluate(() => window.oldHistory());
+  await expect(page.locator(".list-item")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
