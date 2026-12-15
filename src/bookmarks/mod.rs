@@ -110,15 +110,34 @@ fn child_count(conn: &Connection, parent_id: i64) -> Result<i64> {
         .query_row([parent_id], |r| r.get(0))?)
 }
 
-/// Rewrites positions of a folder's children to 0..n in their current order.
+/// Runs `body` inside a SQLite savepoint so mutations are atomic whether or not
+/// the caller already opened a transaction.
+fn with_savepoint<T>(conn: &Connection, name: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    let outcome = body();
+    if outcome.is_ok() {
+        conn.execute_batch(&format!("RELEASE {name}"))?;
+    } else {
+        let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+    }
+    outcome
+}
+
+/// Rewrites positions of a folder's children to 0..n in their current order,
+/// touching only rows whose stored position actually changed.
 fn renumber(conn: &Connection, parent_id: i64) -> Result<()> {
-    let ids: Vec<i64> = conn
-        .prepare_cached("SELECT id FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id")?
-        .query_map([parent_id], |r| r.get(0))?
+    let rows: Vec<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT id, position FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id",
+        )?
+        .query_map([parent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut stmt = conn.prepare_cached("UPDATE bookmarks SET position = ?2 WHERE id = ?1")?;
-    for (position, id) in ids.iter().enumerate() {
-        stmt.execute(params![id, position as i64])?;
+    for (expected, (id, current)) in rows.into_iter().enumerate() {
+        let expected = expected as i64;
+        if current != expected {
+            stmt.execute(params![id, expected])?;
+        }
     }
     Ok(())
 }
@@ -138,27 +157,31 @@ pub fn add(
             return Err(BookmarkError::UrlNotAllowed);
         }
     }
-    let count = child_count(conn, parent_id)?;
-    let position = position.map_or(count, |p| p.clamp(0, count));
-    conn.prepare_cached(
-        "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
-    )?
-    .execute(params![parent_id, position])?;
     let title: String = title.chars().take(512).collect();
-    conn.prepare_cached(
-        "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?
-    .execute(params![
-        parent_id,
-        position,
-        url.is_none() as i64,
-        title,
-        url,
-        search_text(&title, url),
-        now_ms()
-    ])?;
-    Ok(conn.last_insert_rowid())
+    with_savepoint(conn, "bookmark_add", || {
+        let count = child_count(conn, parent_id)?;
+        let position = position.map_or(count, |p| p.clamp(0, count));
+        if position < count {
+            conn.prepare_cached(
+                "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+            )?
+            .execute(params![parent_id, position])?;
+        }
+        conn.prepare_cached(
+            "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            parent_id,
+            position,
+            url.is_none() as i64,
+            title,
+            url,
+            search_text(&title, url),
+            now_ms()
+        ])?;
+        Ok(conn.last_insert_rowid())
+    })
 }
 
 /// A bookmark (`url = Some`) or a folder (`url = None`) for [`append`].
@@ -179,27 +202,32 @@ pub fn append(conn: &Connection, parent_id: i64, entries: &[NewBookmark<'_>]) ->
     {
         return Err(BookmarkError::UrlNotAllowed);
     }
-    let first = child_count(conn, parent_id)?;
-    let now = now_ms();
-    let mut insert = conn.prepare_cached(
-        "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?;
-    let mut ids = Vec::with_capacity(entries.len());
-    for (offset, entry) in entries.iter().enumerate() {
-        let title: String = entry.title.chars().take(512).collect();
-        insert.execute(params![
-            parent_id,
-            first + offset as i64,
-            entry.url.is_none() as i64,
-            title,
-            entry.url,
-            search_text(&title, entry.url),
-            now
-        ])?;
-        ids.push(conn.last_insert_rowid());
+    if entries.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(ids)
+    with_savepoint(conn, "bookmark_append", || {
+        let first = child_count(conn, parent_id)?;
+        let now = now_ms();
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut ids = Vec::with_capacity(entries.len());
+        for (offset, entry) in entries.iter().enumerate() {
+            let title: String = entry.title.chars().take(512).collect();
+            insert.execute(params![
+                parent_id,
+                first + offset as i64,
+                entry.url.is_none() as i64,
+                title,
+                entry.url,
+                search_text(&title, entry.url),
+                now
+            ])?;
+            ids.push(conn.last_insert_rowid());
+        }
+        Ok(ids)
+    })
 }
 
 /// Every address that is bookmarked, wherever in the tree.
@@ -268,8 +296,11 @@ pub fn remove(conn: &Connection, id: i64) -> Result<()> {
     let Some(parent_id) = existing.parent_id else {
         return Err(BookmarkError::RootIsFixed);
     };
-    conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id])?;
-    renumber(conn, parent_id)
+    with_savepoint(conn, "bookmark_remove", || {
+        conn.prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?
+            .execute([id])?;
+        renumber(conn, parent_id)
+    })
 }
 
 fn is_descendant(conn: &Connection, candidate: i64, ancestor: i64) -> Result<bool> {
@@ -837,6 +868,56 @@ mod tests {
             assert_eq!(folder.children.len(), 20);
             assert_eq!(folder.children[0].bookmark.title, "Item 00");
             assert_eq!(folder.children[19].bookmark.title, "Item 19");
+        }
+    }
+
+    #[test]
+    fn large_folder_add_remove_and_renumber_only_touch_shifted_rows() {
+        let conn = conn();
+        let data: Vec<(String, String)> = (0..2000)
+            .map(|i| (format!("Mark {i:04}"), format!("https://marks.example/{i}")))
+            .collect();
+        let entries: Vec<NewBookmark<'_>> = data
+            .iter()
+            .map(|(t, u)| NewBookmark {
+                title: t,
+                url: Some(u),
+            })
+            .collect();
+        let ids = append(&conn, BAR_ID, &entries).unwrap();
+        assert_eq!(ids.len(), 2000);
+
+        // Removing the last item touches 0 sibling positions during renumber.
+        let before = conn.total_changes();
+        remove(&conn, ids[1999]).unwrap();
+        assert_eq!(
+            conn.total_changes() - before,
+            1,
+            "removing the tail bookmark must only execute the DELETE"
+        );
+
+        // Removing the second-to-last touches only DELETE + 1 shifted row.
+        let before = conn.total_changes();
+        remove(&conn, ids[1997]).unwrap();
+        assert_eq!(conn.total_changes() - before, 2);
+
+        // Appending at the end executes only the INSERT, no position shift UPDATE.
+        let before = conn.total_changes();
+        let appended = add(
+            &conn,
+            BAR_ID,
+            "Tail",
+            Some("https://marks.example/tail"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(conn.total_changes() - before, 1);
+
+        let items = children(&conn, BAR_ID).unwrap();
+        assert_eq!(items.len(), 1999);
+        assert_eq!(items.last().unwrap().id, appended);
+        for (idx, item) in items.iter().enumerate() {
+            assert_eq!(item.position, idx as i64);
         }
     }
 }
