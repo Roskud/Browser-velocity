@@ -73,6 +73,19 @@ test("an ad that plays all the same is muted, run to its end and skipped", async
   expect(await page.evaluate(() => !!document.getElementById("velocity-youtube-ads"))).toBe(true);
 });
 
+test("enforcement backdrop is hidden without affecting normal dialogs", async ({ page }) => {
+  await page.setContent(`
+    <body style="overflow: hidden">
+      <div class="html5-video-player"><video></video></div>
+      <tp-yt-paper-dialog><ytd-enforcement-message-view-model></ytd-enforcement-message-view-model></tp-yt-paper-dialog>
+      <tp-yt-iron-overlay-backdrop id="backdrop"></tp-yt-iron-overlay-backdrop>
+    </body>
+  `);
+  await page.addScriptTag({ content: on("www.youtube.com") });
+  await expect.poll(() => page.evaluate(() => getComputedStyle(document.getElementById("backdrop")).display)).toBe("none");
+  expect(await page.evaluate(() => document.body.style.overflow)).toBe("");
+});
+
 test("nothing is done on any other site", async ({ page }) => {
   await page.setContent("<body></body>");
   await page.addScriptTag({ content: on("rutube.ru") });

@@ -29,11 +29,16 @@
     "ad_slots",
     "ad_breaks",
   ];
+  const AD_TEXT_RE = /"(?:ad_url|ad_urls|adfox|ad_fox|advertising|ads|vast|preroll|midroll|postroll|pauseroll|overroll|ad_slots|ad_breaks)"/;
 
-  function prune(value, depth = 0) {
-    if (!value || typeof value !== "object" || depth > 5) return value;
+  function prune(value, depth = 0, budget = { left: 400 }) {
+    if (!value || typeof value !== "object" || depth > 5 || budget.left <= 0) return value;
+    budget.left -= 1;
     if (Array.isArray(value)) {
-      for (const item of value) prune(item, depth + 1);
+      for (const item of value) {
+        if (budget.left <= 0) break;
+        prune(item, depth + 1, budget);
+      }
       return value;
     }
     const isPlayerPayload =
@@ -53,8 +58,9 @@
       }
     }
     for (const key of Object.keys(value)) {
+      if (budget.left <= 0) break;
       const child = value[key];
-      if (child && typeof child === "object") prune(child, depth + 1);
+      if (child && typeof child === "object") prune(child, depth + 1, budget);
     }
     return value;
   }
@@ -65,7 +71,7 @@
     apply(target, self, args) {
       const result = Reflect.apply(target, self, args);
       try {
-        prune(result);
+        if (typeof args[0] !== "string" || AD_TEXT_RE.test(args[0])) prune(result);
       } catch (error) {}
       return result;
     },
@@ -152,8 +158,10 @@
   function check() {
     addStyle();
     const video = document.querySelector("video");
+    if (!video) return;
     const playerRoot =
-      (video && video.closest("[class*='player' i], [data-testid*='player' i], main")) ||
+      video.closest("[class*='player' i], [data-testid*='player' i]") ||
+      video.parentElement ||
       document;
     const adOverlay = playerRoot.querySelector(AD_CONTAINER);
     let adActive = Boolean(adOverlay && adOverlay.offsetParent !== null);
@@ -167,7 +175,6 @@
         btn.click();
       }
     }
-    if (!video) return;
     if (adActive) {
       if (wasMuted === null) wasMuted = video.muted;
       if (prevRate === null) prevRate = video.playbackRate;

@@ -17,6 +17,7 @@
 
   // The fields of a player's answer that are its ads.
   const AD_KEYS = ["adPlacements", "adSlots", "playerAds", "adBreakHeartbeatParams", "adInferredBlockingStatus"];
+  const AD_TEXT_RE = /"(?:adPlacements|adSlots|playerAds|adBreakHeartbeatParams|adInferredBlockingStatus)"/;
 
   /** Removes the ads of a player's answer, wherever in `value` one is. */
   function prune(value, depth = 0) {
@@ -44,7 +45,7 @@
     apply(target, self, args) {
       const result = Reflect.apply(target, self, args);
       try {
-        prune(result);
+        if (typeof args[0] !== "string" || AD_TEXT_RE.test(args[0])) prune(result);
       } catch (error) {
         // An odd answer is the page's: it gets it as it was.
       }
@@ -101,7 +102,8 @@
     ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),
     ytd-reel-video-renderer:has(.ytd-ad-slot-renderer),
     ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer, ad-slot-renderer,
-    ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)
+    ytd-enforcement-message-view-model, tp-yt-paper-dialog:has(ytd-enforcement-message-view-model),
+    body:has(ytd-enforcement-message-view-model) tp-yt-iron-overlay-backdrop
     { display: none !important; }`;
   const addStyle = () => {
     const root = document.head || document.documentElement;
@@ -124,9 +126,14 @@
     const player = document.querySelector(".html5-video-player");
     const video = player && player.querySelector("video");
     if (!player || !video) return;
-    if (enforcement && !enforcement.dataset.velocityResumed && video.paused && video.currentTime > 0 && !video.ended) {
-      enforcement.dataset.velocityResumed = "1";
-      video.play().catch(() => {});
+    if (enforcement) {
+      if (document.body && document.body.style.overflow === "hidden") {
+        document.body.style.overflow = "";
+      }
+      if (!enforcement.dataset.velocityResumed && video.paused && video.currentTime > 0 && !video.ended) {
+        enforcement.dataset.velocityResumed = "1";
+        video.play().catch(() => {});
+      }
     }
     if (player.classList.contains("ad-showing") || player.classList.contains("ad-interrupting")) {
       if (wasMuted === null) wasMuted = video.muted;
