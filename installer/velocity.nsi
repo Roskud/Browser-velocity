@@ -24,7 +24,7 @@ Unicode true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.3.14"
+  !define VERSION "0.3.15"
 !endif
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\release"
