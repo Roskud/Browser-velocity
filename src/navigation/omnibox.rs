@@ -157,8 +157,12 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
         let port_ok = after.is_empty()
             || after
                 .strip_prefix(':')
-                .map(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-                .unwrap_or(false);
+                .and_then(|p| {
+                    (!p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
+                        .then(|| p.parse::<u32>().ok())
+                        .flatten()
+                })
+                .is_some_and(|port| (1..=65535).contains(&port));
         return (addr.parse::<std::net::Ipv6Addr>().is_ok() && port_ok)
             .then_some(HostKind::PlainHttp);
     }
@@ -950,5 +954,12 @@ mod tests {
         );
         assert_eq!(http_fallback("http://example.com/"), None);
         assert_eq!(http_fallback("not a url"), None);
+    }
+
+    #[test]
+    fn ipv6_literals_validate_port_bounds() {
+        assert_eq!(resolve("[::1]:8080"), url("http://[::1]:8080/", false));
+        assert!(matches!(resolve("[::1]:0"), NavTarget::Search { .. }));
+        assert!(matches!(resolve("[::1]:99999"), NavTarget::Search { .. }));
     }
 }
