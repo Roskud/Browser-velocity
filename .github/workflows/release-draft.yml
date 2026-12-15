@@ -1,0 +1,55 @@
+name: Attach tested files to a release draft
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI release run with a successful Windows build and checks
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: write
+jobs:
+  attach:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a tested main commit and its empty draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > "$RUN.json"
+          jq -e '.path == ".github/workflows/ci.yml" and .event == "workflow_dispatch" and .head_branch == "main" and .status == "completed"' "$RUN.json"
+          sha=$(jq -r .head_sha "$RUN.json")
+          git merge-base --is-ancestor "$sha" HEAD
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs" | jq -e '
+            [.jobs[] | select(.conclusion=="success") | .name] as $passed |
+            (["Core (Linux) - fmt, clippy, tests","UI (Chromium) - interface tests","Windows - clippy, unit tests","Windows - release build, CEF self-test, installer"] - $passed) == []'
+          version=$(git show "$sha:Cargo.toml" | python3 -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$sha"
+          gh release view "v$version" --json isDraft,assets | jq -e '.isDraft and (.assets | length == 0)'
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: velocity-browser-windows-x64
+          path: dist
+      - name: Validate reports and attach files without publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-release.py "$VERSION" "$GITHUB_REPOSITORY" "$SOURCE_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN" dist release
+          gh release upload "v$VERSION" release/*
