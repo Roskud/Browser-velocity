@@ -43,6 +43,27 @@ test.describe("preset lists", () => {
     expect(pick.x).toEqual(["x.com", "twitter.com", "twimg.com", "t.co"]);
     expect(pick.cloudflare).toEqual(["challenges.cloudflare.com"]);
     expect(pick.devai).toEqual(["cursor.com", "cursor.sh", "api.githubcopilot.com", "copilot.github.com"]);
+    const gemini = await withPresets(page, (lib) => lib.presetById("gemini").domains);
+    expect(gemini).toEqual(
+      expect.arrayContaining([
+        "gemini.google.com",
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "aisandbox-pa.googleapis.com",
+        "ai.google.dev",
+        "robinfrontend-pa.googleapis.com",
+        "geller-pa.googleapis.com",
+        "waa-pa.clients6.google.com",
+        "jnn-pa.googleapis.com",
+        "alkali-pa.clients6.google.com",
+        "signaler-pa.clients6.google.com",
+        "gemini.google",
+        "labs.google",
+        "notebooklm.google.com",
+      ])
+    );
   });
 
   test("'All AI' is every AI preset's domains, each once", async ({ page }) => {
