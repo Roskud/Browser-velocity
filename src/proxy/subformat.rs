@@ -218,7 +218,8 @@ fn json_links(text: &str) -> Option<String> {
                 }
             }
         }
-        Value::Object(_) => config_links(&root, &mut lines),
+        Value::Object(_) if root.get("outbounds").is_some() => config_links(&root, &mut lines),
+        Value::Object(_) => outbound_link(&root, "", &mut lines),
         _ => return None,
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -269,16 +270,8 @@ fn outbound_link(ob: &Value, name: &str, lines: &mut Vec<String>) {
             return;
         }
         match protocol.as_str() {
-            "vless" => {
-                if let Some(line) = xray_vless(ob, name) {
-                    lines.push(line);
-                }
-            }
-            "hysteria" | "hysteria2" => {
-                if let Some(line) = xray_hysteria(ob, name) {
-                    lines.push(line);
-                }
-            }
+            "vless" => xray_servers(ob, name, true, lines),
+            "hysteria" | "hysteria2" => xray_servers(ob, name, false, lines),
             other => lines.push(unsupported(other, name)),
         }
     } else if let Some(kind) = ob.get("type").and_then(Value::as_str) {
@@ -314,14 +307,51 @@ fn port_of(value: Option<&Value>) -> Option<u64> {
         .filter(|p| (1..=65535).contains(p))
 }
 
-fn xray_vless(ob: &Value, name: &str) -> Option<String> {
-    // The server: `settings.vnext[0]` (classic), or `settings` itself
-    // (the flat form of newer Xray).
-    let settings = ob.get("settings")?;
-    let server = settings.pointer("/vnext/0").unwrap_or(settings);
+// Xray accepts both a flat endpoint and arrays of servers and users.
+// Keep one extra link for the importer's truncation notice. A large shared
+// transport configuration must not be copied without a byte limit.
+fn xray_servers(ob: &Value, name: &str, vless: bool, lines: &mut Vec<String>) {
+    let Some(settings) = ob.get("settings") else {
+        return;
+    };
+    let field = if vless { "vnext" } else { "servers" };
+    let mut remaining = super::keys::MAX_TEXT_BYTES;
+    for server in entries(settings, field) {
+        let users = if vless {
+            entries(server, "users")
+        } else {
+            std::slice::from_ref(server)
+        };
+        for user in users {
+            if lines.len() > super::keys::MAX_KEYS {
+                return;
+            }
+            let line = if vless {
+                xray_vless(ob, name, server, user)
+            } else {
+                xray_hysteria(ob, name, server)
+            };
+            if let Some(line) = line {
+                let Some(left) = remaining.checked_sub(line.len()) else {
+                    return;
+                };
+                remaining = left;
+                lines.push(line);
+            }
+        }
+    }
+}
+
+fn entries<'a>(parent: &'a Value, field: &str) -> &'a [Value] {
+    match parent.get(field) {
+        Some(Value::Array(items)) if !items.is_empty() => items,
+        _ => std::slice::from_ref(parent),
+    }
+}
+
+fn xray_vless(ob: &Value, name: &str, server: &Value, user: &Value) -> Option<String> {
     let address = s(server.get("address"));
     let port = port_of(server.get("port"))?;
-    let user = server.pointer("/users/0").unwrap_or(server);
     let id = s(user.get("id"));
     if address.is_empty() || id.is_empty() {
         return None;
@@ -392,9 +422,7 @@ fn xray_vless(ob: &Value, name: &str) -> Option<String> {
     Some(link("vless", id, address, port, &params, name))
 }
 
-fn xray_hysteria(ob: &Value, name: &str) -> Option<String> {
-    let settings = ob.get("settings")?;
-    let server = settings.pointer("/servers/0").unwrap_or(settings);
+fn xray_hysteria(ob: &Value, name: &str, server: &Value) -> Option<String> {
     let address = s(server.get("address"));
     let port = port_of(server.get("port"))?;
     let password = {
@@ -743,6 +771,35 @@ mod tests {
 
     const ID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const PBK: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
+
+    #[test]
+    fn xray_keeps_all_servers_and_users_after_an_invalid_entry() {
+        let config = serde_json::json!({
+            "protocol": "vless", "tag": "Office",
+            "settings": {"vnext": [
+                {"address": "broken.example"},
+                {"address": "a.example", "port": 443, "users": [
+                    {"id": ID}, {"id": "fd950ec6-f2f7-4456-891c-d91140f205f5"}
+                ]},
+                {"address": "b.example", "port": "8443", "users": [{"id": ID}]}
+            ]},
+            "streamSettings": {"security": "tls"}
+        });
+        let result = links(&config.to_string()).unwrap();
+        assert_eq!(result.lines().count(), 3);
+        assert_eq!(result.matches("@a.example:443").count(), 2);
+        assert!(result.contains("@b.example:8443"));
+        assert_eq!(result.matches("security=tls").count(), 3);
+        let config = serde_json::json!({"outbounds": [{
+            "protocol": "hysteria2", "settings": {"servers": [
+                {"address": "one.example", "port": 443, "password": "one"},
+                {"address": "two.example", "port": 8443, "auth": "two"}
+            ]}
+        }]});
+        let result = links(&config.to_string()).unwrap();
+        assert_eq!(result.lines().count(), 2);
+        assert!(result.contains("two@two.example:8443"));
+    }
 
     #[test]
     fn plain_and_base64_lists() {
