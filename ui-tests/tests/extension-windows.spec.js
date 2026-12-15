@@ -445,3 +445,38 @@ test("a background given the engine's APIs again just after it started gets Velo
   expect(await background.chrome.windows.create({ url: "popup.html", type: "popup" })).toEqual({ id: 1000000001, type: "popup" });
   expect(host.calls.map((call) => call.method)).toEqual(["create"]);
 });
+
+test("an extension popup resolves the active browser tab via pendingUrl or hash-stripped SPA url", async () => {
+  const ext = extension();
+  let activeUrl = "https://web.telegram.org/k/#@channel";
+  bridge(ext, (call, answer) => {
+    if (call.method === "activeTab") answer(call.id, { value: { url: activeUrl } });
+    else answer(call.id, { value: { tabs: [], windows: [] } });
+  });
+  const popupUrl = ORIGIN + "popup.html";
+  const engineTabs = [
+    { id: 10, windowId: 2, active: true, url: popupUrl },
+    { id: 21, windowId: 1, active: true, url: "https://web.telegram.org/k/" },
+    { id: 22, windowId: 1, active: false, url: "about:blank", pendingUrl: "https://www.ivi.ru/watch/42" },
+  ];
+  const popup = ext.part(popupUrl, {
+    location: { href: popupUrl },
+    chrome: {
+      tabs: {
+        query: (info, callback) => {
+          const list = info && info.currentWindow ? [engineTabs[0]] : engineTabs;
+          setTimeout(() => callback(copy(list)));
+        },
+      },
+    },
+  });
+  popup.run(SHIM);
+  const hashMatch = await popup.chrome.tabs.query({ active: true, currentWindow: true });
+  expect(hashMatch).toHaveLength(1);
+  expect(hashMatch[0].id).toBe(21);
+
+  activeUrl = "https://www.ivi.ru/watch/42";
+  const pendingMatch = await popup.chrome.tabs.query({ active: true, currentWindow: true });
+  expect(pendingMatch).toHaveLength(1);
+  expect(pendingMatch[0].id).toBe(22);
+});

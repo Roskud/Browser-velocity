@@ -322,7 +322,19 @@
               resolve([]);
             }
           }).then((found) => {
-            const same = found.filter((tab) => tab.url === active.url);
+            const stripHash = (u) => (typeof u === "string" ? u.split("#")[0] : "");
+            let same = found.filter((tab) => tab.url === active.url);
+            if (!same.length) {
+              same = found.filter((tab) => tab.pendingUrl === active.url);
+            }
+            if (!same.length) {
+              const target = stripHash(active.url);
+              if (target) {
+                same = found.filter(
+                  (tab) => stripHash(tab.url) === target || stripHash(tab.pendingUrl) === target,
+                );
+              }
+            }
             if (!same.length) return merged;
             const chosen = same.find((tab) => tab.active) || same[0];
             if (asked.active === true) return [Object.assign({}, chosen, { active: true })];
