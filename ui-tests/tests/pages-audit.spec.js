@@ -881,3 +881,32 @@ test("bookmarks: a favicon update preserves the focused row", async ({ page }) =
   await expect(row).toBeFocused();
   expect(errors).toEqual([]);
 });
+
+test("dialog: Escape and backdrop cannot dismiss an unacknowledged save", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    init: () => {
+      const post = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = text => {
+        const msg = JSON.parse(text);
+        if (msg.cmd !== "bookmarks.add") return post(text);
+        window.rejectSave = () => window["__vb_" + msg.t]({
+          id: msg.id, ok: false, error: { code: "url_not_allowed", message: "Invalid URL" },
+        });
+      };
+    },
+  });
+  await page.locator('.page-header [data-action="add"]').click();
+  const dialog = page.getByRole("dialog");
+  const name = dialog.locator('input[type="text"]');
+  await name.fill("Keep my work");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await page.keyboard.press("Escape");
+  await page.mouse.click(5, 5);
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => window.rejectSave());
+  await expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
+  await expect(name).toHaveValue("Keep my work");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(errors.filter(line => !line.includes("failed:"))).toEqual([]);
+});

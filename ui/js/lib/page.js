@@ -425,17 +425,20 @@ export function dialog({ title, iconName, build, buttons, large }) {
     );
     const backdrop = h("div.dialog-backdrop", box);
     backdrop.addEventListener("mousedown", (event) => {
-      if (event.target === backdrop) finish(null);
+      if (!busy && event.target === backdrop) finish(null);
     });
     const onKey = (event) => {
       if (openDialogs[openDialogs.length - 1] !== backdrop) return;
+      if (event.isComposing) return;
       if (event.key === "Escape") {
-        event.stopPropagation();
-        finish(null);
-      } else if (event.key === "Enter" && !event.isComposing && box.contains(event.target) && submitsOnEnter(event.target)) {
         event.preventDefault();
-        // A key held down since it opened the dialog answers nothing.
-        if (event.repeat) return;
+        event.stopPropagation();
+        if (!busy && !event.repeat) finish(null);
+      } else if (event.key === "Enter" && event.repeat) {
+        // A held key can otherwise activate the next focused footer button.
+        if (event.target instanceof HTMLButtonElement || submitsOnEnter(event.target)) event.preventDefault();
+      } else if (event.key === "Enter" && box.contains(event.target) && submitsOnEnter(event.target)) {
+        event.preventDefault();
         const primary = foot.querySelector(".btn.primary");
         if (primary && !primary.disabled) primary.click();
       } else if (event.key === "Tab") {
