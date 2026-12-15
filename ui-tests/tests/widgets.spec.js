@@ -138,3 +138,31 @@ test("the exchange rates show what a dollar, a euro and a yuan cost in the chose
   await expect.poll(() => page.evaluate(() => window.__mock.last("newtab.set_currency"))).toEqual({ currency: "EUR" });
   expect(errors).toEqual([]);
 });
+
+test("leaving a note flushes the last keystrokes without a second delayed save", async ({ page }) => {
+  await open(page, { "newtab.widgets": { widgets: ["note"], note: "" } });
+  const area = page.locator(".nt-note-text");
+  await area.fill("Train at 18:40");
+  const saved = await area.evaluate(el => {
+    el.blur();
+    return window.__mock.last("newtab.set_note");
+  });
+  expect(saved).toEqual({ text: "Train at 18:40" });
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+  await page.waitForTimeout(700);
+  expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
+});
+
+test("changing widgets in another tab preserves a note being edited", async ({ page }) => {
+  await open(page, { "newtab.widgets": { widgets: ["note"], note: "old" } });
+  const area = page.locator(".nt-note-text");
+  await area.fill("current draft");
+  await page.evaluate(() => {
+    window.__mock.fixtures["newtab.widgets"] = { widgets: ["system", "note"], note: "old" };
+    window.__mock.emit("newtab.widgets_changed", {});
+  });
+  await expect(page.locator(".nt-system")).toBeVisible();
+  expect(await area.inputValue()).toBe("current draft");
+  await expect(area).toBeFocused();
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+});

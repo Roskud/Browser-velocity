@@ -1041,3 +1041,14 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
   .nt { padding-top: 7vh; gap: 20px; }
   .nt-hero { gap: 20px; }
 }
+
+.nt-note-count {
+  align-self: flex-end;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  margin-top: -6px;
+  font-size: var(--font-size-xs);
+}
+.nt-note-count.near-limit { color: var(--accent); font-weight: 600; }
+.nt-note-text { min-width: 0; }
+.nt-note-state { overflow-wrap: anywhere; }

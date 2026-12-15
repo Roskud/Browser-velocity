@@ -546,7 +546,11 @@ function ratesCard() {
   return card;
 }
 
+// Keep a single editor across redraws, including its undo stack and selection.
+let noteEditor;
+let widgetsRequest = 0;
 function noteCard() {
+  if (noteEditor) return noteEditor.card;
   const card = h("section.nt-widget.nt-note", { attrs: { "data-widget": "note" } });
   const state = h("span.nt-note-state", { attrs: { "aria-live": "polite" } });
   const area = h("textarea.nt-note-text", {
@@ -556,21 +560,58 @@ function noteCard() {
     value: widgetConfig.note,
     attrs: { "aria-label": t("widgets.note"), rows: "4" },
   });
-  // Kept a moment after the last key, on this computer only.
-  const save = debounce(async () => {
+  const count = h("small.nt-note-count");
+  function showCount() {
+    count.textContent = area.value.length + " / " + NOTE_MAX;
+    count.classList.toggle("near-limit", area.value.length >= NOTE_MAX - 100);
+  }
+  showCount();
+  let timer;
+  let revision = 0;
+  let dirty = false;
+  let sending = -1;
+  async function save() {
+    clearTimeout(timer);
+    if (!dirty || sending === revision) return;
+    const mine = revision;
+    sending = mine;
+    const text = area.value;
     try {
-      await call("newtab.set_note", { text: area.value });
-      widgetConfig.note = area.value;
+      await call("newtab.set_note", { text });
+      if (mine !== revision) return;
+      dirty = false;
+      widgetConfig.note = text;
       state.textContent = t("widgets.note_saved");
     } catch (error) {
-      state.textContent = errorText(error);
+      if (mine === revision) state.textContent = errorText(error);
+    } finally {
+      if (sending === mine) sending = -1;
     }
-  }, 600);
+  }
   area.addEventListener("input", () => {
+    revision++;
+    dirty = true;
+    showCount();
     state.textContent = "";
-    save();
+    clearTimeout(timer);
+    timer = setTimeout(save, 600);
   });
-  mount(card, h("div.nt-widget-head", icon("edit"), h("span", { text: t("widgets.note") }), state), area);
+  area.addEventListener("blur", save);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) save();
+  });
+  window.addEventListener("pagehide", save);
+  mount(card, h("div.nt-widget-head", icon("edit"), h("span", { text: t("widgets.note") }), state), area, count);
+  noteEditor = {
+    card, save,
+    snapshot: () => dirty ? null : revision,
+    sync(text, snapshot) {
+      if (dirty || snapshot !== revision || document.activeElement === area || area.value === text) return;
+      area.value = text;
+      state.textContent = "";
+      showCount();
+    },
+  };
   return card;
 }
 
@@ -580,12 +621,25 @@ function renderWidgets() {
   const cards = { weather: weatherCard, rates: ratesCard, system: systemCard, note: noteCard };
   const shown = widgetConfig.widgets.filter((id) => cards[id]);
   widgetsRow.classList.toggle("hidden", shown.length === 0);
-  mount(widgetsRow, shown.map((id) => cards[id]()));
+  const note = noteEditor?.card;
+  if (note && note.isConnected && shown.includes("note")) {
+    // Removing and reattaching a focused textarea would cancel composition.
+    for (const child of [...widgetsRow.children]) if (child !== note) child.remove();
+    const at = shown.indexOf("note");
+    note.before(...shown.slice(0, at).map(id => cards[id]()));
+    note.after(...shown.slice(at + 1).map(id => cards[id]()));
+  } else {
+    if (note?.isConnected) noteEditor.save();
+    mount(widgetsRow, shown.map((id) => cards[id]()));
+  }
 }
 
 async function loadWidgets() {
   if (info.private) return;
+  const request = ++widgetsRequest;
+  const snapshot = noteEditor?.snapshot();
   const config = await call("newtab.widgets");
+  if (request !== widgetsRequest) return;
   widgetConfig = {
     widgets: Array.isArray(config && config.widgets) ? config.widgets : [],
     city: (config && config.city) || "",
@@ -593,6 +647,7 @@ async function loadWidgets() {
     currency: (config && config.currency) || "USD",
     currencies: Array.isArray(config && config.currencies) ? config.currencies : [],
   };
+  noteEditor?.sync(widgetConfig.note, snapshot);
   renderWidgets();
 }
 
