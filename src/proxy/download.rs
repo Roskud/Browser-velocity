@@ -299,8 +299,15 @@ async fn follow(
         connect_timeout: Duration::from_secs(15),
         handshake_timeout: Duration::from_secs(20),
     };
-    let range_value =
-        range.map(|(start, len)| format!("bytes={start}-{}", start + len.saturating_sub(1) as u64));
+    let range_value = match range {
+        Some((start, len)) => {
+            let end = start
+                .checked_add(len.saturating_sub(1) as u64)
+                .ok_or_else(|| DownloadError::Exchange("invalid byte range".into()))?;
+            Some(format!("bytes={start}-{end}"))
+        }
+        None => None,
+    };
     let extra_headers = range_value.as_deref().map(|value| [("Range", value)]);
     let client = Client {
         agent,
@@ -520,6 +527,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(whole, b"WHOLE");
+
+        // An overflowing byte range fails cleanly instead of panicking.
+        let overflow = download_range(&address, &direct, &tls, "T", u64::MAX, 16, SECOND).await;
+        assert!(matches!(overflow, Err(DownloadError::Exchange(_))));
     }
 
     #[tokio::test]

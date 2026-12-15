@@ -301,7 +301,9 @@ pub fn unpack_entry(
     want: &FileEntry,
 ) -> Result<Vec<u8>, DeltaError> {
     let start = local_data_start(fetched)?;
-    let end = start as u64 + item.compressed_size;
+    let end = (start as u64)
+        .checked_add(item.compressed_size)
+        .ok_or_else(|| DeltaError::Archive("too large".into()))?;
     let data = fetched
         .get(start..usize::try_from(end).map_err(|_| DeltaError::Archive("too large".into()))?)
         .ok_or_else(|| DeltaError::Archive(format!("{} was cut short", item.name)))?;
@@ -782,5 +784,23 @@ mod tests {
         mark_failed(&dir.0, "1.2.3");
         assert!(failed_before(&dir.0, "1.2.3"));
         assert!(!failed_before(&dir.0, "1.2.4"));
+    }
+
+    #[test]
+    fn unpack_entry_rejects_overflowing_compressed_size() {
+        let mut header = vec![0u8; 30];
+        header[..4].copy_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        let item = ZipItem {
+            name: "a.dll".into(),
+            method: 0,
+            compressed_size: u64::MAX,
+            size: 1,
+            local_offset: 0,
+        };
+        let want = entry("a.dll", b"x");
+        assert!(matches!(
+            unpack_entry(&item, &header, &want),
+            Err(DeltaError::Archive(_))
+        ));
     }
 }

@@ -200,11 +200,16 @@ pub async fn fetch_delta(
     let (offset, size) =
         delta::central_directory(&tail, archive.size).map_err(|_| UpdateError::NoDelta)?;
     let tail_start = archive.size - tail_len;
+    let mut fetched_bytes = tail.len() as u64;
     let directory = if offset >= tail_start {
-        let from = (offset - tail_start) as usize;
-        tail[from..from + size as usize].to_vec()
+        let from = usize::try_from(offset - tail_start).map_err(|_| UpdateError::NoDelta)?;
+        let size = usize::try_from(size).map_err(|_| UpdateError::NoDelta)?;
+        let end = from.checked_add(size).ok_or(UpdateError::NoDelta)?;
+        tail.get(from..end).ok_or(UpdateError::NoDelta)?.to_vec()
     } else {
-        range(offset, size).await?
+        let dir_bytes = range(offset, size).await?;
+        fetched_bytes = fetched_bytes.saturating_add(dir_bytes.len() as u64);
+        dir_bytes
     };
     let items = delta::central_items(&directory).map_err(|_| UpdateError::NoDelta)?;
     let mut wanted = Vec::new();
@@ -213,21 +218,29 @@ pub async fn fetch_delta(
             .iter()
             .find(|item| item.name == file.path)
             .ok_or(UpdateError::NoDelta)?;
+        if item.local_offset >= archive.size {
+            return Err(UpdateError::NoDelta);
+        }
         wanted.push((file, item));
     }
-    let to_fetch: u64 = wanted
-        .iter()
-        .map(|(_, item)| delta::entry_fetch_len(item))
-        .sum();
-    if installer.size > 0 && to_fetch * 100 > installer.size * DELTA_WORTH_PERCENT {
+    let to_fetch: u64 = wanted.iter().fold(0u64, |acc, (_, item)| {
+        acc.saturating_add(delta::entry_fetch_len(item))
+    });
+    if installer.size > 0
+        && to_fetch.saturating_mul(100) > installer.size.saturating_mul(DELTA_WORTH_PERCENT)
+    {
         return Err(UpdateError::NoDelta);
     }
     let mut files = Vec::new();
-    let mut fetched_bytes = tail.len() as u64;
     for (file, item) in wanted {
-        let len = delta::entry_fetch_len(item).min(archive.size - item.local_offset);
+        let remaining = archive
+            .size
+            .checked_sub(item.local_offset)
+            .filter(|&r| r > 0)
+            .ok_or(UpdateError::NoDelta)?;
+        let len = delta::entry_fetch_len(item).min(remaining);
         let bytes = range(item.local_offset, len).await?;
-        fetched_bytes += bytes.len() as u64;
+        fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
         let unpacked =
             delta::unpack_entry(item, &bytes, file).map_err(|_| UpdateError::ChecksumMismatch)?;
         files.push((file.clone(), unpacked));
