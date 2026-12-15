@@ -1199,3 +1199,34 @@ test("a slash puts the cursor in the page's search field, and is typed as is in 
   await expect(search).not.toBeFocused();
   expect(errors).toEqual([]);
 });
+
+test("history: clearing an empty search restores focus without reviving old selections", async ({ page }) => {
+  const errors = await open(page, "history");
+  const search = page.getByRole("searchbox", { name: "Search history" });
+  await page.getByRole("checkbox", { name: /Docs.rs/ }).check();
+  await page.evaluate(() => { window.__mock.fixtures["history.query"] = []; });
+  await search.fill("missing");
+  const reset = page.getByRole("button", { name: "Clear search" });
+  await expect(reset).toBeVisible();
+  await page.evaluate(rows => { window.__mock.fixtures["history.query"] = rows; }, defaults["history.query"]);
+  await reset.click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("");
+  await expect(page.locator(".list-item")).toHaveCount(3);
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  await expect(page.locator(".check:checked")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("history: removing the entire first page reveals older visits", async ({ page }) => {
+  const rows = Array.from({ length: 150 }, (_, i) => ({ ...defaults["history.query"][0], visit_id: 500 - i }));
+  const errors = await open(page, "history", { "history.query": rows });
+  await expect(page.locator(".list-item")).toHaveCount(150);
+  await page.evaluate(row => { window.__mock.fixtures["history.query"] = [row]; }, defaults["history.query"][1]);
+  await page.locator(".list-item").first().hover();
+  await page.getByTitle("More", { exact: true }).first().click();
+  await page.locator('.page-menu [data-action="delete-site"]').click();
+  await expect(page.locator(".list-item")).toHaveCount(1);
+  await expect(page.locator(".list-item")).toContainText("Docs.rs");
+  expect(errors).toEqual([]);
+});

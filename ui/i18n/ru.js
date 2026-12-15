@@ -1648,6 +1648,7 @@ export default {
   "hist.delete_selected.text#few": "{n} посещения будут удалены из истории.",
   "hist.delete_selected.text#many": "{n} посещений будет удалено из истории.",
   "hist.delete_selected.text#other": "{n} посещений будет удалено из истории.",
+  "hist.reset_search": "Сбросить поиск",
   "hist.no_match": "В истории ничего не найдено",
   "hist.empty.title": "История пока пуста",
   "hist.empty.text": "Здесь появляются посещённые страницы. Приватные окна ничего не оставляют.",

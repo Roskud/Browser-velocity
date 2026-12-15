@@ -23,8 +23,8 @@ const summary = h("span.muted");
 const search = h("input.input", {
   type: "search",
   placeholder: t("hist.search"),
+  attrs: { "aria-label": t("hist.search") },
   oninput: debounce(() => {
-    query = search.value.trim();
     load(true);
   }, 180),
 });
@@ -51,7 +51,11 @@ mount(
 );
 
 function visitRow(visit) {
-  const check = h("input.check", { type: "checkbox", checked: selected.has(visit.visit_id) });
+  const check = h("input.check", {
+    type: "checkbox",
+    checked: selected.has(visit.visit_id),
+    attrs: { "aria-label": (visit.title || visit.url) + " · " + formatTime(visit.visit_time) },
+  });
   check.addEventListener("change", () => {
     if (check.checked) selected.add(visit.visit_id);
     else selected.delete(visit.visit_id);
@@ -98,15 +102,14 @@ async function forget(command, id, keep) {
     // every one of them, not just `id` itself, leaves the selection too.
     for (const visit of visits) if (!keep(visit)) selected.delete(visit.visit_id);
     visits = visits.filter(keep);
-    render();
-    refreshStats();
+    afterRemoval();
   } catch (error) {
     showError(error);
   }
 }
 
 function renderBulkBar() {
-  const ids = [...selected].filter((id) => visits.some((visit) => visit.visit_id === id));
+  const ids = [...selected];
   if (ids.length === 0) {
     bulkBar.hidden = true;
     return;
@@ -142,19 +145,33 @@ async function deleteSelected(ids) {
   visits = visits.filter((visit) => !removed.has(visit.visit_id));
   for (const id of removed) selected.delete(id);
   if (failed) showError(outcomes.find((outcome) => outcome.status === "rejected").reason);
+  afterRemoval();
+}
+
+function afterRemoval() {
   render();
   refreshStats();
+  // The last loaded row was also our cursor. Start again at the first remaining visit.
+  if (!visits.length && !exhausted) load(true);
 }
 
 function render() {
   renderBulkBar();
   if (visits.length === 0) {
-    mount(
-      list,
-      query
-        ? emptyState("search", t("hist.no_match"), "")
-        : emptyState("history", t("hist.empty.title"), t("hist.empty.text"))
-    );
+    const state = query
+      ? emptyState("search", t("hist.no_match"), "")
+      : emptyState("history", t("hist.empty.title"), t("hist.empty.text"));
+    if (query) {
+      state.appendChild(h("button.btn.small", {
+        text: t("hist.reset_search"),
+        onclick: () => {
+          search.value = "";
+          search.focus();
+          load(true);
+        },
+      }));
+    }
+    mount(list, state);
   } else {
     const nodes = [];
     let day = null;
@@ -171,7 +188,7 @@ function render() {
     }
     mount(list, nodes);
   }
-  more.hidden = exhausted || visits.length === 0;
+  more.hidden = exhausted;
   showStats();
 }
 
@@ -187,7 +204,8 @@ let latest = 0;
 async function load(reset) {
   // The next page continues the list on screen; while that list is still
   // being replaced, there is nothing to continue yet.
-  if (!reset && loading) return;
+  const requested = search.value.trim();
+  if (!reset && (loading || requested !== query)) return;
   const mine = ++latest;
   loading = true;
   try {
@@ -195,12 +213,14 @@ async function load(reset) {
     // by their id, so none is skipped at the edge of a page.
     const end = reset || visits.length === 0 ? null : visits[visits.length - 1];
     const page = await call("history.query", {
-      text: query,
+      text: requested,
       before: end ? end.visit_time : null,
       before_id: end ? end.visit_id : null,
       limit: PAGE,
     });
     if (mine !== latest) return;
+    if (reset) selected.clear();
+    query = requested;
     visits = reset ? page : visits.concat(page);
     exhausted = page.length < PAGE;
     render();
