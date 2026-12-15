@@ -96,6 +96,11 @@ body.chrome {
   height: 100%;
   overflow: hidden;
 }
+/* Allow the last moving tab to finish where the strip used to end.
+   A scrolling strip always retains its normal viewport. */
+.tabs.close-glide {
+  overflow: visible;
+}
 /* The buttons that scroll the tabs, one at each end, as in Edge: centred
    on the tabs like the new-tab button. (No side margins: the script counts
    their width as the room they take from the tabs.) */
@@ -1103,13 +1108,14 @@ html[data-animations="on"][data-tab-motion="on"] .tab[data-opening] {
 }
 /* A closed tab folds away where it was, taking nothing from the pointer. */
 @keyframes tab-close {
-  to { transform: translateY(4px) scale(0.94); opacity: 0; }
+  to { transform: translateY(5px) scale(0.93); opacity: 0; }
 }
 .tab.leaving {
   position: absolute;
   overflow: hidden;
   pointer-events: none;
-  animation: tab-close var(--fast) var(--ease-exit) forwards;
+  z-index: 6;
+  animation: tab-close 180ms cubic-bezier(.25,.1,.25,1) forwards;
 }
 html[data-animations="on"][data-tab-motion="on"] .tab.active::after {
   animation: tab-accent-in var(--medium) var(--ease);

@@ -215,15 +215,25 @@ function internalIcon(url) {
 function renderTabs() {
   let flip = settling;
   settling = null;
-  if (!flip && tabsShown && !drag && tabMotionOn() && tabOrderChanges()) {
+  const closing = !drag && tabsShown && state.tabs.length < tabNodes.size && tabMotionOn();
+  const before = closing ? captureCloseLayout() : null;
+  if (!before && !flip && tabsShown && !drag && tabMotionOn() && tabOrderChanges()) {
     flip = new Map(
       Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)")).map((node) => [node, node.getBoundingClientRect().left])
     );
   }
-  const seen = new Set();
+  const seen = new Set(state.tabs.map(tab => tab.id));
+  // Retire missing nodes before reconciling siblings. Moving every later
+  // sibling in front of a removed tab used to push its exit to the far end.
+  for (const [id, node] of tabNodes) {
+    if (!seen.has(id)) {
+      tabNodes.delete(id);
+      favicons.delete(id);
+      closeOut(node, before);
+    }
+  }
   let previous = null;
   for (const tab of state.tabs) {
-    seen.add(tab.id);
     let node = tabNodes.get(tab.id);
     if (!node) {
       node = createTabNode(tab.id);
@@ -279,19 +289,58 @@ function renderTabs() {
   }
   // The card of a tab that is gone goes with it.
   if (tabCard.id !== null && !seen.has(tabCard.id)) hideTabCard();
-  for (const [id, node] of tabNodes) {
-    if (!seen.has(id)) {
-      tabNodes.delete(id);
-      favicons.delete(id);
-      closeOut(node);
-    }
-  }
   tabsShown = true;
-  if (flip) settleTabs(flip);
+  if (before) animateCloseLayout(before);
+  else if (flip) settleTabs(flip);
   fitTabScroll();
   // Only a tab made active, or one opened or closed, moves the strip: a
   // title that changes elsewhere leaves it where the user scrolled it.
   if (state.active !== revealed.id || state.tabs.length !== revealed.count) revealActiveTab();
+}
+
+// Keep close motion separate from drag/reorder transitions. A rapid second
+// close starts at the currently painted positions, not the previous targets.
+const closeMoves = new Map();
+
+function captureCloseLayout() {
+  const strip = els.tabs;
+  const origin = strip.getBoundingClientRect().left - strip.scrollLeft;
+  const rects = new Map();
+  for (const node of [...tabNodes.values(), els.newTab]) {
+    rects.set(node, node.getBoundingClientRect());
+  }
+  for (const animation of closeMoves.values()) animation.cancel();
+  closeMoves.clear();
+  if (els.tabsLeft.classList.contains("hidden")) strip.classList.add("close-glide");
+  return { origin, rects };
+}
+
+function animateCloseLayout({ rects }) {
+  const moves = [];
+  for (const [node, old] of rects) {
+    if (!node.isConnected || node.classList.contains("leaving")) continue;
+    const rect = node.getBoundingClientRect();
+    const dx = old.left - rect.left;
+    if (!rect.width || (Math.abs(dx) < 0.25 && Math.abs(old.width - rect.width) < 0.25)) continue;
+    moves.push([node, dx, old.width / rect.width]);
+  }
+  for (const [node, dx, scale] of moves) {
+    const animation = node.animate([
+      { transformOrigin: "left center", transform: `translateX(${dx}px) scaleX(${scale})` },
+      { transformOrigin: "left center", transform: "none" },
+    ], { duration: 240, easing: "cubic-bezier(.25,.1,.25,1)" });
+    closeMoves.set(node, animation);
+    const finish = () => {
+      if (closeMoves.get(node) !== animation) return;
+      closeMoves.delete(node);
+      if (!closeMoves.size) {
+        els.tabs.classList.remove("close-glide");
+        fitTabScroll();
+      }
+    };
+    animation.finished.then(finish, finish);
+  }
+  if (!moves.length) els.tabs.classList.remove("close-glide");
 }
 
 /**
@@ -299,8 +348,9 @@ function renderTabs() {
  * instead of vanishing; with the animations off, or while the strip is
  * being dragged, it goes at once.
  */
-function closeOut(node) {
-  const width = node.getBoundingClientRect().width;
+function closeOut(node, before) {
+  const rect = before?.rects.get(node) || node.getBoundingClientRect();
+  const width = rect.width;
   if (
     !tabMotionOn() ||
     width === 0 ||
@@ -311,7 +361,7 @@ function closeOut(node) {
     return;
   }
   // Take the closing tab out of flex layout once. FLIP moves its neighbours.
-  const left = node.offsetLeft;
+  const left = before ? rect.left - before.origin : node.offsetLeft;
   const top = node.offsetTop;
   node.inert = true;
   delete node.dataset.opening;
@@ -344,6 +394,7 @@ function tabsOverflow() {
 // go only when the tabs fit in it. Nothing is moved otherwise, so a strip
 // being scrolled is not stopped by a state that arrives meanwhile.
 function fitTabScroll() {
+  if (els.tabs.classList.contains("close-glide")) return;
   const shownNow = !els.tabsLeft.classList.contains("hidden");
   const room = shownNow ? els.tabsLeft.offsetWidth + els.tabsRight.offsetWidth : 0;
   const needed = els.tabs.scrollWidth > els.tabs.clientWidth + room + 1;

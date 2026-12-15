@@ -44,7 +44,9 @@ body.page-newtab {
   letter-spacing: -0.02em;
 }
 .nt-search {
+  /* The entrance animation gives each hero child its own stacking context. */
   position: relative;
+  z-index: 5;
   width: min(640px, 100%);
 }
 .nt-search-box {

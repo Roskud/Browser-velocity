@@ -831,3 +831,20 @@ test("error page: without a number the answer keeps the general words, and the d
   await expect(page.locator("dl dd.mono")).toHaveText("https://site.example/page");
   expect(errors).toEqual([]);
 });
+
+test("new tab: animated search suggestions stay above shortcut tiles", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const errors = await open(page, "newtab");
+  await page.locator(".nt-input").fill("rust");
+  await expect(page.locator(".nt-suggestion")).toHaveCount(4);
+  await page.evaluate(() => Promise.all(document.querySelector(".nt-search").getAnimations().map(a => a.finished)));
+  const top = await page.evaluate(() => {
+    const tile = document.querySelector(".nt-site").getBoundingClientRect();
+    const list = document.querySelector(".nt-suggestions").getBoundingClientRect();
+    const x = (Math.max(tile.left, list.left) + Math.min(tile.right, list.right)) / 2;
+    const y = (Math.max(tile.top, list.top) + Math.min(tile.bottom, list.bottom)) / 2;
+    return !!document.elementFromPoint(x, y)?.closest(".nt-suggestions");
+  });
+  expect(top).toBe(true);
+  expect(errors).toEqual([]);
+});

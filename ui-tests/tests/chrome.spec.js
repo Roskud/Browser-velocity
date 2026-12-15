@@ -2291,3 +2291,75 @@ test("toolbar follows popup changes from the host, including dismissal", async (
   await expect(page.locator('[aria-expanded="true"]')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("rapid closes start at painted tab bounds and glide the new-tab button", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const errors = await open(page);
+  const delta = await page.evaluate(async (state) => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const tab = id => document.querySelector(`.tab[data-id="${id}"]`);
+    const plus = document.querySelector("#new-tab");
+    const x = node => node.getBoundingClientRect().left;
+    const old = [x(tab(2)), x(tab(3)), x(plus)];
+    state.tabs = state.tabs.filter(t => t.id !== 2);
+    state.active = 3;
+    window.__mock.emit("state", state);
+    await frame();
+    const first = [x(tab(2)), x(tab(3)), x(plus)];
+    for (const node of [tab(3), tab(4), plus]) {
+      const motion = node.getAnimations().find(a => a.effect.getKeyframes().some(k => k.transform));
+      motion.pause();
+      motion.currentTime = 90;
+    }
+    const mid = [x(tab(3)), x(tab(4)), x(plus)];
+    state.tabs = state.tabs.filter(t => t.id !== 3);
+    state.active = 4;
+    window.__mock.emit("state", state);
+    await frame();
+    const second = [x(tab(3)), x(tab(4)), x(plus)];
+    return { old, first, mid, second };
+  }, structuredClone(snapshot));
+  for (let i = 0; i < 3; i++) {
+    expect(Math.abs(delta.first[i] - delta.old[i])).toBeLessThan(1);
+    expect(Math.abs(delta.second[i] - delta.mid[i])).toBeLessThan(1);
+  }
+  expect(delta.mid[0]).toBeGreaterThan(delta.old[0]);
+  expect(delta.mid[0]).toBeLessThan(delta.old[1]);
+  await expect(page.locator(".leaving, .close-glide")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("crowded tabs grow smoothly after a close and stay aligned on state refresh", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const errors = await open(page);
+  const widths = await page.evaluate(async state => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    window.__mock.emit("ui.config", { tab_animations: false });
+    window.__mock.emit("state", state);
+    await frame();
+    window.__mock.emit("ui.config", { tab_animations: true });
+    const tab = document.querySelector('.tab[data-id="102"]');
+    const width = () => tab.getBoundingClientRect().width;
+    const before = width();
+    state.tabs.splice(5, 1);
+    window.__mock.emit("state", state);
+    await frame();
+    const start = width();
+    const animation = tab.getAnimations().find(a => a.effect.getKeyframes().some(k => k.transform));
+    animation.pause();
+    animation.currentTime = animation.effect.getTiming().duration / 2;
+    const mid = width();
+    state.tabs[2].title = "Updated";
+    window.__mock.emit("state", state);
+    await frame();
+    const refreshed = width();
+    animation.finish();
+    return { before, start, mid, refreshed, final: width() };
+  }, manyTabs(12, 2));
+  expect(Math.abs(widths.start - widths.before)).toBeLessThan(0.5);
+  expect(widths.mid).toBeGreaterThan(widths.before);
+  expect(widths.mid).toBeLessThan(widths.final);
+  expect(widths.refreshed).toBeCloseTo(widths.mid, 1);
+  await expect(page.locator(".close-glide, .leaving")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
