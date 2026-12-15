@@ -63,6 +63,21 @@ pub fn for_url(url: &str) -> Option<&'static str> {
     {
         return Some(ADFOX);
     }
+    if (host_is("yastatic.net")
+        && (path.ends_with("/adsdk.js") || path.ends_with("/video-ad-sdk.js")))
+        || (host_is("an.yandex.ru") && matches!(path, "/system/adsdk.js" | "/system/video-ad.js"))
+        || (host_is("yandex.ru")
+            && matches!(path, "/ads/system/adsdk.js" | "/ads/system/video-ad.js"))
+    {
+        return Some(YANDEX_VIDEO_AD);
+    }
+    if (host_is("ad.mail.ru") || host_is("r.mradx.net"))
+        && (path.ends_with("/rbadman-html5.min.js")
+            || path.ends_with("/rbadman-html5.js")
+            || path.ends_with("/rbadman.js"))
+    {
+        return Some(RBADMAN);
+    }
     if (host_is("top-fwz1.mail.ru") || host_is("top.mail.ru")) && path == "/js/code.js" {
         return Some(TOP_MAIL_RU);
     }
@@ -328,6 +343,101 @@ const ADFOX: &str = r#"(function () {
   for (var i = 0; i < existing.length; i++) run(existing[i]);
 })();"#;
 
+/// `yastatic.net/*/adsdk.js` and `an.yandex.ru/system/adsdk.js`: Yandex Video
+/// Ad SDK used by Kinopoisk, Ivi, Rutube, Okko, MatchTV, and other players.
+/// Rejecting ad loads immediately lets players jump straight to the video.
+const YANDEX_VIDEO_AD: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  var emptyLoader = {
+    loadAd: function () { return Promise.reject(new Error('No ads')); },
+    load: function () { return Promise.reject(new Error('No ads')); },
+    destroy: noop
+  };
+  var emptyController = {
+    start: noop, stop: noop, pause: noop, resume: noop, destroy: noop,
+    subscribe: noop, unsubscribe: noop, on: noop, off: noop,
+    setVolume: noop, getVolume: function () { return 0; },
+    getAdState: function () { return 'finished'; }
+  };
+  var loadModule = function (name) {
+    if (name === 'AdLoader') {
+      return Promise.resolve({ create: function () { return emptyLoader; } });
+    }
+    if (name === 'AdController') {
+      return Promise.resolve({ create: function () { return emptyController; } });
+    }
+    return Promise.resolve({ create: function (cfg) { return cfg || {}; } });
+  };
+  var create = function (opts) {
+    if (opts && typeof opts === 'object') {
+      var cb = typeof opts.onError === 'function' ? opts.onError
+        : typeof opts.onComplete === 'function' ? opts.onComplete
+        : typeof opts.onFinished === 'function' ? opts.onFinished : null;
+      if (cb) setTimeout(function () { try { cb(); } catch (e) {} }, 0);
+    }
+    return emptyController;
+  };
+  window.ya = window.ya || {};
+  window.ya.videoAd = window.ya.videoAd || {
+    loadModule: loadModule,
+    create: create,
+    VERSION: '1.0'
+  };
+  window.Ya = window.Ya || {};
+  window.Ya.VideoAd = window.Ya.VideoAd || window.ya.videoAd;
+  var run = function (fn) { if (typeof fn === 'function') { try { fn(); } catch (e) {} } };
+  var queued = Array.isArray(window.yaVideoAdCb) ? window.yaVideoAdCb.slice() : [];
+  var cb = window.yaVideoAdCb = [];
+  cb.push = function () {
+    for (var i = 0; i < arguments.length; i++) run(arguments[i]);
+    return cb.length;
+  };
+  for (var i = 0; i < queued.length; i++) run(queued[i]);
+})();"#;
+
+/// `ad.mail.ru/static/admanhtml/rbadman-html5.min.js`: VK / myTarget / Mail.Ru
+/// pre-roll video ad SDK. Reporting no ads right away lets the player begin
+/// playback immediately without waiting for timeouts.
+const RBADMAN: &str = r#"(function () {
+  'use strict';
+  var noop = function () {};
+  function AdmanHTML() {
+    this._noAds = null;
+    this._completed = null;
+    this._error = null;
+    this._fired = false;
+  }
+  AdmanHTML.prototype = {
+    _finish: function () {
+      if (this._fired) return;
+      this._fired = true;
+      var fn = this._noAds || this._completed || this._error;
+      if (typeof fn === 'function') {
+        setTimeout(function () { try { fn(); } catch (e) {} }, 0);
+      }
+    },
+    onReady: function () { return this; },
+    onStarted: function () { return this; },
+    onPaused: function () { return this; },
+    onResumed: function () { return this; },
+    onSkipped: function () { return this; },
+    onCompleted: function (fn) { this._completed = fn; return this; },
+    onNoAds: function (fn) { this._noAds = fn; return this; },
+    onError: function (fn) { this._error = fn; return this; },
+    start: function () { this._finish(); return this; },
+    stop: noop,
+    skip: noop,
+    pause: noop,
+    resume: noop,
+    resize: noop,
+    setVolume: noop,
+    destroy: noop
+  };
+  AdmanHTML.create = function () { return new AdmanHTML(); };
+  window.AdmanHTML = window.AdmanHTML || AdmanHTML;
+})();"#;
+
 /// `top-fwz1.mail.ru/js/code.js` (VK Pixel / Top.Mail.Ru): keeps `_tmr` queue
 /// callers working without sending telemetry.
 const TOP_MAIL_RU: &str = r#"(function () {
@@ -404,6 +514,22 @@ mod tests {
             assert_eq!(for_url(url), Some(ADFOX), "{url}");
         }
         for url in [
+            "https://yastatic.net/pcode/media/adsdk.js",
+            "https://yastatic.net/partner-code-bundles/12345/video-ad-sdk.js",
+            "https://an.yandex.ru/system/adsdk.js",
+            "https://yandex.ru/ads/system/adsdk.js",
+            "https://yandex.ru/ads/system/video-ad.js",
+        ] {
+            assert_eq!(for_url(url), Some(YANDEX_VIDEO_AD), "{url}");
+        }
+        for url in [
+            "https://ad.mail.ru/static/admanhtml/rbadman-html5.min.js",
+            "https://ad.mail.ru/static/admanhtml/rbadman-html5.js",
+            "https://r.mradx.net/img/admanhtml/rbadman.js",
+        ] {
+            assert_eq!(for_url(url), Some(RBADMAN), "{url}");
+        }
+        for url in [
             "https://top-fwz1.mail.ru/js/code.js",
             "https://top.mail.ru/js/code.js",
         ] {
@@ -445,6 +571,8 @@ mod tests {
             GOOGLE_IMA,
             GOOGLE_GPT,
             ADFOX,
+            YANDEX_VIDEO_AD,
+            RBADMAN,
             TOP_MAIL_RU,
             FB_EVENTS,
         ] {
