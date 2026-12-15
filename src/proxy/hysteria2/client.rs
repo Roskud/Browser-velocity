@@ -36,6 +36,8 @@ const AUTH_PADDING: (usize, usize) = (256, 2048);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// A connection that hears nothing for this long is closed.
 const IDLE: Duration = Duration::from_secs(60);
+/// Delay before racing the next resolved server address (Happy Eyeballs).
+const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 
 /// A connection that has proved the password, and what keeps it authenticated.
 struct Session {
@@ -321,13 +323,98 @@ async fn open_stream(
     Ok((send, recv))
 }
 
+/// Closes an endpoint cleanly if a racing QUIC attempt is cancelled or fails.
+struct EndpointGuard(Option<quinn::Endpoint>);
+
+impl EndpointGuard {
+    fn take(mut self) -> quinn::Endpoint {
+        self.0.take().expect("endpoint guard taken once")
+    }
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.0.take() {
+            endpoint.close(0u32.into(), b"");
+        }
+    }
+}
+
+/// Races QUIC connections across resolved addresses with a short stagger
+/// (Happy Eyeballs), closing any losing UDP endpoints immediately.
+async fn connect_quic_first(
+    addrs: Vec<SocketAddr>,
+    client: quinn::ClientConfig,
+    server_name: &str,
+    timeout: Duration,
+) -> Result<(quinn::Endpoint, quinn::Connection), ConnectError> {
+    let server_name = server_name.to_string();
+    let race = async move {
+        let mut pending = addrs.into_iter();
+        let mut attempts: tokio::task::JoinSet<
+            Result<(quinn::Endpoint, quinn::Connection), ConnectError>,
+        > = tokio::task::JoinSet::new();
+        let mut last_error =
+            ConnectError::proxy(FailureKind::Dns, "the server's address has no IP address");
+        loop {
+            if let Some(remote) = pending.next() {
+                let client = client.clone();
+                let name = server_name.clone();
+                attempts.spawn(async move {
+                    let bind = match remote {
+                        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+                    };
+                    let endpoint = quinn::Endpoint::client(bind).map_err(|err| {
+                        ConnectError::proxy(
+                            FailureKind::Io,
+                            format!("the UDP socket could not be opened: {err}"),
+                        )
+                    })?;
+                    let guard = EndpointGuard(Some(endpoint));
+                    let connecting = guard
+                        .0
+                        .as_ref()
+                        .expect("endpoint present")
+                        .connect_with(client, remote, &name)
+                        .map_err(|err| {
+                            ConnectError::proxy(
+                                FailureKind::Tls,
+                                format!("the connection could not start: {err}"),
+                            )
+                        })?;
+                    let connection = connecting.await.map_err(handshake_error)?;
+                    Ok((guard.take(), connection))
+                });
+            } else if attempts.is_empty() {
+                return Err(last_error);
+            }
+            let more = pending.len() > 0;
+            tokio::select! {
+                joined = attempts.join_next() => match joined {
+                    Some(Ok(Ok(pair))) => {
+                        attempts.abort_all();
+                        return Ok(pair);
+                    }
+                    Some(Ok(Err(err))) => last_error = err,
+                    Some(Err(_)) | None => {}
+                },
+                _ = tokio::time::sleep(ATTEMPT_STAGGER), if more => {}
+            }
+        }
+    };
+    tokio::time::timeout(timeout, race).await.map_err(|_| {
+        ConnectError::proxy(FailureKind::Timeout, "the server did not answer in time")
+    })?
+}
+
 /// Makes a QUIC connection to the server and proves the password on it.
 async fn dial(
     config: &Hysteria2Config,
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<Session, ConnectError> {
-    let remote = tokio::time::timeout(options.connect_timeout, resolve(&config.host, config.port))
+    let remotes = tokio::time::timeout(options.connect_timeout, resolve(&config.host, config.port))
         .await
         .map_err(|_| {
             ConnectError::proxy(
@@ -336,38 +423,13 @@ async fn dial(
             )
         })??;
     let client = client_config(config, tls)?;
-    let bind = match remote {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let endpoint = quinn::Endpoint::client(bind).map_err(|err| {
-        ConnectError::proxy(
-            FailureKind::Io,
-            format!("the UDP socket could not be opened: {err}"),
-        )
-    })?;
-    let connecting = endpoint
-        .connect_with(client, remote, &config.server_name)
-        .map_err(|err| {
-            ConnectError::proxy(
-                FailureKind::Tls,
-                format!("the connection could not start: {err}"),
-            )
-        })?;
-    let connection = match tokio::time::timeout(options.connect_timeout, connecting).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(err)) => {
-            endpoint.close(0u32.into(), b"");
-            return Err(handshake_error(err));
-        }
-        Err(_) => {
-            endpoint.close(0u32.into(), b"");
-            return Err(ConnectError::proxy(
-                FailureKind::Timeout,
-                "the server did not answer in time",
-            ));
-        }
-    };
+    let (endpoint, connection) = connect_quic_first(
+        remotes,
+        client,
+        &config.server_name,
+        options.connect_timeout,
+    )
+    .await?;
 
     let negotiate = async {
         let (mut driver, mut requests) =
@@ -480,11 +542,34 @@ fn padding_header() -> Result<HeaderValue, ConnectError> {
     })
 }
 
-/// The address of the server: an IPv4 one if there is one, else the first.
-async fn resolve(host: &str, port: u16) -> Result<SocketAddr, ConnectError> {
+/// Interleaves IPv4 and IPv6 addresses (preferring IPv4 first) while
+/// removing duplicates so one unreachable family never blocks the other.
+fn interleave_addresses(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut unique = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+        }
+    }
+    let (v4, v6): (Vec<_>, Vec<_>) = unique.into_iter().partition(|a| a.is_ipv4());
+    let mut ordered = Vec::with_capacity(v4.len() + v6.len());
+    let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
+    loop {
+        let (a, b) = (v4.next(), v6.next());
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        ordered.extend(a);
+        ordered.extend(b);
+    }
+    ordered
+}
+
+/// The resolved addresses of the server, interleaved IPv4/IPv6 for failover.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectError> {
     let bare = unbracket_host(host);
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
         .await
@@ -495,14 +580,15 @@ async fn resolve(host: &str, port: u16) -> Result<SocketAddr, ConnectError> {
             )
         })?
         .collect();
-    addresses
-        .iter()
-        .find(|address| address.is_ipv4())
-        .or(addresses.first())
-        .copied()
-        .ok_or_else(|| {
-            ConnectError::proxy(FailureKind::Dns, "the server's address has no IP address")
-        })
+    let ordered = interleave_addresses(addresses);
+    if ordered.is_empty() {
+        Err(ConnectError::proxy(
+            FailureKind::Dns,
+            "the server's address has no IP address",
+        ))
+    } else {
+        Ok(ordered)
+    }
 }
 
 /// The QUIC settings for the server: TLS 1.3 over `h3`, and the certificate
@@ -647,13 +733,28 @@ mod tests {
     #[tokio::test]
     async fn resolve_accepts_bracketed_ipv6_and_ip_literals() {
         let v6 = resolve("[::1]", 8443).await.unwrap();
-        assert_eq!(v6, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443));
+        assert_eq!(
+            v6,
+            vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443)]
+        );
         let v6_bare = resolve("::1", 443).await.unwrap();
         assert_eq!(
             v6_bare,
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)
+            vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)]
         );
         let v4 = resolve("127.0.0.1", 443).await.unwrap();
-        assert_eq!(v4, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443));
+        assert_eq!(
+            v4,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)]
+        );
+
+        let a4: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let b4: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let a6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let b6: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        assert_eq!(
+            interleave_addresses(vec![a6, b6, a4, a6, b4, a4]),
+            vec![a4, a6, b4, b6]
+        );
     }
 }
