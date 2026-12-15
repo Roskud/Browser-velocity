@@ -7,6 +7,7 @@ import {
   confirmDialog,
   dialog,
   emptyState,
+  emptySearch,
   link,
   menuButton,
   openUrl,
@@ -271,7 +272,7 @@ function render() {
   // (once there is anything in it).
   const extra = !found && current && current.id === 1 ? tree.filter((node) => node.id === 2 && (node.children || []).length > 0) : [];
   if (items.length === 0 && extra.length === 0) {
-    mount(list, found ? emptyState("search", t("bm.no_match"), "") : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
+    mount(list, found ? emptySearch(t("bm.no_match"), search, runSearch) : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
     mount(
       list,

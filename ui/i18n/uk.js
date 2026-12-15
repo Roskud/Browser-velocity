@@ -1647,7 +1647,7 @@ export default {
   "hist.delete_selected.text#few": "{n} відвідування буде видалено з історії.",
   "hist.delete_selected.text#many": "{n} відвідувань буде видалено з історії.",
   "hist.delete_selected.text#other": "{n} відвідувань буде видалено з історії.",
-  "hist.reset_search": "Скинути пошук",
+  "common.reset_search": "Скинути пошук",
   "hist.no_match": "В історії нічого не знайдено",
   "hist.empty.title": "Історія поки порожня",
   "hist.empty.text": "Тут з’являються відвідані сторінки. Приватні вікна нічого не залишають.",

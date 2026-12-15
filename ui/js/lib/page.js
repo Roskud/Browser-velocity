@@ -601,6 +601,19 @@ export function emptyState(iconName, headline, text) {
   return h("div.empty-state", icon(iconName), h("div.headline", { text: headline }), text ? h("div", { text }) : null);
 }
 
+export function emptySearch(headline, input, refresh) {
+  const state = emptyState("search", headline, "");
+  state.appendChild(h("button.btn.small", {
+    text: t("common.reset_search"),
+    onclick: () => {
+      input.value = "";
+      input.focus();
+      refresh();
+    },
+  }));
+  return state;
+}
+
 export function notice(kind, content, action) {
   return h(
     "div.notice",

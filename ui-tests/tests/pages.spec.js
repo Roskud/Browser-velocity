@@ -1258,3 +1258,23 @@ test("history: removing the entire first page reveals older visits", async ({ pa
   await expect(page.locator(".list-item")).toContainText("Docs.rs");
   expect(errors).toEqual([]);
 });
+
+for (const [name, command] of [["bookmarks", "bookmarks.search"], ["downloads", "downloads.list"]]) {
+  test(name + ": empty search restores the full list and keyboard focus", async ({ page }) => {
+    const errors = await open(page, name);
+    const input = page.getByRole("searchbox");
+    await expect(page.locator(".list-item").first()).toBeVisible();
+    await page.evaluate(key => { window.__mock.fixtures[key] = []; }, command);
+    await input.fill("not-found");
+    if (name === "downloads") await expect(page.locator('[data-action="clear"]')).toBeHidden();
+    const reset = page.getByRole("button", { name: "Clear search" });
+    await expect(reset).toBeVisible();
+    await page.evaluate(([key, data]) => { window.__mock.fixtures[key] = data; }, [command, defaults[command]]);
+    await reset.click();
+    await expect(input).toHaveValue("");
+    await expect(input).toBeFocused();
+    await expect(page.locator(".list-item").first()).toBeVisible();
+    if (name === "downloads") await expect(page.locator('[data-action="clear"]')).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+}

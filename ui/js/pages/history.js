@@ -3,7 +3,7 @@ import { call } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import { dayKey, dayLabel, formatTime } from "../lib/format.js";
-import { initPage, confirmDialog, dialog, emptyState, link, menuButton, select, showError, toast } from "../lib/page.js";
+import { initPage, confirmDialog, dialog, emptyState, emptySearch, link, menuButton, select, showError, toast } from "../lib/page.js";
 
 await initPage("page.history");
 
@@ -159,18 +159,8 @@ function render() {
   renderBulkBar();
   if (visits.length === 0) {
     const state = query
-      ? emptyState("search", t("hist.no_match"), "")
+      ? emptySearch(t("hist.no_match"), search, () => load(true))
       : emptyState("history", t("hist.empty.title"), t("hist.empty.text"));
-    if (query) {
-      state.appendChild(h("button.btn.small", {
-        text: t("hist.reset_search"),
-        onclick: () => {
-          search.value = "";
-          search.focus();
-          load(true);
-        },
-      }));
-    }
     mount(list, state);
   } else {
     const nodes = [];

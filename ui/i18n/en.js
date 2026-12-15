@@ -1640,7 +1640,7 @@ export default {
   "hist.delete_selected.text#few": "{n} visits will be removed from history.",
   "hist.delete_selected.text#many": "{n} visits will be removed from history.",
   "hist.delete_selected.text#other": "{n} visits will be removed from history.",
-  "hist.reset_search": "Clear search",
+  "common.reset_search": "Clear search",
   "hist.no_match": "Nothing in history matches",
   "hist.empty.title": "No history yet",
   "hist.empty.text": "Pages you visit appear here. Private windows leave nothing behind.",

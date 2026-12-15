@@ -3,7 +3,7 @@ import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { fileBadge, finalizing, reconcileDownloads, stateLine } from "../lib/download-state.js";
-import { initPage, confirmDialog, emptyState, showError, toast } from "../lib/page.js";
+import { initPage, confirmDialog, emptyState, emptySearch, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
 
@@ -18,6 +18,7 @@ const list = h("div.list.downloads");
 const clear = h(
   "button.btn",
   {
+    hidden: true,
     attrs: { "data-action": "clear" },
     onclick: async () => {
       try {
@@ -34,11 +35,18 @@ const clear = h(
 const search = h("input.input", {
   type: "search",
   placeholder: t("dl.search"),
-  oninput: debounce(() => {
-    query = search.value.trim();
-    load();
-  }, 180),
+  attrs: { "aria-label": t("dl.search") },
+  oninput: () => {
+    clear.hidden = true;
+    delayedSearch();
+  },
 });
+const delayedSearch = debounce(applySearch, 180);
+
+function applySearch() {
+  query = search.value.trim();
+  load();
+}
 
 mount(
   document.getElementById("app"),
@@ -199,7 +207,7 @@ function render() {
     shownOrder = "";
     mount(
       list,
-      query ? emptyState("search", t("dl.no_match"), "") : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
+      query ? emptySearch(t("dl.no_match"), search, applySearch) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
     const nodes = items.map(rowFor);
@@ -214,7 +222,7 @@ function render() {
     }
   }
   // A search shows part of the list; what "clear" would clear is all of it.
-  if (!query) clear.hidden = !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
+  clear.hidden = !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
   // Progress is polled only while something is running.
   clearTimeout(timer);
   if (items.some((item) => item.state === "in_progress")) timer = setTimeout(requestLoad, 1000);
