@@ -140,6 +140,85 @@ pub struct ExtensionOrder {
 /// `webrtc_guard.js`).
 pub const WEBRTC_GUARD: &str = include_str!("webrtc_guard.js");
 
+/// Passive, event-driven media playback watcher injected into web documents so
+/// CEF tabs report audible playback for the tab speaker indicator and
+/// background-tab lifecycle protection (never touches built-in prototypes and
+/// sends zero messages on silent pages).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const AUDIO_WATCH_SCRIPT: &str = r#"(() => {
+  try {
+    if (location.protocol !== "https:" && location.protocol !== "http:") return;
+    if (window.__velocityAudioWatch) return;
+    Object.defineProperty(window, "__velocityAudioWatch", { value: true });
+    let post = null;
+    const send = (playing) => {
+      try {
+        if (!post) {
+          const bridge = (window.ipc && typeof window.ipc.postMessage === "function")
+            ? window.ipc
+            : (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function" ? window.chrome.webview : null);
+          if (!bridge) return;
+          post = bridge.postMessage.bind(bridge);
+        }
+        post(playing ? '{"velocity_audio":{"playing":true}}' : '{"velocity_audio":{"playing":false}}');
+      } catch (_) {}
+    };
+    const active = new Set();
+    let reported = false;
+    let observer = null;
+    const isAudible = (el) =>
+      !!el &&
+      el.isConnected !== false &&
+      (el.tagName === "AUDIO" || el.tagName === "VIDEO") &&
+      !el.paused &&
+      !el.ended &&
+      !el.muted &&
+      (typeof el.volume !== "number" || el.volume > 0);
+    const sync = () => {
+      for (const el of active) {
+        if (!isAudible(el)) active.delete(el);
+      }
+      const now = active.size > 0;
+      if (now !== reported) {
+        reported = now;
+        send(now);
+      }
+      if (now && !observer && typeof MutationObserver === "function" && document.documentElement) {
+        observer = new MutationObserver(() => sync());
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      } else if (!now && observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    };
+    const onMedia = (e) => {
+      const el = (e && typeof e.composedPath === "function" && e.composedPath()[0]) || (e && e.target);
+      if (!el || (el.tagName !== "AUDIO" && el.tagName !== "VIDEO")) return;
+      if (isAudible(el)) active.add(el);
+      else active.delete(el);
+      sync();
+    };
+    for (const ev of ["playing", "play", "pause", "ended", "emptied", "volumechange", "abort", "error"]) {
+      document.addEventListener(ev, onMedia, true);
+    }
+    window.addEventListener("pagehide", () => {
+      active.clear();
+      if (observer) { observer.disconnect(); observer = null; }
+      if (reported) { reported = false; send(false); }
+    }, true);
+  } catch (_) {}
+})();"#;
+
+/// Parses a media-playback state message emitted by [`AUDIO_WATCH_SCRIPT`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_audio_message(body: &str) -> Option<bool> {
+    match body {
+        r#"{"velocity_audio":{"playing":true}}"# => Some(true),
+        r#"{"velocity_audio":{"playing":false}}"# => Some(false),
+        _ => None,
+    }
+}
+
 pub struct UiSpec {
     pub id: ViewId,
     /// Document inside the UI bundle with its query, e.g. `chrome.html?theme=dark`.

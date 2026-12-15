@@ -7,9 +7,10 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub use super::common::{
-    physical_radius_px, Appearance, ContentSettings, ContentShared, ContentSpec, DataKinds,
-    DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec, Parent, StoredCookie,
-    UiSpec, ViewSink, BACKGROUND, EXTENSION_BACKGROUND, LIGHT_BACKGROUND, WEBRTC_GUARD,
+    parse_audio_message, physical_radius_px, Appearance, ContentSettings, ContentShared,
+    ContentSpec, DataKinds, DownloadAction, ExtensionOrder, ExtensionPlan, ExtensionPopupSpec,
+    Parent, StoredCookie, UiSpec, ViewSink, AUDIO_WATCH_SCRIPT, BACKGROUND, EXTENSION_BACKGROUND,
+    LIGHT_BACKGROUND, WEBRTC_GUARD,
 };
 pub use super::common::{HostError, NetContext, Result};
 
@@ -910,12 +911,40 @@ struct TabState {
     loading: std::cell::Cell<bool>,
     /// The last address CEF announced for the main frame.
     announced: RefCell<String>,
+    /// Frame URLs currently reporting active audio playback (bounded).
+    audible_sources: RefCell<std::collections::HashSet<String>>,
 }
 
 impl TabState {
     /// Release the borrow before a CEF call can re-enter the event handler.
     fn page(&self) -> Option<cef_view::ContentView> {
         self.page.borrow().upgrade()
+    }
+
+    /// Updates active audio playback for `source_url`; returns `Some(audible)`
+    /// only when the tab's aggregate audible state flips.
+    fn update_audible(&self, source_url: &str, playing: bool) -> Option<bool> {
+        const MAX_AUDIBLE_SOURCES: usize = 16;
+        let mut sources = self.audible_sources.borrow_mut();
+        let was_audible = !sources.is_empty();
+        if playing {
+            if sources.len() < MAX_AUDIBLE_SOURCES {
+                sources.insert(source_url.to_string());
+            }
+        } else {
+            sources.remove(source_url);
+        }
+        let now_audible = !sources.is_empty();
+        (now_audible != was_audible).then_some(now_audible)
+    }
+
+    /// Clears all frame audio state on top-level document commit; returns
+    /// whether the tab was previously audible.
+    fn clear_audible(&self) -> bool {
+        let mut sources = self.audible_sources.borrow_mut();
+        let was_audible = !sources.is_empty();
+        sources.clear();
+        was_audible
     }
 }
 
@@ -1268,10 +1297,10 @@ fn create_page_view(
             if spec.settings.password_assist {
                 scripts.push(crate::passwords::assist::page_script(!spec.private));
             }
-            // Link Peek and Smart Selection, for an ordinary tab (not an
-            // extension's window): the script checks itself that it
-            // runs once, in a web page's top frame.
+            // Link Peek, Smart Selection, and passive audio playback reporting
+            // for ordinary web tabs (never injected into extension windows).
             if extension.is_none() {
+                scripts.push(AUDIO_WATCH_SCRIPT.to_string());
                 if let Some(script) = &spec.settings.page_tools {
                     scripts.push(script.clone());
                 }
@@ -1473,6 +1502,11 @@ fn tab_event(
                 zeroize::Zeroize::zeroize(&mut body);
             }
             IpcOutcome::Tool(tool) => sink.send(ViewEvent::PageTool(tool)),
+            IpcOutcome::Audio(playing) => {
+                if let Some(audible) = state.update_audible(&source_url, playing) {
+                    sink.send(ViewEvent::Audio { audible });
+                }
+            }
             IpcOutcome::Trusted => {
                 sink.send(ViewEvent::Ipc { source_url, body });
             }
@@ -1486,6 +1520,9 @@ fn tab_event(
         // it before, for a navigation that may yet be refused): at a
         // commit, and within a page while nothing loads (its history API).
         Cef::Committed(url) => {
+            if state.clear_audible() {
+                sink.send(ViewEvent::Audio { audible: false });
+            }
             *shared.current_url.borrow_mut() = url.clone();
             sink.send(ViewEvent::UrlChanged { url });
         }
@@ -2624,14 +2661,15 @@ fn pick_files(
 enum IpcOutcome {
     Login(crate::passwords::assist::LoginMessage),
     Tool(crate::browser::page_tools::PageTool),
+    Audio(bool),
     Trusted,
     Rejected,
 }
 
 /// Classifies an incoming renderer IPC message: internal pages in the main
 /// frame that the browser opened are trusted; web pages in the main frame
-/// may only report password-assist and page-tools events; subframes cannot
-/// send any.
+/// may report password-assist and page-tools events; any web frame (including
+/// embedded video/music iframes) may report boolean media-playback state.
 fn classify_ipc_message(
     flavor: UrlFlavor,
     attribution: &crate::security::attribution::Attribution,
@@ -2669,6 +2707,11 @@ fn classify_ipc_message(
             Some(tool) => IpcOutcome::Tool(tool),
             None => IpcOutcome::Rejected,
         };
+    }
+    if let Some(playing) = parse_audio_message(body) {
+        if crate::navigation::is_web_url(source_url) {
+            return IpcOutcome::Audio(playing);
+        }
     }
     IpcOutcome::Rejected
 }
@@ -2764,5 +2807,81 @@ mod policy_tests {
             ),
             IpcOutcome::Rejected
         ));
+    }
+
+    #[test]
+    fn audio_watch_ipc_accepts_web_frames_and_tracks_multi_frame_playback() {
+        let attribution = Attribution::new(UrlFlavor::CustomScheme, None);
+        let on = r#"{"velocity_audio":{"playing":true}}"#;
+        let off = r#"{"velocity_audio":{"playing":false}}"#;
+        // Main frame and embedded player iframe are both accepted on web origins.
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://www.ivi.ru/watch/123",
+                true,
+                on,
+            ),
+            IpcOutcome::Audio(true)
+        ));
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://rutube.ru/play/embed/abc",
+                false,
+                off,
+            ),
+            IpcOutcome::Audio(false)
+        ));
+        // Non-web origins and malformed payloads are rejected.
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "file:///C:/test.html",
+                true,
+                on,
+            ),
+            IpcOutcome::Rejected
+        ));
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://example.com/",
+                true,
+                r#"{"velocity_audio":{"playing":"yes"}}"#,
+            ),
+            IpcOutcome::Rejected
+        ));
+
+        let state = super::TabState::default();
+        assert_eq!(
+            state.update_audible("https://site.example/", true),
+            Some(true)
+        );
+        // Duplicate true from same frame does not re-emit.
+        assert_eq!(state.update_audible("https://site.example/", true), None);
+        // Embedded iframe also plays: tab stays audible (no duplicate event).
+        assert_eq!(
+            state.update_audible("https://player.example/embed", true),
+            None
+        );
+        // Main frame pauses while iframe is still playing: tab stays audible.
+        assert_eq!(state.update_audible("https://site.example/", false), None);
+        // Iframe stops: tab transitions to silent.
+        assert_eq!(
+            state.update_audible("https://player.example/embed", false),
+            Some(false)
+        );
+        // Navigation commit clears remaining audible sources.
+        assert_eq!(
+            state.update_audible("https://site.example/", true),
+            Some(true)
+        );
+        assert!(state.clear_audible());
+        assert!(!state.clear_audible());
     }
 }
