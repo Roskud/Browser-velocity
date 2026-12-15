@@ -14,7 +14,33 @@
       const box = video.getBoundingClientRect();
       return box.width > 0 && box.height > 0 ? box.width * box.height : 0;
     };
-    const videos = Array.from(document.querySelectorAll("video")).filter((video) => video.readyState > 0 || video.currentSrc);
+    const found = [];
+    const seen = new Set();
+    const budget = { left: 2000 };
+    const collect = (root) => {
+      if (!root || seen.has(root) || budget.left <= 0) return;
+      seen.add(root);
+      for (const video of root.querySelectorAll("video")) found.push(video);
+      const doc = root.ownerDocument || root;
+      const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (let node = walker.nextNode(); node && budget.left > 0; node = walker.nextNode()) {
+        budget.left -= 1;
+        if (node.shadowRoot) collect(node.shadowRoot);
+        if (node.localName === "iframe" || node.localName === "frame") {
+          try {
+            if (node.contentDocument) collect(node.contentDocument);
+          } catch (_) {}
+        }
+      }
+    };
+    collect(document);
+    for (const root of seen) {
+      if (root.pictureInPictureElement) {
+        await root.exitPictureInPicture();
+        return "closed";
+      }
+    }
+    const videos = found.filter((video) => video.readyState > 0 || video.currentSrc);
     if (!videos.length) return "none";
     // The one playing, else the largest one shown.
     const playing = videos.filter((video) => !video.paused && !video.ended);

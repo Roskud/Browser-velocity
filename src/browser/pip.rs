@@ -59,6 +59,8 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("requestPictureInPicture"));
+        assert!(SCRIPT.contains("node.shadowRoot"));
+        assert!(SCRIPT.contains("contentDocument"));
     }
 
     #[test]

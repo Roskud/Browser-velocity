@@ -7,6 +7,9 @@
     (window.__velocityVolume = { ctx: null, comp: null, nodes: new WeakMap(), base: new WeakMap(), gain: 1, watching: false, armed: false, waking: 0 });
   s.gain = __VELOCITY_GAIN__;
   const ownSource = (el) => {
+    // Widevine/EME protected media outputs silence through Web Audio API;
+    // never hijack its audio pipeline for a >100% boost.
+    if (el.mediaKeys) return false;
     const src = el.currentSrc || el.src;
     if (!src || /^(blob|data|mediastream):/.test(src)) return true;
     try {
@@ -132,14 +135,28 @@
       return "applied";
     }
   };
-  const all = () => Array.from(document.querySelectorAll("video, audio")).map(hook);
+  const collectMedia = (root, out, budget) => {
+    if (!root || budget.left <= 0) return;
+    for (const el of root.querySelectorAll("video, audio")) out.push(el);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node && budget.left > 0; node = walker.nextNode()) {
+      budget.left -= 1;
+      if (node.shadowRoot) collectMedia(node.shadowRoot, out, budget);
+    }
+  };
+  const all = () => {
+    const media = [];
+    collectMedia(document, media, { left: 2000 });
+    return media.map(hook);
+  };
   if (!s.watching) {
     s.watching = true;
     for (const ev of ["play", "playing", "loadedmetadata", "canplay"]) {
       document.addEventListener(
         ev,
         (e) => {
-          if (e.target instanceof HTMLMediaElement && (s.gain !== 1 || s.nodes.has(e.target))) hook(e.target);
+          const target = (typeof e.composedPath === "function" && e.composedPath()[0]) || e.target;
+          if (target instanceof HTMLMediaElement && (s.gain !== 1 || s.nodes.has(target))) hook(target);
         },
         true
       );

@@ -108,6 +108,8 @@ mod tests {
         let script = script(50);
         assert!(script.contains("if (s.gain <= 1) {"));
         assert!(script.contains("setOwnVolume(el, s.gain)"));
+        assert!(script.contains("if (el.mediaKeys) return false;"));
+        assert!(script.contains("node.shadowRoot"));
         // A start of the audio context the engine refused is asked again
         // at the user's first click or key.
         assert!(script.contains(r#"["pointerdown", "keydown", "touchend"]"#));

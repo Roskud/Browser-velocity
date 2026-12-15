@@ -115,3 +115,27 @@ test("running the script again only changes the level (one watcher, one set of l
     )
     .toBeCloseTo(0.5, 2);
 });
+
+test("DRM media with mediaKeys is never routed into Web Audio and Shadow DOM media is adjusted", async ({ page }) => {
+  await audioPage(page);
+  await page.evaluate(() => {
+    const audio = document.querySelector("audio");
+    Object.defineProperty(audio, "mediaKeys", { value: {}, configurable: true });
+    const host = document.createElement("div");
+    host.id = "shadow-host";
+    const shadow = host.attachShadow({ mode: "open" });
+    const inner = audio.cloneNode();
+    shadow.appendChild(inner);
+    document.body.appendChild(host);
+  });
+  expect(await page.evaluate(script(50))).toBe("applied");
+  expect(
+    await page.evaluate(() => document.getElementById("shadow-host").shadowRoot.querySelector("audio").volume)
+  ).toBeCloseTo(0.5, 5);
+  await page.evaluate(() => {
+    const host = document.getElementById("shadow-host");
+    host.remove();
+  });
+  expect(await page.evaluate(script(200))).toBe("cross");
+  expect(await page.evaluate(() => window.__velocityVolume.nodes.has(document.querySelector("audio")))).toBe(false);
+});
