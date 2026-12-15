@@ -29,13 +29,15 @@ function matchCost(text, word) {
   return best;
 }
 
-export function rankEntries(entries, words) {
+export function rankEntries(entries, words, fields = new WeakMap()) {
   if (!words.length) return entries;
   const hits = [];
   for (const entry of entries) {
-    const item = entry.tab || entry.item;
-    const title = fold(item.title);
-    const url = fold(item.url);
+    if (!fields.has(entry)) {
+      const item = entry.tab || entry.item;
+      fields.set(entry, { title: fold(item.title), url: fold(item.url) });
+    }
+    const { title, url } = fields.get(entry);
     let cost = 0;
     let fuzzy = false;
     for (const word of words) {

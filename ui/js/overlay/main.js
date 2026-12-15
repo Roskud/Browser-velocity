@@ -1010,10 +1010,23 @@ const views = {
         openPage(entry.item.url, event && event.ctrlKey ? "background" : "foreground");
       }
     };
-    const row = (entry, index) => {
+    // A popup owns an immutable snapshot. Reuse its buttons and listeners
+    // while filtering, without retaining results from previous history queries.
+    const buttons = new WeakMap();
+    const fields = new WeakMap();
+    const domain = (url) => {
+      try {
+        const parsed = new URL(url);
+        return ["https:", "http:"].includes(parsed.protocol) ? parsed.hostname : "";
+      } catch {
+        return "";
+      }
+    };
+    const row = (entry) => {
+      if (buttons.has(entry)) return buttons.get(entry);
       const data = entry.kind === "history" ? entry.item : entry.tab;
       const isCurrent = entry.kind === "open" && data.id !== undefined && data.id === active;
-      const hintText = isCurrent ? t("tab_search.current") : entry.kind === "history" && data.host ? data.host : "";
+      const hintText = isCurrent ? t("tab_search.current") : data.host || (data.title && data.url ? domain(data.url) : "");
       const lead =
         entry.kind === "open"
           ? favicon(null, data.title || data.url)
@@ -1023,10 +1036,8 @@ const views = {
       const button = h(
         "button.menu-item",
         {
-          id: `tab-search-opt-${index}`,
-          class: index === selected ? "selected" : "",
           title: data.url || "",
-          attrs: { role: "option", "aria-selected": String(index === selected), tabindex: "-1" },
+          attrs: { role: "option", tabindex: "-1" },
         },
         lead,
         h("span.label", { text: data.title || data.url || t("tab.untitled") }),
@@ -1038,6 +1049,7 @@ const views = {
           if (event.button === 1) openPage(entry.item.url, "background");
         });
       }
+      buttons.set(entry, button);
       return button;
     };
     const selectOption = (index) => {
@@ -1052,33 +1064,61 @@ const views = {
       input.setAttribute("aria-activedescendant", next.id);
       next.scrollIntoView({ block: "nearest" });
     };
-    const draw = () => {
+    const draw = (appendHistory = false) => {
       const words = searchWords(input.value);
-      const openMatches = rankEntries(openEntries, words);
-      const closedMatches = rankEntries(closedEntries, words);
-      const historyMatches = words.length ? rankEntries(historyEntries, words).slice(0, 10) : [];
-      found = [...openMatches, ...closedMatches, ...historyMatches];
+      const historyMatches = words.length ? rankEntries(historyEntries, words, fields).slice(0, 10) : [];
+      // A late history reply only extends the local results. Keep their DOM
+      // and the user's scroll position, even when selection is off screen.
+      const start = appendHistory ? found.length : 0;
+      if (start) {
+        if (!historyMatches.length) return;
+        found.push(...historyMatches);
+      } else {
+        const openMatches = rankEntries(openEntries, words, fields);
+        const closedMatches = rankEntries(closedEntries, words, fields);
+        found = [...openMatches, ...closedMatches, ...historyMatches];
+      }
       selected = Math.min(selected, Math.max(0, found.length - 1));
-      options = found.map(row);
+      const next = found.slice(start).map(row);
+      const unchanged = !start && next.length > 0 && next.length === options.length &&
+        next.every((button, index) => button === options[index]);
+      if (start) options.push(...next);
+      else options = next;
+      next.forEach((button, offset) => {
+        const index = start + offset;
+        if (!unchanged) button.id = `tab-search-opt-${index}`;
+        if (button.getAttribute("aria-selected") !== String(index === selected)) {
+          button.classList.toggle("selected", index === selected);
+          button.setAttribute("aria-selected", String(index === selected));
+        }
+      });
       if (!found.length) {
         input.removeAttribute("aria-activedescendant");
         mount(list, h("div.empty", { text: t("tab_search.none") }));
-      } else {
+      } else if (!unchanged) {
         const rows = [];
-        found.forEach((entry, index) => {
+        next.forEach((button, offset) => {
+          const index = start + offset;
+          const entry = found[index];
           const prev = index > 0 ? found[index - 1] : null;
           if (entry.kind === "closed" && (!prev || prev.kind !== "closed")) {
             rows.push(h("div.menu-title", { text: t("tab_search.closed"), attrs: { role: "presentation" } }));
           } else if (entry.kind === "history" && (!prev || prev.kind !== "history")) {
             rows.push(h("div.menu-title", { text: t("menu.history"), attrs: { role: "presentation" } }));
           }
-          rows.push(options[index]);
+          rows.push(button);
         });
-        mount(list, rows);
+        if (start) list.append(...rows);
+        else mount(list, rows);
+      }
+      if (!start && found.length) {
         input.setAttribute("aria-activedescendant", `tab-search-opt-${selected}`);
         options[selected].scrollIntoView({ block: "nearest" });
       }
-      if (shown) reportSize();
+      if (shown && current === mine && !unchanged) {
+        const rect = popup.getBoundingClientRect();
+        if (`${Math.ceil(rect.width)}x${Math.ceil(rect.height)}` !== current.measured) reportSize();
+      }
     };
     const refreshHistory = async () => {
       if (isPrivate || querying || current !== mine) return;
@@ -1108,7 +1148,7 @@ const views = {
       }
       if (!next.length) return;
       historyEntries = next;
-      draw();
+      draw(true);
     };
     input.addEventListener("input", () => {
       selected = 0;
@@ -1137,6 +1177,7 @@ const views = {
         const entry = found[selected];
         if (entry && entry.kind === "open") {
           event.preventDefault();
+          if (event.repeat) return;
           send("tabs.close", { id: entry.tab.id });
           openEntries = openEntries.filter((e) => e.tab.id !== entry.tab.id);
           draw();

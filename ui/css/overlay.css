@@ -128,6 +128,20 @@ html[data-surfaces="on"] .popup {
   max-height: 420px;
   overflow-y: auto;
 }
+.tab-search-list > .menu-title,
+.tab-search-list > .menu-item {
+  flex-shrink: 0;
+}
+.tab-search-list > .menu-item {
+  height: 34px;
+}
+.tab-search-list > .menu-item.selected {
+  box-shadow: inset 3px 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, var(--bg-3));
+}
+.tab-search-list > .menu-item.selected .hint {
+  color: var(--text-2);
+}
 .tab-search-list .menu-item .label {
   white-space: nowrap;
   overflow: hidden;

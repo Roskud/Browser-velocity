@@ -2473,3 +2473,46 @@ test("the main menu zoom percentage resets zoom without closing the menu", async
   expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("tab search keeps readable rows and reuses buttons across filtering and history", async ({ page }) => {
+  const tabs = Array.from({ length: 200 }, (_, id) => ({
+    id, title: id === 0 ? "Unique project notes" : "Project notes", url: "https://team" + id + ".example/docs",
+  }));
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { tabs, active: 199 },
+    "history.query": [{ title: "Docs archive", url: "https://archive.example/docs" }],
+  });
+  const rows = page.getByRole("option");
+  const input = page.getByRole("combobox");
+  await expect(rows).toHaveCount(200);
+  expect((await rows.first().boundingBox()).height).toBeGreaterThanOrEqual(32);
+  await expect(rows.first()).toContainText("team0.example");
+  const first = await rows.first().elementHandle();
+  await input.evaluate(field => {
+    field.value = "docs";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector(".tab-search-list").scrollTop = 500;
+  });
+  await expect(rows).toHaveCount(201);
+  expect(await page.locator(".tab-search-list").evaluate(list => list.scrollTop)).toBe(500);
+  expect(await first.evaluate(el => el.isConnected)).toBe(true);
+  await input.press("End");
+  await expect(rows.last()).toBeInViewport();
+  await input.fill("unique");
+  await expect(rows).toHaveCount(1);
+  expect(await first.evaluate(el => el.isConnected)).toBe(true);
+  await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-0");
+  expect(errors).toEqual([]);
+});
+
+test("holding Delete in tab search closes only one tab per press", async ({ page }) => {
+  await openPopup(page, "tab_search");
+  await page.keyboard.down("Delete");
+  await page.keyboard.down("Delete");
+  await page.keyboard.up("Delete");
+  await expect(page.getByRole("option")).toHaveCount(3);
+  await page.keyboard.press("Delete");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  expect(await page.evaluate(() => window.__mock.count("tabs.close"))).toBe(2);
+});
