@@ -480,3 +480,23 @@ test("an extension popup resolves the active browser tab via pendingUrl or hash-
   expect(pendingMatch).toHaveLength(1);
   expect(pendingMatch[0].id).toBe(22);
 });
+
+test("per-tab action badges fall back to pendingUrl while a tab is navigating", async () => {
+  const ext = extension();
+  const host = bridge(ext, (call, answer) => answer(call.id, { value: null }));
+  const background = ext.part(ORIGIN + "velocity/background.js", {
+    chrome: {
+      tabs: {
+        get: (id, callback) => setTimeout(() => callback({ id, url: "", pendingUrl: "https://kinopoisk.ru/film/1" })),
+      },
+      action: { setBadgeText: (_details, callback) => setTimeout(() => callback && callback()) },
+    },
+  });
+  background.run(SHIM);
+  await background.chrome.action.setBadgeText({ tabId: 7, text: "4" });
+  expect(host.calls).toHaveLength(1);
+  expect(host.calls[0]).toMatchObject({
+    method: "action.setBadgeText",
+    args: [{ tabId: 7, text: "4", __velocityPage: "https://kinopoisk.ru/film/1" }],
+  });
+});

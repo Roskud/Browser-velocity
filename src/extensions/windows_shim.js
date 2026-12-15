@@ -437,14 +437,16 @@
   function pageOf(tabId) {
     const engineTabs = api.tabs;
     if (typeof tabId !== "number" || !engineTabs || typeof engineTabs.get !== "function") return Promise.resolve("");
+    const tabUrl = (tab) =>
+      (tab && ((typeof tab.url === "string" && tab.url) || (typeof tab.pendingUrl === "string" && tab.pendingUrl))) || "";
     return new Promise((resolve) => {
       try {
         const result = engineTabs.get(tabId, (tab) => {
           void api.runtime.lastError;
-          resolve(tab && typeof tab.url === "string" ? tab.url : "");
+          resolve(tabUrl(tab));
         });
         if (result && typeof result.then === "function") {
-          result.then((tab) => resolve(tab && typeof tab.url === "string" ? tab.url : ""), () => resolve(""));
+          result.then((tab) => resolve(tabUrl(tab)), () => resolve(""));
         }
       } catch (error) {
         resolve("");
