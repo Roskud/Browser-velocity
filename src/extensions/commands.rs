@@ -403,6 +403,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         .iter()
         .map(|extension| {
             let mut value = serde_json::to_value(extension).unwrap_or(Value::Null);
+            value["files_missing"] = json!(core_state.missing.contains(&extension.id));
             value["problem"] = core_state
                 .problems
                 .get(&extension.id)
@@ -411,12 +412,16 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
             value
         })
         .collect();
+    // Only extensions with loadable files can benefit from restarting.
+    let ready = installed
+        .iter()
+        .any(|ext| ext.enabled && !core_state.missing.contains(&ext.id));
     json!({
         "supported": cfg!(windows),
         "running": core_state.allowed,
         // An extension should run, and the engine was started without
         // extensions: it will after a restart.
-        "restart_needed": !core_state.allowed && installed.iter().any(|extension| extension.enabled),
+        "restart_needed": !core_state.allowed && ready,
         // Held back with the pages of ordinary tabs, until the restart a
         // mandatory proxy waits for (see `Core::extensions_held`).
         "held": core_state.held,
@@ -454,6 +459,7 @@ fn with_pages(list: &mut Value, installed: &[Installed], root: &std::path::Path)
 }
 
 struct ListState {
+    missing: std::collections::HashSet<String>,
     allowed: bool,
     held: bool,
     problems: std::collections::HashMap<String, String>,
@@ -461,7 +467,13 @@ struct ListState {
 
 impl ListState {
     fn of(core: &Core) -> ListState {
+        let installed = &core.extensions_installed;
+        let wanted = &core.extensions_wanted;
+        let missing = store::files_missing_problems(installed, wanted)
+            .map(|(id, _)| id)
+            .collect();
         ListState {
+            missing,
             allowed: core.extensions_allowed,
             held: core.extensions_held(),
             problems: core.extension_problems.clone(),
@@ -1182,6 +1194,7 @@ mod tests {
 
     fn state(allowed: bool, held: bool, problems: &[(&str, &str)]) -> ListState {
         ListState {
+            missing: Default::default(),
             allowed,
             held,
             problems: problems
@@ -1205,6 +1218,17 @@ mod tests {
         };
         assert_eq!(by_id("ok")["problem"], Value::Null);
         assert_eq!(by_id("refused")["problem"], "0x80004005");
+    }
+
+    #[test]
+    fn missing_files_need_repair_instead_of_another_restart() {
+        let mut current = state(false, false, &[]);
+        current.missing.insert("lost".into());
+        let installed = [installed("lost", true), installed("ready", true)];
+        let missing = list_of(&installed[..1], &current);
+        assert_eq!(missing["restart_needed"], false);
+        assert_eq!(missing["extensions"][0]["files_missing"], true);
+        assert_eq!(list_of(&installed, &current)["restart_needed"], true);
     }
 
     #[test]

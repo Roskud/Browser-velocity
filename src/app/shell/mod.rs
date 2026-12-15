@@ -1949,6 +1949,9 @@ impl App {
     }
 
     fn restart(&mut self, extra: &[&str]) {
+        if self.exit_code.is_some() {
+            return;
+        }
         let mut args: Vec<String> = extra.iter().map(|arg| arg.to_string()).collect();
         args.extend([
             "--restart-of".to_string(),
@@ -1963,12 +1966,16 @@ impl App {
         if self.core.args.native_frame {
             args.push("--native-frame".into());
         }
-        self.begin_exit(0);
+        if self.core.extension_state().restart_needed {
+            args.push("--allow-extensions".into());
+        }
         // The instance lock is released when this process exits; the new
         // process waits for that before it starts.
         if let Err(err) = platform::spawn_self(&args) {
             tracing::error!(%err, "cannot relaunch");
+            return;
         }
+        self.begin_exit(0);
     }
 
     /// Runs after each batch of events.
@@ -2390,7 +2397,9 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     }
 
     if let Some(pid) = args.restart_of {
-        platform::wait_for_process_exit(pid, Duration::from_secs(10));
+        // A busy profile can need more than ten seconds to flush CEF and
+        // release its lock. Do not forward the restart to the exiting process.
+        platform::wait_for_process_exit(pid, Duration::from_secs(60));
     }
     // What an update by changed files left behind: the old files, once
     // nothing uses them any more.

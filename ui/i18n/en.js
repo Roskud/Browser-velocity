@@ -1489,6 +1489,8 @@ export default {
   "ext.source.edge_addons": "Microsoft Edge Add-ons",
   "ext.source.file": "from a file",
   "ext.source.folder": "from a folder",
+  "ext.missing_files": "Extension files are unavailable. Reinstall without removing the extension first.",
+  "ext.repair": "Restore",
   "ext.problem": "This extension couldn't be started. Remove it and install it again.",
   "ext.private": "Extensions don't run in private windows: their windows and options can't be opened from here.",
   "ext.options": "Options",

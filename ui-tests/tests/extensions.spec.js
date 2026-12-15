@@ -1210,3 +1210,18 @@ test("the choice of sites is not offered where the engine cannot limit an extens
   await expect(card.locator(".ext-where")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("missing extension files offer a reviewed restore from the original store", async ({ page }) => {
+  const list = clone(extensionList);
+  list.running = false;
+  list.extensions = [{ ...list.extensions[0], files_missing: true }];
+  const errors = await open(page, { "extensions.list": list, "extensions.fetch": extensionOffer }, "ru");
+  await expect(page.locator(".ext-card .notice.danger")).toContainText("Файлы расширения недоступны");
+  await expect(page.getByRole("button", { name: "Перезапустить" })).toHaveCount(0);
+  await page.locator('[data-action="repair"]').click();
+  await expect(page.locator(".dialog")).toBeVisible();
+  expect(await last(page, "extensions.fetch")).toEqual({ text: list.extensions[0].id, store: "chrome_web_store" });
+  expect(await count(page, "extensions.install")).toBe(0);
+  expect(await count(page, "extensions.remove")).toBe(0);
+  expect(errors).toEqual([]);
+});

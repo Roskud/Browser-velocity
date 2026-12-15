@@ -310,7 +310,7 @@ function pageLinks(extension) {
 }
 
 function card(extension) {
-  const usable = data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
+  const usable = !extension.files_missing && data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
   const unusableWhy = inPrivate ? t("ext.private") : "";
   const open = expanded.has(extension.id);
   // What it may do and where it came from: shown on request.
@@ -345,7 +345,8 @@ function card(extension) {
       extension.description ? h("div.ext-description", { text: extension.description }) : null,
       // The engine's own words are English and go to the browser's log, not
       // to the page.
-      extension.problem ? notice("danger", h("span", { text: t("ext.problem") })) : null,
+      extension.files_missing ? repairNotice(extension) :
+        extension.problem ? notice("danger", h("span", { text: t("ext.problem") })) : null,
       updateNotice(extension),
       details,
       h(
@@ -389,6 +390,20 @@ async function checkForUpdates() {
 }
 
 /** The store's newer version of `extension`, fetched and offered as an update. */
+function repairNotice(extension) {
+  const store = ["chrome_web_store", "edge_addons"].includes(extension.source);
+  return notice("danger", t("ext.missing_files"), h("button.btn.small", {
+    attrs: { "data-action": "repair" },
+    disabled: !!busy || !!data.held || inPrivate,
+    text: t(store ? "ext.repair" : "ext.add.file"),
+    onclick: async () => {
+      if (!store) return filePicker.click();
+      await fetchAndOffer(extension.id, extension.source, true);
+      idle();
+    },
+  }));
+}
+
 function updateNotice(extension) {
   const version = updates.get(extension.id);
   if (!version || version === extension.version) return null;

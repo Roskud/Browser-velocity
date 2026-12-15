@@ -49,7 +49,7 @@ impl Core {
             held: self.extensions_held(),
             restart_needed: !self.extensions_allowed
                 && self
-                    .extensions_installed
+                    .extensions_wanted
                     .iter()
                     .any(|extension| extension.enabled),
         }
