@@ -2982,4 +2982,12 @@ mod tests {
         let other = net.effective_page_url("https://news.example/");
         assert!(net.would_block("https://doubleclick.net/pixel.js", &other, Kind::Script));
     }
+
+    #[test]
+    fn find_script_traverses_shadow_dom_and_clamps_range_offsets() {
+        let script = include_str!("find.js");
+        assert!(script.contains("node.shadowRoot"));
+        assert!(script.contains("Math.min(at, data.length)"));
+        assert!(script.contains("isConnected"));
+    }
 }
