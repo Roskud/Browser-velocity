@@ -86,7 +86,15 @@ function visitRow(visit) {
           label: t("hist.delete_site"),
           icon: "trash",
           action: "delete-site",
-          onclick: () => forget("history.delete_url", visit.url_id, (other) => other.url_id !== visit.url_id),
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: t("hist.delete_site"),
+              text: t("hist.delete_site.text", { url: visit.url }),
+              confirmLabel: t("common.delete"),
+              danger: true,
+            });
+            if (ok) await forget("history.delete_url", visit.url_id, other => other.url_id !== visit.url_id);
+          },
         },
       ])
     )

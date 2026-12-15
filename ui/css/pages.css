@@ -713,6 +713,7 @@ html[data-animations="off"] .bar.indeterminate > span {
   font-weight: 650;
 }
 .dialog-body {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -722,6 +723,7 @@ html[data-animations="off"] .bar.indeterminate > span {
   line-height: 1.55;
 }
 .dialog-foot {
+  flex-wrap: wrap;
   display: flex;
   justify-content: flex-end;
   gap: 8px;

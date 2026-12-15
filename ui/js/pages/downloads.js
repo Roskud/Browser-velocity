@@ -21,12 +21,21 @@ const clear = h(
     hidden: true,
     attrs: { "data-action": "clear" },
     onclick: async () => {
+      const ok = await confirmDialog({
+        title: t("dl.clear"),
+        text: t("dl.clear.text"),
+        confirmLabel: t("dl.clear"),
+        danger: true,
+      });
+      if (!ok) return;
+      clear.disabled = true;
       try {
         await call("downloads.clear");
       } catch (error) {
         showError(error);
       }
       await load();
+      clear.disabled = false;
     },
   },
   icon("trash"),

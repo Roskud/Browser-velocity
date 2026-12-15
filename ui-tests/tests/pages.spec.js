@@ -441,6 +441,9 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   await page.locator(".list-item").first().hover();
   await page.locator(".list-item").first().getByTitle("More").click();
   await page.locator('.page-menu [data-action="delete-site"]').click();
+  await expect(page.getByRole("dialog")).toContainText("including visits outside the current list");
+  expect(await count(page, "history.delete_url")).toBe(0);
+  await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
   expect(await last(page, "history.delete_url")).toEqual({ id: 2 });
 
   // Clearing is an ordinary button; only the dialog's is red.
@@ -1254,6 +1257,9 @@ test("history: removing the entire first page reveals older visits", async ({ pa
   await page.locator(".list-item").first().hover();
   await page.getByTitle("More", { exact: true }).first().click();
   await page.locator('.page-menu [data-action="delete-site"]').click();
+  await expect(page.getByRole("dialog")).toContainText("including visits outside the current list");
+  expect(await count(page, "history.delete_url")).toBe(0);
+  await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.locator(".list-item")).toHaveCount(1);
   await expect(page.locator(".list-item")).toContainText("Docs.rs");
   expect(errors).toEqual([]);
@@ -1297,5 +1303,36 @@ test("downloads: progress exposes whole percentages and paused unknown transfers
   });
   await expect(bar).toHaveAttribute("aria-valuenow", "99");
   await expect(page.locator(".download-meter > span")).toHaveText("99%");
+  expect(errors).toEqual([]);
+});
+
+test("downloads: clear explains the scope and waits for explicit confirmation", async ({ page }) => {
+  const errors = await open(page, "downloads", { "downloads.clear": null });
+  const clear = page.locator('[data-action="clear"]');
+  await clear.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Files will stay on disk");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await count(page, "downloads.clear")).toBe(0);
+  await clear.click();
+  await dialog.getByRole("button", { name: "Clear all" }).click();
+  await expect.poll(() => count(page, "downloads.clear")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("history: a long page address wraps and Escape keeps every visit", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  const url = "https://example.org/" + "a".repeat(300);
+  const errors = await open(page, "history", { "history.query": [{ ...defaults["history.query"][0], url }] });
+  await page.locator(".list-item").hover();
+  await page.getByTitle("More", { exact: true }).first().click();
+  await page.locator('.page-menu [data-action="delete-site"]').click();
+  await expect(page.getByRole("dialog")).toContainText(url);
+  expect(await page.locator(".dialog-body").evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await page.keyboard.press("Escape");
+  expect(await count(page, "history.delete_url")).toBe(0);
+  await expect(page.locator(".list-item")).toHaveCount(1);
   expect(errors).toEqual([]);
 });
