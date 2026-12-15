@@ -310,5 +310,6 @@ mod tests {
         let (header, page) = peek_bounds(small);
         assert!(header.x >= 0.0 && header.x + header.width <= 300.0);
         assert!(page.y + page.height <= 200.0);
+        assert!(SCRIPT.contains("e.composedPath"));
     }
 }

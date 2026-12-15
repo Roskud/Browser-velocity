@@ -72,7 +72,8 @@
         }, 350);
       };
       listen(document, "mouseover", (e) => {
-        hovered = linkOf(e.target);
+        const target = (typeof e.composedPath === "function" && e.composedPath()[0]) || e.target;
+        hovered = linkOf(target);
         if (hovered && held(e)) arm();
         else cancel();
       }, true);
