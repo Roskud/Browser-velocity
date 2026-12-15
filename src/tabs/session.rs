@@ -130,6 +130,23 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
     }
 }
 
+/// Whether a URL from a persisted session file is safe to restore into a tab.
+fn safe_session_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 8192 || url.chars().any(char::is_control) {
+        return false;
+    }
+    if url == "about:blank" {
+        return true;
+    }
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "velocity" | "file" | "chrome-extension"
+    )
+}
+
 /// Rebuilds unloaded tabs from a saved window. Returns the strip; the caller
 /// creates a WebView only for the active tab (lazy restore).
 pub fn restore_window(window: &SessionWindow) -> TabStrip {
@@ -140,7 +157,7 @@ pub fn restore_window(window: &SessionWindow) -> TabStrip {
     let mut ordered: Vec<(usize, &SessionTab)> = window.tabs.iter().enumerate().collect();
     ordered.sort_by_key(|(index, tab)| (!tab.pinned, *index));
     for (index, saved) in ordered {
-        if saved.url.len() > 8192 {
+        if !safe_session_url(&saved.url) {
             continue;
         }
         let id = strip.allocate_id();
@@ -201,14 +218,25 @@ pub fn delete(conn: &Connection, kind: &str) -> storage::Result<()> {
 /// Start-up rotation: the last run's `current` session becomes `previous`.
 /// Returns that session (if any) so the caller can decide what to restore.
 pub fn rotate_at_startup(conn: &Connection) -> storage::Result<Option<Session>> {
-    let last = load(conn, "current")?;
-    if let Some(session) = &last {
-        if !session.is_empty() {
-            save(conn, "previous", session)?;
+    conn.execute_batch("SAVEPOINT session_rotate")?;
+    let outcome = (|| -> storage::Result<Option<Session>> {
+        let last = load(conn, "current")?;
+        if let Some(session) = &last {
+            if !session.is_empty() {
+                save(conn, "previous", session)?;
+            }
         }
+        delete(conn, "current")?;
+        Ok(last)
+    })()
+    .and_then(|last| {
+        conn.execute_batch("RELEASE session_rotate")?;
+        Ok(last)
+    });
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO session_rotate; RELEASE session_rotate");
     }
-    delete(conn, "current")?;
-    Ok(last)
+    outcome
 }
 
 /// A supervisor can restart us before the first new session is saved.
@@ -400,6 +428,8 @@ mod tests {
     fn restore_tolerates_bad_values() {
         let window: SessionWindow = serde_json::from_str(
             r#"{"tabs":[{"url":"https://a.example/","zoom":99.0,"context":""},
+                        {"url":"javascript:alert(1)"},
+                        {"url":"data:text/html,hi"},
                         {"url":"https://b.example/"}],"active":7}"#,
         )
         .unwrap();
