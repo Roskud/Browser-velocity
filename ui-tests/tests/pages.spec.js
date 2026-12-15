@@ -1278,3 +1278,24 @@ for (const [name, command] of [["bookmarks", "bookmarks.search"], ["downloads", 
     expect(errors).toEqual([]);
   });
 }
+
+test("downloads: progress exposes whole percentages and paused unknown transfers stay still", async ({ page }) => {
+  const [file] = defaults["downloads.list"];
+  const errors = await open(page, "downloads", {
+    "downloads.list": [file, { ...file, id: 9, path: "stream", state: "paused", total_bytes: -1 }],
+  });
+  const bar = page.getByRole("progressbar", { name: "setup.exe" });
+  await expect(bar).toHaveAttribute("aria-valuenow", "50");
+  await expect(page.locator(".download-meter > span")).toHaveText("50%");
+  const unknown = page.getByRole("progressbar", { name: "stream" });
+  await expect(unknown).not.toHaveAttribute("aria-valuenow", /.+/);
+  await expect(unknown.locator("span")).toHaveCSS("animation-name", "none");
+  await page.evaluate(() => {
+    const item = window.__mock.fixtures["downloads.list"][0];
+    item.received_bytes = item.total_bytes - 1;
+    window.__mock.emit("downloads.changed", {});
+  });
+  await expect(bar).toHaveAttribute("aria-valuenow", "99");
+  await expect(page.locator(".download-meter > span")).toHaveText("99%");
+  expect(errors).toEqual([]);
+});

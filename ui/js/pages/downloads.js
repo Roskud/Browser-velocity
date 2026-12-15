@@ -108,10 +108,30 @@ function stopped(item) {
   return item.state === "paused" && !!item.error;
 }
 
+function updateProgress(bar, item) {
+  if (!bar || !(item.total_bytes > 0)) return;
+  const percent = Math.max(0, Math.min(100, 100 * item.received_bytes / item.total_bytes));
+  const value = String(Math.floor(percent));
+  if (bar.getAttribute("aria-valuenow") === value) return;
+  bar.setAttribute("aria-valuenow", value);
+  bar.firstElementChild.style.width = value + "%";
+  bar.nextElementSibling.textContent = value + "%";
+}
+
+function progress(item) {
+  const known = item.total_bytes > 0;
+  const bar = h("div.bar", {
+    class: known ? "" : "indeterminate",
+    attrs: { role: "progressbar", "aria-label": fileName(item.path) },
+  }, h("span"));
+  const meter = h("div.download-meter", bar, known ? h("span", { attrs: { "aria-hidden": "true" } }) : null);
+  updateProgress(bar, item);
+  return meter;
+}
+
 function itemRow(item) {
   const active = item.state === "in_progress" || item.state === "paused";
   const done = item.state === "completed";
-  const percent = done ? 100 : item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
   const name = h(done ? "button.linkish.title" : "div.title", { text: fileName(item.path), title: fileName(item.path) });
   if (done) name.addEventListener("click", () => open(item));
   // Failed, or stopped by the engine and waiting to be resumed (a network
@@ -126,7 +146,7 @@ function itemRow(item) {
       name,
       h("div.sub", { text: item.url, title: item.url }),
       // Of unknown size: a moving stripe while data arrives.
-      active ? h("div.bar", { class: item.total_bytes > 0 ? "" : "indeterminate" }, h("span", { style: { width: `${percent}%` } })) : null,
+      active ? progress(item) : null,
       h(
         "div.sub",
         { class: failed ? "danger-text" : "" },
@@ -185,37 +205,33 @@ function rowFor(item) {
   const known = rows.get(item.id);
   if (known && known.shape === shape) {
     // The same row: only the bar and the line under it change.
-    const percent = item.state === "completed" ? 100 : item.total_bytes > 0 ? Math.min(100, (item.received_bytes / item.total_bytes) * 100) : 0;
-    const bar = known.node.querySelector(".bar > span");
-    if (bar) bar.style.width = `${percent}%`;
-    const lines = known.node.querySelectorAll(".grow > .sub");
-    const line = lines[lines.length - 1];
+    updateProgress(known.bar, item);
+    const line = known.line;
     const text = stateLine(item) + (item.danger === "executable" && item.state === "completed" ? ` · ${t("dl.executable")}` : "");
     if (line && line.textContent !== text) line.textContent = text;
     return known.node;
   }
   const node = itemRow(item);
-  rows.set(item.id, { shape, node });
+  rows.set(item.id, {
+    shape, node,
+    bar: node.querySelector(".bar"),
+    line: node.querySelector(".grow > .sub:last-child"),
+  });
   return node;
 }
-
-let shownOrder = "";
 
 function render() {
   if (items.length === 0) {
     rows.clear();
-    shownOrder = "";
     mount(
       list,
       query ? emptySearch(t("dl.no_match"), search, applySearch) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
     const nodes = items.map(rowFor);
-    const order = items.map((item) => `${item.id}:${shapeOf(item)}`).join(",");
-    // The list itself is put together again only when rows came, went or
-    // changed what they are; otherwise the rows were updated in place.
-    if (order !== shownOrder) {
-      shownOrder = order;
+    // Compare node identities directly. Progress updates need no second
+    // serialization of the entire list of paths and URLs.
+    if (nodes.length !== list.childElementCount || nodes.some((node, i) => node !== list.children[i])) {
       reconcileDownloads(list, nodes);
       const present = new Set(items.map((item) => item.id));
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);

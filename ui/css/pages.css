@@ -1084,3 +1084,30 @@ html[data-animations="on"][data-page-motion="on"] .tile:hover {
   border-color: var(--line-strong);
   box-shadow: 0 6px 18px rgb(0 0 0 / 0.16);
 }
+
+.download-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+.download-meter .bar {
+  flex: 1;
+  height: 6px;
+  margin: 5px 0;
+}
+.download-meter > span {
+  min-width: 5ch;
+  text-align: right;
+}
+.download.paused .bar > span {
+  animation: none;
+  background: var(--text-3);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-animations="on"] .download-meter .bar:not(.indeterminate) > span {
+    transition: width 140ms linear;
+  }
+}
