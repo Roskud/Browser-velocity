@@ -253,7 +253,8 @@ if(old){{if(old.matches('style[data-velocity-filter]')&&old.textContent!==css)ol
 const root=document.head||document.documentElement;if(!root)return false;\
 const style=document.createElement('style');style.id='velocity-cosmetic';style.dataset.velocityFilter='';style.textContent=css;\
 root.appendChild(style);return true;}};\
-if(!add())document.addEventListener('readystatechange',add,{{once:true}});}})();"
+if(!add()){{const retry=()=>{{if(add())document.removeEventListener('readystatechange',retry);}};\
+document.addEventListener('readystatechange',retry);}}}})();"
     )
 }
 
@@ -321,6 +322,7 @@ mod tests {
         let script = style_script(".a[title=\"x\"]{display:none!important}\n");
         assert!(script.contains(r#"const css=".a[title=\"x\"]{display:none!important}\n""#));
         assert!(script.contains("velocity-cosmetic"));
+        assert!(script.contains("removeEventListener('readystatechange',retry)"));
     }
 
     #[test]

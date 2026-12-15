@@ -206,13 +206,23 @@ pub fn store(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The kept text of the lists given, those there are.
+/// The kept text of the lists given, those there are. Reads at most
+/// `MAX_LIST_BYTES` per file without duplicating valid UTF-8 buffers.
 pub fn read(dir: &Path, ids: &[String]) -> Vec<(String, String)> {
+    use std::io::Read;
     ids.iter()
         .filter_map(|id| {
-            let text = std::fs::read(file(dir, id)).ok()?;
-            let text =
-                String::from_utf8_lossy(&text[..text.len().min(MAX_LIST_BYTES)]).into_owned();
+            let file = std::fs::File::open(file(dir, id)).ok()?;
+            let cap = file
+                .metadata()
+                .ok()
+                .map_or(0, |m| (m.len() as usize).min(MAX_LIST_BYTES));
+            let mut bytes = Vec::with_capacity(cap);
+            file.take(MAX_LIST_BYTES as u64)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            let text = String::from_utf8(bytes)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
             Some((id.clone(), text))
         })
         .collect()
@@ -404,5 +414,27 @@ mod tests {
             r#"{"enabled":["ruadlist","easylist","ruadlist","bogus","easylist"],"meta":{}}"#,
         );
         assert_eq!(state.enabled, vec!["easylist", "ruadlist"]);
+    }
+
+    #[test]
+    fn read_bounds_file_bytes_and_handles_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "velocity-lists-read-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            file(&dir, "easylist"),
+            b"||ads.example^\n\xff\xfe||bad.example^\n",
+        )
+        .unwrap();
+        let loaded = read(&dir, &["easylist".to_string(), "missing".to_string()]);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].1.contains("||ads.example^"));
+        assert!(loaded[0].1.contains("||bad.example^"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
