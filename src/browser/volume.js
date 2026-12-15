@@ -11,7 +11,7 @@
     // never hijack its audio pipeline for a >100% boost.
     if (el.mediaKeys) return false;
     const src = el.currentSrc || el.src;
-    if (!src || /^(blob|data|mediastream):/.test(src)) return true;
+    if (/^(blob|data|mediastream):/.test(src)) return true;
     try {
       return new URL(src, location.href).origin === location.origin || !!el.crossOrigin;
     } catch (e) {
@@ -61,7 +61,9 @@
     if (!s.armed) {
       s.armed = true;
       const onGesture = () => {
-        if (s.gain > 1) {
+        // Once routed, a player still depends on this context at 100%
+        // or below. Resume it after system sleep or a device interruption.
+        if (s.gain > 1 || s.routed) {
           s.waking = 0;
           wake();
         }
@@ -113,6 +115,7 @@
   const hook = (el) => {
     const known = s.nodes.get(el);
     if (known) {
+      if (s.ctx.state !== "running") wake();
       route(known);
       return "applied";
     }
@@ -122,6 +125,10 @@
     }
     // A boost: the element plays at the page's own level until it is routed.
     if (s.base.has(el)) setOwnVolume(el, 1);
+    // A media source node permanently captures the player. Wait for the
+    // selected source and its metadata (including any attached DRM keys).
+    if (!el.mediaKeys && !el.srcObject && !el.src.startsWith("data:") &&
+        (!el.currentSrc || el.readyState < HTMLMediaElement.HAVE_METADATA)) return "pending";
     if (!ownSource(el)) return "cross";
     if (!ready()) return "click";
     try {
@@ -130,6 +137,7 @@
       s.ctx.createMediaElementSource(el).connect(gain);
       route(gain);
       s.nodes.set(el, gain);
+      s.routed = true;
       return "applied";
     } catch (e) {
       return "applied";

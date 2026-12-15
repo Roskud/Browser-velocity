@@ -139,3 +139,26 @@ test("DRM media with mediaKeys is never routed into Web Audio and Shadow DOM med
   expect(await page.evaluate(script(200))).toBe("cross");
   expect(await page.evaluate(() => window.__velocityVolume.nodes.has(document.querySelector("audio")))).toBe(false);
 });
+
+test("boost waits for a source and never captures a player that later attaches keys", async ({ page }) => {
+  await page.setContent("<video></video>");
+  await page.mouse.click(10, 10);
+  await page.evaluate(script(200));
+  await page.evaluate(() => {
+    const video = document.querySelector("video");
+    Object.defineProperty(video, "mediaKeys", { value: {} });
+    video.dispatchEvent(new Event("loadedmetadata"));
+  });
+  expect(await page.evaluate(() => window.__velocityVolume.nodes.has(document.querySelector("video")))).toBe(false);
+});
+
+test("a suspended audio route resumes even after returning to 100 percent", async ({ page }) => {
+  await audioPage(page);
+  await page.mouse.click(10, 10);
+  await page.evaluate(script(200));
+  await expect.poll(() => page.evaluate(() => window.__velocityVolume.nodes.has(document.querySelector("audio")))).toBe(true);
+  await page.evaluate(script(100));
+  await page.evaluate(() => window.__velocityVolume.ctx.suspend());
+  await page.mouse.click(10, 10);
+  await expect.poll(() => page.evaluate(() => window.__velocityVolume.ctx.state), { timeout: 2000 }).toBe("running");
+});
