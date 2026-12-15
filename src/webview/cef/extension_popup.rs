@@ -5,7 +5,9 @@ use super::*;
 pub(super) const FOCUS_LOST: &str = "velocity:extension-focus-lost";
 // IPC is installed before a blur can occur. Only this extension's own
 // frame may report it; native file dialogs are accounted for by the shell.
-pub(super) const FOCUS_SCRIPT: &str = "window.addEventListener('blur', () => window.ipc?.postMessage('velocity:extension-focus-lost'))";
+// Defer one tick so transient focus transitions and clicks into an embedded
+// iframe inside the popup do not dismiss the popup prematurely.
+pub(super) const FOCUS_SCRIPT: &str = "window.addEventListener('blur', () => { setTimeout(() => { if (!document.hasFocus() && document.activeElement?.tagName !== 'IFRAME') window.ipc?.postMessage('velocity:extension-focus-lost'); }, 0); })";
 
 pub(super) fn ipc_event(extension: &str, source: &str, body: &str) -> Option<ViewEvent> {
     if body.len() > MAX_MESSAGE_BYTES
@@ -29,6 +31,11 @@ pub(super) fn navigate(
     sink: &ViewSink,
 ) -> bool {
     let own = crate::extensions::id::extension_of_url(&request.url) == Some(extension);
+    if !request.main_frame {
+        return own
+            || matches!(request.url.as_str(), "about:blank" | "about:srcdoc")
+            || crate::navigation::is_web_url(&request.url);
+    }
     if !own && crate::navigation::is_web_url(&request.url) {
         sink.send(ViewEvent::NewWindow {
             url: request.url.clone(),
@@ -244,5 +251,48 @@ mod tests {
             assert!(!navigate(ID, &request, &sink));
             assert!(events.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn subframes_stay_inside_popup_without_opening_tabs_or_escaping_sandbox() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let sink = ViewSink::new(move |event| seen.borrow_mut().push(event));
+        let mut request = cef_view::NavigationRequest {
+            url: "about:blank".into(),
+            main_frame: false,
+            user_gesture: false,
+            redirect: false,
+            reload: false,
+            back_forward: false,
+        };
+        for allowed in [
+            "about:blank",
+            "about:srcdoc",
+            &format!("chrome-extension://{ID}/frame.html"),
+            "https://vault.example/widget",
+        ] {
+            request.url = allowed.into();
+            assert!(
+                navigate(ID, &request, &sink),
+                "expected subframe {allowed} allowed"
+            );
+            assert!(events.borrow().is_empty());
+        }
+        for forbidden in [
+            "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/frame.html",
+            "velocity-ui://localhost/toolbar.html",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            request.url = forbidden.into();
+            assert!(
+                !navigate(ID, &request, &sink),
+                "expected subframe {forbidden} blocked"
+            );
+            assert!(events.borrow().is_empty());
+        }
+        assert!(FOCUS_SCRIPT.contains("document.hasFocus()"));
+        assert!(FOCUS_SCRIPT.contains("IFRAME"));
     }
 }
