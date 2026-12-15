@@ -14,59 +14,65 @@
   // (Ukrainian, Belarusian and Kazakh speakers too), unless chosen here.
 
   const en = {
+    "strip.0": "Per-tab proxy",
+    "strip.1": "Volume up to 300%",
+    "strip.2": "Link previews",
+    "strip.3": "Fuzzy tab search",
+    "strip.4": "Inline calculations",
+    "strip.5": "Per-site rules",
+    "demo.choose": "Choose a tab",
+    "demo.mail": "Mail",
+    "demo.music": "Music",
+    "find.title": "Find a tab with a few letters",
+    "find.note": "Ctrl + Shift + A searches open tabs, recently closed tabs and recent history. Try typing “yt” or “wkp” here.",
+    "find.label": "Search tabs",
+    "calc.title": "Select text to calculate",
+    "calc.note": "In Velocity, select an expression or measurement to see the result. Here, choose an example.",
     title: "Velocity Browser — a Windows browser with built-in VPN and proxies",
-    description:
-      "A fast Windows browser on Chromium: built-in proxies and VPN (VLESS, REALITY, Hysteria 2), subscriptions that update themselves, per-site rules, ad blocking and a password manager.",
+    description: "Choose VPN for one tab, adjust volume up to 300% and preview links in place. Free for Windows 10 and 11.",
     "nav.inside": "Inside",
     "nav.vpn": "VPN",
     "nav.screens": "Screenshots",
     "nav.faq": "FAQ",
     "nav.download": "Download",
     "hero.badge": "What's new in this version",
-    "hero.l1": "A fast browser.",
-    "hero.l2": "VPN already inside.",
-    "hero.lead":
-      "Velocity is a Windows browser on the Chromium engine where proxies, VLESS, REALITY and Hysteria 2 VPN keys, rules for every site and ad blocking simply work — no extensions, no separate apps.",
+    "hero.l1": "One tab uses VPN.",
+    "hero.l2": "Others go direct.",
+    "hero.lead": "Watch YouTube through your own server while your email and banking sites connect directly. Choose a connection for one tab or save it for a site.",
     "hero.cta": "Download for Windows",
     "hero.cta_sub": "latest version",
-    "hero.github": "Code on GitHub",
-    "hero.github_sub": "open source",
-    "hero.meta": "Windows 10 and 11 · 64-bit · free · a portable version needs no install",
+    "hero.demo": "Try the demo",
+    "hero.demo_sub": "right on this page",
+    "hero.meta": "Free · Windows 10 and 11 · x64",
     "float.rule": "youtube.com → VPN",
     "float.left": "27 days left",
     "float.blocked": "trackers blocked",
-    "inside.title": "What's inside",
-    "inside.lead": "These aren't pictures — go on: switch the server, crank the volume, make a password, change a site's road, wake a tab.",
-    "b.servers.t": "Proxies and VPN, no extra apps",
-    "b.servers.d": "HTTP, HTTPS, SOCKS5, VLESS and Hysteria 2 — one click to switch, just like here.",
-    "b.servers.via": "Now through",
+    "inside.title": "Try it here",
+    "inside.lead": "Choose a tab, change its server and volume, then switch away and back. This demo leaves your actual connection unchanged.",
+    "b.servers.t": "Tab connection",
+    "b.servers.d": "In Velocity, right-click a tab and choose its proxy. Here, just pick a server.",
+    "b.servers.via": "Selected",
     "srv.de": "Germany",
     "srv.nl": "Netherlands",
     "srv.fi": "Finland",
     "srv.direct": "Direct",
     "srv.direct_d": "no proxy",
-    "b.sub.t": "Subscriptions update themselves",
-    "b.sub.d": "At start and as often as the panel asks. Each key shows what's left.",
+    "b.sub.t": "How much data is left?",
+    "b.sub.d": "When your provider shares usage and expiry, both appear next to your server.",
     "b.sub.days": "days left",
     "b.sub.updated": "updated just now",
     "b.sub.keys": "3 keys · 1 new",
-    "b.vol.t": "Volume up to 300%",
-    "b.kill.t": "No silent leaks",
+    "b.vol.t": "Tab volume up to 300%",
+    "b.kill.t": "If the server goes offline",
     "b.kill.label": "Mandatory proxy",
-    "b.kill.on": "Proxy down — sites wait instead of going direct.",
+    "b.kill.on": "Sites that require this proxy will wait until it reconnects.",
     "b.kill.off": "Proxy down — sites would go out directly, and you're told.",
-    "b.rules.t": "Every site its own road",
-    "b.rules.d": "A rule in one click from the address bar. Deleting a rule never touches its proxy.",
+    "b.rules.t": "Choose which sites use VPN",
+    "b.rules.d": "Click the button next to a site to switch between VPN, a direct connection and blocking.",
     "b.rules.direct": "direct",
     "b.rules.block": "block",
-    "b.pass.t": "Password manager",
-    "b.pass.d": "Saves, fills in and invents strong passwords.",
-    "b.pass.new": "Another",
-    "b.pass.strong": "Strong · 105 bits",
-    "b.ads.t": "Ads and trackers",
-    "b.ads.d": "requests never reached you",
-    "b.import.t": "Move in within a minute",
-    "b.import.d": "Bookmarks, history, tabs and sign-ins.",
+    "b.import.t": "Bring your bookmarks",
+    "b.import.d": "Choose a browser to import from.",
     "b.import.yandex": "Yandex Browser",
     "b.theme.t": "Your look",
     "b.theme.d": "Dark, light or as Windows. Six accents.",
@@ -79,13 +85,13 @@
     "b.ext.d": "From the Chrome Web Store and Edge Add-ons — permissions shown first.",
     "b.start.t": "A start page that's yours",
     "b.start.d": "A clock, search and the sites you added. No tiles from your history.",
-    "vpn.title": "Paste the link and forget it",
-    "vpn.s1.t": "Paste a subscription link",
-    "vpn.s1.d": "or vless://, hy2:// keys. The browser shows what's inside before anything is added — and warns about unsafe keys.",
-    "vpn.s2.t": "Keys update themselves",
-    "vpn.s2.d": "At every start and as often as the panel asks. Rules and favourites stay; a key that disappears is marked, never silently removed.",
-    "vpn.s3.t": "Time and traffic in sight",
-    "vpn.s3.d": "Small text under every key: how long until the subscription ends and how much traffic is used.",
+    "vpn.title": "Connect your own VPN",
+    "vpn.s1.t": "Open the proxy manager",
+    "vpn.s1.d": "Press Alt + P and paste your key or subscription link. Your VPN provider supplies the servers.",
+    "vpn.s2.t": "Pick a server",
+    "vpn.s2.d": "Check which servers are available and add your favourites to the quick menu.",
+    "vpn.s3.t": "Save a rule for a site",
+    "vpn.s3.d": "Use the built-in address lists for YouTube, Discord or ChatGPT. Your rules survive subscription updates.",
     "demo.facts": "27 days left · 259 MB of ∞ · 3 keys",
     "demo.refresh": "Update",
     "demo.left": "⏱ 27 days left · 259 MB of ∞",
@@ -97,7 +103,7 @@
     "shot.extensions": "Extensions",
     "shot.settings": "Settings",
     "shot.performance": "Performance",
-    "honest.title": "Honest about privacy",
+    "honest.title": "What sites can see",
     "honest.text":
       "Proxies and VPNs hide your network address, but they do not make you anonymous: signing in and cookies still tell sites who you are. Velocity does not promise the impossible — it shows where each site really goes and never sends traffic directly without your consent.",
     "dl.loading": "The latest version on GitHub",
@@ -108,7 +114,7 @@
     "dl.changes": "What's new",
     "dl.github": "Source code",
     "dl.s1.t": "Download the installer",
-    "dl.s1.d": "Windows 10 or 11 (x64) is needed. The Chromium engine comes with the browser: nothing else to install.",
+    "dl.s1.d": "For Windows 10 and 11 (x64). If you chose ZIP, extract the entire archive and run velocity.exe.",
     "dl.s2.t": "Confirm the start",
     "dl.s2.d": "The files are not signed with a certificate, so SmartScreen warns about an unknown publisher: “More info” → “Run anyway”.",
     "dl.s3.t": "Take the short setup",
@@ -596,17 +602,6 @@ void main(){
     requestAnimationFrame(step);
   }
 
-  // The blocker keeps blocking.
-  const ads = document.querySelector(".ads-count");
-  if (ads && !reduced) {
-    setInterval(() => {
-      if (!ads.dataset.value || document.hidden) return;
-      const value = Number(ads.dataset.value) + 1 + Math.floor(Math.random() * 3);
-      ads.dataset.value = String(value);
-      ads.textContent = value.toLocaleString(lang);
-    }, 1400);
-  }
-
   // ------------------------------------------------------------- demos ----
 
   // Servers: pick one.
@@ -667,33 +662,58 @@ void main(){
   kill.addEventListener("change", showKill);
   listeners.push(showKill);
 
-  // Passwords.
-  const passValue = document.querySelector(".pass-value");
-  const CHARS = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!#$%&*+-=?@";
-  const strongPassword = () => {
-    const bytes = new Uint32Array(18);
-    crypto.getRandomValues(bytes);
-    return [...bytes].map((n, i) => (i === 6 || i === 12 ? "-" : CHARS[n % CHARS.length])).join("");
-  };
-  const newPassword = () => {
-    const target = strongPassword();
-    if (reduced) {
-      passValue.textContent = target;
-      return;
-    }
-    let frame = 0;
-    const scramble = () => {
-      frame += 1;
-      passValue.textContent = target
-        .split("")
-        .map((char, i) => (i < frame * 1.5 || char === "-" ? char : CHARS[Math.floor(Math.random() * CHARS.length)]))
-        .join("");
-      if (frame * 1.5 < target.length) requestAnimationFrame(scramble);
-    };
-    scramble();
-  };
-  document.querySelector(".pass-new").addEventListener("click", newPassword);
-  newPassword();
+  // Switching the sample tab restores both controls without changing the network.
+  const demos = [
+    { server: "de", volume: 100 },
+    { server: "direct", volume: 0 },
+    { server: "nl", volume: 45 },
+  ];
+  let current = 0;
+  const picker = [...document.querySelectorAll(".demo-picker button")];
+  picker.forEach((button, index) => button.addEventListener("click", () => {
+    demos[current] = { server, volume: range.valueAsNumber };
+    current = index;
+    picker.forEach((item, i) => item.setAttribute("aria-pressed", String(i === index)));
+    chooseServer(demos[index].server, false);
+    range.value = demos[index].volume;
+    showVolume();
+  }));
+
+  const query = document.querySelector(".find-input");
+  const results = document.querySelector(".find-results");
+  function findTabs() {
+    const labels = lang === "ru" ? ["Открыта", "Недавно закрыта", "История"] : ["Open", "Recently closed", "History"];
+    const letters = query.value.toLowerCase().replace(/\s/g, "");
+    results.replaceChildren();
+    ["GitHub гитхаб", "YouTube ютуб", "Wikipedia википедия"].forEach((title, i) => {
+      let pos = 0;
+      for (const c of title.toLowerCase()) if (c === letters[pos]) pos++;
+      if (pos !== letters.length) return;
+      const row = document.createElement("div");
+      const note = document.createElement("small");
+      note.textContent = labels[i];
+      row.append(title.split(" ")[0], note);
+      results.append(row);
+    });
+    if (!results.childElementCount) results.textContent = lang === "ru" ? "Совпадений нет" : "No matches";
+  }
+  query.addEventListener("input", findTabs);
+  const examples = [...document.querySelectorAll(".calculations button")];
+  const answer = document.querySelector(".calc-value");
+  let example = 0;
+  function showCalculation() {
+    examples.forEach((item, i) => item.setAttribute("aria-pressed", String(i === example)));
+    answer.textContent = ["500", "20 °C", lang === "ru" ? "5 000 м" : "5,000 m"][example];
+  }
+  examples.forEach((button, i) => button.addEventListener("click", () => {
+    example = i;
+    showCalculation();
+  }));
+  listeners.push(() => {
+    if (["гтхб", "gthb"].includes(query.value)) query.value = lang === "ru" ? "гтхб" : "gthb";
+    findTabs();
+    showCalculation();
+  });
 
   // Theme.
   const themeTile = document.querySelector(".t-theme");
@@ -778,10 +798,10 @@ void main(){
   // ------------------------------------------------------------- gallery --
 
   const shots = {
-    newtab: { url: "velocity://newtab", width: 1180, height: 398 },
-    proxy: { url: "velocity://proxy", width: 1180, height: 500 },
+    newtab: { url: "velocity://newtab", width: 1180, height: 760 },
+    proxy: { url: "velocity://proxy", width: 1180, height: 519 },
     privacy: { url: "velocity://privacy", width: 1180, height: 760 },
-    extensions: { url: "velocity://extensions", width: 1180, height: 559 },
+    extensions: { url: "velocity://extensions", width: 1180, height: 572 },
     settings: { url: "velocity://settings", width: 1180, height: 760 },
     performance: { url: "velocity://performance", width: 1180, height: 760 },
   };
@@ -905,7 +925,7 @@ void main(){
     const version = String(release.tag_name || "").replace(/^v/, "");
     const assets = release.assets || [];
     const installer = assets.find((asset) => /setup\.exe$/i.test(asset.name));
-    const portable = assets.find((asset) => asset.name === "velocity.exe");
+    const portable = assets.find((asset) => /-windows-x64\.zip$/i.test(asset.name));
     const sums = assets.find((asset) => /^SHA256SUMS/i.test(asset.name));
     const date = release.published_at ? new Date(release.published_at).toLocaleDateString(lang, { day: "numeric", month: "long", year: "numeric" }) : "";
     for (const node of document.querySelectorAll(".release-version")) node.textContent = version;
@@ -924,11 +944,11 @@ void main(){
     if (release.html_url) for (const link of document.querySelectorAll(".release-chip")) link.href = release.html_url;
     if (installer) {
       for (const link of document.querySelectorAll(".download-installer")) link.href = installer.browser_download_url;
-      for (const node of document.querySelectorAll(".installer-meta")) node.textContent = `${installer.name} · ${formatSize(installer.size)}`;
+      for (const node of document.querySelectorAll(".installer-meta")) node.textContent = `EXE · ${formatSize(installer.size)}`;
     }
     if (portable) {
       for (const link of document.querySelectorAll(".download-portable")) link.href = portable.browser_download_url;
-      for (const node of document.querySelectorAll(".portable-meta")) node.textContent = `velocity.exe · ${formatSize(portable.size)}`;
+      for (const node of document.querySelectorAll(".portable-meta")) node.textContent = `ZIP · ${formatSize(portable.size)}`;
     }
     if (sums) for (const link of document.querySelectorAll(".sums-link")) link.href = sums.browser_download_url;
   }

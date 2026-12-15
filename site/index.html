@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
   <title>Velocity Browser — браузер со встроенным VPN и прокси для Windows</title>
-  <meta name="description" content="Быстрый браузер для Windows на движке Chromium: встроенные прокси и VPN (VLESS, REALITY, Hysteria 2), подписки, которые обновляются сами, правила для сайтов, блокировка рекламы и менеджер паролей.">
+  <meta name="description" content="Выберите VPN для одной вкладки, настройте громкость до 300% и загляните по ссылке, оставаясь на странице. Бесплатно для Windows 10 и 11.">
   <meta name="theme-color" content="#070a1f">
   <meta property="og:title" content="Velocity Browser">
   <meta property="og:description" content="Браузер для Windows со встроенным VPN, прокси и правилами для каждого сайта.">
@@ -56,26 +56,26 @@
       <div class="hero-copy">
         <a class="chip glass rise release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
           <span class="chip-dot"></span>
-          <span class="release-tag">0.1.54</span>
+          <span class="release-tag">Velocity</span>
           <span class="release-highlight" data-i18n="hero.badge">Что нового в этой версии</span>
           <svg class="chip-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
         </a>
         <h1 class="rise">
-          <span class="line" data-i18n="hero.l1">Быстрый браузер.</span>
-          <span class="line line-2" data-i18n="hero.l2">VPN уже внутри.</span>
+          <span class="line" data-i18n="hero.l1">Одна вкладка</span>
+          <span class="line line-2" data-i18n="hero.l2">через VPN</span>
         </h1>
-        <p class="lead rise" data-i18n="hero.lead">Velocity — браузер для Windows на движке Chromium, в котором прокси, VPN-ключи VLESS, REALITY и Hysteria 2, правила для каждого сайта и блокировка рекламы работают сами, без расширений и отдельных программ.</p>
+        <p class="lead rise" data-i18n="hero.lead">Смотрите YouTube через свой сервер, а почту и интернет-банк открывайте напрямую. В Velocity можно выбрать подключение для одной вкладки или запомнить его для сайта.</p>
         <div class="cta rise">
           <a class="btn btn-accent btn-lg glass-btn download-installer" data-liquid="16" href="https://github.com/Roskud/Browser-velocity/releases/latest">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10 4.5v7H3zm8-1.1L21 3v8.5H11zM3 12.5h7v7l-7-1zm8 0h10V21l-10-1.4z"/></svg>
             <span><b data-i18n="hero.cta">Скачать для Windows</b><small class="release-line" data-i18n="hero.cta_sub">последняя версия</small></span>
           </a>
-          <a class="btn btn-glass btn-lg glass-btn" data-liquid="16" href="https://github.com/Roskud/Browser-velocity">
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-            <span><b data-i18n="hero.github">Код на GitHub</b><small data-i18n="hero.github_sub">открытый исходный код</small></span>
+          <a class="btn btn-glass btn-lg glass-btn" data-liquid="16" href="#demo">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18l15-9z"/></svg>
+            <span><b data-i18n="hero.demo">Попробовать</b><small data-i18n="hero.demo_sub">прямо на сайте</small></span>
           </a>
         </div>
-        <p class="meta rise" data-i18n="hero.meta">Windows 10 и 11 · 64-бит · бесплатно · портативная версия без установки</p>
+        <p class="meta rise" data-i18n="hero.meta">Бесплатно · Windows 10 и 11 · x64</p>
       </div>
 
       <div class="hero-art rise" aria-hidden="true">
@@ -90,41 +90,36 @@
     </section>
 
     <!-- --------------------------------------------------------- marquee -->
-    <div class="marquee glass" aria-label="Протоколы и форматы">
+    <div class="marquee glass" aria-hidden="true">
       <div class="marquee-track">
-        <span>VLESS</span><span>REALITY</span><span>XTLS Vision</span><span>gRPC</span><span>XHTTP</span><span>Hysteria 2</span><span>SOCKS5</span><span>HTTPS</span><span>Xray JSON</span><span>Clash YAML</span><span>Base64</span><span>Kill switch</span>
-        <span aria-hidden="true">VLESS</span><span aria-hidden="true">REALITY</span><span aria-hidden="true">XTLS Vision</span><span aria-hidden="true">gRPC</span><span aria-hidden="true">XHTTP</span><span aria-hidden="true">Hysteria 2</span><span aria-hidden="true">SOCKS5</span><span aria-hidden="true">HTTPS</span><span aria-hidden="true">Xray JSON</span><span aria-hidden="true">Clash YAML</span><span aria-hidden="true">Base64</span><span aria-hidden="true">Kill switch</span>
+        <span data-i18n="strip.0">Прокси для вкладки</span><span data-i18n="strip.1">Громкость до 300%</span><span data-i18n="strip.2">Предпросмотр ссылок</span><span data-i18n="strip.3">Поиск по части слова</span><span data-i18n="strip.4">Расчёты при выделении</span><span data-i18n="strip.5">Правила для сайтов</span>
+        <span data-i18n="strip.0">Прокси для вкладки</span><span data-i18n="strip.1">Громкость до 300%</span><span data-i18n="strip.2">Предпросмотр ссылок</span><span data-i18n="strip.3">Поиск по части слова</span><span data-i18n="strip.4">Расчёты при выделении</span><span data-i18n="strip.5">Правила для сайтов</span>
       </div>
     </div>
 
     <!-- ----------------------------------------------------------- bento -->
     <section class="section" id="inside">
-      <header class="head rise">
-        <h2 data-i18n="inside.title">Что внутри</h2>
-        <p data-i18n="inside.lead">Это не картинки — потрогайте: переключите сервер, выкрутите громкость, сгенерируйте пароль, поменяйте путь сайта, разбудите вкладку.</p>
+      <header id="demo" class="head rise">
+        <h2 data-i18n="inside.title">Попробуйте на сайте</h2>
+        <p data-i18n="inside.lead">Выберите вкладку, смените сервер и громкость. Переключитесь на другую вкладку и вернитесь. Это демо, ваше подключение не изменится.</p>
       </header>
 
+      <div class="demo-picker glass rise" role="group" data-i18n-label="demo.choose" aria-label="Выберите вкладку">
+        <button type="button" aria-pressed="true">YouTube</button>
+        <button type="button" aria-pressed="false" data-i18n="demo.mail">Почта</button>
+        <button type="button" aria-pressed="false" data-i18n="demo.music">Музыка</button>
+      </div>
       <div class="bento">
         <!-- Servers: pick one -->
         <article class="tile glass t-servers rise">
-          <div class="tile-head"><h3 data-i18n="b.servers.t">Прокси и VPN без программ</h3><p data-i18n="b.servers.d">HTTP, HTTPS, SOCKS5, VLESS и Hysteria 2 — выбираются одним кликом, как здесь.</p></div>
-          <div class="route-now"><span class="pulse"></span><span data-i18n="b.servers.via">Сейчас через</span> <b class="via">Германия</b></div>
+          <div class="tile-head"><h3 data-i18n="b.servers.t">Подключение вкладки</h3><p data-i18n="b.servers.d">В браузере щёлкните правой кнопкой по вкладке и выберите «Прокси для вкладки». Здесь просто нажмите на сервер.</p></div>
+          <div class="route-now"><span class="pulse"></span><span data-i18n="b.servers.via">Выбрано</span> <b class="via">Германия</b></div>
           <ul class="servers" role="listbox" aria-label="Серверы">
             <li role="option" aria-selected="true" tabindex="0" data-server="de"><span class="flag">DE</span><b data-i18n="srv.de">Германия</b><em>VLESS · REALITY</em><span class="ms">84 ms</span></li>
             <li role="option" aria-selected="false" tabindex="-1" data-server="nl"><span class="flag">NL</span><b data-i18n="srv.nl">Нидерланды</b><em>Hysteria 2</em><span class="ms">121 ms</span></li>
             <li role="option" aria-selected="false" tabindex="-1" data-server="fi"><span class="flag">FI</span><b data-i18n="srv.fi">Финляндия</b><em>VLESS · XHTTP</em><span class="ms">96 ms</span></li>
             <li role="option" aria-selected="false" tabindex="-1" data-server="direct"><span class="flag">—</span><b data-i18n="srv.direct">Напрямую</b><em data-i18n="srv.direct_d">без прокси</em><span class="ms"></span></li>
           </ul>
-        </article>
-
-        <!-- Subscription -->
-        <article class="tile glass t-sub rise">
-          <div class="tile-head"><h3 data-i18n="b.sub.t">Подписки обновляются сами</h3><p data-i18n="b.sub.d">При запуске и по расписанию панели. Рядом с ключом — сколько осталось.</p></div>
-          <div class="ring-row">
-            <svg class="ring" viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" cx="60" cy="60" r="52"/></svg>
-            <div class="ring-text"><b>27</b><span data-i18n="b.sub.days">дней осталось</span></div>
-            <div class="ring-facts"><span>259 MB / ∞</span><span data-i18n="b.sub.updated">обновлено только что</span><span data-i18n="b.sub.keys">3 ключа · 1 новый</span></div>
-          </div>
         </article>
 
         <!-- Volume -->
@@ -136,14 +131,24 @@
 
         <!-- Kill switch -->
         <article class="tile glass t-kill rise">
-          <div class="tile-head"><h3 data-i18n="b.kill.t">Без тихих утечек</h3></div>
+          <div class="tile-head"><h3 data-i18n="b.kill.t">Если сервер недоступен</h3></div>
           <label class="switch-row"><span data-i18n="b.kill.label">Обязательный прокси</span><input class="kill-toggle" type="checkbox" checked><span class="switch" aria-hidden="true"></span></label>
-          <p class="kill-note ok" data-i18n="b.kill.on">Прокси упал — сайты ждут, а не уходят напрямую.</p>
+          <p class="kill-note ok" data-i18n="b.kill.on">Сайты с этим правилом подождут восстановления связи.</p>
+        </article>
+
+        <!-- Subscription -->
+        <article class="tile glass t-sub rise">
+          <div class="tile-head"><h3 data-i18n="b.sub.t">Сколько осталось трафика?</h3><p data-i18n="b.sub.d">Если провайдер передаёт эти данные, вы увидите расход и срок подписки рядом с сервером.</p></div>
+          <div class="ring-row">
+            <svg class="ring" viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" cx="60" cy="60" r="52"/></svg>
+            <div class="ring-text"><b>27</b><span data-i18n="b.sub.days">дней осталось</span></div>
+            <div class="ring-facts"><span>259 MB / ∞</span><span data-i18n="b.sub.updated">обновлено только что</span><span data-i18n="b.sub.keys">3 ключа · 1 новый</span></div>
+          </div>
         </article>
 
         <!-- Rules -->
         <article class="tile glass t-rules rise">
-          <div class="tile-head"><h3 data-i18n="b.rules.t">Каждому сайту — свой путь</h3><p data-i18n="b.rules.d">Правило в один клик из адресной строки. Удаление правила никогда не трогает прокси.</p></div>
+          <div class="tile-head"><h3 data-i18n="b.rules.t">VPN только для нужных сайтов</h3><p data-i18n="b.rules.d">Нажмите на кнопку рядом с адресом, чтобы выбрать VPN, прямое подключение или блокировку.</p></div>
           <ul class="rules">
             <li><span class="host">youtube.com</span><span class="arrow"></span><button type="button" class="to vpn" data-route="vpn">VPN</button></li>
             <li><span class="host">bank.ru</span><span class="arrow"></span><button type="button" class="to direct" data-route="direct">напрямую</button></li>
@@ -151,32 +156,26 @@
           </ul>
         </article>
 
-        <!-- Password -->
-        <article class="tile glass t-pass rise">
-          <div class="tile-head"><h3 data-i18n="b.pass.t">Менеджер паролей</h3><p data-i18n="b.pass.d">Сохраняет, подставляет и придумывает надёжные пароли.</p></div>
-          <ul class="vault" aria-hidden="true">
-            <li><span class="vault-icon v-gh">G</span><span class="vault-site">github.com</span><span class="vault-dots">••••••••••</span></li>
-            <li><span class="vault-icon v-mail">M</span><span class="vault-site">mail.example</span><span class="vault-dots">••••••••</span></li>
-          </ul>
-          <div class="pass"><code class="pass-value">Vx7#qL2m-Rt9!pZ4</code><button type="button" class="pass-new" data-i18n="b.pass.new">Ещё</button></div>
-          <div class="pass-strength" aria-hidden="true"><i></i><span data-i18n="b.pass.strong">Надёжный · 105 бит</span></div>
+        <article class="tile glass t-find rise">
+          <div class="tile-head">
+            <h3 data-i18n="find.title">Поиск по нескольким буквам</h3>
+            <p data-i18n="find.note">Ctrl + Shift + A ищет в открытых и недавно закрытых вкладках и в истории. Здесь попробуйте «ют» или «вкп».</p>
+          </div>
+          <input type="search" class="find-input" value="гтхб" data-i18n-label="find.label" aria-label="Поиск по вкладкам">
+          <div class="find-results" aria-live="polite"></div>
         </article>
-
-        <!-- Ads -->
-        <article class="tile glass t-ads rise">
-          <div class="tile-head"><h3 data-i18n="b.ads.t">Реклама и трекеры</h3></div>
-          <ul class="blocked" aria-hidden="true">
-            <li>doubleclick.net</li>
-            <li>google-analytics.com</li>
-            <li>mc.yandex.ru</li>
-            <li>facebook.net</li>
-          </ul>
-          <div class="big-num"><b class="count ads-count" data-count="48213">0</b><span data-i18n="b.ads.d">запросов не дошли до вас</span></div>
+        <article class="tile glass t-calc rise">
+          <div class="tile-head">
+            <h3 data-i18n="calc.title">Вычисления при выделении</h3>
+            <p data-i18n="calc.note">В браузере выделите выражение или величину, чтобы увидеть результат. Здесь выберите пример.</p>
+          </div>
+          <div class="chips calculations"><button aria-pressed="true">125 * 4</button><button aria-pressed="false">68 °F</button><button aria-pressed="false">5 km</button></div>
+          <output class="calc-value">500</output>
         </article>
 
         <!-- Import -->
         <article class="tile glass t-import rise">
-          <div class="tile-head"><h3 data-i18n="b.import.t">Переезд за минуту</h3><p data-i18n="b.import.d">Закладки, история, вкладки и входы на сайты.</p></div>
+          <div class="tile-head"><h3 data-i18n="b.import.t">Закладки из другого браузера</h3><p data-i18n="b.import.d">Выберите браузер, из которого хотите перенести данные.</p></div>
           <div class="chips import-chips"><button type="button" aria-pressed="false">Chrome</button><button type="button" aria-pressed="false">Edge</button><button type="button" aria-pressed="false" data-i18n="b.import.yandex">Яндекс Браузер</button><button type="button" aria-pressed="false">Opera</button><button type="button" aria-pressed="false">Brave</button><button type="button" aria-pressed="false">Vivaldi</button><button type="button" aria-pressed="false">Firefox</button></div>
           <p class="import-note" aria-live="polite"></p>
         </article>
@@ -211,11 +210,11 @@
     <!-- ------------------------------------------------------------- vpn -->
     <section class="section split" id="vpn">
       <div class="split-copy rise">
-        <h2 data-i18n="vpn.title">Вставили ссылку — и забыли</h2>
+        <h2 data-i18n="vpn.title">Как подключить свой VPN</h2>
         <ol class="steps">
-          <li><b data-i18n="vpn.s1.t">Вставьте ссылку подписки</b><span data-i18n="vpn.s1.d">или ключи vless://, hy2://. Браузер покажет, что внутри, ещё до добавления — и предупредит о небезопасных ключах.</span></li>
-          <li><b data-i18n="vpn.s2.t">Ключи обновляются сами</b><span data-i18n="vpn.s2.d">При каждом запуске и так часто, как просит панель. Правила и избранное сохраняются; пропавший ключ помечается, а не исчезает молча.</span></li>
-          <li><b data-i18n="vpn.s3.t">Срок и трафик — на виду</b><span data-i18n="vpn.s3.d">Под каждым ключом мелким шрифтом: сколько осталось до окончания подписки и сколько трафика израсходовано.</span></li>
+          <li><b data-i18n="vpn.s1.t">Откройте менеджер прокси</b><span data-i18n="vpn.s1.d">Нажмите Alt + P и вставьте ключ или ссылку на подписку. Их выдаёт ваш провайдер. У Velocity нет своих серверов.</span></li>
+          <li><b data-i18n="vpn.s2.t">Выберите сервер</b><span data-i18n="vpn.s2.d">Проверьте доступность серверов и добавьте подходящие в избранное. Они появятся в быстром меню.</span></li>
+          <li><b data-i18n="vpn.s3.t">Добавьте правило для сайта</b><span data-i18n="vpn.s3.d">Для YouTube, Discord и ChatGPT уже есть списки адресов. При обновлении подписки ваши правила сохранятся.</span></li>
         </ol>
       </div>
       <div class="device glass rise" data-liquid="24" aria-hidden="true">
@@ -249,7 +248,7 @@
         </div>
         <div class="frame glass">
           <div class="frame-bar"><span></span><span></span><span></span><em class="frame-url">velocity://newtab</em></div>
-          <div class="frame-body"><img class="gallery-img" src="img/screenshot-newtab.png" alt="" width="1180" height="398"></div>
+          <div class="frame-body"><img class="gallery-img" src="img/screenshot-newtab.png" alt="" width="1180" height="760"></div>
         </div>
       </div>
     </section>
@@ -257,7 +256,7 @@
     <!-- --------------------------------------------------------- honesty -->
     <section class="section">
       <div class="honest glass rise">
-        <h2 data-i18n="honest.title">Честно о приватности</h2>
+        <h2 data-i18n="honest.title">Что видят сайты</h2>
         <p data-i18n="honest.text">Прокси и VPN скрывают ваш сетевой адрес, но не делают вас анонимным: вход на сайты и cookie по-прежнему позволяют узнать, кто вы. Velocity не обещает невозможного — он показывает, куда на самом деле идёт каждый сайт, и не отправляет трафик напрямую без вашего согласия.</p>
       </div>
     </section>
@@ -273,8 +272,8 @@
             <a class="btn btn-accent btn-lg download-installer" href="https://github.com/Roskud/Browser-velocity/releases/latest">
               <span><b data-i18n="dl.installer">Установщик</b><small class="installer-meta">.exe</small></span>
             </a>
-            <a class="btn btn-glass btn-lg download-portable" href="https://github.com/Roskud/Browser-velocity/releases/latest/download/velocity.exe">
-              <span><b data-i18n="dl.portable">Портативная версия</b><small class="portable-meta">velocity.exe</small></span>
+            <a class="btn btn-glass btn-lg download-portable" href="https://github.com/Roskud/Browser-velocity/releases/latest">
+              <span><b data-i18n="dl.portable">Портативная версия</b><small class="portable-meta">ZIP</small></span>
             </a>
           </div>
           <p class="links muted">
@@ -285,7 +284,7 @@
           </p>
         </div>
         <ol class="steps install">
-          <li><b data-i18n="dl.s1.t">Скачайте установщик</b><span data-i18n="dl.s1.d">Нужны Windows 10 или 11 (x64). Движок Chromium поставляется вместе с браузером — ничего доустанавливать не нужно.</span></li>
+          <li><b data-i18n="dl.s1.t">Скачайте установщик</b><span data-i18n="dl.s1.d">Для Windows 10 и 11 (x64). Если выбрали ZIP, распакуйте архив целиком и запустите velocity.exe.</span></li>
           <li><b data-i18n="dl.s2.t">Подтвердите запуск</b><span data-i18n="dl.s2.d">Файлы не подписаны сертификатом, поэтому SmartScreen предупредит о неизвестном издателе: «Подробнее» → «Выполнить в любом случае».</span></li>
           <li><b data-i18n="dl.s3.t">Пройдите короткую настройку</b><span data-i18n="dl.s3.d">При первом запуске мастер предложит тему и базовые параметры подключения — пропустить и вернуться к нему можно в любой момент.</span></li>
         </ol>
