@@ -848,3 +848,24 @@ test("new tab: animated search suggestions stay above shortcut tiles", async ({ 
   expect(top).toBe(true);
   expect(errors).toEqual([]);
 });
+
+test("bookmarks: a late search cannot replace a folder opened while waiting", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    init: () => {
+      const post = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = text => {
+        const message = JSON.parse(text);
+        if (message.cmd !== "bookmarks.search") return post(text);
+        window.finishSearch = () => window["__vb_" + message.t]({ id: message.id, ok: true, data: [] });
+      };
+    },
+  });
+  const input = page.getByRole("searchbox", { name: "Search bookmarks" });
+  await input.fill("old");
+  await page.waitForFunction(() => !!window.finishSearch);
+  await page.getByRole("button", { name: "Work", exact: true }).click();
+  await page.evaluate(() => window.finishSearch());
+  await expect(input).toHaveValue("");
+  await expect(page.locator(".list-item .title")).toHaveText("Tracker");
+  expect(errors).toEqual([]);
+});

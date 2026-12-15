@@ -23,7 +23,8 @@ await initPage("page.bookmarks");
 const ROOTS = new Set([1, 2]);
 let tree = [];
 let folder = 1;
-let query = "";
+let searchRevision = 0;
+let treeRevision = 0;
 let found = null;
 
 const crumbs = h("div.crumbs");
@@ -31,11 +32,8 @@ const list = h("div.list");
 const search = h("input.input", {
   type: "search",
   placeholder: t("bm.search"),
-  oninput: debounce(async () => {
-    query = search.value.trim();
-    await runSearch();
-    render();
-  }, 180),
+  attrs: { "aria-label": t("bm.search") },
+  oninput: debounce(runSearch, 180),
 });
 
 mount(
@@ -218,7 +216,7 @@ function itemRow(item) {
         text: rootName(item),
         onclick: () => {
           folder = item.id;
-          query = "";
+          searchRevision++;
           search.value = "";
           found = null;
           render();
@@ -294,25 +292,29 @@ function render() {
 }
 
 async function runSearch() {
-  if (!query) {
-    found = null;
-    return;
-  }
+  const revision = ++searchRevision;
+  const text = search.value.trim();
+  const current = () => revision === searchRevision && text === search.value.trim();
   try {
-    found = await call("bookmarks.search", { text: query });
+    const results = text ? await call("bookmarks.search", { text }) : null;
+    if (!current()) return;
+    found = results;
+    render();
   } catch (error) {
-    showError(error);
+    if (current()) showError(error);
   }
 }
 
 async function load() {
+  const revision = ++treeRevision;
   try {
-    tree = await call("bookmarks.tree");
+    const next = await call("bookmarks.tree");
+    if (revision !== treeRevision) return;
+    tree = next;
     if (!find(tree, folder, [])) folder = 1;
     await runSearch();
-    render();
   } catch (error) {
-    showError(error);
+    if (revision === treeRevision) showError(error);
   }
 }
 
