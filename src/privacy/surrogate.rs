@@ -84,6 +84,9 @@ pub fn for_url(url: &str) -> Option<&'static str> {
     if host_is("connect.facebook.net") && path.ends_with("/fbevents.js") {
         return Some(FB_EVENTS);
     }
+    if host_is("googlesyndication.com") && path == "/pagead/js/adsbygoogle.js" {
+        return Some(ADSBYGOOGLE);
+    }
     None
 }
 
@@ -467,6 +470,21 @@ const FB_EVENTS: &str = r#"(function () {
   window._fbq = window._fbq || fbq;
 })();"#;
 
+/// `pagead2.googlesyndication.com/pagead/js/adsbygoogle.js`: satisfies pages
+/// and anti-adblock checks that test `window.adsbygoogle.loaded` or push onto
+/// `window.adsbygoogle` without requesting any ads.
+const ADSBYGOOGLE: &str = r#"(function () {
+  'use strict';
+  var queue = Array.isArray(window.adsbygoogle) ? window.adsbygoogle : [];
+  var stub = {
+    loaded: true,
+    length: 0,
+    push: function () { return 0; }
+  };
+  for (var i = 0; i < queue.length; i++) { stub.push(queue[i]); }
+  window.adsbygoogle = stub;
+})();"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +565,12 @@ mod tests {
             for_url("https://imasdk.googleapis.com/js/sdkloader/ima3_debug.js"),
             Some(GOOGLE_IMA)
         );
+        assert_eq!(
+            for_url(
+                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1"
+            ),
+            Some(ADSBYGOOGLE)
+        );
         for url in [
             // Other requests to the same hosts are just blocked.
             "https://www.google-analytics.com/collect?v=1",
@@ -575,6 +599,7 @@ mod tests {
             RBADMAN,
             TOP_MAIL_RU,
             FB_EVENTS,
+            ADSBYGOOGLE,
         ] {
             // Nothing that loads or sends anything.
             for word in [
