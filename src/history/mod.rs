@@ -587,7 +587,7 @@ fn delete_visits(
 ) -> Result<usize> {
     let mut affected: Vec<i64> = {
         let mut del = conn.prepare(&format!(
-            "DELETE FROM history_visits AS v WHERE {removed} RETURNING v.url_id"
+            "DELETE FROM history_visits AS v WHERE {removed} RETURNING url_id"
         ))?;
         let rows = del.query_map(params, |row| row.get::<_, i64>(0))?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -618,6 +618,14 @@ fn delete_visits(
             update_url.execute(params![url_id, visits, typed, last_visit])?;
         }
     }
+    // Also clean up any zero-visit reload-only URLs using `history_urls_rank`
+    // in O(log N) without scanning visited rows.
+    conn.prepare_cached(
+        "DELETE FROM history_urls
+         WHERE (visit_count + typed_count * 2) = 0
+           AND NOT EXISTS (SELECT 1 FROM history_visits v WHERE v.url_id = history_urls.id)",
+    )?
+    .execute([])?;
     Ok(deleted)
 }
 
