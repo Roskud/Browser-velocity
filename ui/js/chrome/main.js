@@ -255,7 +255,7 @@ function renderTabs() {
       }
     }
     const active = tab.id === state.active;
-    const cls = tabClasses(tab, active);
+    const cls = tabClasses(tab, active) + (tabTransitions.has(node) ? " settling" : "");
     if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
     node.setAttribute("aria-selected", active ? "true" : "false");
     // Roving tabindex: only the active tab is in the Tab order, like
@@ -639,6 +639,8 @@ function holdTabsForSettling(nodes) {
   }, 500);
 }
 
+const tabTransitions = new WeakMap();
+
 // FLIP: each tab is put back where it was seen, then moves to its place.
 function settleTabs(from) {
   const moving = [];
@@ -659,13 +661,20 @@ function settleTabs(from) {
     if (Math.abs(dx) < 1) continue;
     node.classList.add("settling");
     node.style.transform = "";
-    const done = (event) => {
-      if (event && event.target !== node) return;
+  }
+  // Bind cleanup to this transform. An older move's timeout or a background
+  // colour transition must not interrupt a newer move of the same tab.
+  for (const [node, dx] of shifts) {
+    if (Math.abs(dx) < 1) continue;
+    const move = node.getAnimations().find(animation => animation.transitionProperty === "transform");
+    tabTransitions.set(node, move);
+    const done = () => {
+      if (tabTransitions.get(node) !== move) return;
+      tabTransitions.delete(node);
       node.classList.remove("settling");
-      node.removeEventListener("transitionend", done);
     };
-    node.addEventListener("transitionend", done);
-    setTimeout(done, 400);
+    if (move) move.finished.then(done, done);
+    else done();
   }
 }
 

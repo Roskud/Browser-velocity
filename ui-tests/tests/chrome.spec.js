@@ -2079,15 +2079,20 @@ test.describe("tab animations", () => {
     const next = JSON.parse(JSON.stringify(snapshot));
     const [moved] = next.tabs.splice(1, 1);
     next.tabs.splice(3, 0, moved);
-    await page.evaluate((state) => window.__mock.emit("state", state), next);
-    await expect(second).toHaveClass(/settling/);
-    await expect(second).not.toHaveClass(/settling/);
+    const expectGlide = async state => {
+      const started = await second.evaluate(async (node, update) => {
+        window.__mock.emit("state", update);
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        return node.classList.contains("settling") &&
+          node.getAnimations().some(animation => animation.transitionProperty === "transform");
+      }, state);
+      expect(started).toBe(true);
+      await expect(second).not.toHaveClass(/settling/);
+    };
+    await expectGlide(next);
     expect(await second.getAttribute("style") || "").not.toMatch(/translate/);
     // A move told by the host alone (a menu, the keyboard): it glides too.
-    const back = JSON.parse(JSON.stringify(snapshot));
-    await page.evaluate((state) => window.__mock.emit("state", state), back);
-    await expect(second).toHaveClass(/settling/);
-    await expect(second).not.toHaveClass(/settling/);
+    await expectGlide(snapshot);
     expect(errors).toEqual([]);
   });
 
@@ -2295,8 +2300,8 @@ test("toolbar follows popup changes from the host, including dismissal", async (
 test("rapid closes start at painted tab bounds and glide the new-tab button", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   const errors = await open(page);
-  const delta = await page.evaluate(async (state) => {
-    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+  const delta = await page.evaluate((state) => {
+    // The host updates synchronously. Measure before the animation clock advances.
     const tab = id => document.querySelector(`.tab[data-id="${id}"]`);
     const plus = document.querySelector("#new-tab");
     const x = node => node.getBoundingClientRect().left;
@@ -2304,7 +2309,6 @@ test("rapid closes start at painted tab bounds and glide the new-tab button", as
     state.tabs = state.tabs.filter(t => t.id !== 2);
     state.active = 3;
     window.__mock.emit("state", state);
-    await frame();
     const first = [x(tab(2)), x(tab(3)), x(plus)];
     for (const node of [tab(3), tab(4), plus]) {
       const motion = node.getAnimations().find(a => a.effect.getKeyframes().some(k => k.transform));
@@ -2315,7 +2319,6 @@ test("rapid closes start at painted tab bounds and glide the new-tab button", as
     state.tabs = state.tabs.filter(t => t.id !== 3);
     state.active = 4;
     window.__mock.emit("state", state);
-    await frame();
     const second = [x(tab(3)), x(tab(4)), x(plus)];
     return { old, first, mid, second };
   }, structuredClone(snapshot));

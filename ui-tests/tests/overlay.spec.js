@@ -2508,6 +2508,7 @@ test("tab search keeps readable rows and reuses buttons across filtering and his
 
 test("holding Delete in tab search closes only one tab per press", async ({ page }) => {
   await openPopup(page, "tab_search");
+  await expect(page.getByRole("combobox")).toBeFocused();
   await page.keyboard.down("Delete");
   await page.keyboard.down("Delete");
   await page.keyboard.up("Delete");
