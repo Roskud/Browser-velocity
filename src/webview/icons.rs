@@ -3,18 +3,48 @@
 
 /// The size an icon of a page is fetched at: twice a tab's 16 pixels.
 pub const ICON_PIXELS: u32 = 32;
-/// The largest icon kept (as PNG).
-pub const MAX_ICON_BYTES: usize = 64 * 1024;
+/// The largest raster icon kept (as PNG or downloaded image bytes).
+pub const MAX_ICON_BYTES: usize = 128 * 1024;
+/// The largest SVG icon kept.
+pub const MAX_SVG_ICON_BYTES: usize = 64 * 1024;
 
 /// The most icons tried for one page, the site's `/favicon.ico` included.
-pub const MAX_CANDIDATES: usize = 4;
+pub const MAX_CANDIDATES: usize = 8;
+
+/// Whether `url` is visibly an SVG icon (`data:image/svg+xml…` or a path
+/// ending in `.svg`), which CEF's `DownloadImage` bitmap decoder cannot draw.
+pub fn is_svg_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/svg+xml") {
+        return true;
+    }
+    url::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|parsed| parsed.path().to_ascii_lowercase().ends_with(".svg"))
+}
+
+/// The site's own `/favicon.ico` URL for an `http`/`https` page.
+pub fn site_favicon_url(page_url: &str) -> Option<String> {
+    let page = url::Url::parse(page_url)
+        .ok()
+        .filter(|page| matches!(page.scheme(), "http" | "https"))?;
+    page.host_str()?;
+    let mut ico = page;
+    ico.set_path("/favicon.ico");
+    ico.set_query(None);
+    ico.set_fragment(None);
+    let _ = ico.set_username("");
+    let _ = ico.set_password(None);
+    Some(ico.to_string())
+}
 
 /// The icons to try for a page, best first, as many as are worth a try:
 ///
-/// - those the page names that the browser can fetch (on the web, or
-///   already in the page as `data:image/…`), in the page's order: the first
-///   may be one the engine cannot draw (an SVG of some sites) or one that
-///   is gone, and the next is tried then;
+/// - named raster icons first (in page order) so CEF's bitmap decoder
+///   succeeds immediately without wasting round-trips on `.svg` links;
+/// - named `.svg` icons next (in page order), handled either inline or via
+///   routed fallback fetch when no raster icon succeeds;
 /// - on an `https` page, an icon named on `http` is asked for on `https`
 ///   (as Chromium upgrades the images of such a page), never on `http`;
 /// - last, the site's own `/favicon.ico`, which most sites have even when
@@ -22,57 +52,64 @@ pub const MAX_CANDIDATES: usize = 4;
 pub fn icon_candidates(page_url: &str, urls: &[String]) -> Vec<String> {
     let page = url::Url::parse(page_url).ok();
     let secure = page.as_ref().is_some_and(|page| page.scheme() == "https");
-    let mut out: Vec<String> = Vec::new();
-    let push = |candidate: String, out: &mut Vec<String>| {
-        if out.len() < MAX_CANDIDATES && !out.contains(&candidate) {
-            out.push(candidate);
-        }
-    };
+    let mut raster: Vec<String> = Vec::new();
+    let mut svg: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for url in urls {
-        let lower = url.trim().to_ascii_lowercase();
-        if lower.starts_with("data:image/") {
-            push(url.trim().to_string(), &mut out);
-            continue;
-        }
-        let Ok(mut parsed) = url::Url::parse(url.trim()) else {
-            continue;
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let normalized = if lower.starts_with("data:image/") {
+            trimmed.to_string()
+        } else {
+            let Ok(mut parsed) = url::Url::parse(trimmed) else {
+                continue;
+            };
+            match parsed.scheme() {
+                "https" => {}
+                "http" if secure => {
+                    if parsed.set_scheme("https").is_err() {
+                        continue;
+                    }
+                    // The port of `http` is not the port of `https`.
+                    if parsed.port() == Some(80) {
+                        let _ = parsed.set_port(None);
+                    }
+                }
+                "http" => {}
+                _ => continue,
+            }
+            if parsed.host_str().is_none() {
+                continue;
+            }
+            parsed.to_string()
         };
-        match parsed.scheme() {
-            "https" => {}
-            "http" if secure => {
-                if parsed.set_scheme("https").is_err() {
-                    continue;
-                }
-                // The port of `http` is not the port of `https`.
-                if parsed.port() == Some(80) {
-                    let _ = parsed.set_port(None);
-                }
-            }
-            "http" => {}
-            _ => continue,
-        }
-        if parsed.host_str().is_none() {
+        if !seen.insert(normalized.clone()) {
             continue;
         }
-        push(parsed.to_string(), &mut out);
+        if is_svg_url(&normalized) {
+            svg.push(normalized);
+        } else {
+            raster.push(normalized);
+        }
     }
-    if let Some(page) = page.filter(|page| matches!(page.scheme(), "http" | "https")) {
-        if page.host_str().is_some() {
-            let mut ico = page.clone();
-            ico.set_path("/favicon.ico");
-            ico.set_query(None);
-            ico.set_fragment(None);
-            let _ = ico.set_username("");
-            let _ = ico.set_password(None);
-            let ico = ico.to_string();
-            if !out.contains(&ico) {
-                // The site's own icon is always tried, in place of the last
-                // named one if the list is full.
-                if out.len() >= MAX_CANDIDATES {
-                    out.pop();
-                }
-                out.push(ico);
+
+    let mut out: Vec<String> = Vec::with_capacity(MAX_CANDIDATES);
+    for candidate in raster.into_iter().chain(svg) {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
+        out.push(candidate);
+    }
+
+    if let Some(ico) = site_favicon_url(page_url) {
+        if !out.contains(&ico) {
+            // The site's own icon is always tried, in place of the last
+            // named one if the list is full.
+            if out.len() >= MAX_CANDIDATES {
+                out.pop();
             }
+            out.push(ico);
         }
     }
     out
@@ -102,6 +139,256 @@ pub fn icon_data_url(png: &[u8]) -> Option<String> {
     })
 }
 
+/// Validates and converts raw downloaded icon bytes (PNG, ICO, WEBP, GIF,
+/// JPEG, or safe SVG) into a `data:image/…;base64,…` URL. Returns `None` for
+/// HTML error pages, unknown formats, oversized payloads, or unsafe SVGs.
+pub fn icon_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.len() >= 6
+        && (bytes.starts_with(&[0, 0, 1, 0]) || bytes.starts_with(&[0, 0, 2, 0]))
+    {
+        "image/x-icon"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else {
+        let svg = sanitize_svg_icon(bytes)?;
+        return Some(format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        ));
+    };
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// Validates an inline `data:image/…` favicon URL and normalizes it to a safe
+/// `data:image/…;base64,…` URL without making a network request.
+pub fn inline_icon_data_url(url: &str) -> Option<String> {
+    use base64::Engine;
+    let trimmed = url.trim();
+    let rest = trimmed.strip_prefix("data:").or_else(|| {
+        trimmed
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("data:"))
+            .map(|_| &trimmed[5..])
+    })?;
+    let (meta, payload) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.starts_with("image/") {
+        return None;
+    }
+    let is_base64 = meta_lower
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim() == "base64");
+    let decoded = if is_base64 {
+        let compact: String = payload
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect();
+        // Bound decoded size before allocating.
+        if compact.len() > MAX_ICON_BYTES * 2 {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(compact.as_bytes())
+            .ok()?
+    } else {
+        if payload.len() > MAX_SVG_ICON_BYTES * 3 {
+            return None;
+        }
+        percent_encoding::percent_decode_str(payload).collect::<Vec<u8>>()
+    };
+    icon_data_url_from_bytes(&decoded)
+}
+
+/// Strict defense-in-depth validation for SVG favicons. Even though Chromium
+/// renders `<img src="data:image/svg+xml;…">` in a scriptless, network-isolated
+/// SVGImage context, rejecting active/external markup ensures only clean static
+/// vector icons are stored in the profile database.
+pub fn sanitize_svg_icon(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.is_empty() || bytes.len() > MAX_SVG_ICON_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("<svg") || lower.starts_with("<?xml") || lower.starts_with("<!--")) {
+        return None;
+    }
+    if !lower.contains("<svg") || !lower.contains("</svg>") {
+        return None;
+    }
+    // Reject DTD / entity declarations and active/embedded elements.
+    const FORBIDDEN_SNIPPETS: &[&str] = &[
+        "<!doctype",
+        "<!entity",
+        "<script",
+        "</script",
+        "<foreignobject",
+        "<iframe",
+        "<embed",
+        "<object",
+        "<applet",
+        "<meta",
+        "<link",
+        "<base",
+        "<form",
+        "<handler",
+        "<listener",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+        "data:application/",
+        "@import",
+        "expression(",
+    ];
+    if FORBIDDEN_SNIPPETS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    // Reject event handler attributes (`onload=`, `onerror=`, `onclick=`, …)
+    // and external `href` / `xlink:href` / `src` / `url(…)` references while
+    // keeping standard `xmlns="http://www.w3.org/2000/svg"` and internal
+    // fragment references (`href="#a"`, `url(#grad)`).
+    if has_unsafe_svg_attributes(&lower) || has_external_css_url(&lower) {
+        return None;
+    }
+    Some(trimmed.as_bytes())
+}
+
+fn has_unsafe_svg_attributes(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip comments (`<!-- ... -->`) and processing instructions (`<? ... ?>`).
+        if bytes[i..].starts_with(b"!--") {
+            if let Some(end) = lower[i + 3..].find("-->") {
+                i += 3 + end + 3;
+                continue;
+            }
+            return true;
+        }
+        if bytes[i] == b'?' {
+            if let Some(end) = lower[i + 1..].find("?>") {
+                i += 1 + end + 2;
+                continue;
+            }
+            return true;
+        }
+        // Advance past the tag name.
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        // Parse attributes inside this tag until `>`.
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let attr_name = &lower[name_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let mut attr_value = "";
+            if i < bytes.len() && bytes[i] == b'=' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    attr_value = &lower[val_start..i];
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else {
+                    let val_start = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    attr_value = &lower[val_start..i];
+                }
+            }
+            // Any inline event handler (`on*`) is rejected.
+            if attr_name.len() > 2
+                && attr_name.starts_with("on")
+                && attr_name.as_bytes()[2..]
+                    .iter()
+                    .all(u8::is_ascii_alphabetic)
+            {
+                return true;
+            }
+            // `href`, `xlink:href`, and `src` may only reference internal `#id` fragments.
+            if matches!(attr_name, "href" | "xlink:href" | "src") {
+                let val = attr_value.trim();
+                if !val.is_empty() && !val.starts_with('#') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_external_css_url(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("url(") {
+        let after = rest[pos + 4..].trim_start();
+        let inner = after
+            .strip_prefix('"')
+            .or_else(|| after.strip_prefix('\''))
+            .unwrap_or(after)
+            .trim_start();
+        if !inner.starts_with('#') {
+            return true;
+        }
+        rest = &rest[pos + 4..];
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn every_icon_named_is_tried_in_order_and_then_the_sites_own() {
+    fn raster_icons_are_tried_before_svg_and_then_the_sites_own() {
         assert_eq!(
             icon_candidates(
                 "https://a.example/page?q=1#x",
@@ -123,8 +410,8 @@ mod tests {
                 ])
             ),
             strings(&[
-                "https://a.example/icon.svg",
                 "https://cdn.example/i.png",
+                "https://a.example/icon.svg",
                 "https://a.example/favicon.ico",
             ])
         );
@@ -168,7 +455,7 @@ mod tests {
 
     #[test]
     fn the_list_is_short_has_no_repeats_and_keeps_the_sites_own() {
-        let named: Vec<String> = (0..10)
+        let named: Vec<String> = (0..12)
             .map(|n| format!("https://a.example/{n}.png"))
             .collect();
         let mut with_repeat = named.clone();
@@ -241,5 +528,73 @@ mod tests {
         );
         assert_eq!(icon_data_url(&[]), None);
         assert_eq!(icon_data_url(&vec![0; MAX_ICON_BYTES + 1]), None);
+    }
+
+    #[test]
+    fn detects_raster_and_safe_svg_icon_bytes() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        assert!(icon_data_url_from_bytes(png)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+
+        let ico = [0u8, 0, 1, 0, 1, 0, 16, 16];
+        assert!(icon_data_url_from_bytes(&ico)
+            .unwrap()
+            .starts_with("data:image/x-icon;base64,"));
+
+        let webp = b"RIFF\x10\x00\x00\x00WEBP";
+        assert!(icon_data_url_from_bytes(webp)
+            .unwrap()
+            .starts_with("data:image/webp;base64,"));
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><defs><linearGradient id="g"><stop offset="0%" stop-color="#4285f4"/></linearGradient></defs><path fill="url(#g)" d="M8 0l8 8-8 8-8-8z"/><use href="#g"/></svg>"##;
+        assert!(icon_data_url_from_bytes(svg)
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,"));
+
+        // Rejects HTML 404 pages and unsafe SVG payloads.
+        assert_eq!(
+            icon_data_url_from_bytes(b"<!doctype html><html>404</html>"),
+            None
+        );
+        assert_eq!(
+            icon_data_url_from_bytes(b"<svg><script>alert(1)</script></svg>"),
+            None
+        );
+        assert_eq!(
+            icon_data_url_from_bytes(b"<svg onload=\"alert(1)\"></svg>"),
+            None
+        );
+        assert_eq!(
+            icon_data_url_from_bytes(b"<svg><foreignObject></foreignObject></svg>"),
+            None
+        );
+        assert_eq!(icon_data_url_from_bytes(b"<!DOCTYPE svg><svg></svg>"), None);
+        assert_eq!(
+            icon_data_url_from_bytes(b"<svg><image href=\"https://evil.example/x.png\"/></svg>"),
+            None
+        );
+        assert_eq!(
+            icon_data_url_from_bytes(
+                b"<svg style=\"background:url(https://evil.example/x)\"></svg>"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn inline_data_svg_and_png_icons_are_validated_directly() {
+        let inline_svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ccircle%20r%3D%228%22%2F%3E%3C%2Fsvg%3E";
+        assert!(inline_icon_data_url(inline_svg)
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,"));
+
+        let unsafe_svg = "data:image/svg+xml,%3Csvg%20onload%3Dalert(1)%3E%3C%2Fsvg%3E";
+        assert_eq!(inline_icon_data_url(unsafe_svg), None);
+
+        let png_b64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+        assert!(inline_icon_data_url(png_b64)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 }

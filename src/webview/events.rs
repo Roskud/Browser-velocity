@@ -162,6 +162,13 @@ pub enum ViewEvent {
     Favicon {
         data_url: Option<String>,
     },
+    /// Raster decoding via the engine's `DownloadImage` failed (e.g. an SVG
+    /// favicon like Gemini or DeepSeek). The browser tries these URLs through
+    /// the tab's own proxy context and validates the image bytes.
+    FaviconFallback {
+        page_url: String,
+        urls: Vec<String>,
+    },
     Audio {
         audible: bool,
     },

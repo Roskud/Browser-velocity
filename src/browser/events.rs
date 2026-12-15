@@ -545,23 +545,18 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::Favicon { data_url } => {
-                let Some(tab) = self.strip.get_mut(id) else {
+                self.apply_tab_favicon(core, id, data_url);
+            }
+            ViewEvent::FaviconFallback { page_url, urls } => {
+                let Some(tab) = self.strip.get(id) else {
                     return;
                 };
-                // No icon could be fetched (the site's is gone, the network
-                // failed): the tab keeps the one known for the site, as the
-                // tab strip, history and bookmarks do - it is not wiped.
-                let Some(data) =
-                    crate::webview::icons::icon_after_fetch(tab.favicon.as_deref(), data_url)
-                else {
+                let asked_site = crate::webview::icons::site_of(&page_url);
+                if asked_site.is_none() || crate::webview::icons::site_of(&tab.url) != asked_site {
                     return;
-                };
-                tab.favicon = Some(data.clone());
-                let host = navigation::host_of(&tab.url);
-                if !self.private {
-                    core.remember_favicon(&host, &data, true);
                 }
-                self.chrome_event("favicon", &json!({ "id": id, "data": data }));
+                let context = tab.context.clone();
+                fetch_fallback_tab_icon(core, self.id(), id, context, asked_site, urls);
             }
             ViewEvent::Audio { audible } => {
                 if let Some(tab) = self.strip.get_mut(id) {
@@ -2786,6 +2781,94 @@ impl BrowserWindow {
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Unloaded;
         }
+    }
+
+    pub(crate) fn apply_tab_favicon(
+        &mut self,
+        core: &mut Core,
+        id: TabId,
+        data_url: Option<String>,
+    ) {
+        let Some(tab) = self.strip.get_mut(id) else {
+            return;
+        };
+        // No icon could be fetched (the site's is gone, the network
+        // failed): the tab keeps the one known for the site, as the
+        // tab strip, history and bookmarks do - it is not wiped.
+        let Some(data) = crate::webview::icons::icon_after_fetch(tab.favicon.as_deref(), data_url)
+        else {
+            return;
+        };
+        tab.favicon = Some(data.clone());
+        let host = navigation::host_of(&tab.url);
+        if !self.private {
+            core.remember_favicon(&host, &data, true);
+        }
+        self.chrome_event("favicon", &json!({ "id": id, "data": data }));
+    }
+}
+
+/// Fetches fallback favicon candidates (such as remote `.svg` icons that CEF's
+/// raster `DownloadImage` cannot decode) through the tab's own proxy context.
+fn fetch_fallback_tab_icon(
+    core: &mut Core,
+    window_id: tao::window::WindowId,
+    tab_id: TabId,
+    context: String,
+    asked_site: Option<(String, String)>,
+    mut urls: Vec<String>,
+) {
+    while !urls.is_empty() {
+        let raw = urls.remove(0);
+        let Ok(address) = url::Url::parse(&raw) else {
+            continue;
+        };
+        if !matches!(address.scheme(), "http" | "https") {
+            continue;
+        }
+        let events = core.events.clone();
+        let next_context = context.clone();
+        core.proxy.download_in(
+            &context,
+            address,
+            "Velocity-Browser",
+            crate::webview::icons::MAX_ICON_BYTES,
+            Duration::from_secs(6),
+            move |answer| {
+                let data_url = answer
+                    .ok()
+                    .and_then(|bytes| crate::webview::icons::icon_data_url_from_bytes(&bytes));
+                let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
+                    move |app: &mut crate::app::shell::App| {
+                        let still_same_site = app
+                            .windows
+                            .get(&window_id)
+                            .and_then(|win| win.strip.get(tab_id))
+                            .is_some_and(|tab| {
+                                crate::webview::icons::site_of(&tab.url) == asked_site
+                            });
+                        if !still_same_site {
+                            return;
+                        }
+                        if let Some(data_url) = data_url {
+                            if let Some(win) = app.windows.get_mut(&window_id) {
+                                win.apply_tab_favicon(&mut app.core, tab_id, Some(data_url));
+                            }
+                        } else if !urls.is_empty() {
+                            fetch_fallback_tab_icon(
+                                &mut app.core,
+                                window_id,
+                                tab_id,
+                                next_context,
+                                asked_site,
+                                urls,
+                            );
+                        }
+                    },
+                )));
+            },
+        );
+        return;
     }
 }
 

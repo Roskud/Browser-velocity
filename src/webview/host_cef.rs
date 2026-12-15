@@ -913,6 +913,10 @@ struct TabState {
     announced: RefCell<String>,
     /// Frame URLs currently reporting active audio playback (bounded).
     audible_sources: RefCell<std::collections::HashSet<String>>,
+    /// Whether a favicon fetch was already triggered for the current site.
+    favicon_requested: std::cell::Cell<bool>,
+    /// Site `(scheme, host)` for which `favicon_requested` applies.
+    favicon_site: RefCell<Option<(String, String)>>,
 }
 
 impl TabState {
@@ -1523,6 +1527,11 @@ fn tab_event(
             if state.clear_audible() {
                 sink.send(ViewEvent::Audio { audible: false });
             }
+            let new_site = super::icons::site_of(&url);
+            if *state.favicon_site.borrow() != new_site {
+                *state.favicon_site.borrow_mut() = new_site;
+                state.favicon_requested.set(false);
+            }
             *shared.current_url.borrow_mut() = url.clone();
             sink.send(ViewEvent::UrlChanged { url });
         }
@@ -1537,9 +1546,11 @@ fn tab_event(
             let page = state.page();
             if let Some(page) = page {
                 let page_url = page.url();
-                let candidates = super::icons::icon_candidates(&page_url, &urls);
                 let asked_for = super::icons::site_of(&page_url);
-                fetch_first_icon(page, candidates, asked_for, sink.clone());
+                *state.favicon_site.borrow_mut() = asked_for.clone();
+                state.favicon_requested.set(true);
+                let candidates = super::icons::icon_candidates(&page_url, &urls);
+                fetch_first_icon(page, candidates, Vec::new(), asked_for, sink.clone());
             }
         }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
@@ -1559,6 +1570,20 @@ fn tab_event(
             if loading {
                 sink.send(ViewEvent::LoadStarted { url });
             } else {
+                // Pages without `<link rel="icon">` (or redirects where CEF
+                // does not emit `on_favicon_urlchange`) still need `/favicon.ico`.
+                if !state.favicon_requested.get() {
+                    if let Some(page) = state.page() {
+                        let page_url = page.url();
+                        let candidates = super::icons::icon_candidates(&page_url, &[]);
+                        if !candidates.is_empty() {
+                            let asked_for = super::icons::site_of(&page_url);
+                            *state.favicon_site.borrow_mut() = asked_for.clone();
+                            state.favicon_requested.set(true);
+                            fetch_first_icon(page, candidates, Vec::new(), asked_for, sink.clone());
+                        }
+                    }
+                }
                 sink.send(ViewEvent::LoadFinished { url });
             }
         }
@@ -2721,36 +2746,96 @@ fn classify_ipc_message(
 
 /// Fetches the first of `candidates` that gives an icon, one after the
 /// other (an icon the engine cannot draw, or one that is gone, is followed
-/// by the next), and tells the tab. The page moved on to another site
-/// meanwhile: the icon is not its, and nothing is told. None of them gave
-/// one: the tab is told so, and keeps the icon it knows for the site.
+/// by the next), and tells the tab. Inline `data:image/…` URLs (including
+/// `data:image/svg+xml`) are validated directly; remote `.svg` URLs (and any
+/// remote candidates CEF's raster decoder could not decode) are passed via
+/// `ViewEvent::FaviconFallback` so the browser can fetch them through the
+/// tab's own proxy context when no raster icon succeeds.
 fn fetch_first_icon(
     page: cef_view::ContentView,
     mut candidates: Vec<String>,
+    mut fallback_urls: Vec<String>,
     asked_for: Option<(String, String)>,
     sink: ViewSink,
 ) {
-    use super::icons::{icon_data_url, site_of, ICON_PIXELS};
-    if site_of(&page.url()) != asked_for {
-        return;
-    }
-    if candidates.is_empty() {
-        sink.send(ViewEvent::Favicon { data_url: None });
-        return;
-    }
-    let url = candidates.remove(0);
-    let still = page.clone();
-    page.fetch_icon(&url, ICON_PIXELS, move |png| {
-        if site_of(&still.url()) != asked_for {
+    use super::icons::{
+        icon_data_url, inline_icon_data_url, is_svg_url, site_favicon_url, site_of, ICON_PIXELS,
+    };
+    const MAX_FALLBACK_URLS: usize = 4;
+
+    loop {
+        let current_url = page.url();
+        if site_of(&current_url) != asked_for {
             return;
         }
-        match png.and_then(|png| icon_data_url(&png)) {
-            Some(data_url) => sink.send(ViewEvent::Favicon {
-                data_url: Some(data_url),
-            }),
-            None => fetch_first_icon(still, candidates, asked_for, sink),
+        if candidates.is_empty() {
+            if !fallback_urls.is_empty() {
+                sink.send(ViewEvent::FaviconFallback {
+                    page_url: current_url,
+                    urls: fallback_urls,
+                });
+            } else {
+                sink.send(ViewEvent::Favicon { data_url: None });
+            }
+            return;
         }
-    });
+        let url = candidates.remove(0);
+        // Inline `data:image/…` (especially `data:image/svg+xml`): decode and
+        // validate immediately instead of sending to CEF's raster decoder.
+        if url.len() >= 11 && url[..11].eq_ignore_ascii_case("data:image/") {
+            if let Some(data_url) = inline_icon_data_url(&url) {
+                sink.send(ViewEvent::Favicon {
+                    data_url: Some(data_url),
+                });
+                return;
+            }
+            continue;
+        }
+        // Remote `.svg`: CEF's `DownloadImage` cannot decode SVG into a
+        // `CefImage` bitmap; remember it at the front of `fallback_urls` so
+        // an explicit `<link rel="icon" href="…svg">` is preferred over a
+        // generic `/favicon.ico` when no named raster icon succeeded.
+        if is_svg_url(&url) {
+            if fallback_urls.len() < MAX_FALLBACK_URLS && !fallback_urls.contains(&url) {
+                fallback_urls.push(url);
+            }
+            // If only `/favicon.ico` remains after a named `.svg` icon, let
+            // the explicit `.svg` run first in the fallback chain (with
+            // `/favicon.ico` right behind it) instead of letting a generic
+            // host `/favicon.ico` override the page's declared SVG icon.
+            if candidates.len() == 1
+                && site_favicon_url(&current_url).as_deref() == Some(candidates[0].as_str())
+            {
+                let ico = candidates.remove(0);
+                if fallback_urls.len() < MAX_FALLBACK_URLS && !fallback_urls.contains(&ico) {
+                    fallback_urls.push(ico);
+                }
+            }
+            continue;
+        }
+        let still = page.clone();
+        let failed_url = url.clone();
+        page.fetch_icon(&url, ICON_PIXELS, move |png| {
+            if site_of(&still.url()) != asked_for {
+                return;
+            }
+            match png.and_then(|png| icon_data_url(&png)) {
+                Some(data_url) => sink.send(ViewEvent::Favicon {
+                    data_url: Some(data_url),
+                }),
+                None => {
+                    if (failed_url.starts_with("https://") || failed_url.starts_with("http://"))
+                        && fallback_urls.len() < MAX_FALLBACK_URLS
+                        && !fallback_urls.contains(&failed_url)
+                    {
+                        fallback_urls.push(failed_url);
+                    }
+                    fetch_first_icon(still, candidates, fallback_urls, asked_for, sink);
+                }
+            }
+        });
+        return;
+    }
 }
 
 #[cfg(test)]
