@@ -244,8 +244,8 @@ jobs:
         run: |
           root="$RUNNER_TEMP/user-extensions"
           rm -rf "$root"
-          # Bitwarden, Adblock Plus, uBlock Origin Lite, Dark Reader, SponsorBlock and Return YouTube Dislike.
-          for id in nngceckbapebfimnlniiiahkandclblb cfhdojbkjhnklbpkdaibdccddilifddb ddkjiahejlhfcafbddmgiahcphecmpfh eimadpbcbfnmbkopoojfekhnkhdbieeh mnjggcdmjoclllphenoejmcinnohkpit kdbmhfkmnlmbkgbabkdealhhbfhlmmon; do
+          # Bitwarden, Adblock Plus, uBlock Origin Lite, Dark Reader, SponsorBlock Return YouTube Dislike and SteamDB.
+          for id in nngceckbapebfimnlniiiahkandclblb cfhdojbkjhnklbpkdaibdccddilifddb ddkjiahejlhfcafbddmgiahcphecmpfh eimadpbcbfnmbkopoojfekhnkhdbieeh mnjggcdmjocbbbhaepdhchncahnbgone gebbhagfogifgggkldgodflihgfeippi kdbmhfkmnlmbkgbabkdealhhbfhlmmon; do
             url="https://clients2.google.com/service/update2/crx?response=redirect&prodversion=158.0.0.0&acceptformat=crx3&x=id%3D${id}%26uc"
             if curl -fsSL --retry 3 -o "$RUNNER_TEMP/$id.crx" "$url"; then
               python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$RUNNER_TEMP/$id.crx" "$root/$id/1" && echo "extension $id unpacked"
