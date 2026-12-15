@@ -53,10 +53,10 @@ body.page-newtab {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 48px;
-  padding: 0 16px;
+  height: 56px;
+  padding: 0 9px 0 20px;
   border: 1px solid var(--line-strong);
-  border-radius: calc(25px * var(--round));
+  border-radius: calc(29px * var(--round));
   background: color-mix(in srgb, var(--bg-1) 72%, transparent);
   backdrop-filter: blur(20px);
   box-shadow: var(--shadow-1);
@@ -92,7 +92,7 @@ html[data-surfaces="off"] .nt-search-box {
 }
 .nt-suggestions {
   position: absolute;
-  top: 56px;
+  top: calc(100% + 8px);
   left: 0;
   right: 0;
   z-index: 5;
@@ -204,10 +204,11 @@ html[data-surfaces="off"] .nt-search-box {
   justify-content: center;
   width: 52px;
   height: 52px;
-  border-radius: 50%;
+  border-radius: calc(17px * var(--round));
   background: color-mix(in srgb, var(--bg-2) 66%, transparent);
   backdrop-filter: blur(14px) saturate(1.2);
-  border: 2px solid var(--line);
+  border: 1px solid var(--line);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .08), var(--shadow-1);
 }
 .nt-site-icon.add {
   border-style: dashed;
@@ -692,10 +693,10 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 }
 .nt-time {
   color: var(--text-1);
-  font-size: calc(56px + var(--font-delta) * 2);
+  font-size: calc(clamp(52px, 9vh, 78px) + var(--font-delta) * 2);
   font-weight: 300;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.055em;
   line-height: 1.05;
 }
 .nt-caption {
@@ -743,18 +744,19 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   justify-content: center;
   gap: 14px;
   width: 100%;
-  max-width: calc(2 * 300px + 14px);
+  max-width: 640px;
 }
 .nt-widget {
   flex: 1 1 260px;
-  max-width: 300px;
+  max-width: 313px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding: 16px 18px;
   border: 1px solid var(--line);
   border-radius: var(--radius-l);
-  background: color-mix(in srgb, var(--bg-1) 78%, transparent);
+  background: linear-gradient(135deg, var(--accent-soft), transparent 68%), color-mix(in srgb, var(--bg-1) 84%, transparent);
   backdrop-filter: blur(18px) saturate(1.2);
   box-shadow: var(--shadow-1);
   animation: nt-widget-in var(--medium) var(--ease) both;
@@ -779,8 +781,8 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   text-transform: uppercase;
 }
 .nt-widget-head .icon {
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
   color: var(--accent);
 }
 .nt-widget-body {
@@ -994,4 +996,48 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(3) {
 }
 html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
   animation-delay: 0.18s;
+}
+
+/* A static horizon behind the default clock. No animation or image requests. */
+.nt-horizon {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100vh;
+  pointer-events: none;
+  z-index: -1;
+  color: var(--accent-a);
+  opacity: .21;
+  mask-image: linear-gradient(90deg, black, transparent 39% 61%, black);
+}
+:root[data-nt-background="glow"] .nt-horizon { display: block; }
+.nt-horizon path:nth-child(n+10) { color: var(--accent-b); }
+.nt-submit {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: calc(20px * var(--round));
+  color: var(--text-on-accent);
+  background: var(--accent-fill);
+  cursor: pointer;
+}
+.nt-submit:disabled {
+  color: var(--text-2);
+  background: var(--bg-3);
+  cursor: default;
+}
+.nt-submit:enabled:hover { box-shadow: 0 0 0 4px var(--accent-soft); }
+.nt-submit .icon { color: inherit; }
+.nt-widget-head > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-height: 680px) {
+  .nt { padding-top: 7vh; gap: 20px; }
+  .nt-hero { gap: 20px; }
 }

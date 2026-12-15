@@ -935,3 +935,34 @@ test("history: a search begun before removal cannot resurrect the deleted visit"
   await expect(page.locator(".list-item")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("new tab: Enter uses freshly typed text, not the previous selection", async ({ page }) => {
+  const errors = await open(page, "newtab");
+  const input = page.locator(".nt-input");
+  await input.fill("rust");
+  await expect(page.locator(".nt-suggestion")).toHaveCount(4);
+  await input.press("ArrowUp");
+  await expect(input).toHaveAttribute("aria-activedescendant", "nt-result-3");
+  await input.evaluate(field => {
+    field.value = "new search";
+    field.dispatchEvent(new Event("input"));
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  });
+  expect(await count(page, "tabs.activate")).toBe(0);
+  expect(await last(page, "nav.go")).toMatchObject({ input: "new search" });
+  expect(errors).toEqual([]);
+});
+
+test("new tab: late suggestions stay closed after Escape and the arrow submits", async ({ page }) => {
+  const errors = await open(page, "newtab", { delays: { "omnibox.query": 300 } });
+  const input = page.locator(".nt-input");
+  await input.fill("velocity");
+  await page.waitForTimeout(120);
+  await input.press("Escape");
+  await expect.poll(() => count(page, "omnibox.query")).toBe(1);
+  await page.waitForTimeout(100);
+  await expect(input).toHaveAttribute("aria-expanded", "false");
+  await page.locator(".nt-submit").click();
+  expect(await last(page, "nav.go")).toMatchObject({ input: "velocity" });
+  expect(errors).toEqual([]);
+});

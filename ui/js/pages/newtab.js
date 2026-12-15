@@ -15,9 +15,13 @@ const input = h("input.nt-input", {
   spellcheck: false,
   autocomplete: "off",
   placeholder: t("newtab.search_placeholder"),
-  attrs: { "aria-label": t("newtab.search_placeholder") },
+  attrs: { "aria-label": t("newtab.search_placeholder"), role: "combobox", "aria-expanded": "false",
+    "aria-autocomplete": "list", "aria-controls": "nt-results" },
 });
-const suggestions = h("div.nt-suggestions.hidden");
+const suggestions = h("div.nt-suggestions.hidden", { id: "nt-results", attrs: { role: "listbox" } });
+const submit = h("button.nt-submit", {
+  title: t("common.open"), disabled: true, onclick: event => go(input.value, event),
+}, icon("forward"));
 const sites = h("div.nt-sites", { attrs: { role: "list", "aria-label": t("newtab.sites_label") } });
 
 let items = [];
@@ -40,13 +44,15 @@ function go(text, event) {
 
 function renderSuggestions() {
   suggestions.classList.toggle("hidden", items.length === 0);
+  input.setAttribute("aria-expanded", String(items.length > 0));
+  input.removeAttribute("aria-activedescendant");
   const icons = { nav: "globe", search: "search", history: "history", bookmark: "star", tab: "tab", page: "zap" };
   mount(
     suggestions,
     items.map((item, index) => {
       const row = h(
         "button.nt-suggestion",
-        { class: index === selected ? "selected" : "", tabIndex: -1 },
+        { id: `nt-result-${index}`, attrs: { role: "option", "aria-selected": "false" }, tabIndex: -1 },
         item.favicon ? favicon(item.favicon, item.title) : icon(icons[item.type] || "globe"),
         h("span.title", { text: item.title || item.url || "" }),
         item.detail ? h("span.detail", { text: item.detail }) : null,
@@ -56,6 +62,7 @@ function renderSuggestions() {
         item.type === "search" && item.engine ? h("span.kind", { text: engineName(item) }) : null
       );
       row.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
         event.preventDefault();
         if (item.type === "tab") send("tabs.activate", { id: item.tab_id });
         else go(item.url || item.query, event);
@@ -65,47 +72,53 @@ function renderSuggestions() {
   );
 }
 
-const query = debounce(async () => {
-  const mine = ++seq;
-  const text = input.value;
-  if (!text.trim()) {
-    items = [];
-    selected = -1;
-    renderSuggestions();
-    return;
-  }
-  const result = await call("omnibox.query", { text });
-  if (mine !== seq) return;
-  items = (result.items || []).slice(0, 7);
+function dismissSuggestions() {
+  seq++;
+  items = [];
   selected = -1;
   renderSuggestions();
+}
+
+const query = debounce(async (mine, text) => {
+  if (mine !== seq || !text.trim()) return;
+  try {
+    const result = await call("omnibox.query", { text });
+    if (mine !== seq) return;
+    items = (result.items || []).slice(0, 7);
+    renderSuggestions();
+  } catch (error) {
+    if (mine === seq) console.warn("Suggestions unavailable", error?.code);
+  }
 }, 60);
 
-input.addEventListener("input", query);
+input.addEventListener("input", () => {
+  dismissSuggestions();
+  submit.disabled = !input.value.trim();
+  query(seq, input.value);
+});
 input.addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     if (items.length === 0) return;
     event.preventDefault();
     const step = event.key === "ArrowDown" ? 1 : -1;
     selected = (selected + step + items.length + (selected < 0 && step < 0 ? 1 : 0)) % items.length;
-    renderSuggestions();
+    for (const [index, row] of Array.from(suggestions.children).entries()) {
+      row.classList.toggle("selected", index === selected);
+      row.setAttribute("aria-selected", String(index === selected));
+    }
+    input.setAttribute("aria-activedescendant", suggestions.children[selected].id);
+    suggestions.children[selected].scrollIntoView({ block: "nearest" });
   } else if (event.key === "Enter") {
     event.preventDefault();
     const item = selected >= 0 ? items[selected] : null;
     if (item && item.type === "tab") send("tabs.activate", { id: item.tab_id });
     else go(item ? item.url || item.query : input.value, event);
   } else if (event.key === "Escape") {
-    items = [];
-    selected = -1;
-    renderSuggestions();
+    dismissSuggestions();
   }
 });
-input.addEventListener("blur", () => {
-  setTimeout(() => {
-    items = [];
-    renderSuggestions();
-  }, 120);
-});
+input.addEventListener("blur", dismissSuggestions);
 
 // The time and a greeting above the search box (Settings - Appearance -
 // Look; hidden by CSS when off). It turns with the minute, not on a timer
@@ -994,15 +1007,33 @@ async function launchOnboarding() {
   renderWizard();
 }
 
+function horizon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "nt-horizon");
+  svg.setAttribute("viewBox", "0 0 1440 800");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  for (let i = 0; i < 18; i++) {
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", `M0 ${280 + i * 14} C300 ${610 - i * 11} 410 315 720 380 S1160 ${620 - i * 22} 1440 ${290 + i * 13}`);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    svg.append(path);
+  }
+  return svg;
+}
+
 mount(
   app,
   h(
     "main.nt",
+    horizon(),
     h(
       "div.nt-hero",
       clock,
       h("div.nt-logo", h("span.nt-mark", brandLogo()), h("span.nt-word", { text: "Velocity" })),
-      h("div.nt-search", h("div.nt-search-box", icon("search"), input), suggestions),
+      h("div.nt-search", h("div.nt-search-box", icon("search"), input, submit), suggestions),
       // Under the search box, which stays where it is in every window.
       info.private
         ? h(
