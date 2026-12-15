@@ -360,11 +360,59 @@ pub struct NetPolicy {
     pub refuse_network: bool,
 }
 
-/// The host of an address, if it has one.
-fn host_of(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+/// The lowercase host of an address, borrowing directly from `url` for the
+/// common canonical HTTP(S)/WS(S)/FTP domain case and falling back to full
+/// WHATWG URL parsing for IP literals, credentials, non-ASCII/IDN, or unusual
+/// syntax.
+fn host_of(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let rest = ["https://", "http://", "wss://", "ws://", "ftp://"]
+        .iter()
+        .find_map(|prefix| {
+            let head = url.get(..prefix.len())?;
+            head.eq_ignore_ascii_case(prefix)
+                .then(|| &url[prefix.len()..])
+        });
+    if let Some(rest) = rest {
+        let end = rest
+            .bytes()
+            .position(|b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
+        {
+            let host = match authority.split_once(':') {
+                Some((h, port)) => (!port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok())
+                .then_some(h),
+                None => Some(authority),
+            };
+            if let Some(host) = host.filter(|h| !h.is_empty()) {
+                let last_label = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+                let domain_like = !last_label.is_empty()
+                    && last_label.as_bytes()[0].is_ascii_alphabetic()
+                    && !host.contains("..")
+                    && !host
+                        .as_bytes()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"xn--"));
+                if domain_like {
+                    return if host.bytes().any(|b| b.is_ascii_uppercase()) {
+                        Some(std::borrow::Cow::Owned(host.to_ascii_lowercase()))
+                    } else {
+                        Some(std::borrow::Cow::Borrowed(host))
+                    };
+                }
+            }
+        }
+    }
+    url::Url::parse(url).ok().and_then(|url| {
+        url.host_str()
+            .map(|host| std::borrow::Cow::Owned(host.to_ascii_lowercase()))
+    })
 }
 
 impl NetPolicy {
@@ -373,30 +421,36 @@ impl NetPolicy {
     }
 
     fn check_block(&self, url: &str, page_url: &str, kind: Kind) -> Option<String> {
+        if kind == Kind::Document {
+            return None;
+        }
         let filter = self.filter.as_ref().filter(|f| f.is_enabled())?;
         let host = host_of(url)?;
-        let page_host = host_of(page_url).unwrap_or_else(|| host.clone());
-        if !filter.protects(&page_host) {
+        let page_host = host_of(page_url);
+        let page_host_ref = page_host.as_deref().unwrap_or(host.as_ref());
+        if !filter.protects(page_host_ref) {
             return None;
         }
         filter
             .current()
-            .should_block_url(url, &host, page_url, &page_host, kind)
-            .then_some(page_host)
+            .should_block_url(url, &host, page_url, page_host_ref, kind)
+            .then(|| page_host_ref.to_owned())
     }
 
     /// The effective top-level page URL for content filtering: uses the
     /// request's `first_party_for_cookies` when present, falling back to the
     /// tab's recorded `main_url` for sandboxed/opaque frames so per-site shield
     /// exceptions still apply to them.
-    fn effective_page_url(&self, first_party: &str) -> String {
+    fn effective_page_url<'a>(&self, first_party: &'a str) -> std::borrow::Cow<'a, str> {
         if !first_party.is_empty() {
-            return first_party.to_string();
+            return std::borrow::Cow::Borrowed(first_party);
         }
-        self.main_url
-            .lock()
-            .map(|url| url.clone())
-            .unwrap_or_default()
+        std::borrow::Cow::Owned(
+            self.main_url
+                .lock()
+                .map(|url| url.clone())
+                .unwrap_or_default(),
+        )
     }
 
     /// Whether a request is stopped. The page a tab opens never is: the user
@@ -1433,14 +1487,13 @@ wrap_resource_request_handler! {
                     *main_url = url.clone();
                 }
             }
-            if !self.net.filter_enabled() {
+            if main_frame || !networked || !self.net.filter_enabled() {
                 return ReturnValue::CONTINUE;
             }
             // The top-level site, as the request itself carries it (or the
             // tab's main-frame URL for sandboxed/opaque frames).
-            let page = self
-                .net
-                .effective_page_url(&CefString::from(&request.first_party_for_cookies()).to_string());
+            let first_party = CefString::from(&request.first_party_for_cookies()).to_string();
+            let page = self.net.effective_page_url(&first_party);
             if !self.net.blocks(&url, &page, kind) {
                 return ReturnValue::CONTINUE;
             }
@@ -2989,5 +3042,44 @@ mod tests {
         assert!(script.contains("node.shadowRoot"));
         assert!(script.contains("Math.min(at, data.length)"));
         assert!(script.contains("isConnected"));
+    }
+
+    #[test]
+    fn fast_host_of_matches_url_parser_and_borrows_canonical_domains() {
+        let borrowed = host_of("https://cdn.ivi.ru:443/hls/segment1.ts?token=abc#frag")
+            .expect("canonical https URL has a host");
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed("cdn.ivi.ru")));
+
+        let cases = [
+            "https://example.com/path",
+            "HTTP://Sub.Example.COM:8080/a?b=c",
+            "wss://stream.vkvideo.ru/live",
+            "ws://localhost:9000/socket",
+            "ftp://files.example.org/pub",
+            "https://example.com./trailing-dot",
+            "https://user:pass@auth.example.com/login",
+            "http://127.0.0.1:8080/api",
+            "http://127.1/short-ipv4",
+            "http://0x7f000001/hex-ipv4",
+            "http://[::1]:8443/ipv6",
+            "https://пример.рф/watch",
+            "https://xn--e1afmkfd.xn--p1ai/watch",
+            "https://xn--invalid---/bad-punycode",
+            "https://example.com:/empty-port",
+            "https://example.com:99999/overflow-port",
+            "https://a..b.example.com/double-dot",
+            "data:text/plain;base64,SGVsbG8=",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            "about:blank",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bg.js",
+            "not a url",
+            "",
+        ];
+        for url in cases {
+            let expected = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+            assert_eq!(host_of(url).as_deref(), expected.as_deref(), "for {url:?}");
+        }
     }
 }
