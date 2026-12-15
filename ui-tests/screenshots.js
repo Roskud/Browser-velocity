@@ -20,10 +20,31 @@ const viewport = { width: 1180, height: 760 };
 // the page.init fields a page needs (the settings page opens a section).
 const PAGES = [
   { name: "proxy", file: "proxy.html", ready: ".proxy-table tbody tr" },
+  { name: "rules", file: "proxy.html", ready: ".list-item.rule", section: "Правила для сайтов",
+    fixtures: { "proxy.state": {
+      ...defaults["proxy.state"],
+      rules: [
+        { id: 1, position: 1, pattern: "youtube.com", action: "proxy", proxy_id: 7, enabled: true, note: "" },
+        { id: 2, position: 2, pattern: "mail.example", action: "direct", proxy_id: null, enabled: true, note: "" },
+        { id: 3, position: 3, pattern: "tracker.example", action: "block", proxy_id: null, enabled: true, note: "" },
+      ],
+    } },
+  },
   { name: "privacy", file: "privacy.html", ready: ".page-header h1" },
   { name: "extensions", file: "extensions.html", ready: ".ext-card" },
   { name: "settings", file: "settings.html", init: { section: "appearance" }, ready: ".page-header h1" },
-  { name: "newtab", file: "newtab.html", ready: ".nt-search-box" },
+  { name: "newtab", file: "newtab.html", ready: ".nt-rate",
+    fixtures: {
+      "newtab.sites": ["YouTube", "GitHub", "Wikipedia", "Figma"].map((title, i) => {
+        const host = title.toLowerCase() + (title === "Wikipedia" ? ".org" : ".com");
+        return { id: i + 1, title, url: "https://" + host + "/", host, position: i + 1, favicon: null };
+      }),
+      "newtab.widgets": { widgets: ["weather", "rates"], city: "Москва", currency: "RUB", currencies: ["RUB", "USD", "EUR"] },
+      "newtab.weather": { place: { name: "Москва", country: "Россия", latitude: 55.75, longitude: 37.62 },
+        temperature: -3, feels_like: -6, wind: 10, code: 71, is_day: true },
+      "newtab.rates": { base: "RUB", rates: [["USD", 80], ["EUR", 92.5], ["CNY", 11.1]], updated: "" },
+    },
+  },
   { name: "history", file: "history.html", ready: ".history-list .title" },
   { name: "bookmarks", file: "bookmarks.html", ready: ".list-item" },
   { name: "performance", file: "performance.html", ready: ".tile" },
@@ -67,8 +88,10 @@ async function shootPage(browser, target) {
   const outFile = path.join(outDir, `screenshot-${target.name}.png`);
   const page = await browser.newPage({ viewport, colorScheme: "dark" });
   const pageInit = { ...defaults["page.init"], ...(target.init || {}) };
-  await installMockHost(page, { "page.init": pageInit });
+  if (target.name === "newtab") await page.clock.setFixedTime(new Date("2026-12-15T14:17:00"));
+  await installMockHost(page, { "page.init": pageInit, ...target.fixtures });
   await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=violet&lang=ru`);
+  if (target.section) await page.locator(".nav-item", { hasText: target.section }).click();
   await page.locator(target.ready).first().waitFor();
   await settleLayout(page);
   // The page's own container stretches to fill the viewport with flex even
