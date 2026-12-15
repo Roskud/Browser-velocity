@@ -966,3 +966,41 @@ test("new tab: late suggestions stay closed after Escape and the arrow submits",
   expect(await last(page, "nav.go")).toMatchObject({ input: "velocity" });
   expect(errors).toEqual([]);
 });
+
+test("new tab: a late shortcut response cannot undo a newer refresh or steal focus", async ({ page }) => {
+  const errors = await open(page, "newtab");
+  const tile = page.locator('[data-site-id="1"]');
+  await tile.focus();
+  await page.evaluate(() => {
+    const mock = window.__mock;
+    const first = mock.fixtures["newtab.sites"][0];
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = text => {
+      const msg = JSON.parse(text);
+      if (msg.cmd !== "newtab.sites" || window.oldSites) return post(text);
+      window.oldSites = () => window["__vb_" + msg.t]({ id: msg.id, ok: true, data: [first] });
+    };
+    mock.emit("newtab.changed", {});
+    mock.fixtures["newtab.sites"] = [{ ...first, title: "Renamed" }];
+    mock.emit("newtab.changed", {});
+  });
+  const label = tile.locator(".nt-site-label");
+  await expect(label).toHaveText("Renamed");
+  await page.evaluate(() => window.oldSites());
+  expect(await label.textContent()).toBe("Renamed");
+  await expect(tile).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("new tab: a long custom search engine name leaves room for the query", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 480 });
+  const errors = await open(page, "newtab", { overrides: {
+    "omnibox.query": { items: [{ type: "search", title: "query", query: "query", engine: "example".repeat(12) + ".org", engine_id: "custom" }] },
+  } });
+  await page.locator(".nt-input").fill("query");
+  const row = page.locator(".nt-suggestion");
+  await expect(row).toBeVisible();
+  expect(await row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect((await row.locator(".title").boundingBox()).width).toBeGreaterThan(30);
+  expect(errors).toEqual([]);
+});

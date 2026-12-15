@@ -137,6 +137,9 @@ html[data-surfaces="off"] .nt-search-box {
 /* What choosing the row does, at its end: "switch to tab", the engine. */
 .nt-suggestion .kind {
   flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin-left: auto;
   color: var(--text-3);
   font-size: var(--font-size-xs);
@@ -1051,4 +1054,4 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
 }
 .nt-note-count.near-limit { color: var(--accent); font-weight: 600; }
 .nt-note-text { min-width: 0; }
-.nt-note-state { overflow-wrap: anywhere; }
+.nt-note .nt-note-state { white-space: normal; overflow-wrap: anywhere; }

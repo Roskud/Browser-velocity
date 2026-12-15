@@ -366,15 +366,24 @@ function addSiteButton() {
   );
 }
 
+let sitesRequest = 0;
 async function loadSites() {
   if (info.private) {
     mount(sites);
     return;
   }
+  const request = ++sitesRequest;
   const list = await call("newtab.sites");
+  if (request !== sitesRequest) return;
+  const focused = sites.contains(document.activeElement) ? document.activeElement : null;
   siteList = Array.isArray(list) ? list : [];
   // The "+" is always there, however many sites there are.
   mount(sites, ...siteList.map(siteTile), addSiteButton());
+  if (focused) {
+    // Match by identity, not position, after a reorder or favicon update.
+    const target = [...sites.children].find(tile => tile.dataset.siteId === focused.dataset.siteId);
+    target?.focus({ preventScroll: true });
+  }
 }
 
 // Added, changed or deleted in another tab or window.
