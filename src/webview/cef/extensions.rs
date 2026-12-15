@@ -643,6 +643,7 @@ impl Job {
         let url = format!("chrome-extension://{id}/{REMOVAL_PAGE}");
         let events = Rc::downgrade(self);
         let own = url.clone();
+        let event_id = id.clone();
         let sync_failure: Rc<RefCell<Option<String>>> = Rc::default();
         let sync_slot = Rc::clone(&sync_failure);
         let owner = Owner {
@@ -665,6 +666,15 @@ impl Job {
                     {
                         *sync_slot.borrow_mut() = Some(format!("its page did not open: {err}"));
                     }
+                    return;
+                }
+                // Closing a previous page can still deliver events during the next removal.
+                if job
+                    .removal
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|r| r.id != event_id)
+                {
                     return;
                 }
                 job.on_removal_event(event);
@@ -713,29 +723,34 @@ impl Job {
             code: ERR_ABORTED, ..
         } = &event
         {
-            let again = {
+            let retry = {
                 let removal = self.removal.borrow();
                 let Some(removal) = removal.as_ref() else {
                     return;
                 };
-                let again = !removal.asked.get() && removal.retries.get() < 3;
-                if again {
-                    removal.retries.set(removal.retries.get() + 1);
-                }
-                again
+                (!removal.asked.get() && removal.retries.get() < 3).then(|| {
+                    let attempt = removal.retries.get() + 1;
+                    removal.retries.set(attempt);
+                    (removal.id.clone(), attempt)
+                })
             };
-            if again {
+            if let Some((id, attempt)) = retry {
                 let number = self.number;
                 super::on_main_thread_after(std::time::Duration::from_millis(500), move || {
                     let job = JOBS.with_borrow(|jobs| jobs.get(&number).cloned());
                     let Some(job) = job else {
                         return;
                     };
-                    let removal = job.removal.borrow();
-                    if let Some(removal) = removal.as_ref() {
-                        removal
-                            .view
-                            .load_url(&format!("chrome-extension://{}/{REMOVAL_PAGE}", removal.id));
+                    // load_url may synchronously finish the removal. Release the
+                    // RefCell borrow before entering CEF, and ignore stale timers.
+                    let view = job
+                        .removal
+                        .borrow()
+                        .as_ref()
+                        .filter(|r| r.id == id && r.retries.get() == attempt && !r.asked.get())
+                        .map(|r| r.view.clone());
+                    if let Some(view) = view {
+                        view.load_url(&format!("chrome-extension://{id}/{REMOVAL_PAGE}"));
                     }
                 });
                 return;
