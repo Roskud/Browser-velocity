@@ -113,29 +113,44 @@ pub fn record_visit(
     let typed = i64::from(transition == Transition::Typed);
     // Reloads refresh the timestamp but do not inflate the visit count.
     let counted = i64::from(transition != Transition::Reload);
-    let url_id: i64 = conn
-        .prepare_cached(
-            "INSERT INTO history_urls (url, title, host, search_text, visit_count, typed_count, last_visit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(url) DO UPDATE SET
-                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,
-                 search_text = CASE WHEN excluded.title != '' THEN excluded.search_text ELSE search_text END,
-                 visit_count = visit_count + excluded.visit_count,
-                 typed_count = typed_count + excluded.typed_count,
-                 last_visit = MAX(last_visit, excluded.last_visit)
-             RETURNING id",
-        )?
-        .query_row(
-            params![url, title, host, search_text(url, title), counted, typed, time_ms],
-            |row| row.get(0),
-        )?;
-    if counted == 1 {
-        conn.prepare_cached(
-            "INSERT INTO history_visits (url_id, visit_time, transition) VALUES (?1, ?2, ?3)",
-        )?
-        .execute(params![url_id, time_ms, transition as i64])?;
+    let run = || -> Result<i64> {
+        let url_id: i64 = conn
+            .prepare_cached(
+                "INSERT INTO history_urls (url, title, host, search_text, visit_count, typed_count, last_visit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(url) DO UPDATE SET
+                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,
+                     search_text = CASE WHEN excluded.title != '' THEN excluded.search_text ELSE search_text END,
+                     visit_count = visit_count + excluded.visit_count,
+                     typed_count = typed_count + excluded.typed_count,
+                     last_visit = MAX(last_visit, excluded.last_visit)
+                 RETURNING id",
+            )?
+            .query_row(
+                params![url, title, host, search_text(url, title), counted, typed, time_ms],
+                |row| row.get(0),
+            )?;
+        if counted == 1 {
+            conn.prepare_cached(
+                "INSERT INTO history_visits (url_id, visit_time, transition) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![url_id, time_ms, transition as i64])?;
+        }
+        Ok(url_id)
+    };
+    if counted == 0 {
+        return run();
     }
-    Ok(url_id)
+    // Keep the URL counter update and its visit row in one WAL commit.
+    conn.execute_batch("SAVEPOINT history_visit")?;
+    let outcome = run().and_then(|url_id| {
+        conn.execute_batch("RELEASE history_visit")?;
+        Ok(url_id)
+    });
+    if outcome.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO history_visit; RELEASE history_visit");
+    }
+    outcome
 }
 
 /// A page taken over from another browser's history: one entry per address,
@@ -570,30 +585,39 @@ fn delete_visits(
     removed: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<usize> {
-    // Before the visits go, while it can still be told whose they are.
-    conn.execute(
-        &format!(
-            "UPDATE history_urls SET
-                 visit_count = (SELECT COUNT(*) FROM history_visits v
-                                WHERE v.url_id = history_urls.id AND NOT ({removed})),
-                 typed_count = (SELECT COUNT(*) FROM history_visits v
-                                WHERE v.url_id = history_urls.id AND v.transition = 1
-                                  AND NOT ({removed})),
-                 last_visit = COALESCE((SELECT MAX(v.visit_time) FROM history_visits v
-                                        WHERE v.url_id = history_urls.id AND NOT ({removed})), 0)
-             WHERE id IN (SELECT v.url_id FROM history_visits v WHERE {removed})"
-        ),
-        params,
+    let mut affected: Vec<i64> = {
+        let mut del = conn.prepare(&format!(
+            "DELETE FROM history_visits AS v WHERE {removed} RETURNING v.url_id"
+        ))?;
+        let rows = del.query_map(params, |row| row.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let deleted = affected.len();
+    if deleted == 0 {
+        return Ok(0);
+    }
+    affected.sort_unstable();
+    affected.dedup();
+    let mut stats = conn.prepare_cached(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN transition = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(MAX(visit_time), 0)
+         FROM history_visits
+         WHERE url_id = ?1",
     )?;
-    let deleted = conn.execute(
-        &format!("DELETE FROM history_visits AS v WHERE {removed}"),
-        params,
+    let mut update_url = conn.prepare_cached(
+        "UPDATE history_urls SET visit_count = ?2, typed_count = ?3, last_visit = ?4 WHERE id = ?1",
     )?;
-    conn.execute(
-        "DELETE FROM history_urls
-             WHERE NOT EXISTS (SELECT 1 FROM history_visits v WHERE v.url_id = history_urls.id)",
-        [],
-    )?;
+    let mut delete_url = conn.prepare_cached("DELETE FROM history_urls WHERE id = ?1")?;
+    for url_id in affected {
+        let (visits, typed, last_visit): (i64, i64, i64) =
+            stats.query_row([url_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        if visits == 0 {
+            delete_url.execute([url_id])?;
+        } else {
+            update_url.execute(params![url_id, visits, typed, last_visit])?;
+        }
+    }
     Ok(deleted)
 }
 
@@ -649,8 +673,11 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for host in hosts.iter().filter(|host| !kept.contains(*host)) {
-        tx.execute("DELETE FROM favicons WHERE host = ?1", [host])?;
+    {
+        let mut delete_icon = tx.prepare_cached("DELETE FROM favicons WHERE host = ?1")?;
+        for host in hosts.iter().filter(|host| !kept.contains(*host)) {
+            delete_icon.execute([host])?;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -1877,5 +1904,57 @@ mod tests {
         .unwrap();
         assert_eq!(icons.len(), 1);
         assert_eq!(icons["old.example"], "data:image/png;base64,AA==");
+    }
+
+    #[test]
+    fn delete_visit_and_range_only_touch_affected_urls() {
+        let mut conn = conn();
+        for i in 0..500 {
+            record_visit(
+                &conn,
+                &format!("https://site{i}.example/"),
+                "Page",
+                1_000 + i * 10,
+                if i % 2 == 0 {
+                    Transition::Typed
+                } else {
+                    Transition::Link
+                },
+            )
+            .unwrap();
+        }
+        // Add a second visit to site0 so deleting one updates counters instead of deleting the URL.
+        record_visit(
+            &conn,
+            "https://site0.example/",
+            "Page",
+            9_000,
+            Transition::Typed,
+        )
+        .unwrap();
+
+        let visits = query_visits(&conn, "site0.example", None, 10).unwrap();
+        assert_eq!(visits.len(), 2);
+        let before = conn.total_changes();
+        delete_visit(&mut conn, visits[0].visit_id).unwrap();
+        // Only the visit row and its single history_urls row were modified.
+        assert_eq!(conn.total_changes() - before, 2);
+        let u0 = find_url(&conn, "https://site0.example/").unwrap().unwrap();
+        assert_eq!(
+            (u0.visit_count, u0.typed_count, u0.last_visit),
+            (1, 1, 1_000)
+        );
+
+        // Deleting an empty range touches 0 rows.
+        let before_empty = conn.total_changes();
+        assert_eq!(delete_range(&mut conn, 50_000, 60_000).unwrap(), 0);
+        assert_eq!(conn.total_changes(), before_empty);
+
+        // Deleting a small range removes only those URLs and leaves the rest intact.
+        let removed = delete_range(&mut conn, 1_000, 1_050).unwrap();
+        assert_eq!(removed, 5);
+        assert!(find_url(&conn, "https://site0.example/").unwrap().is_none());
+        assert!(find_url(&conn, "https://site5.example/").unwrap().is_some());
+        assert_eq!(counts(&conn).unwrap(), (495, 495));
     }
 }
