@@ -305,6 +305,29 @@ impl TabStrip {
         true
     }
 
+    /// Activate a tab in a running window. Restoring strip order alone
+    /// must not rewrite persisted timestamps or invalidate input checks.
+    pub fn activate_at(&mut self, id: TabId, now_ms: i64) -> bool {
+        let previous = self.active_id();
+        if !self.activate(id) {
+            return false;
+        }
+        // Time spent in the foreground never counts towards either
+        // inactivity threshold, even if the page was open for hours.
+        if let Some(left) = previous
+            .filter(|&old| old != id)
+            .and_then(|old| self.get_mut(old))
+        {
+            left.last_active_ms = now_ms;
+        }
+        if let Some(tab) = self.get_mut(id) {
+            tab.last_active_ms = now_ms;
+            // The user can type again, invalidating any earlier probe.
+            tab.input_check = InputCheck::Unchecked;
+        }
+        true
+    }
+
     /// Removes a tab. If it was active, picks the next active tab: the opener
     /// when the user came straight from it, otherwise the right neighbor,
     /// otherwise the left one.
@@ -584,6 +607,47 @@ mod tests {
             ids.push(id);
         }
         (strip, ids)
+    }
+
+    #[test]
+    fn idle_time_starts_when_leaving_a_long_running_foreground_tab() {
+        use lifecycle::{
+            decide, under_pressure, LifecycleAction::*, LifecyclePolicy, TabActivity,
+            PRESSURE_IDLE_MS,
+        };
+
+        let (mut strip, ids) = strip_with(3);
+        strip.get_mut(ids[0]).unwrap().state = TabState::Live;
+        strip.get_mut(ids[1]).unwrap().input_check = InputCheck::Pending { since_ms: 500 };
+        let untouched = strip.get(ids[2]).unwrap().last_active_ms;
+        assert!(strip.activate_at(ids[0], 1000));
+        assert!(!strip.activate_at(999, 2000));
+        assert_eq!(strip.get(ids[0]).unwrap().last_active_ms, 1000);
+        let left = 3 * 60 * 60_000;
+        assert!(strip.activate_at(ids[1], left));
+        assert_eq!(
+            strip.get(ids[1]).unwrap().input_check,
+            InputCheck::Unchecked
+        );
+        assert_eq!(strip.get(ids[2]).unwrap().last_active_ms, untouched);
+
+        let tab = strip.get(ids[0]).unwrap();
+        let policy = LifecyclePolicy {
+            sleep_minutes: 15,
+            discard_minutes: 120,
+            can_suspend: true,
+        };
+        let idle = TabActivity::default();
+        assert_eq!(decide(policy, tab, idle, left + 15 * 60_000 - 1), Keep);
+        assert_eq!(decide(policy, tab, idle, left + 15 * 60_000), CheckInput);
+        assert_eq!(
+            under_pressure(policy, tab, idle, left + PRESSURE_IDLE_MS - 1),
+            Keep
+        );
+        assert_eq!(
+            under_pressure(policy, tab, idle, left + PRESSURE_IDLE_MS),
+            CheckInput
+        );
     }
 
     #[test]

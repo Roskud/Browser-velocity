@@ -1384,13 +1384,7 @@ impl BrowserWindow {
             // this is always correct, never premature.
             self.set_page_fullscreen(false);
         }
-        self.strip.activate(id);
-        if let Some(tab) = self.strip.get_mut(id) {
-            tab.last_active_ms = now_ms();
-            // The user can type into it now: what its page held when it
-            // was last asked no longer says anything.
-            tab.input_check = InputCheck::Unchecked;
-        }
+        self.strip.activate_at(id, now_ms());
         let mut shown = false;
         let mut timing = [0.0f64; 2];
         if self.ensure_view(core, id) {
