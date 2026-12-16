@@ -138,6 +138,7 @@ const defaults = {
   ],
   "bookmarks.item": { id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1 },
   "proxy.state": {
+    replacements: { ids: [7, 8, 9], usable: 2 },
     mode: "fixed",
     active_id: 7,
     current_id: 7,

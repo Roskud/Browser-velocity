@@ -1209,6 +1209,7 @@ function subscriptionState({ expireIn = 2 * 86_400_000 + 5 * 3_600_000 + 600_000
     { id: 12, enabled: true, name: "Germany", kind: "vless", host: "de.example", port: 443, username: "", has_password: true, favorite: false, group: "", notes: "", position: 4, created_at: 1, updated_at: 1, last_check: null, reliability: { ok: 0, total: 0 }, reliability_percent: null, down: false, error: null, password_unreadable: false, checking: false, detail: "REALITY + Vision", subscription_id: 1, subscription_missing: false, traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 } },
     { id: 13, enabled: true, name: "Netherlands", kind: "vless", host: "nl.example", port: 443, username: "", has_password: true, favorite: false, group: "", notes: "", position: 5, created_at: 1, updated_at: 1, last_check: null, reliability: { ok: 0, total: 0 }, reliability_percent: null, down: false, error: null, password_unreadable: false, checking: false, detail: "REALITY + Vision", subscription_id: 1, subscription_missing: missing, traffic: { connections: 0, failures: 0, bytes_up: 0, bytes_down: 0 } }
   );
+  state.replacements = { ids: [7, 8, 12, 13, 9], usable: missing ? 3 : 4 };
   state.subscriptions = [
     {
       id: 1, title: "3ALUPA VPN", host: "subs.example", group: "", auto_update: true, interval_hours: 1,
@@ -1347,4 +1348,29 @@ test("site rules keep a candidate when only the check service refused a request"
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
   await expect(page.locator(".dialog select").first()).toHaveValue("proxy:7");
   await expect(page.locator(".replacement-row").first()).toContainText("check service");
+});
+
+test("site rule replacements respect the host order and do not recommend missing keys", async ({ page }) => {
+  const state = subscriptionState({ missing: true });
+  const missing = state.proxies.find(p => p.id === 13);
+  missing.last_check = { ok: true, status: "ok", checked_at: Date.now(), latency_ms: 1 };
+  await open(page, { "proxy.state": state });
+  await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
+  await expect(page.locator(".dialog select").first()).toHaveValue("proxy:7");
+  await expect(page.locator(".replacement-row .replacement-name")).toHaveText(["Frankfurt 1", "Germany", "Netherlands", "Backup"]);
+});
+
+test("the rule editor never preselects the only missing key, but keeps it available", async ({ page }) => {
+  const state = subscriptionState({ missing: true });
+  state.proxies = state.proxies.filter(p => p.id === 13);
+  state.replacements = { ids: [13], usable: 0 };
+  state.rules = [];
+  await open(page, { "proxy.state": state });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const select = page.locator(".dialog select:not(.preset-picker)");
+  await expect(select).toHaveValue("");
+  await expect(select.locator('option[value="13"]')).toContainText("Not in subscription");
+  await select.selectOption("13");
+  await expect(select).toHaveValue("13");
 });

@@ -992,6 +992,7 @@ function proxyStatusMeta(proxy) {
   if (proxy.password_unreadable) return { state: "failed", text: t("pm.password_unreadable"), latency: null };
   // Rechecking a known-down proxy does not make it a safe replacement.
   if (proxy.down) return { state: "down", text: t("pm.state.down"), latency: null };
+  if (proxy.subscription_missing) return { state: "failed", text: t("pm.badge.not_in_subscription"), latency: null };
   if (proxy.checking) return { state: "checking", text: t("pm.checking"), latency: null };
   const check = proxy.last_check;
   if (check && !check.ok && ["bad_response", "target_unreachable", "target_blocked"].includes(check.status)) {
@@ -1005,27 +1006,20 @@ function proxyStatusMeta(proxy) {
   return { state: "unknown", text: t("pm.never_checked"), latency: null };
 }
 
-/** States a proxy can take traffic in right now (as far as is known). */
-const USABLE_STATES = new Set(["ok", "unknown", "checking"]);
-const STATE_RANK = { ok: 0, checking: 1, unknown: 1, failed: 2, down: 3, disabled: 4 };
-
-/**
- * Candidates to stand in for proxies that are going away: the ones that
- * work first (fastest first), then unchecked ones, then those failing or
- * switched off - still offered, but never the suggestion.
- */
-function rankReplacements(except) {
-  const latencyOf = (proxy) =>
-    proxy.last_check && proxy.last_check.ok && typeof proxy.last_check.latency_ms === "number" ? proxy.last_check.latency_ms : Infinity;
-  return state.proxies
-    .filter((proxy) => !except.includes(proxy.id))
-    .map((proxy) => ({ proxy, meta: proxyStatusMeta(proxy) }))
-    .sort(
-      (a, b) =>
-        (STATE_RANK[a.meta.state] ?? 5) - (STATE_RANK[b.meta.state] ?? 5) ||
-        latencyOf(a.proxy) - latencyOf(b.proxy) ||
-        Number(!!b.proxy.favorite) - Number(!!a.proxy.favorite)
-    );
+// The host ranks candidates once for this snapshot. Only the exclusion
+// set depends on the dialog. A short menu needs at most twelve lookups.
+function replacements(excluded = null, limit = Infinity) {
+  const { ids, usable } = state.replacements;
+  const ranked = [];
+  let recommended = null;
+  for (let i = 0; i < ids.length && ranked.length < limit; i++) {
+    if (excluded?.has(ids[i])) continue;
+    const proxy = proxyById(ids[i]);
+    if (!proxy) continue;
+    if (recommended === null && i < usable) recommended = proxy.id;
+    ranked.push(proxy);
+  }
+  return { ranked, recommended };
 }
 
 /** "Frankfurt 1 · SOCKS5 · Works, 120 ms" */
@@ -1049,10 +1043,10 @@ function ruleLabel(rule) {
  */
 function replacementSelect(ranked, value, onChange, { recommended = null, extra = null } = {}) {
   const option = (optionValue, text) => h("option", { value: optionValue, text, selected: optionValue === value });
-  const proxyOption = ({ proxy }) =>
+  const proxyOption = (proxy) =>
     option(`proxy:${proxy.id}`, proxyOptionLabel(proxy) + (proxy.id === recommended ? ` — ${t("pm.delete.recommended")}` : ""));
-  const proxies = ranked.filter(({ proxy }) => !isKeyKind(proxy.kind));
-  const keys = ranked.filter(({ proxy }) => isKeyKind(proxy.kind));
+  const proxies = ranked.filter((proxy) => !isKeyKind(proxy.kind));
+  const keys = ranked.filter((proxy) => isKeyKind(proxy.kind));
   const node = h(
     "select.select",
     proxies.length ? h("optgroup", { attrs: { label: t("pm.delete.group.proxies") } }, proxies.map(proxyOption)) : null,
@@ -1075,7 +1069,8 @@ function replacementTable(ranked, recommended) {
   const shown = ranked.slice(0, 6);
   return h(
     "div.replacement-list",
-    shown.map(({ proxy, meta }) => {
+    shown.map((proxy) => {
+      const meta = proxyStatusMeta(proxy);
       const check = proxy.last_check;
       const when = check ? relativeTime(check.checked_at) : "";
       return h(
@@ -1099,9 +1094,10 @@ async function removeProxies(ids) {
   const whom = t(one ? "pm.delete.whom_one" : "pm.delete.whom_many");
   // Rules keep their place whatever happens here: each one either gets a
   // replacement, or the user's explicit "direct", or is switched off.
-  const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && ids.includes(rule.proxy_id));
+  const excluded = new Set(ids);
+  const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && excluded.has(rule.proxy_id));
   // The proxy every site goes through, when it is one of these.
-  const losesSelected = state.mode === "fixed" && ids.includes(state.active_id);
+  const losesSelected = state.mode === "fixed" && excluded.has(state.active_id);
   const baseText = [
     one ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length),
     t(one ? "pm.delete.stores_one" : "pm.delete.stores"),
@@ -1115,9 +1111,7 @@ async function removeProxies(ids) {
     return result?.deleted === ids.length;
   }
 
-  const ranked = rankReplacements(ids);
-  const best = ranked.find(({ meta }) => USABLE_STATES.has(meta.state));
-  const recommended = best ? best.proxy.id : null;
+  const { ranked, recommended } = replacements(excluded);
   // Nothing is chosen for the user that would not work: without a working
   // alternative the suggestion is to switch the rules off (never "direct").
   const fallback = recommended !== null ? `proxy:${recommended}` : "disable";
@@ -2126,7 +2120,7 @@ function openRuleSwitch(anchor, rule) {
   if (proxy && proxy.enabled === false) {
     items.push({ label: t("pm.rule.switch_on", { name: proxy.name }), icon: "power", action: "proxy-on", onclick: () => setEnabled([proxy.id], true) });
   }
-  for (const { proxy: candidate } of rankReplacements([]).slice(0, 12)) {
+  for (const candidate of replacements(null, 12).ranked) {
     items.push({
       label: proxyOptionLabel(candidate),
       icon: candidate.id === current ? "check" : isKeyKind(candidate.kind) ? "shield-check" : "proxy",
@@ -2280,13 +2274,13 @@ function ruleRow(rule, index, count) {
  */
 function routeFields(rule) {
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
-  const ranked = rankReplacements([]);
-  const firstUsable = ranked.find(({ meta }) => USABLE_STATES.has(meta.state)) || ranked[0];
-  const proxySelect = select(
-    ranked.map(({ proxy }) => [proxy.id, proxyOptionLabel(proxy)]),
-    rule && rule.proxy_id !== null ? rule.proxy_id : firstUsable ? firstUsable.proxy.id : "",
-    () => {}
-  );
+  const { ranked, recommended } = replacements();
+  const options = ranked.map((proxy) => [proxy.id, proxyOptionLabel(proxy)]);
+  const initial = proxyById(rule?.proxy_id)?.id ?? recommended;
+  // Without a placeholder a native select silently picks its first option,
+  // even when the host deliberately did not recommend any of the routes.
+  if (initial === null) options.unshift(["", t("pm.rule.reassign")]);
+  const proxySelect = select(options, initial ?? "", () => {});
   const proxyField = h("label.field", h("span.field-label", { text: t("pm.rule.proxy") }), proxySelect);
   const sync = () => (proxyField.hidden = action !== "proxy");
   sync();

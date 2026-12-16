@@ -1563,6 +1563,53 @@ impl ProxyService {
         })
     }
 
+    /// Reused by the rule editor, quick switch and delete dialog. Missing
+    /// keys stay selectable but are never suggested for another site's rule.
+    fn replacement_order(&self, down: &[i64]) -> Value {
+        let mut order = Vec::with_capacity(self.profiles.len());
+        let mut usable = 0;
+        for p in &self.profiles {
+            let check = p.last_check.as_ref();
+            let rank = if !p.enabled {
+                4
+            } else if down.binary_search(&p.id).is_ok() {
+                3
+            } else if self.unusable.contains(&p.id) || p.subscription_missing {
+                2
+            } else if self.checking.contains(&p.id) {
+                1
+            } else {
+                match check {
+                    None => 1,
+                    Some(c) if c.ok => 0,
+                    Some(c)
+                        if matches!(
+                            c.status,
+                            CheckStatus::BadResponse
+                                | CheckStatus::TargetUnreachable
+                                | CheckStatus::TargetBlocked
+                        ) =>
+                    {
+                        1
+                    }
+                    Some(_) => 2,
+                }
+            };
+            if rank <= 1 {
+                usable += 1;
+            }
+            let ms = check
+                .filter(|c| c.ok)
+                .and_then(|c| c.latency_ms)
+                .unwrap_or(u32::MAX);
+            order.push(((rank, ms, !p.favorite), p.id));
+        }
+        // Stable ties retain the order chosen by dragging rows.
+        order.sort_by_key(|row| row.0);
+        let ids: Vec<_> = order.into_iter().map(|(_, id)| id).collect();
+        json!({"ids":ids,"usable":usable})
+    }
+
     /// State for the proxy popup and the Proxy Manager page. Contains no
     /// credentials: user names are included (they are shown in the list),
     /// passwords never leave the vault path.
@@ -1650,6 +1697,7 @@ impl ProxyService {
         groups.sort_unstable();
         groups.dedup();
         json!({
+            "replacements": self.replacement_order(&status.down),
             "mode": settings.proxy_mode,
             "active_id": settings.proxy_active_id,
             "current_id": status.current,
@@ -1946,6 +1994,47 @@ mod tests {
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert_eq!(quick["others"][0]["expire"], 12345);
         assert!(quick["others"][1]["expire"].is_null());
+    }
+
+    #[test]
+    fn replacement_order_respects_health_latency_favorites_and_missing_keys() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8888, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        fx.service.profiles = (1..=10)
+            .map(|id| {
+                let mut p = template.clone();
+                p.id = id;
+                p.enabled = id != 7;
+                p.favorite = id == 3;
+                p.subscription_missing = id == 4;
+                if id != 5 {
+                    let mut check = CheckResult::failed(CheckStatus::AuthFailed, "test", 0);
+                    if id == 8 {
+                        check.status = CheckStatus::BadResponse;
+                    } else if id != 9 {
+                        check.ok = true;
+                        check.status = CheckStatus::Ok;
+                        check.latency_ms = Some(match id {
+                            4 => 1,
+                            2 => 5,
+                            _ => 10,
+                        });
+                    }
+                    p.last_check = Some(check);
+                }
+                p
+            })
+            .collect();
+        fx.service.checking.insert(6);
+        let result = fx.service.replacement_order(&[6]);
+        assert_eq!(result["ids"], json!([2, 3, 1, 10, 5, 8, 4, 9, 6, 7]));
+        assert_eq!(result["usable"], 6);
+        assert!(fx
+            .service
+            .quick_state(&fx.settings, Value::Null, Value::Null)
+            .get("replacements")
+            .is_none());
     }
 
     #[test]
