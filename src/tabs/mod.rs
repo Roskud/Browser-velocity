@@ -465,63 +465,62 @@ impl TabStrip {
         }
     }
 
-    /// Unpinned tabs other than `keep`.
+    /// Missing targets are stale menu actions, never "close everything".
     pub fn others(&self, keep: TabId) -> Vec<TabId> {
+        self.get(keep)
+            .map(|tab| self.other_ids(tab).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn other_ids(&self, keep: &Tab) -> impl Iterator<Item = TabId> + '_ {
+        let id = keep.id;
         self.tabs
             .iter()
-            .filter(|t| t.id != keep && !t.pinned)
+            .filter(move |t| t.id != id && !t.pinned)
             .map(|t| t.id)
-            .collect()
     }
 
     /// Unpinned tabs right of `id`.
     pub fn right_of(&self, id: TabId) -> Vec<TabId> {
-        match self.index_of(id) {
-            Some(index) => self.tabs[index + 1..]
-                .iter()
-                .filter(|t| !t.pinned)
-                .map(|t| t.id)
-                .collect(),
-            None => Vec::new(),
-        }
+        self.index_of(id)
+            .map(|index| self.right_ids(index).collect())
+            .unwrap_or_default()
     }
 
-    /// The tabs that show a page another tab already shows (the same
-    /// address, its `#part` aside): of each set, the tab in front, else
-    /// `keep`, else a pinned one, else the first, stays. Pinned tabs and
-    /// new tab pages are never closed this way.
+    pub(crate) fn right_ids(&self, index: usize) -> impl Iterator<Item = TabId> + '_ {
+        self.tabs[index + 1..]
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+    }
+
     pub fn duplicates(&self, keep: TabId) -> Vec<TabId> {
-        let key = |url: &str| url.split('#').next().unwrap_or(url).to_string();
+        self.get(keep)
+            .map(|tab| self.duplicate_ids(tab).collect())
+            .unwrap_or_default()
+    }
+
+    /// The menu counts the same iterator the command collects. Visit the
+    /// active tab and the menu target first. The remaining strip already
+    /// has pinned tabs first. Preserve this order for reopening closed tabs.
+    pub(crate) fn duplicate_ids<'a>(&'a self, keep: &'a Tab) -> impl Iterator<Item = TabId> + 'a {
         let active = self.active_id();
-        let mut out = Vec::new();
-        let mut seen: std::collections::HashMap<String, TabId> = std::collections::HashMap::new();
-        // The ones that stay are chosen first: in front, the one asked for,
-        // pinned ones, then the strip's order.
-        let mut order: Vec<&Tab> = self.tabs.iter().collect();
-        order.sort_by_key(|tab| {
-            (
-                Some(tab.id) != active,
-                tab.id != keep,
-                !tab.pinned,
-                self.index_of(tab.id).unwrap_or(usize::MAX),
+        let mut seen = std::collections::HashSet::with_capacity(self.len());
+        self.active()
+            .into_iter()
+            .chain((Some(keep.id) != active).then_some(keep))
+            .chain(
+                self.tabs
+                    .iter()
+                    .filter(move |tab| Some(tab.id) != active && tab.id != keep.id),
             )
-        });
-        for tab in order {
-            if !is_restorable(&tab.url) {
-                continue;
-            }
-            match seen.entry(key(&tab.url)) {
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    if !tab.pinned {
-                        out.push(tab.id);
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(tab.id);
-                }
-            }
-        }
-        out
+            .filter_map(move |tab| {
+                let key = tab
+                    .url
+                    .split_once('#')
+                    .map_or(tab.url.as_str(), |(url, _)| url);
+                (is_restorable(key) && !seen.insert(key) && !tab.pinned).then_some(tab.id)
+            })
     }
 
     /// Most recently used tab other than the active one (Ctrl+Tab target in
@@ -648,6 +647,67 @@ mod tests {
             under_pressure(policy, tab, idle, left + PRESSURE_IDLE_MS),
             CheckInput
         );
+    }
+
+    #[test]
+    fn stale_menu_cannot_close_unrelated_tabs() {
+        let (mut strip, ids) = strip_with(4);
+        strip.get_mut(ids[1]).unwrap().url = strip.get(ids[0]).unwrap().url.clone();
+        strip.close(ids[2], 400).unwrap();
+        assert_eq!(strip.duplicates(ids[0]), vec![ids[1]]);
+        assert!(strip.others(ids[2]).is_empty());
+        assert!(strip.right_of(ids[2]).is_empty());
+        assert!(strip.duplicates(ids[2]).is_empty());
+    }
+
+    #[test]
+    fn duplicate_matching_skips_placeholder_pages_even_with_fragments() {
+        let (mut strip, ids) = strip_with(6);
+        for (tab, url) in strip.tabs.iter_mut().zip([
+            "about:blank#1",
+            "about:blank#2",
+            "velocity://newtab#1",
+            "velocity://newtab#2",
+            "https://example.org/a#1",
+            "https://example.org/a#2",
+        ]) {
+            tab.url = url.into();
+        }
+        assert_eq!(strip.duplicates(ids[0]), vec![ids[5]]);
+    }
+
+    #[test]
+    fn duplicate_matching_keeps_the_active_and_pinned_copy() {
+        let (mut strip, ids) = strip_with(4);
+        strip.set_pinned(ids[1], true);
+        let url = strip.get(ids[0]).unwrap().url.clone();
+        strip.get_mut(ids[1]).unwrap().url = url.clone();
+        assert!(strip.duplicates(ids[0]).is_empty());
+        strip.get_mut(ids[2]).unwrap().url = format!("{url}#fragment");
+        assert_eq!(strip.duplicates(ids[2]), vec![ids[2]]);
+        strip.activate(ids[3]);
+        assert_eq!(strip.duplicates(ids[2]), vec![ids[0]]);
+    }
+
+    #[test]
+    fn measure_duplicate_selection() {
+        for n in [1, 10, 20, 50, 100, 500] {
+            let (mut strip, ids) = strip_with(n);
+            for (i, tab) in strip.tabs.iter_mut().enumerate() {
+                tab.url = format!("https://example.org/{}#{i}", i / 2);
+            }
+            strip.activate(ids[n / 2]);
+            let iterations = if n < 100 { 200 } else { 20 };
+            let started = std::time::Instant::now();
+            for _ in 0..iterations {
+                let found = std::hint::black_box(&strip).duplicates(ids[n - 1]);
+                assert_eq!(found.len(), n / 2);
+            }
+            eprintln!(
+                "{n} tabs: {} ns/selection",
+                started.elapsed().as_nanos() / iterations
+            );
+        }
     }
 
     #[test]
