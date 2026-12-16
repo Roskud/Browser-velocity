@@ -305,8 +305,12 @@ async function load() {
       if (item.host) item.favicon = next.icons?.[item.host] || null;
     }
     folder = next.path.at(-1).id;
+    const first = !view.path.length;
     view = next;
-    await runSearch();
+    // Typing already schedules a search. The initial folder has no old
+    // results to refresh, and must not wait on a second copy of that query.
+    if (first) render();
+    else await runSearch();
   } catch (error) {
     if (revision === viewRevision) {
       folder = view.path.at(-1)?.id || 1;
@@ -319,7 +323,8 @@ let openingEditor = false;
 async function edit(item, isFolder) {
   const title = h("input.input", { type: "text", maxLength: 300, value: item ? item.title : "" });
   const url = h("input.input", { type: "url", value: item && item.url ? item.url : "", placeholder: "https://", spellcheck: false });
-  let parent = item ? item.parent_id : folder;
+  // The pending folder can differ from the one visible at click time.
+  let parent = item ? item.parent_id : (view.path.at(-1)?.id ?? 1);
   if (openingEditor) return;
   openingEditor = true;
   let options;
@@ -331,7 +336,7 @@ async function edit(item, isFolder) {
   } finally {
     openingEditor = false;
   }
-  await dialog({
+  const saved = await dialog({
     title: t(item ? (isFolder ? "bm.edit_folder" : "bm.edit_bookmark") : isFolder ? "bm.new_folder" : "bm.add"),
     iconName: isFolder ? "folder" : "bookmark",
     build: () =>
@@ -361,7 +366,7 @@ async function edit(item, isFolder) {
       },
     ],
   });
-  await load();
+  if (saved) await load();
 }
 
 async function remove(item) {

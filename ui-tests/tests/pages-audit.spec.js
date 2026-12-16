@@ -775,8 +775,9 @@ test("menus and header buttons of the pages have icons", async ({ page }) => {
 
 for (const theme of ["light", "dark"]) {
   test(`fields: ${theme} theme`, async ({ page }) => {
-    const errors = await open(page, "bookmarks", { theme });
+    const errors = await open(page, "bookmarks", { theme, delays: { "bookmarks.folders": 75 } });
     await page.locator('.page-header [data-action="add"]').click();
+    await expect(page.locator('.dialog input[type="url"]')).toBeVisible();
     const colours = await page.evaluate(() => {
       // A field that does not have the focus.
       const field = document.querySelector('.dialog input[type="url"]');
@@ -866,6 +867,7 @@ test("new tab: animated search suggestions stay above shortcut tiles", async ({ 
 
 test("bookmarks: a late search cannot replace a folder opened while waiting", async ({ page }) => {
   const errors = await open(page, "bookmarks", {
+    delays: { "bookmarks.view": 75 },
     init: () => {
       const post = window.ipc.postMessage.bind(window.ipc);
       window.ipc.postMessage = text => {
@@ -876,12 +878,69 @@ test("bookmarks: a late search cannot replace a folder opened while waiting", as
     },
   });
   const input = page.getByRole("searchbox", { name: "Search bookmarks" });
+  await expect(page.getByRole("button", { name: "Work", exact: true })).toBeVisible();
   await input.fill("old");
   await page.waitForFunction(() => !!window.finishSearch);
   await page.getByRole("button", { name: "Work", exact: true }).click();
   await page.evaluate(() => window.finishSearch());
   await expect(input).toHaveValue("");
-  await expect(page.locator(".list-item .title")).toHaveText("Tracker");
+  await expect(page.locator(".list-item .title")).toHaveText(["Tracker"]);
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: typing before the first folder arrives does not issue a second search", async ({ page }) => {
+  const errors = await open(page, "bookmarks", {
+    init: () => {
+      const post = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = text => {
+        const message = JSON.parse(text);
+        if (message.cmd === "bookmarks.view") window.releaseFolder = () => post(text);
+        else if (message.cmd === "bookmarks.search") {
+          window.searchCount = (window.searchCount || 0) + 1;
+          window.releaseSearch = () => post(text);
+        } else post(text);
+      };
+    },
+  });
+  await page.getByRole("searchbox", { name: "Search bookmarks" }).fill("Tracker");
+  await page.waitForFunction(() => window.releaseFolder && window.releaseSearch);
+  await page.evaluate(() => window.releaseFolder());
+  const titles = page.locator(".list-item .title");
+  await expect(titles).toHaveText(["Docs", "Work"]);
+  expect(await page.evaluate(() => window.searchCount)).toBe(1);
+  await page.evaluate(() => window.releaseSearch());
+  await expect(titles).toHaveText(["Tracker"]);
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: a pending folder cannot take a new bookmark or override a newer navigation", async ({ page }) => {
+  const tree = clone(defaults["bookmarks.tree"]);
+  tree[0].children.push({ id: 12, title: "Home", is_folder: true, children: [
+    { id: 30, title: "Weather", url: "https://example.org/", is_folder: false },
+  ] });
+  const errors = await open(page, "bookmarks", {
+    overrides: { "bookmarks.tree": tree },
+    init: () => {
+      const post = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = text => {
+        const message = JSON.parse(text);
+        if (message.cmd !== "bookmarks.view" || message.args.id !== 11) return post(text);
+        window.finishWork = () => window["__vb_" + message.t]({ id: message.id, ok: true, data: {
+          path: [{ id: 1 }, { id: 11, title: "Work" }], items: [{ id: 20, title: "Tracker", url: "https://tracker.example/" }],
+        } });
+      };
+    },
+  });
+  const work = page.getByRole("button", { name: "Work", exact: true });
+  await work.click();
+  await page.locator('.page-header [data-action="add"]').click();
+  await expect(page.locator(".dialog select")).toHaveValue("1");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  const titles = page.locator(".list-item .title");
+  await expect(titles).toHaveText(["Weather"]);
+  await page.evaluate(() => window.finishWork());
+  await expect(titles).toHaveText(["Weather"]);
   expect(errors).toEqual([]);
 });
 
