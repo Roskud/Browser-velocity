@@ -15,6 +15,7 @@ pub mod assets;
 pub mod ipc;
 pub mod protocol;
 pub mod suggestions;
+pub mod tab_popup;
 pub mod toolbar_tabs;
 
 pub use ipc::{CmdError, IpcRequest};

@@ -2,6 +2,18 @@
 const { test, expect } = require("@playwright/test");
 const { installMockHost, collectErrors, defaults, extensionsMenu, extensionIcon } = require("../mock-host");
 
+// Fixtures have the same shape as Rust's tab_popup::menu. The Rust
+// tests exercise the selectors against the tabs the commands will close.
+function tabMenu(id, changes = {}) {
+  return {
+    id, pinned: id === 1, muted: false, volume: 100, web_page: id !== 4,
+    can_close_right: id !== 4, can_close_others: true, can_move: true, can_reopen: true,
+    duplicates: 0, windows: [], default_proxy: id !== 3,
+    proxies: defaults["proxy.state"].proxies.map(({ id: key, name }) => ({ id: key, name, checked: id === 3 && key === 7 })),
+    ...changes,
+  };
+}
+
 async function openPopup(page, kind, data = {}, overrides = {}) {
   const errors = collectErrors(page);
   // The picker receives ranked history rows from Rust. The history page
@@ -119,7 +131,7 @@ test("menus in a short window scroll instead of squeezing their rows", async ({ 
   );
   const cases = [
     ["main_menu", { zoom: 1, show_bookmarks_bar: true, devtools: true, web_page: true }, 300],
-    ["tab_menu", { id: 2 }, 300],
+    ["tab_menu", tabMenu(2, { proxies }), 300],
     ["page_menu", { request_id: 1, items: pageItems }, 200],
     ["bookmark_menu", { id: 20 }, 160],
     ["extension_menu", { state: extensionsMenu.state, item: extensionsMenu.items[2] }, 160],
@@ -414,23 +426,17 @@ test("the proxy switcher says what went wrong in the interface's words, never th
 });
 
 test("tab menu acts on the tab it was opened for", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
+  expect(await page.evaluate(() => window.__mock.count("tabs.list"))).toBe(0);
+  expect(await page.evaluate(() => window.__mock.count("proxy.state"))).toBe(0);
   await page.getByText("Duplicate").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.duplicate"))).toEqual({ id: 2 });
 });
 
 test("tab menu closes duplicate tabs, offered only when there are some", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await expect(page.locator('[data-action="close-duplicates"]')).toHaveCount(0);
-  const tabs = (await page.evaluate(() => window.__mock.fixtures["tabs.list"])).tabs;
-  const copies = [
-    { ...tabs[1], id: 20, pinned: false, url: tabs[1].url + "#part" },
-    { ...tabs[1], id: 21, pinned: false },
-  ];
-  await installMockHost(page, { "tabs.list": { tabs: [...tabs, ...copies], active: 2, closed_count: 0, views: 3 } });
-  await page.goto("/overlay.html?theme=dark&lang=en");
-  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
-  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 9, max_width: 900, max_height: 900, anchor_width: 0 }));
+  await openPopup(page, "tab_menu", tabMenu(2, { duplicates: 2 }));
   const item = page.locator('[data-action="close-duplicates"]');
   await expect(item).toHaveText("Close 2 duplicate tabs");
   await item.click();
@@ -438,35 +444,27 @@ test("tab menu closes duplicate tabs, offered only when there are some", async (
 });
 
 test("tab menu puts a web page's video in picture in picture", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await page.locator('[data-action="pip"]').click();
   expect(await page.evaluate(() => window.__mock.last("tabs.pip"))).toEqual({ id: 2 });
 });
 
 test("tab menu moves a tab to a new window, when the window has another tab", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await page.getByText("Move to new window").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.move_to_new_window"))).toEqual({ id: 2 });
   // The only tab of a window: nothing to move it away from.
-  const tabs = (await page.evaluate(() => window.__mock.fixtures["tabs.list"])).tabs;
-  await installMockHost(page, { "tabs.list": { tabs: tabs.filter((tab) => tab.id === 2), active: 2, closed_count: 0, views: 1 } });
-  await page.goto("/overlay.html?theme=dark&lang=en");
-  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
-  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await openPopup(page, "tab_menu", tabMenu(2, { can_move: false, can_close_others: false, can_close_right: false }));
   await expect(page.getByText("Duplicate")).toBeVisible();
   await expect(page.getByText("Move to new window")).toHaveCount(0);
 });
 
 test("tab menu moves a tab to another of the browser's windows, named by the page it shows", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   // One window: no such entry.
   await expect(page.locator(".menu-item", { hasText: "Move to window" })).toHaveCount(0);
-  const list = await page.evaluate(() => window.__mock.fixtures["tabs.list"]);
   const long = "A page with a title far too long to be shown whole in a menu of the browser";
-  await installMockHost(page, { "tabs.list": { ...list, windows: [{ id: 7, title: long, tabs: 3 }, { id: 9, title: "", tabs: 1 }] } });
-  await page.goto("/overlay.html?theme=dark&lang=en");
-  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
-  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: { id: 2 }, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
+  await openPopup(page, "tab_menu", tabMenu(2, { windows: [{ id: 7, title: long }, { id: 9, title: "" }] }));
   const items = page.locator(".menu-item", { hasText: "Move to window" });
   await expect(items).toHaveCount(2);
   await expect(items.nth(0)).toContainText("Move to window: A page with a title far too long to be…");
@@ -477,6 +475,7 @@ test("tab menu moves a tab to another of the browser's windows, named by the pag
 
 test("the tab search narrows the window's tabs as words are typed and switches to the one chosen", async ({ page }) => {
   await openPopup(page, "tab_search");
+  expect(await page.evaluate(() => window.__mock.last("tabs.list"))).toEqual({ for_search: true });
   const input = page.locator(".tab-search-input");
   await expect(input).toBeFocused();
   const rows = page.locator(".tab-search-list .menu-item");
@@ -632,7 +631,7 @@ test("tab search cannot open a stale history match while the new query is pendin
 });
 
 test("tab menu can move a tab into a proxy container", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await page.locator(".menu-item", { hasText: "Amsterdam SOCKS" }).click();
   expect(await page.evaluate(() => window.__mock.last("tabs.set_proxy"))).toEqual({ id: 2, proxy_id: 8 });
 });
@@ -641,24 +640,22 @@ test("the tab menu offers to close other tabs only when there are some it would 
   const others = (page) => page.locator(".menu-item", { hasText: "Close other tabs" });
   const right = (page) => page.locator(".menu-item", { hasText: "Close tabs to the right" });
   // The last of four tabs: none to its right.
-  await openPopup(page, "tab_menu", { id: 4 });
+  await openPopup(page, "tab_menu", tabMenu(4));
   await expect(right(page)).toBeDisabled();
   await expect(others(page)).toBeEnabled();
   // One in the middle: both.
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await expect(right(page)).toBeEnabled();
   await expect(others(page)).toBeEnabled();
   await right(page).click();
   expect(await page.evaluate(() => window.__mock.last("tabs.close_right"))).toEqual({ id: 2 });
   // Pinned tabs are never closed this way: with only pinned ones beside it,
   // a tab has none to close...
-  const tabs = defaults["tabs.list"].tabs.slice(0, 3).map((tab) => ({ ...tab, pinned: tab.id !== 3 }));
-  const list = { "tabs.list": { ...defaults["tabs.list"], tabs } };
-  await openPopup(page, "tab_menu", { id: 3 }, list);
+  await openPopup(page, "tab_menu", tabMenu(3, { can_close_others: false, can_close_right: false }));
   await expect(right(page)).toBeDisabled();
   await expect(others(page)).toBeDisabled();
   // ...while a pinned tab has the unpinned ones to close.
-  await openPopup(page, "tab_menu", { id: 1 }, list);
+  await openPopup(page, "tab_menu", tabMenu(1));
   await expect(right(page)).toBeEnabled();
   await expect(others(page)).toBeEnabled();
 });
@@ -670,25 +667,23 @@ test("the tab menu's Pin and Mute rows read and toggle the tab's own state", asy
 
   // Tab 2 starts unpinned and unmuted (it is only audible, which is not
   // the same thing - the row goes by muted, not by whether it is heard).
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await expect(row(page, "Unpin")).toHaveCount(0);
   await row(page, "Pin").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.pin"))).toEqual({ id: 2, pinned: true });
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   await expect(row(page, "Unmute tab")).toHaveCount(0);
   await row(page, "Mute tab").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.mute"))).toEqual({ id: 2, muted: true });
 
   // Tab 1 starts pinned: the row reads, and acts, the other way around.
-  await openPopup(page, "tab_menu", { id: 1 });
+  await openPopup(page, "tab_menu", tabMenu(1));
   await expect(row(page, "Pin")).toHaveCount(0);
   await row(page, "Unpin").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.pin"))).toEqual({ id: 1, pinned: false });
 
   // A tab already muted offers to unmute it instead, and says so.
-  const tabs = defaults["tabs.list"].tabs.map((tab) => (tab.id === 3 ? { ...tab, muted: true } : tab));
-  const list = { "tabs.list": { ...defaults["tabs.list"], tabs } };
-  await openPopup(page, "tab_menu", { id: 3 }, list);
+  await openPopup(page, "tab_menu", tabMenu(3, { muted: true }));
   await expect(row(page, "Mute tab")).toHaveCount(0);
   await row(page, "Unmute tab").click();
   expect(await page.evaluate(() => window.__mock.last("tabs.mute"))).toEqual({ id: 3, muted: false });
@@ -1229,7 +1224,7 @@ const EXT_LONG = {
 
 const SIZED_POPUPS = [
   ["main_menu", { zoom: 1.1, show_bookmarks_bar: true, devtools: true }],
-  ["tab_menu", { id: 2 }],
+  ["tab_menu", tabMenu(2)],
   ["omnibox_menu", { text: "https://example.com/" }],
   [
     "page_menu",
@@ -1481,7 +1476,7 @@ test("the bookmark editor names the two root folders and indents the folders ins
 });
 
 test("menu rows without an icon keep the column empty instead of a bullet", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   const row = page.locator(".menu-item", { hasText: "Close other tabs" });
   await expect(row.locator("span.icon")).toHaveCount(1);
   await expect(row.locator("svg")).toHaveCount(0);
@@ -1490,7 +1485,7 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
 });
 
 test("the tab menu offers a smooth 0-300% volume slider with quick mute and reset", async ({ page }) => {
-  const errors = await openPopup(page, "tab_menu", { id: 2 });
+  const errors = await openPopup(page, "tab_menu", tabMenu(2));
   await expect(page.locator(".menu-title", { hasText: "Volume" })).toHaveCount(1);
   const slider = page.locator('[data-action="volume-slider"]');
   await expect(slider).toHaveAttribute("min", "0");
@@ -1508,7 +1503,7 @@ test("the tab menu offers a smooth 0-300% volume slider with quick mute and rese
 });
 
 test("a level dragged to keeps itself when the menu closes before the slider settles", async ({ page }) => {
-  const errors = await openPopup(page, "tab_menu", { id: 2 });
+  const errors = await openPopup(page, "tab_menu", tabMenu(2));
   const slider = page.locator('[data-action="volume-slider"]');
   // A drag reports "input" only; the menu closes before any "change".
   await slider.evaluate((node) => {
@@ -1523,7 +1518,7 @@ test("a level dragged to keeps itself when the menu closes before the slider set
 });
 
 test("the volume slider snaps to 100% near normal and sends while dragged", async ({ page }) => {
-  await openPopup(page, "tab_menu", { id: 2 });
+  await openPopup(page, "tab_menu", tabMenu(2));
   const slider = page.locator('[data-action="volume-slider"]');
   await slider.evaluate((node) => {
     node.value = "250";

@@ -1,0 +1,178 @@
+//! Compact snapshots for the tab context menu and Ctrl+Shift+A.
+//! The menu travels with overlay.show and needs no follow-up requests.
+use crate::tabs::{TabId, TabStrip, DEFAULT_CONTEXT};
+use serde_json::{json, Value};
+
+pub fn menu<'a>(
+    strip: &TabStrip,
+    id: TabId,
+    windows: impl Iterator<Item = (u64, &'a str)>,
+    proxies: impl Iterator<Item = (i64, &'a str)>,
+) -> Value {
+    let Some(index) = strip.index_of(id) else {
+        return Value::Null;
+    };
+    let tab = &strip.tabs()[index];
+    let selected = tab.proxy_id();
+    json!({
+        "id": tab.id,
+        "pinned": tab.pinned,
+        "muted": tab.muted,
+        "volume": tab.volume,
+        "web_page": crate::navigation::is_web_url(&tab.url),
+        "default_proxy": tab.context == DEFAULT_CONTEXT,
+        "can_move": strip.len() > 1,
+        "can_reopen": strip.closed().next().is_some(),
+        "can_close_others": strip.other_ids(tab).next().is_some(),
+        "can_close_right": strip.right_ids(index).next().is_some(),
+        "duplicates": strip.duplicate_ids(tab).count(),
+        "windows": windows.take(5).map(|(id, title)| json!({ "id": id, "title": title })).collect::<Vec<_>>(),
+        "proxies": proxies.take(12).map(|(id, name)| json!({
+            "id": id, "name": name, "checked": selected == Some(id)
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn search(strip: &TabStrip, private: bool) -> Value {
+    json!({
+        "private": private,
+        "active": strip.active_id(),
+        "tabs": strip.tabs().iter().map(|tab| json!({
+            "id": tab.id, "title": tab.title, "url": tab.url
+        })).collect::<Vec<_>>(),
+        "closed": strip.closed_entries().take(if private { 0 } else { 10 }).map(|(id, tab)| json!({
+            "closed_id": id, "title": tab.title, "url": tab.url
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::{InsertAt, Tab};
+
+    fn sample(n: usize) -> TabStrip {
+        let mut strip = TabStrip::new();
+        for i in 1..=n {
+            let mut tab = Tab::new(i as u64, format!("https://example.org/{i}"));
+            tab.title = format!("Page {i}");
+            strip.insert(tab, InsertAt::End, false);
+        }
+        strip
+    }
+
+    fn menu_for(strip: &TabStrip, id: TabId) -> Value {
+        menu(strip, id, std::iter::empty(), std::iter::empty())
+    }
+
+    #[test]
+    fn menu_matches_bulk_commands_including_pinned_and_active_duplicates() {
+        let mut strip = sample(6);
+        for id in [2, 3, 5] {
+            strip.get_mut(id).unwrap().url = format!("https://example.org/1#{id}");
+        }
+        strip.set_pinned(2, true);
+        strip.set_pinned(5, true);
+        for active in strip.ids() {
+            strip.activate(active);
+            for id in strip.ids() {
+                let data = menu_for(&strip, id);
+                assert_eq!(data["can_close_others"], !strip.others(id).is_empty());
+                assert_eq!(data["can_close_right"], !strip.right_of(id).is_empty());
+                assert_eq!(data["duplicates"], strip.duplicates(id).len());
+            }
+        }
+        strip.activate(1);
+        assert_eq!(menu_for(&strip, 1)["duplicates"], 1);
+        strip.close(3, 42);
+        assert_eq!(menu_for(&strip, 1)["duplicates"], 0);
+        assert_eq!(menu_for(&strip, 1)["can_reopen"], true);
+        assert!(menu_for(&strip, 3).is_null());
+    }
+
+    #[test]
+    fn menu_only_includes_the_choices_it_can_display() {
+        let mut strip = sample(1);
+        let tab = strip.get_mut(1).unwrap();
+        tab.context = "proxy:7".into();
+        tab.volume = 245;
+        tab.muted = true;
+        tab.favicon = Some("large".repeat(4096));
+        let data = menu(
+            &strip,
+            1,
+            (1..=9).map(|i| (i, "Window")),
+            (1..=40).map(|i| (i, "Route")),
+        );
+        assert_eq!(data["windows"].as_array().unwrap().len(), 5);
+        assert_eq!(data["proxies"].as_array().unwrap().len(), 12);
+        assert_eq!(
+            data["proxies"][6],
+            json!({"id":7,"name":"Route","checked":true})
+        );
+        assert_eq!(data["proxies"][0]["checked"], false);
+        assert_eq!(data["volume"], 245);
+        assert_eq!(data["muted"], true);
+        assert_eq!(data["web_page"], true);
+        for field in [
+            "can_move",
+            "can_reopen",
+            "can_close_others",
+            "can_close_right",
+            "default_proxy",
+        ] {
+            assert_eq!(data[field], false);
+        }
+        for field in ["tabs", "closed", "url", "title", "favicon", "context"] {
+            assert!(data.get(field).is_none());
+        }
+        strip.get_mut(1).unwrap().url = "velocity://settings".into();
+        assert_eq!(menu_for(&strip, 1)["web_page"], false);
+    }
+
+    #[test]
+    fn search_keeps_closed_ids_and_omits_icons_and_private_history() {
+        let mut strip = sample(14);
+        strip.get_mut(1).unwrap().favicon = Some("large".repeat(4096));
+        for id in 3..=14 {
+            strip.close(id, 500);
+        }
+        let data = search(&strip, false);
+        assert_eq!(data["active"], 1);
+        assert_eq!(
+            data["tabs"][0],
+            json!({"id":1,"title":"Page 1","url":"https://example.org/1"})
+        );
+        assert_eq!(data["closed"].as_array().unwrap().len(), 10);
+        let latest = strip.closed_entries().next().unwrap().0;
+        assert_eq!(
+            data["closed"][0],
+            json!({"closed_id":latest,"title":"Page 14","url":"https://example.org/14"})
+        );
+        assert_eq!(search(&strip, true)["closed"], json!([]));
+    }
+
+    #[test]
+    fn measure_popup_payloads() {
+        for n in [1, 10, 20, 50, 100] {
+            let mut strip = sample(n);
+            let measure = |strip: &TabStrip| {
+                let full = json!({"private": false, "tabs":strip.tabs(), "active":1, "closed_count":0, "closed":[], "views":n, "windows":[]});
+                (
+                    full.to_string().len(),
+                    menu_for(strip, 1).to_string().len(),
+                    search(strip, false).to_string().len(),
+                )
+            };
+            let (plain, menu_bytes, search_bytes) = measure(&strip);
+            for id in strip.ids() {
+                strip.get_mut(id).unwrap().favicon =
+                    Some(format!("data:image/png;base64,{}", "A".repeat(2048)));
+            }
+            let (icons, menu_icons, search_icons) = measure(&strip);
+            assert_eq!((menu_icons, search_icons), (menu_bytes, search_bytes));
+            assert!(menu_bytes < plain && search_bytes < plain);
+            eprintln!("{n} tabs: list {plain} ({icons} with icons), menu {menu_bytes}, search {search_bytes}");
+        }
+    }
+}

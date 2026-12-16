@@ -780,51 +780,26 @@ const views = {
     );
   },
 
-  async tab_menu(data) {
-    const { tabs, closed_count: closedCount, windows: otherWindows = [] } = await call("tabs.list");
-    const tab = tabs.find((candidate) => candidate.id === data.id);
-    if (!tab) return null;
+  // Rust supplies the exact choices with overlay.show, including the
+  // count from the same selector that will close the duplicates.
+  tab_menu(tab) {
+    if (!tab.id) return null;
     const act = (cmd, args) => () => {
       send(cmd, { id: tab.id, ...args });
       close();
     };
-    // The host closes only unpinned tabs: "other tabs" and "tabs to the
-    // right" are offered when there is one to close.
-    const index = tabs.findIndex((candidate) => candidate.id === tab.id);
-    const othersToClose = tabs.some((other) => other.id !== tab.id && !other.pinned);
-    const rightToClose = tabs.slice(index + 1).some((other) => !other.pinned);
-    const proxyState = await call("proxy.state").catch(() => ({ proxies: [] }));
-    const proxyItems = (proxyState.proxies || []).slice(0, 12).map((proxy) => ({
+    const proxyItems = tab.proxies.map((proxy) => ({
       label: proxy.name,
-      checked: tab.context === "proxy:" + proxy.id,
+      checked: proxy.checked,
       action: act("tabs.set_proxy", { proxy_id: proxy.id }),
     }));
-    // How many tabs show a page another one already shows (as the host
-    // counts them: the "#part" aside; pinned tabs and new tab pages stay).
-    const duplicates = (() => {
-      const groups = new Map();
-      for (const other of tabs) {
-        const url = String(other.url || "").split("#")[0];
-        if (!url || url === "about:blank" || url === "velocity://newtab") continue;
-        if (!groups.has(url)) groups.set(url, []);
-        groups.get(url).push(other);
-      }
-      let count = 0;
-      for (const group of groups.values()) {
-        if (group.length < 2) continue;
-        // One stays (pinned or not); of the rest, the pinned ones stay too.
-        const unpinned = group.filter((other) => !other.pinned).length;
-        count += Math.min(unpinned, group.length - 1);
-      }
-      return count;
-    })();
     return menu([
       { icon: "reload", label: t("tab.reload"), hint: mod + "R", action: act("tabs.reload") },
       { icon: "copy", label: t("tab.duplicate"), action: act("tabs.duplicate") },
       // The only tab of a window would only move the window.
-      tabs.length > 1 ? { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") } : null,
+      tab.can_move ? { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") } : null,
       // The browser's other windows, named by the page they show.
-      ...otherWindows.slice(0, 5).map((other) => ({
+      ...tab.windows.map((other) => ({
         icon: "external",
         label: t("tab.move_to_window", { title: shorten(other.title || t("tab.untitled"), 40) }),
         action: act("tabs.move_to_window", { window: other.id }),
@@ -840,7 +815,7 @@ const views = {
         action: act("tabs.mute", { muted: !tab.muted }),
       },
       // A video of a web page in a floating window.
-      /^https?:/.test(tab.url || "") ? { icon: "window", label: t("tab.pip"), name: "pip", action: act("tabs.pip") } : null,
+      tab.web_page ? { icon: "window", label: t("tab.pip"), name: "pip", action: act("tabs.pip") } : null,
       // Louder than the page plays it - what volume boosters do elsewhere
       // (they cannot here: the engine gives extensions no tab's sound).
       "-",
@@ -912,24 +887,24 @@ const views = {
       proxyItems.length
         ? {
             label: t("tab.proxy_default"),
-            checked: tab.context === "default",
+            checked: tab.default_proxy,
             action: act("tabs.set_proxy", { proxy_id: null }),
           }
         : null,
       ...proxyItems,
       "-",
       { icon: "close", label: t("tab.close"), hint: mod + "W", action: act("tabs.close") },
-      { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: !othersToClose },
-      { label: t("tab.close_right"), action: act("tabs.close_right"), disabled: !rightToClose },
+      { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: !tab.can_close_others },
+      { label: t("tab.close_right"), action: act("tabs.close_right"), disabled: !tab.can_close_right },
       // Pages open more than once: offered only when there are some.
-      duplicates ? { label: tn("tab.close_duplicates", duplicates), name: "close-duplicates", action: act("tabs.close_duplicates") } : null,
+      tab.duplicates ? { label: tn("tab.close_duplicates", tab.duplicates), name: "close-duplicates", action: act("tabs.close_duplicates") } : null,
       "-",
       {
         icon: "history",
         label: t("tab.reopen_closed"),
         hint: mod + "Shift+T",
         command: "reopen_closed_tab",
-        disabled: !closedCount,
+        disabled: !tab.can_reopen,
       },
     ]);
   },
@@ -972,7 +947,7 @@ const views = {
   // Delete closes the selected open tab.
   async tab_search() {
     const mine = current;
-    const { tabs, active, closed = [], private: isPrivate } = await call("tabs.list");
+    const { tabs, active, closed = [], private: isPrivate } = await call("tabs.list", { for_search: true });
     if (current !== mine) return null;
     const label = t(isPrivate ? "tab_search.private" : "tab_search.placeholder");
     const box = h("div.menu.tab-search");

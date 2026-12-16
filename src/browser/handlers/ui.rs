@@ -410,7 +410,19 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                 None => json!({}),
             }
         }
-        "tab_menu" | "bookmark_menu" => {
+        "tab_menu" => crate::ui::tab_popup::menu(
+            &win.strip,
+            data.get("id").and_then(Value::as_u64).unwrap_or(0),
+            core.window_list
+                .iter()
+                .filter(|entry| entry.serial != win.serial && entry.private == win.private)
+                .map(|entry| (entry.serial, entry.title.as_str())),
+            core.proxy
+                .profiles()
+                .iter()
+                .map(|profile| (profile.id, profile.name.as_str())),
+        ),
+        "bookmark_menu" => {
             json!({ "id": data.get("id").and_then(Value::as_u64).unwrap_or(0) })
         }
         // A folder of bookmarks; `skip` leaves out the first children (the

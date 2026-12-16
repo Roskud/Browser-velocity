@@ -377,27 +377,32 @@ pub fn handle(
             let zoom: Zoom = parse!(raw);
             Some(Ok(json!({ "zoom": win.zoom_active(core, &zoom.dir) })))
         }
-        "tabs.list" => Some(Ok(json!({
-            "private": win.private,
-            "tabs": win.strip.tabs(),
-            "active": win.strip.active_id(),
-            "closed_count": win.strip.closed().count(),
-            // The tabs closed last, the last one first.
-            "closed": win
-                .strip
-                .closed_entries()
-                .take(10)
-                .map(|(id, closed)| json!({ "closed_id": id, "title": closed.title, "url": closed.url }))
-                .collect::<Vec<_>>(),
-            "views": win.views().count(),
-            // The other windows of its kind a tab can be moved to.
-            "windows": core
-                .window_list
-                .iter()
-                .filter(|entry| entry.serial != win.serial && entry.private == win.private)
-                .map(|entry| json!({ "id": entry.serial, "title": entry.title, "tabs": entry.tabs }))
-                .collect::<Vec<_>>(),
-        }))),
+        "tabs.list" => {
+            if raw.get("for_search").and_then(Value::as_bool) == Some(true) {
+                return Some(Ok(crate::ui::tab_popup::search(&win.strip, win.private)));
+            }
+            Some(Ok(json!({
+                "private": win.private,
+                "tabs": win.strip.tabs(),
+                "active": win.strip.active_id(),
+                "closed_count": win.strip.closed().count(),
+                // The tabs closed last, the last one first.
+                "closed": win
+                    .strip
+                    .closed_entries()
+                    .take(10)
+                    .map(|(id, closed)| json!({ "closed_id": id, "title": closed.title, "url": closed.url }))
+                    .collect::<Vec<_>>(),
+                "views": win.views().count(),
+                // The other windows of its kind a tab can be moved to.
+                "windows": core
+                    .window_list
+                    .iter()
+                    .filter(|entry| entry.serial != win.serial && entry.private == win.private)
+                    .map(|entry| json!({ "id": entry.serial, "title": entry.title, "tabs": entry.tabs }))
+                    .collect::<Vec<_>>(),
+            })))
+        }
         "tabs.bookmark" => bookmark_active(win, core, responder),
 
         "nav.go" => {
