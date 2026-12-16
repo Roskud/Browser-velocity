@@ -1356,6 +1356,11 @@ impl SelfTest {
                     run: step_overlay,
                 },
                 Step {
+                    name: "tab_menu_and_search_render",
+                    timeout: second(20),
+                    run: step_tab_popups,
+                },
+                Step {
                     name: "address_bar_takes_typing",
                     timeout: second(20),
                     run: step_address_bar_typing,
@@ -3205,6 +3210,54 @@ fn step_overlay(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
         _ => Poll::Pending,
     }
+}
+
+/// Exercise both real IPC paths, including the toolbar's contextmenu handler.
+/// The overlay reports its size only after it has built the requested view.
+fn step_tab_popups(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
+    let Some(win) =
+        main_window_id(&app.windows, test.first_tab).and_then(|id| app.windows.get_mut(&id))
+    else {
+        return Poll::Fail("no window".into());
+    };
+    if first {
+        test.switch_count = 0;
+        test.switch_last = None;
+    }
+    let kind = if test.switch_count == 0 {
+        "tab_menu"
+    } else {
+        "tab_search"
+    };
+    test.progress = Some(format!(
+        "waiting for {kind}, current popup: {:?}",
+        win.overlay_kind()
+    ));
+    if win.overlay_kind() == Some(kind) && win.overlay_is_shown() {
+        win.dismiss_overlay(&mut app.core, "self-test");
+        if kind == "tab_search" {
+            return Poll::Pass("the active tab's menu and the tab picker both rendered".into());
+        }
+        test.switch_count = 1;
+        test.switch_last = None;
+        return Poll::Pending;
+    }
+    // As in step_overlay, a focus transfer can dismiss a popup on opening.
+    if win.overlay_kind().is_none()
+        && test
+            .switch_last
+            .is_none_or(|last| last.elapsed() > Duration::from_millis(1500))
+    {
+        test.switch_last = Some(Instant::now());
+        if kind == "tab_menu" {
+            win.chrome_view().eval(
+                "document.querySelector('.tab.active')?.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:90, clientY:30}))"
+            );
+        } else {
+            win.run_command(&mut app.core, Command::SearchTabs);
+        }
+    }
+    Poll::Pending
 }
 
 struct TypingCheck {

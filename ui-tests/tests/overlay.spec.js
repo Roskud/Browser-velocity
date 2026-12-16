@@ -433,6 +433,25 @@ test("tab menu acts on the tab it was opened for", async ({ page }) => {
   expect(await page.evaluate(() => window.__mock.last("tabs.duplicate"))).toEqual({ id: 2 });
 });
 
+test("a missing tab closes the popup without exposing actions for another tab", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_menu", data: null, generation: 1 }));
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
+  await expect(page.locator(".menu-item")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("internal tabs get no video action and the selected tab supplies the volume", async ({ page }) => {
+  const errors = await openPopup(page, "tab_menu", tabMenu(4, { volume: 145, proxies: [] }));
+  await expect(page.locator('[data-action="pip"]')).toHaveCount(0);
+  await expect(page.locator('[data-action="volume-reset"]')).toHaveText("145%");
+  await expect(page.getByText("Amsterdam SOCKS")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("tab menu closes duplicate tabs, offered only when there are some", async ({ page }) => {
   await openPopup(page, "tab_menu", tabMenu(2));
   await expect(page.locator('[data-action="close-duplicates"]')).toHaveCount(0);
