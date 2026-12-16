@@ -13,6 +13,8 @@
 //! VELOCITY_XRAY=/path/to/xray cargo test --test xhttp_tls_interop -- --ignored --nocapture
 //! ```
 
+mod support;
+
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -164,12 +166,7 @@ async fn xhttp_over_tls_reaches_the_echo_when_the_server_runs_in_auto_mode() {
                 "xhttpSettings": { "path": "/xhttp", "mode": "auto" }
             }
         }],
-        // Xray blocks private addresses by default; the destination here is
-        // this test's own echo server on the loopback interface.
-        "outbounds": [{
-            "protocol": "freedom",
-            "settings": { "firewall": [{ "action": "allow" }] }
-        }],
+        "outbounds": [support::loopback_outbound()],
     });
     let config_file = dir.join("config.json");
     std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();

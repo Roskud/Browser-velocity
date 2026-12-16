@@ -12,6 +12,8 @@
 //! VELOCITY_XRAY=/path/to/xray cargo test --test xhttp_interop -- --ignored --nocapture
 //! ```
 
+mod support;
+
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -132,12 +134,7 @@ async fn start_xray(binary: &Path, port: u16, inbound: serde_json::Value) -> Xra
     let config = serde_json::json!({
         "log": { "loglevel": "warning" },
         "inbounds": [inbound],
-        // Xray blocks private addresses by default; the destination here is
-        // this test's own echo server on the loopback interface.
-        "outbounds": [{
-            "protocol": "freedom",
-            "settings": { "firewall": [{ "action": "allow" }] }
-        }],
+        "outbounds": [support::loopback_outbound()],
     });
     let config_file = dir.join("config.json");
     std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();

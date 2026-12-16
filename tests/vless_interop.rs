@@ -16,6 +16,8 @@
 //! Everything stays on 127.0.0.1: the destinations are servers of this test,
 //! and so is the website the REALITY inbounds stand in for.
 
+mod support;
+
 use std::{
     io::Write,
     path::PathBuf,
@@ -319,11 +321,7 @@ async fn the_reference_server_understands_this_client() {
                 "streamSettings": { "network": "raw", "security": "none" },
             },
         ],
-        // The destinations are on loopback, which freedom refuses by default.
-        "outbounds": [{
-            "protocol": "freedom",
-            "settings": { "firewall": [{ "action": "allow" }] }
-        }],
+        "outbounds": [support::loopback_outbound()],
     });
     let config_file = dir.path().join("config.json");
     std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
