@@ -813,6 +813,17 @@ pub fn handle(
                 Ok(Value::Null)
             })
         }
+        "history.delete_selected" => {
+            #[derive(Deserialize)]
+            struct Selection {
+                ids: Vec<i64>,
+            }
+            let selection: Selection = parse!(raw);
+            db(core, responder, move |conn| {
+                history::delete_selected(conn, &selection.ids)?;
+                Ok(Value::Null)
+            })
+        }
         "history.delete_url" => {
             #[derive(Deserialize)]
             struct Id {

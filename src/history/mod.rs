@@ -637,6 +637,24 @@ pub fn delete_visit(conn: &mut Connection, visit_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Remove a selection in one transaction. Binding a single JSON array avoids
+/// SQLite's host parameter limit even when many history pages are selected.
+pub fn delete_selected(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let selection = serde_json::to_string(ids)
+        .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+    let tx = conn.transaction()?;
+    let removed = delete_visits(
+        &tx,
+        "v.id IN (SELECT value FROM json_each(?1))",
+        &[&selection],
+    )?;
+    tx.commit()?;
+    Ok(removed)
+}
+
 /// Deletes a URL and all of its visits.
 pub fn delete_url(conn: &Connection, url_id: i64) -> Result<()> {
     conn.execute("DELETE FROM history_urls WHERE id = ?1", [url_id])?;
@@ -1950,6 +1968,74 @@ mod tests {
         assert_eq!(www["www.old.example"], "data:image/png;base64,AA==");
         assert!(favicon_hosts_match("youtube.com", "www.youtube.com"));
         assert!(!favicon_hosts_match("mail.google.com", "gemini.google.com"));
+    }
+
+    #[test]
+    fn selected_visits_are_atomic_and_recount_each_url_once() {
+        let mut conn = conn();
+        let url = "https://one.example/";
+        for i in 1..=4 {
+            record_visit(&conn, url, "Page", i, Transition::Typed).unwrap();
+        }
+        let visits = query_visits(&conn, "", None, 10).unwrap();
+        let ids = [
+            visits[0].visit_id,
+            visits[2].visit_id,
+            visits[0].visit_id,
+            -1,
+        ];
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON history_urls
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(delete_selected(&mut conn, &ids).is_err());
+        assert_eq!(query_visits(&conn, "", None, 10).unwrap().len(), 4);
+        conn.execute_batch("DROP TRIGGER fail_update").unwrap();
+        let before = conn.total_changes();
+        assert_eq!(delete_selected(&mut conn, &ids).unwrap(), 2);
+        assert_eq!(conn.total_changes() - before, 3);
+        let page = find_url(&conn, url).unwrap().unwrap();
+        assert_eq!(
+            (page.visit_count, page.typed_count, page.last_visit),
+            (2, 2, 3)
+        );
+        assert_eq!(delete_selected(&mut conn, &ids).unwrap(), 0);
+        assert_eq!(delete_selected(&mut conn, &[]).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "manual timing of individual and bulk history deletion"]
+    fn history_delete_timing() {
+        for batch in [false, true] {
+            let mut conn = conn();
+            for i in 1..=500 {
+                record_visit(
+                    &conn,
+                    &format!("https://site{}.example/", i % 50),
+                    "Page",
+                    i,
+                    Transition::Link,
+                )
+                .unwrap();
+            }
+            let ids: Vec<_> = query_visits(&conn, "", None, 500)
+                .unwrap()
+                .iter()
+                .map(|v| v.visit_id)
+                .collect();
+            assert_eq!(ids.len(), 500);
+            let start = std::time::Instant::now();
+            if batch {
+                assert_eq!(delete_selected(&mut conn, &ids).unwrap(), ids.len());
+            } else {
+                for id in ids {
+                    delete_visit(&mut conn, id).unwrap();
+                }
+            }
+            eprintln!("batch={batch}: {:?}", start.elapsed());
+            assert!(query_visits(&conn, "", None, 1).unwrap().is_empty());
+        }
     }
 
     #[test]
