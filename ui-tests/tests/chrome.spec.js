@@ -2347,9 +2347,12 @@ test("crowded tabs grow smoothly after a close and stay aligned on state refresh
     state.tabs.splice(5, 1);
     window.__mock.emit("state", state);
     await frame();
-    const start = width();
     const animation = tab.getAnimations().find(a => a.effect.getKeyframes().some(k => k.transform));
     animation.pause();
+    // A busy runner may have advanced the timeline before this frame.
+    // Sample the actual start, just as we sample the midpoint below.
+    animation.currentTime = 0;
+    const start = width();
     animation.currentTime = animation.effect.getTiming().duration / 2;
     const mid = width();
     state.tabs[2].title = "Updated";
