@@ -1,12 +1,12 @@
 //! Background tab maintenance and system memory pressure.
 use std::time::Instant;
 
-use super::{App, BrowserWindow, WindowId, MEMORY_WARNING_GAP};
+use super::{App, WindowId, MEMORY_WARNING_GAP};
 use crate::{
     storage::now_ms,
     tabs::{
-        lifecycle::{self, LifecycleAction, LifecyclePolicy, TabActivity},
-        Tab, TabId, TabState,
+        lifecycle::{self, LifecycleAction, LifecyclePolicy},
+        TabId, TabState,
     },
 };
 
@@ -16,20 +16,6 @@ impl App {
             sleep_minutes: self.core.settings.tab_sleep_minutes,
             discard_minutes: self.core.settings.tab_discard_minutes,
             can_suspend: crate::webview::CAN_SUSPEND,
-        }
-    }
-
-    /// What the lifecycle policy is to know of a tab of `win` beyond the
-    /// tab itself.
-    fn tab_activity(win: &BrowserWindow, tab: &Tab) -> TabActivity {
-        TabActivity {
-            is_active: win.strip.active_id() == Some(tab.id),
-            has_active_download: win
-                .view(tab.id)
-                .map(|v| v.has_active_downloads())
-                .unwrap_or(false),
-            // Only active media access prevents unloading a background tab.
-            is_capturing: win.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
         }
     }
 
@@ -45,7 +31,7 @@ impl App {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
                     continue;
                 }
-                let decision = lifecycle::decide(policy, tab, Self::tab_activity(win, tab), now);
+                let decision = lifecycle::decide(policy, tab, win.tab_activity(tab), now);
                 if decision != LifecycleAction::Keep {
                     decisions.push((tab.id, decision));
                 }
@@ -139,7 +125,7 @@ impl App {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
                     continue;
                 }
-                let activity = Self::tab_activity(win, tab);
+                let activity = win.tab_activity(tab);
                 match lifecycle::under_pressure(policy, tab, activity, now) {
                     LifecycleAction::Keep => {}
                     LifecycleAction::Discard => {

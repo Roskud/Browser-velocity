@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use crate::{
     app::shell::{state::Responder, Core},
     browser::{handlers::Handled, window::BrowserWindow},
+    tabs::lifecycle::LifecycleAction,
     ui::ipc::CmdError,
 };
 
@@ -25,7 +26,9 @@ pub fn handle(
             "engine_processes": core.engine_processes(),
             "database": core.db.stats(),
             "tabs": win.strip.len(),
-            "tab_report": super::tabs::TabReport::collect(win.strip.tabs(), |tab| win.can_discard_tab(tab)),
+            "tab_report": super::tabs::TabReport::collect(win.strip.tabs(), |tab| {
+                win.manual_discard_action(tab) != LifecycleAction::Keep
+            }),
             "views": win.views().count(),
             "gpu": gpu_state(core),
             "system_memory": system_memory(core),

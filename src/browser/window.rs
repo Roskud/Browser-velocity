@@ -19,7 +19,10 @@ use super::layout::{
     CHROME_BASE_HEIGHT,
 };
 use crate::{
-    app::shell::{state::AppAction, Core, UserEvent},
+    app::shell::{
+        state::{AppAction, Responder},
+        Core, UserEvent,
+    },
     navigation::{self, internal, resolve_input, BlockReason, NavTarget, ResolveOptions},
     storage::now_ms,
     tabs::{
@@ -1600,19 +1603,20 @@ impl BrowserWindow {
         self.tab_changed();
     }
 
-    /// Recheck at click time as a call or download can start between samples.
-    pub(crate) fn can_discard_tab(&self, tab: &Tab) -> bool {
-        self.strip.active_id() != Some(tab.id)
-            && !tab.audible
-            && !matches!(
-                tab.input_check,
-                InputCheck::Unsaved | InputCheck::Pending { .. }
-            )
-            && !self.nav.get(&tab.id).is_some_and(|meta| meta.media_capture)
-            && self
-                .views
-                .get(&tab.id)
-                .is_some_and(|view| !view_has_downloads(view))
+    pub(crate) fn tab_activity(&self, tab: &Tab) -> lifecycle::TabActivity {
+        lifecycle::TabActivity {
+            is_active: self.strip.active_id() == Some(tab.id),
+            has_active_download: self.view(tab.id).is_some_and(view_has_downloads),
+            is_capturing: self.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
+        }
+    }
+
+    pub(crate) fn manual_discard_action(&self, tab: &Tab) -> lifecycle::LifecycleAction {
+        if self.views.contains_key(&tab.id) {
+            lifecycle::manual_discard(tab, self.tab_activity(tab))
+        } else {
+            lifecycle::LifecycleAction::Keep
+        }
     }
 
     /// Unloads a background tab's WebView; it reloads when activated.
@@ -1620,10 +1624,7 @@ impl BrowserWindow {
         if core.memory_short {
             self.drop_spare_view();
         }
-        if !self
-            .strip
-            .get(id)
-            .is_some_and(|tab| self.can_discard_tab(tab))
+        if self.strip.active_id() == Some(id) || self.views.get(&id).is_none_or(view_has_downloads)
         {
             return false;
         }
@@ -1641,12 +1642,14 @@ impl BrowserWindow {
         true
     }
 
-    /// Asks the page of a background tab whether it holds text the user
-    /// typed and has not sent (`lifecycle::UNSAVED_INPUT_PROBE`), before it
-    /// is put to sleep or unloaded. The answer reaches the tab through
-    /// [`input_checked`](Self::input_checked); until then the tab is left
-    /// as it is (`lifecycle::decide`).
+    /// Background maintenance asks for a probe only.
     pub fn check_input(&mut self, core: &Core, id: TabId) {
+        self.probe_input(core, id, None);
+    }
+
+    /// The Performance page can request unloading after a successful probe.
+    /// No browser or UI thread waits for the renderer to answer.
+    pub(crate) fn probe_input(&mut self, core: &Core, id: TabId, unload: Option<Responder>) {
         let window = self.id();
         let Some(view) = self.views.get(&id) else {
             return;
@@ -1654,39 +1657,34 @@ impl BrowserWindow {
         let Some(tab) = self.strip.get_mut(id) else {
             return;
         };
+        let view_id = view.id;
         let since_ms = now_ms();
         tab.input_check = InputCheck::Pending { since_ms };
         let events = core.events.clone();
         view.eval_with_result(lifecycle::UNSAVED_INPUT_PROBE, move |answer| {
             let holds_input = lifecycle::answer_holds_input(&answer);
+            let unload = unload.clone();
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-                if let Some(win) = app.windows.get_mut(&window) {
-                    win.input_checked(id, since_ms, holds_input);
+                let discarded = app.windows.get_mut(&window).is_some_and(|win| {
+                    if win.view(id).map(|view| view.id) != Some(view_id) {
+                        return false;
+                    }
+                    let clean = win.strip.get_mut(id).is_some_and(|tab| {
+                        lifecycle::finish_input_check(tab, since_ms, now_ms(), holds_input)
+                    });
+                    // A call or download may have started while waiting.
+                    clean
+                        && unload.is_some()
+                        && win.strip.get(id).is_some_and(|tab| {
+                            win.manual_discard_action(tab) == lifecycle::LifecycleAction::Discard
+                        })
+                        && win.discard_tab(&mut app.core, id)
+                });
+                if let Some(reply) = unload {
+                    reply.send(Ok(json!({ "discarded": discarded })));
                 }
             })));
         });
-    }
-
-    /// The answer of a page to [`check_input`](Self::check_input). Kept only
-    /// if the tab still waits for that very answer - not if it was
-    /// activated (and so maybe typed into) since it was asked.
-    pub fn input_checked(&mut self, id: TabId, since_ms: i64, holds_input: bool) {
-        let Some(tab) = self.strip.get_mut(id) else {
-            return;
-        };
-        if tab.input_check != (InputCheck::Pending { since_ms }) {
-            return;
-        }
-        tab.input_check = if holds_input {
-            InputCheck::Unsaved
-        } else {
-            InputCheck::Clean
-        };
-        tracing::debug!(
-            tab = id,
-            holds_input,
-            "background tab asked about typed input"
-        );
     }
 
     /// Suspends a background tab's page.

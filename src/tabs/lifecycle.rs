@@ -64,6 +64,40 @@ pub struct TabActivity {
     pub is_capturing: bool,
 }
 
+/// An explicit request bypasses idle timers and pinning, but must still
+/// check for user input and ongoing work. A frozen page cannot be probed.
+pub fn manual_discard(tab: &Tab, activity: TabActivity) -> LifecycleAction {
+    if activity.is_active
+        || activity.has_active_download
+        || activity.is_capturing
+        || tab.audible
+        || tab.loading
+        || !matches!(tab.state, TabState::Live | TabState::Sleeping)
+    {
+        return LifecycleAction::Keep;
+    }
+    match tab.input_check {
+        InputCheck::Clean => LifecycleAction::Discard,
+        InputCheck::Unchecked if tab.state == TabState::Live => LifecycleAction::CheckInput,
+        _ => LifecycleAction::Keep,
+    }
+}
+
+/// A switch back to the tab invalidates the probe. Late replies cannot
+/// turn a timed-out request into a discard, even after a clock adjustment.
+pub fn finish_input_check(tab: &mut Tab, since_ms: i64, now_ms: i64, holds_input: bool) -> bool {
+    if tab.input_check != (InputCheck::Pending { since_ms }) {
+        return false;
+    }
+    let timely = (0..INPUT_CHECK_TIMEOUT_MS).contains(&now_ms.saturating_sub(since_ms));
+    tab.input_check = if holds_input || !timely {
+        InputCheck::Unsaved
+    } else {
+        InputCheck::Clean
+    };
+    tab.input_check == InputCheck::Clean
+}
+
 /// A tab that is in use one way or another, whatever the timers or the
 /// memory say: shown, sounding (or a few minutes ago), downloading, in a
 /// call, loading, pinned - or without a page to suspend or unload.
@@ -269,6 +303,56 @@ mod tests {
 
     fn idle() -> TabActivity {
         TabActivity::default()
+    }
+
+    #[test]
+    fn manual_unload_requires_a_fresh_clean_probe_and_rechecks_activity() {
+        let mut tab = live_tab();
+        tab.input_check = InputCheck::Unchecked;
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::CheckInput);
+        tab.state = TabState::Sleeping;
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Keep);
+        tab.state = TabState::Live;
+        tab.input_check = InputCheck::Pending { since_ms: 10 };
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Keep);
+        assert!(finish_input_check(&mut tab, 10, 11, false));
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Discard);
+        for activity in [
+            TabActivity {
+                is_active: true,
+                ..idle()
+            },
+            TabActivity {
+                is_capturing: true,
+                ..idle()
+            },
+            TabActivity {
+                has_active_download: true,
+                ..idle()
+            },
+        ] {
+            assert_eq!(manual_discard(&tab, activity), LifecycleAction::Keep);
+        }
+        tab.audible = true;
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Keep);
+        tab.audible = false;
+        tab.loading = true;
+        assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Keep);
+    }
+
+    #[test]
+    fn input_after_reactivation_or_timeout_cannot_authorize_unloading() {
+        let mut tab = live_tab();
+        tab.input_check = InputCheck::Unchecked;
+        assert!(!finish_input_check(&mut tab, 10, 11, false));
+        assert_eq!(tab.input_check, InputCheck::Unchecked);
+        for (now, holds_input) in [(12, true), (9, false), (10 + INPUT_CHECK_TIMEOUT_MS, false)] {
+            tab.input_check = InputCheck::Pending { since_ms: 10 };
+            assert!(!finish_input_check(&mut tab, 9, now, false));
+            assert_eq!(tab.input_check, InputCheck::Pending { since_ms: 10 });
+            assert!(!finish_input_check(&mut tab, 10, now, holds_input));
+            assert_eq!(manual_discard(&tab, idle()), LifecycleAction::Keep);
+        }
     }
 
     #[test]

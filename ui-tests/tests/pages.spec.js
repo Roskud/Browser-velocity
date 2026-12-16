@@ -876,6 +876,15 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   expect(errors).toEqual([]);
 });
 
+test("performance: a refused unload keeps the row and explains why", async ({ page }) => {
+  const errors = await open(page, "performance", { "tabs.discard": { discarded: false } }, "ru");
+  const row = page.locator(".perf-tabs tbody tr").first();
+  await row.getByRole("button", { name: "Выгрузить" }).click();
+  await expect(page.getByText("Вкладка осталась открытой", { exact: false })).toBeVisible();
+  await expect(row).toContainText("Velocity Browser");
+  expect(errors).toEqual([]);
+});
+
 test("performance: the memory of the system, and what a shortage of it did", async ({ page }) => {
   const snapshot = JSON.parse(JSON.stringify(defaults["perf.snapshot"]));
   const errors = await open(page, "performance", { "perf.snapshot": snapshot });

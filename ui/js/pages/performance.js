@@ -11,7 +11,7 @@ import { call } from "../lib/bridge.js";
 import { h, mount } from "../lib/dom.js";
 import { t, tn, has } from "../lib/i18n.js";
 import { formatBytes, formatDuration, formatMs, formatNumber } from "../lib/format.js";
-import { pollWhileVisible, initPage, section, showError } from "../lib/page.js";
+import { pollWhileVisible, initPage, section, showError, toast } from "../lib/page.js";
 
 await initPage("page.performance");
 
@@ -195,7 +195,8 @@ function build() {
 
 async function unload(id) {
   try {
-    await call("tabs.discard", { id });
+    const result = await call("tabs.discard", { id });
+    if (!result.discarded) toast(t("perf.unload.kept"), "warn");
   } catch (error) {
     showError(error);
   }

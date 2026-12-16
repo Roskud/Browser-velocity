@@ -1781,6 +1781,7 @@ export default {
   "perf.state.unloaded": "Unloaded",
   "perf.state.crashed": "Crashed",
   "perf.unload": "Unload",
+  "perf.unload.kept": "The tab stayed open. It may still be in use or contain unsaved text.",
   "perf.unload.hint": "Free this tab's memory",
   "perf.nav": "Page load times",
   "perf.nav.none": "No page has been loaded in this session yet.",

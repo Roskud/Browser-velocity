@@ -2598,6 +2598,17 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Poll::Pending
         }
         (Some(InputCheck::Unsaved), Some(InputCheck::Clean)) => {
+            // The Performance page uses the same probe results in this window.
+            let manual = |id| win.strip.get(id).map(|tab| win.manual_discard_action(tab));
+            if manual(draft) != Some(LifecycleAction::Keep)
+                || manual(plain) != Some(LifecycleAction::Discard)
+            {
+                return Poll::Fail(format!(
+                    "manual unload: draft {:?}, plain {:?}",
+                    manual(draft),
+                    manual(plain)
+                ));
+            }
             // As the timers will see the two tabs a day after they were
             // last used, with the default timers: asleep by then where the
             // engine can suspend a page, still running where it cannot.

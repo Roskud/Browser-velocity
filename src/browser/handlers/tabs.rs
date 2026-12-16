@@ -11,7 +11,7 @@ use crate::{
     history,
     navigation::{self, resolve_input, InternalPage, NavTarget, ResolveOptions},
     storage::now_ms,
-    tabs::{InsertAt, TabId, DEFAULT_CONTEXT},
+    tabs::{lifecycle::LifecycleAction, InsertAt, TabId, DEFAULT_CONTEXT},
     ui::ipc::{args, CmdError},
 };
 
@@ -337,7 +337,17 @@ pub fn handle(
         }
         "tabs.discard" => {
             let tab: TabArg = parse!(raw);
-            Some(Ok(json!({ "discarded": win.discard_tab(core, tab.id) })))
+            let action = win
+                .strip
+                .get(tab.id)
+                .map(|tab| win.manual_discard_action(tab));
+            if action == Some(LifecycleAction::CheckInput) {
+                win.probe_input(core, tab.id, Some(responder));
+                return None;
+            }
+            let discarded =
+                action == Some(LifecycleAction::Discard) && win.discard_tab(core, tab.id);
+            Some(Ok(json!({ "discarded": discarded })))
         }
         "tabs.set_proxy" => {
             #[derive(Deserialize)]
