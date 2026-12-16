@@ -203,6 +203,33 @@ test("the new tab shows the time and a greeting, and hides them when asked", asy
   await expect(page.locator(".nt-logo")).toBeVisible();
 });
 
+test("the new tab clock pauses while hidden or disabled and catches up on return", async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 11, 3, 11, 59, 30) });
+  await installMockHost(page);
+  await page.goto("/pages/newtab.html?theme=dark&lang=ru");
+  const time = page.locator(".nt-time");
+  await expect(time).toHaveText("11:59");
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(180_000);
+  expect(await time.textContent()).toBe("11:59");
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(time).toHaveText("12:02");
+  await expect(page.locator(".nt-greeting")).toHaveText("Добрый день");
+  await page.evaluate(() => window.__mock.emit("ui.config", { newtab_clock: false }));
+  await page.clock.fastForward(120_000);
+  expect(await time.textContent()).toBe("12:02");
+  await page.evaluate(() => window.__mock.emit("ui.config", { newtab_clock: true }));
+  await expect(time).toHaveText("12:04");
+  await page.clock.runFor(31_000);
+  await expect(time).toHaveText("12:05");
+});
+
 // Every image of the browser's own documents loads - the logo in the first
 // run's setup, on the new tab page, in About and the side menus - from the
 // same paths the browser serves (ui-tests/server.js keeps to them).

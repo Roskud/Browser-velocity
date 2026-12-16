@@ -137,14 +137,18 @@ function greeting(hour) {
   return t("newtab.greeting.night");
 }
 
+let clockTimer;
 function tick() {
+  clearTimeout(clockTimer);
+  if (document.hidden || document.documentElement.dataset.ntClock === "off") return;
   const now = new Date();
-  clockTime.textContent = timeFormat.format(now);
+  const time = timeFormat.format(now);
+  if (clockTime.textContent !== time) clockTime.textContent = time;
   const hello = greeting(now.getHours());
   if (clockGreeting.textContent !== hello) clockGreeting.textContent = hello;
   const today = dateFormat.format(now);
   if (clockDate.textContent !== today) clockDate.textContent = today;
-  setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
+  clockTimer = setTimeout(tick, 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50);
 }
 
 // ------------------------------------------------------------- Shortcuts ----
@@ -1109,6 +1113,10 @@ mount(
   customize
 );
 
+document.addEventListener("visibilitychange", tick);
+on("ui.config", (ui) => {
+  if (typeof ui?.newtab_clock === "boolean") tick();
+});
 tick();
 loadSites().catch(() => {});
 loadWidgets().catch(() => {});
