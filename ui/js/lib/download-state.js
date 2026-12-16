@@ -131,3 +131,21 @@ export function fileBadge(path) {
   const text = badgeText(path);
   return h("span.file-badge", { dataset: { kind: fileKind(path) }, attrs: { "aria-hidden": "true" } }, text ? h("span", { text }) : icon("file"));
 }
+
+// Retrying creates a new download. A second click must not start another
+// copy while the first request is pending, even if the row is redrawn.
+const retries = new Set();
+export function retryHandler(id, run) {
+  return async event => {
+    if (event.detail > 1 || retries.has(id)) return;
+    const button = event.currentTarget;
+    retries.add(id);
+    button.disabled = true;
+    try {
+      await run();
+    } finally {
+      retries.delete(id);
+      button.disabled = false;
+    }
+  };
+}

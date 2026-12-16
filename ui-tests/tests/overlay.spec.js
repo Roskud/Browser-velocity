@@ -2517,3 +2517,15 @@ test("holding Delete in tab search closes only one tab per press", async ({ page
   await expect(page.getByRole("option")).toHaveCount(2);
   expect(await page.evaluate(() => window.__mock.count("tabs.close"))).toBe(2);
 });
+
+test("downloads popup ignores repeated Retry while the same download is being restarted", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, {
+    "downloads.list": [{ ...DOWNLOADS[2], url: "https://example.com/file.zip", state: "interrupted" }],
+    "downloads.retry": { __delay: 300, __data: null },
+  });
+  const button = page.locator('[data-action="retry"]');
+  await button.evaluate(el => { el.click(); el.click(); });
+  expect(await page.evaluate(() => window.__mock.count("downloads.retry"))).toBe(1);
+  await expect(button).toBeEnabled();
+  expect(errors).toEqual([]);
+});

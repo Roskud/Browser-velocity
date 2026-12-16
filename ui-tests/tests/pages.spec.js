@@ -1336,3 +1336,16 @@ test("history: a long page address wraps and Escape keeps every visit", async ({
   await expect(page.locator(".list-item")).toHaveCount(1);
   expect(errors).toEqual([]);
 });
+
+test("downloads: two rapid Retry clicks send one request until the host answers", async ({ page }) => {
+  const errors = await open(page, "downloads", {
+    "downloads.list": [{ id: 8, url: "https://example.com/f.zip", path: "f.zip", total_bytes: 100, received_bytes: 40,
+      state: "interrupted", danger: "safe", error: null, started_at: 1, ended_at: 2 }],
+    "downloads.retry": { __delay: 300, __data: null },
+  });
+  const retry = page.locator('[data-action="retry"]');
+  await retry.evaluate(button => { button.click(); button.click(); });
+  expect(await page.evaluate(() => window.__mock.count("downloads.retry"))).toBe(1);
+  await expect(retry).toBeEnabled();
+  expect(errors).toEqual([]);
+});

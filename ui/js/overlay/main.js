@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText } from "../lib/route.js";
-import { fileBadge, finalizing, reconcileDownloads, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
@@ -1594,6 +1594,15 @@ const views = {
           : 0;
     // Started again from its address (a page's own data: or blob: address is
     // gone with the page).
+    const retry = async (item) => {
+      try {
+        await call("downloads.retry", { id: item.id });
+        notes.delete(item.id);
+      } catch (error) {
+        notes.set(item.id, errorWords(error));
+      }
+      if (current === mine) redraw();
+    };
     const retryable = (item) => /^https?:/i.test(item.url || "");
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
@@ -1638,7 +1647,7 @@ const views = {
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
         done ? button("external", t("downloads.open"), () => open(item, false)) : null,
         done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null,
-        ended && retryable(item) ? button("reload", t("dl.retry"), () => send("downloads.retry", { id: item.id }), "retry") : null,
+        ended && retryable(item) ? button("reload", t("dl.retry"), retryHandler(item.id, () => retry(item)), "retry") : null,
         ended ? button("close", t("dl.remove"), () => remove(item), "remove") : null
       );
       if (asking !== item.id) return node;
