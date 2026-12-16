@@ -1225,3 +1225,36 @@ test("missing extension files offer a reviewed restore from the original store",
   expect(await count(page, "extensions.remove")).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("late extension list cannot bring back an obsolete restart prompt", async ({ page }) => {
+  await installMockHost(page, {});
+  await holdAnswers(page, ["extensions.list"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await page.waitForFunction(() => window.__held.length === 1);
+  await page.evaluate(() => window.__mock.emit("extensions.changed", null));
+  await page.waitForFunction(() => window.__held.length === 2);
+  await page.evaluate(list => window.__answer(1, { ...list, restart_needed: false }), extensionList);
+  await expect(page.locator(".ext-card").first()).toBeVisible();
+  await page.evaluate(list => window.__answer(0, { ...list, restart_needed: true }), extensionList);
+  expect(await page.locator(".ext-body").innerText()).not.toContain("Restart");
+});
+
+test("extension refresh preserves a site list draft, focus and selection", async ({ page }) => {
+  const list = { ...clone(extensionList), sites_supported: true };
+  const errors = await open(page, { "extensions.list": list });
+  const card = page.locator(".ext-card", { hasText: "uBlock Origin Lite" });
+  await card.locator('[data-action="details"]').click();
+  await card.locator(".ext-where select").selectOption("only");
+  const area = card.locator(".ext-where-list");
+  await area.fill("one.example\ntwo.example");
+  await area.evaluate(el => el.setSelectionRange(2, 6));
+  await page.evaluate(() => {
+    window.__mock.fixtures["extensions.list"].extensions[0].version = "9.0.123";
+    window.__mock.emit("extensions.changed", null);
+  });
+  await expect(page.locator(".ext-version").first()).toHaveText("9.0.123");
+  expect(await area.inputValue()).toBe("one.example\ntwo.example");
+  await expect(area).toBeFocused();
+  expect(await area.evaluate(el => [el.selectionStart, el.selectionEnd])).toEqual([2, 6]);
+  expect(errors).toEqual([]);
+});

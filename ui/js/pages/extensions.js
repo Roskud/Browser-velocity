@@ -39,6 +39,14 @@ let importWaiting = false;
 let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
+const siteDrafts = new Map();
+let listRevision = 0;
+function acceptList(next) {
+  listRevision++;
+  data = next;
+  const installed = new Set(data.extensions.map(item => item.id));
+  for (const id of siteDrafts.keys()) if (!installed.has(id)) siteDrafts.delete(id);
+}
 // The versions of the store the extensions could be brought to (by id), as
 // the last check found; none until the user asks.
 const updates = new Map();
@@ -234,7 +242,7 @@ function pinBox(extension) {
 async function act(work) {
   try {
     const answer = await work();
-    if (answer && answer.extensions) data = answer;
+    if (answer && answer.extensions) acceptList(answer);
   } catch (error) {
     showError(error);
     await reload();
@@ -251,20 +259,32 @@ async function act(work) {
 function siteChoice(extension) {
   const asks = extension.assessment && extension.assessment.sites && extension.assessment.sites.kind !== "none";
   if (!data.sites_supported || !asks) return null;
-  const limited = Array.isArray(extension.sites);
+  const draft = siteDrafts.get(extension.id);
+  const limited = !!draft || Array.isArray(extension.sites);
   const list = h("textarea.input.ext-where-list", {
     rows: 3,
     spellcheck: false,
     placeholder: t("ext.where.placeholder"),
-    attrs: { "aria-label": t("ext.where.only") },
-    value: limited ? extension.sites.join("\n") : "",
+    attrs: { "aria-label": t("ext.where.only"), "data-action": "edit-sites" },
+    value: draft?.text ?? (extension.sites || []).join("\n"),
   });
+  const remember = () => siteDrafts.set(extension.id, { text: list.value });
+  list.addEventListener("input", remember);
+  function setSites(sites) {
+    const submitted = siteDrafts.get(extension.id);
+    act(async () => {
+      const result = await call("extensions.set_sites", { id: extension.id, sites });
+      // Keep any edits made after the request was sent, including on failure.
+      if (siteDrafts.get(extension.id) === submitted) siteDrafts.delete(extension.id);
+      return result;
+    });
+  }
   const save = h("button.btn.small", {
     attrs: { "data-action": "save-sites" },
     text: t("ext.where.save"),
     onclick: () => {
       const sites = list.value.split(/[\s,]+/).map((site) => site.trim()).filter(Boolean);
-      act(() => call("extensions.set_sites", { id: extension.id, sites }));
+      setSites(sites);
     },
   });
   const only = h("div.ext-where-only", { class: limited ? "" : "hidden" }, list, h("div.hint", { text: t("ext.where.hint") }), save);
@@ -276,8 +296,9 @@ function siteChoice(extension) {
     limited ? "only" : "all",
     (value) => {
       if (value === "all") {
-        act(() => call("extensions.set_sites", { id: extension.id, sites: null }));
+        setSites(null);
       } else {
+        remember();
         only.classList.remove("hidden");
         list.focus();
       }
@@ -514,6 +535,8 @@ function render() {
   const focused = document.activeElement;
   const focusedCard = focused && focused.closest ? focused.closest(".ext-card[data-id]") : null;
   const refocus = focusedCard && focused.dataset && focused.dataset.action ? { id: focusedCard.dataset.id, action: focused.dataset.action } : null;
+  const selection = focused instanceof HTMLTextAreaElement
+    ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   const notices = [];
   if (!data.supported) notices.push(notice("info", t("ext.unsupported")));
   if (inPrivate) notices.push(notice("info", t("ext.private")));
@@ -564,7 +587,10 @@ function render() {
   );
   if (refocus) {
     const target = content.querySelector(`.ext-card[data-id="${CSS.escape(refocus.id)}"] [data-action="${CSS.escape(refocus.action)}"]`);
-    if (target && !target.disabled) target.focus();
+    if (target && !target.disabled) {
+      target.focus({ preventScroll: true });
+      if (selection && target instanceof HTMLTextAreaElement) target.setSelectionRange(...selection);
+    }
   }
 }
 
@@ -577,9 +603,13 @@ function recommendedSection() {
 }
 
 async function reload() {
+  const request = ++listRevision;
   try {
-    data = await call("extensions.list");
+    const next = await call("extensions.list");
+    if (request !== listRevision) return;
+    acceptList(next);
   } catch (error) {
+    if (request !== listRevision) return;
     showError(error);
   }
   render();
@@ -984,7 +1014,7 @@ async function importReview(batch, fetched, folders, outcome) {
   }
   setBusy(null);
   if (answer) {
-    if (answer.extensions) data = answer;
+    if (answer.extensions) acceptList(answer);
     const byTicket = new Map(chosen.map((entry) => [entry.offer.ticket, entry]));
     const now = new Map((answer.extensions || []).map((extension) => [extension.id, extension]));
     for (const done of answer.installed || []) {
