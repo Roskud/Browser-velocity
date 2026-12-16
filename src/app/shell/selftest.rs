@@ -9661,7 +9661,11 @@ fn step_site_volume(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let Some((tab, front)) = TABS.get() else {
         return Poll::Fail("the check was lost".into());
     };
-    if win.strip.get(tab).is_none_or(|t| t.loading) {
+    // CEF can report an idle blank view before committing the test page.
+    let page = test.server.url("/page1");
+    if win.strip.get(tab).is_none_or(|t| {
+        t.loading || t.url != page || t.title != "Velocity Test Page 1" || t.error.is_some()
+    }) {
         return Poll::Pending;
     }
     win.set_tab_volume(core, tab, 150);

@@ -150,6 +150,15 @@ fn safe_session_url(url: &str) -> bool {
 /// Rebuilds unloaded tabs from a saved window. Returns the strip; the caller
 /// creates a WebView only for the active tab (lazy restore).
 pub fn restore_window(window: &SessionWindow) -> TabStrip {
+    restore_window_with_volumes(window, &std::collections::HashMap::new())
+}
+
+/// Use the current profile's levels, including for tabs loaded only later.
+/// A restored tab already has its URL, so loading it need not change hosts.
+pub fn restore_window_with_volumes(
+    window: &SessionWindow,
+    volumes: &std::collections::HashMap<String, u16>,
+) -> TabStrip {
     let mut strip = TabStrip::new();
     let mut active_id = None;
     // Pinned tabs first, preserving relative order (older files or manual
@@ -164,6 +173,10 @@ pub fn restore_window(window: &SessionWindow) -> TabStrip {
         let mut tab = Tab::new(id, saved.url.clone());
         if !saved.title.is_empty() {
             tab.title = saved.title.clone();
+        }
+        if crate::navigation::is_web_url(&saved.url) {
+            let host = crate::navigation::host_of(&saved.url);
+            tab.volume = crate::browser::volume::volume_for_site(volumes.get(&host).copied());
         }
         tab.pinned = saved.pinned;
         tab.context = if saved.context.is_empty() {
@@ -322,6 +335,24 @@ mod tests {
         let window = snapshot_window(&strip, None);
         assert_eq!(window.tabs.len(), 3);
         assert_eq!(window.tabs[window.active].url, "https://b.example/page");
+    }
+
+    #[test]
+    fn restored_tabs_use_current_site_volumes_before_the_first_load() {
+        let mut strip = sample_strip();
+        let ids = strip.ids();
+        strip.activate(ids[0]);
+        let window = snapshot_window(&strip, None);
+        let levels = std::collections::HashMap::from([
+            ("a.example".to_string(), 0),
+            ("b.example".to_string(), 175),
+            ("settings".to_string(), 70),
+        ]);
+        let restored = restore_window_with_volumes(&window, &levels);
+        assert_eq!(restored.active().unwrap().volume, 0);
+        assert_eq!(restored.tabs()[1].volume, 175);
+        assert_eq!(restored.tabs()[2].volume, 100);
+        assert_eq!(restore_window(&window).active().unwrap().volume, 100);
     }
 
     #[test]

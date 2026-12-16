@@ -610,7 +610,8 @@ impl BrowserWindow {
                 return Ok(this);
             }
             InitialTabs::Restore(saved) => {
-                this.strip = crate::tabs::session::restore_window(&saved);
+                this.strip =
+                    crate::tabs::session::restore_window_with_volumes(&saved, &core.site_volume);
                 match this.strip.active_id() {
                     Some(active) => this.activate_tab(core, active),
                     None => {
