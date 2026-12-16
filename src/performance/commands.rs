@@ -17,22 +17,27 @@ pub fn handle(
     _responder: Responder,
 ) -> Handled {
     match command {
-        "perf.snapshot" => Some(Ok(json!({
-            "uptime_ms": core.metrics.uptime_ms(),
-            "startup": core.metrics.marks(),
-            "navigations": core.metrics.navigations(),
-            "counters": core.metrics.counters(),
-            "process": super::current_process_usage(),
-            "engine_processes": core.engine_processes(),
-            "database": core.db.stats(),
-            "tabs": win.strip.len(),
-            "tab_report": super::tabs::TabReport::collect(win.strip.tabs(), |tab| {
-                win.manual_discard_action(tab) != LifecycleAction::Keep
-            }),
-            "views": win.views().count(),
-            "gpu": gpu_state(core),
-            "system_memory": system_memory(core),
-        }))),
+        "perf.snapshot" => {
+            let engine = core.engine_processes();
+            let summary = super::engine::EngineSummary::of(&engine);
+            Some(Ok(json!({
+                "uptime_ms": core.metrics.uptime_ms(),
+                "startup": core.metrics.marks(),
+                "navigations": core.metrics.navigations(),
+                "counters": core.metrics.counters(),
+                "process": super::current_process_usage(),
+                "engine_processes": engine,
+                "engine_summary": summary,
+                "database": core.db.stats(),
+                "tabs": win.strip.len(),
+                "tab_report": super::tabs::TabReport::collect(win.strip.tabs(), |tab| {
+                    win.manual_discard_action(tab) != LifecycleAction::Keep
+                }),
+                "views": win.views().count(),
+                "gpu": gpu_state(core),
+                "system_memory": system_memory(core),
+            })))
+        }
         _ => Some(Err(CmdError::new(
             "unknown_command",
             format!("no handler for '{command}'"),

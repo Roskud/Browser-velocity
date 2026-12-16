@@ -12163,8 +12163,9 @@ const MANY_TABS: usize = 20;
 const MANY_SETTLE: Duration = Duration::from_secs(3);
 
 /// The engine's processes at one moment, summed.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 struct EngineSnapshot {
+    roles: String,
     working_set: u64,
     private_bytes: u64,
     processes: usize,
@@ -12174,11 +12175,24 @@ struct EngineSnapshot {
 impl EngineSnapshot {
     fn of(app: &App) -> EngineSnapshot {
         let processes = app.core.engine_processes();
+        let summary = crate::performance::engine::EngineSummary::of(&processes);
         EngineSnapshot {
-            working_set: processes.iter().map(|p| p.usage.working_set).sum(),
-            private_bytes: processes.iter().map(|p| p.usage.private_bytes).sum(),
+            roles: summary
+                .roles
+                .iter()
+                .map(|(name, usage)| {
+                    format!(
+                        "{name} {}/{:.0}",
+                        usage.count,
+                        usage.private_bytes as f64 / 1048576.0
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            working_set: summary.working_set,
+            private_bytes: summary.private_bytes,
             processes: processes.len(),
-            renderers: processes.iter().filter(|p| p.kind == "renderer").count(),
+            renderers: summary.roles.get("renderer").map_or(0, |role| role.count),
         }
     }
 
@@ -12367,7 +12381,8 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                  ({:.1} / {:.1} per tab; engine processes {} -> {}, of them renderers {} -> {}), \
                  asleep ({} of {MANY_TABS} asked to sleep; the engine suspended {}, refused {}) \
                  {:.0} / {:.0}, unloaded {:.0} / {:.0} (renderer processes {}); an unloaded tab \
-                 was back with its page in {:.0} ms",
+                 was back with its page in {:.0} ms. Roles (count/private MiB) \
+                 base [{}], loaded [{}], unloaded [{}]",
                 many.open_ms,
                 many.open_ms / tabs,
                 loaded_ws,
@@ -12386,7 +12401,7 @@ fn step_many_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 unloaded_ws,
                 unloaded_private,
                 many.unloaded.renderers,
-                restore_ms,
+                restore_ms, many.base.roles, many.loaded.roles, many.unloaded.roles,
             );
             // Unloading is for ending the tabs' renderers: a couple may
             // still be on their way out, or serve another tab.

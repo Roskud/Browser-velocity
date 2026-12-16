@@ -349,6 +349,14 @@ const defaults = {
     navigations: [{ host: "www.rust-lang.org", duration_ms: 412, success: true, finished_at: 1 }, { host: "broken.example", duration_ms: 3000, success: false, finished_at: 2 }],
     counters: { webviews_created: 5, webview_create_avg_ms: 137.7, webview_create_max_ms: 320.7, prepared_views_used: 2, prepared_view_avg_ms: 3.4, tab_switches: 12, tab_switch_avg_ms: 6.2, tab_switch_max_ms: 14.8, tabs_slept: 2, tabs_discarded: 1, tabs_unloaded_for_memory: 0, blocked_requests: 14, tabs_created: 3 },
     process: { pid: 1380, cpu_ms: 406, private_bytes: 6807552, working_set: 31907840 },
+    engine_summary: {
+      working_set: 280748032, private_bytes: 107712512,
+      roles: {
+        browser: { count: 1, working_set: 162148352, private_bytes: 63889408 },
+        renderer: { count: 1, working_set: 67207168, private_bytes: 27688960 },
+        gpu: { count: 1, working_set: 51392512, private_bytes: 16134144 },
+      },
+    },
     engine_processes: [
       { pid: 6964, name: "velocity.exe", kind: "browser", cpu_ms: 1843, private_bytes: 63889408, working_set: 162148352 },
       { pid: 1680, name: "velocity.exe", kind: "renderer", cpu_ms: 171, private_bytes: 27688960, working_set: 67207168 },

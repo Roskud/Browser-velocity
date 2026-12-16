@@ -82,8 +82,6 @@ function cellsRow(classes) {
   return { node: h("tr", cells), cells };
 }
 
-const KIND_ORDER = ["browser", "renderer", "extension", "gpu", "network", "utility", "engine"];
-
 // ---------------------------------------------------------------- layout --
 
 const tiles = {
@@ -205,7 +203,7 @@ async function unload(id) {
 
 /** The graphics: the acceleration as set and as the engine runs, its
  * graphics process, and the adapters Windows lists. */
-function updateGraphics(gpu, engine) {
+function updateGraphics(gpu, usage) {
   graphicsSection.hidden = !gpu;
   if (!gpu) return;
   const on = (value) => t(value ? "perf.gpu.on" : "perf.gpu.off");
@@ -216,11 +214,9 @@ function updateGraphics(gpu, engine) {
     on(running),
     running !== gpu.acceleration ? t(gpu.acceleration ? "perf.gpu.after_restart_on" : "perf.gpu.after_restart_off") : ""
   );
-  const processes = engine.filter((process) => process.kind === "gpu");
-  const memory = processes.reduce((sum, process) => sum + (process.working_set || 0), 0);
   graphics.process.set(
-    processes.length ? formatBytes(memory) : "–",
-    processes.length ? tn("perf.processes", processes.length) : t("perf.gpu.process_none")
+    usage?.count ? formatBytes(usage.working_set) : "–",
+    usage?.count ? tn("perf.processes", usage.count) : t("perf.gpu.process_none")
   );
   graphics.failures.set(formatNumber(gpu.failures || 0), t("perf.gpu.failures_note"));
   const adapters = gpu.adapters || [];
@@ -267,8 +263,8 @@ function updateMemory(memory) {
 
 function update(snapshot) {
   const engine = snapshot.engine_processes || [];
-  updateGraphics(snapshot.gpu, engine);
-  const engineMemory = engine.reduce((sum, process) => sum + (process.working_set || 0), 0);
+  updateGraphics(snapshot.gpu, snapshot.engine_summary.roles.gpu);
+  const engineMemory = snapshot.engine_summary.working_set;
   const { rows, live, asleep, unloaded } = snapshot.tab_report;
 
   tiles.uptime.set(formatDuration(snapshot.uptime_ms / 1000));
@@ -302,9 +298,7 @@ function update(snapshot) {
   // The browser's own process first, then the engine's by role.
   const processes = [
     ...(snapshot.process ? [{ ...snapshot.process, kind: "host" }] : []),
-    ...engine
-      .slice()
-      .sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || b.working_set - a.working_set),
+    ...engine,
   ];
   syncRows(
     processBody,

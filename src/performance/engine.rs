@@ -20,6 +20,53 @@ pub struct EngineProcess {
     pub usage: ProcessUsage,
 }
 
+#[derive(Serialize, Debug, Default)]
+pub struct RoleUsage {
+    pub count: usize,
+    pub working_set: u64,
+    pub private_bytes: u64,
+}
+
+/// Both the dashboard and the many-tab self-test use the same OS sample.
+/// Roles borrow their names from the sample, never the executable or URL.
+#[derive(Serialize, Debug, Default)]
+pub struct EngineSummary<'a> {
+    pub working_set: u64,
+    pub private_bytes: u64,
+    pub roles: std::collections::BTreeMap<&'a str, RoleUsage>,
+}
+
+impl<'a> EngineSummary<'a> {
+    pub fn of(processes: &'a [EngineProcess]) -> Self {
+        let mut summary = Self::default();
+        for process in processes {
+            let role = summary.roles.entry(process.kind.as_str()).or_default();
+            role.count += 1;
+            role.working_set += process.usage.working_set;
+            role.private_bytes += process.usage.private_bytes;
+            summary.working_set += process.usage.working_set;
+            summary.private_bytes += process.usage.private_bytes;
+        }
+        summary
+    }
+}
+
+// Match the original dashboard order (unknown kinds first), then show
+// the biggest working sets first within each group.
+fn display_order(process: &EngineProcess) -> (u8, std::cmp::Reverse<u64>) {
+    let group = match process.kind.as_str() {
+        "browser" => 1,
+        "renderer" => 2,
+        "extension" => 3,
+        "gpu" => 4,
+        "network" => 5,
+        "utility" => 6,
+        "engine" => 7,
+        _ => 0,
+    };
+    (group, std::cmp::Reverse(process.usage.working_set))
+}
+
 /// (pid, parent pid, executable name) of every process visible to us.
 #[cfg(windows)]
 pub(crate) fn process_table() -> Vec<(u32, u32, String)> {
@@ -256,52 +303,57 @@ fn command_line_of(_pid: u32) -> Option<String> {
     None
 }
 
-/// All processes descended from the current process, with their usage.
-/// `kinds` supplies roles reported by the engine, by process id.
-pub fn engine_processes_with(kinds: &[(u32, String)]) -> Vec<EngineProcess> {
-    let table = process_table();
-    let own = std::process::id();
-    let mut descendants: Vec<u32> = Vec::new();
+// Keep OS enumeration order within each level, including ties on memory.
+// Carry the name with each match instead of scanning the OS table per pid.
+fn descendants(table: &[(u32, u32, String)], own: u32) -> Vec<(u32, &str)> {
+    let mut seen = std::collections::HashSet::from([own]);
+    let mut found = Vec::new();
     let mut frontier = vec![own];
-    // Breadth-first over the parent links; bounded in case of pid reuse loops.
+    let mut next = Vec::new();
     for _ in 0..16 {
-        let mut next = Vec::new();
-        for (pid, ppid, _) in &table {
-            if frontier.contains(ppid) && *pid != own && !descendants.contains(pid) {
-                descendants.push(*pid);
+        for (pid, parent, name) in table {
+            if frontier.binary_search(parent).is_ok() && seen.insert(*pid) {
+                found.push((*pid, name.as_str()));
                 next.push(*pid);
             }
         }
         if next.is_empty() {
             break;
         }
-        frontier = next;
+        next.sort_unstable();
+        std::mem::swap(&mut frontier, &mut next);
+        next.clear();
     }
-    let mut processes: Vec<EngineProcess> = descendants
+    found
+}
+
+/// All processes descended from the current process, with their usage.
+/// `kinds` supplies roles reported by the engine, by process id.
+pub fn engine_processes_with(kinds: &[(u32, String)]) -> Vec<EngineProcess> {
+    let table = process_table();
+    // In case contexts list a process more than once, the first role wins.
+    let roles: std::collections::HashMap<_, _> =
+        kinds.iter().rev().map(|(pid, role)| (*pid, role)).collect();
+    let mut processes: Vec<EngineProcess> = descendants(&table, std::process::id())
         .into_iter()
-        .filter_map(|pid| {
-            let name = table
-                .iter()
-                .find(|(candidate, _, _)| *candidate == pid)
-                .map(|(_, _, name)| name.clone())
-                .unwrap_or_default();
-            let kind = kinds
-                .iter()
-                .find(|(candidate, _)| *candidate == pid)
-                .map(|(_, kind)| kind.clone())
+        .filter_map(|(pid, name)| {
+            let kind = roles
+                .get(&pid)
+                .copied()
+                .cloned()
                 .or_else(|| {
                     command_line_of(pid).map(|line| kind_from_command_line(&line).to_string())
                 })
-                .unwrap_or_else(|| kind_from_name(&name).to_string());
+                .unwrap_or_else(|| kind_from_name(name).to_string());
             process_usage(pid).map(|usage| EngineProcess {
                 pid,
-                name,
+                name: name.to_owned(),
                 kind,
                 usage,
             })
         })
         .collect();
-    processes.sort_by_key(|process| std::cmp::Reverse(process.usage.working_set));
+    processes.sort_by_key(display_order);
     processes
 }
 
@@ -318,6 +370,59 @@ pub fn total_working_set(processes: &[EngineProcess]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_matches_dashboard_order_and_counts_multiple_gpu_processes() {
+        let mut processes = [
+            (1, "gpu", 50),
+            (2, "renderer", 20),
+            (3, "other", 1),
+            (4, "gpu", 60),
+            (5, "renderer", 20),
+            (6, "browser", 10),
+        ]
+        .map(|(pid, kind, working_set)| EngineProcess {
+            pid,
+            name: String::new(),
+            kind: kind.into(),
+            usage: ProcessUsage {
+                pid,
+                working_set,
+                private_bytes: working_set * 2,
+                cpu_ms: 0,
+            },
+        });
+        processes.sort_by_key(display_order);
+        assert_eq!(processes.each_ref().map(|p| p.pid), [3, 6, 2, 5, 4, 1]);
+        let summary = EngineSummary::of(&processes);
+        assert_eq!(summary.working_set, 161);
+        assert_eq!(summary.private_bytes, 322);
+        assert_eq!(summary.roles["gpu"].count, 2);
+        assert_eq!(summary.roles["gpu"].working_set, 110);
+        assert_eq!(summary.roles["renderer"].private_bytes, 80);
+        assert!(EngineSummary::of(&[]).roles.is_empty());
+    }
+
+    #[test]
+    fn descendants_skip_loops_duplicates_and_unrelated_processes() {
+        let table = [
+            (8, 4),
+            (4, 1),
+            (3, 1),
+            (9, 3),
+            (8, 4),
+            (1, 8),
+            (2, 2),
+            (5, 2),
+        ]
+        .map(|(pid, parent)| (pid, parent, pid.to_string()));
+        assert_eq!(
+            descendants(&table, 1),
+            [(4, "4"), (3, "3"), (8, "8"), (9, "9")]
+        );
+        let chain: Vec<_> = (1..=25).map(|id| (id, id - 1, String::new())).collect();
+        assert_eq!(descendants(&chain, 0).len(), 16);
+    }
 
     #[test]
     fn child_processes_are_found_and_measured() {

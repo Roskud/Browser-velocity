@@ -610,7 +610,13 @@ test("performance: the rows follow the measurements", async ({ page }) => {
   await expect(page.locator(".table").first().locator("tbody tr")).toHaveCount(4);
   await expect(page.locator(".mark")).toHaveCount(5);
   // A process ends, another starts; the tabs change state.
+  snapshot.engine_summary.working_set -= snapshot.engine_summary.roles.gpu.working_set;
+  snapshot.engine_summary.private_bytes -= snapshot.engine_summary.roles.gpu.private_bytes;
+  delete snapshot.engine_summary.roles.gpu;
   snapshot.engine_processes = snapshot.engine_processes.filter((process) => process.kind !== "gpu");
+  snapshot.engine_summary.working_set += 2097152;
+  snapshot.engine_summary.private_bytes += 1048576;
+  snapshot.engine_summary.roles.utility = { count: 1, working_set: 2097152, private_bytes: 1048576 };
   snapshot.engine_processes.push({ pid: 4242, name: "msedgewebview2.exe", kind: "utility", cpu_ms: 5, private_bytes: 1048576, working_set: 2097152 });
   snapshot.tab_report.rows[0].state = "unloaded";
   snapshot.tab_report.rows[0].can_unload = false;
@@ -660,6 +666,9 @@ test("performance: the graphics section shows the adapters and what the engine r
   // started until the restart, and the tile says so. The graphics process
   // failed twice; a machine with no adapters says that instead of a table.
   snapshot.gpu = { acceleration: false, engine_accelerated: true, failures: 2, adapters: [] };
+  snapshot.engine_summary.working_set -= snapshot.engine_summary.roles.gpu.working_set;
+  snapshot.engine_summary.private_bytes -= snapshot.engine_summary.roles.gpu.private_bytes;
+  delete snapshot.engine_summary.roles.gpu;
   snapshot.engine_processes = snapshot.engine_processes.filter((process) => process.kind !== "gpu");
   await page.evaluate((snapshot) => (window.__mock.fixtures["perf.snapshot"] = snapshot), snapshot);
   await expect(tiles.nth(0).locator(".tile-note")).toHaveText("off after a restart", { timeout: 6000 });
