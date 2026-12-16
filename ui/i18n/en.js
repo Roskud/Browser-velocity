@@ -704,7 +704,7 @@ export default {
   "pm.field.favorite": "Favorite",
   "pm.note.link_encrypted": "The connection to the proxy is encrypted and its certificate is verified.",
   "pm.note.link_unencrypted": "The connection to the proxy is not encrypted: on the way to it, the names of the sites you open and everything on pages without HTTPS can be seen.",
-  "pm.note.credentials_cleartext": "With this proxy type the user name and password travel to the proxy unencrypted.",
+  "pm.note.credentials_cleartext": "With this proxy type the user name and password travel to the proxy unencrypted. If your provider supports an HTTPS proxy, select HTTPS and enter its TLS port.",
   "pm.note.operator_sees_destinations": "Whoever runs a proxy can see which sites are contacted through it. Use proxies you trust.",
   "pm.note.key_encrypted": "The connection to the VPN server is encrypted.",
   "pm.key.add": "VPN key",
