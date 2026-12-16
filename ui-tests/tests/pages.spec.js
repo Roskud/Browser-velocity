@@ -749,6 +749,20 @@ test("downloads: a file that can run programs is opened only after a yes", async
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: the other root has a way back without fetching the full tree", async ({ page }) => {
+  const tree = JSON.parse(JSON.stringify(defaults["bookmarks.tree"]));
+  tree[1].children.push({ id: 35, parent_id: 2, is_folder: false, title: "Other site", url: "https://other.example/" });
+  const errors = await open(page, "bookmarks", { "bookmarks.tree": tree });
+  await page.getByRole("button", { name: "Other bookmarks" }).click();
+  await expect(page.locator(".list-item")).toHaveCount(1);
+  await expect(page.locator(".list")).toContainText("Other site");
+  await page.locator(".crumbs").getByRole("button", { name: "Bookmarks bar" }).click({ timeout: 2000 });
+  await expect(page.locator(".list")).toContainText("Work");
+  expect(await count(page, "bookmarks.tree")).toBe(0);
+  expect(await last(page, "bookmarks.view")).toEqual({ id: 1 });
+  expect(errors).toEqual([]);
+});
+
 test("bookmarks: folders, editing and a guarded folder delete", async ({ page }) => {
   const errors = await open(page, "bookmarks", { "bookmarks.add": { id: 99 } });
   // Bookmarks bar: one bookmark and one folder (the other root is empty).

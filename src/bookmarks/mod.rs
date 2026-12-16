@@ -1,6 +1,7 @@
 //! Bookmarks: a tree of folders and URLs with two fixed roots.
 
 mod html;
+pub mod view;
 
 pub use html::{export_html, import_html, ImportStats};
 

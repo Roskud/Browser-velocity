@@ -874,6 +874,51 @@ pub fn handle(
 
         // ---- bookmarks ---------------------------------------------------
         "bookmarks.bar" => Some(Ok(Value::Array(core.bookmarks_bar.clone()))),
+        "bookmarks.view" => {
+            #[derive(Deserialize)]
+            struct Folder {
+                id: i64,
+            }
+            let folder: Folder = parse!(raw);
+            core.db_then(
+                move |conn| {
+                    let page = match bookmarks::view::page(conn, folder.id) {
+                        Ok(page) => page,
+                        Err(err) => return Ok(Err(bookmark_error(err))),
+                    };
+                    let hosts = page.hosts();
+                    let icons = history::favicons_of(conn, &hosts)?;
+                    Ok(Ok((page, hosts, icons)))
+                },
+                move |app, result| {
+                    let reply = match result {
+                        Ok(Ok((page, hosts, mut icons))) => {
+                            for host in hosts {
+                                if let Some(icon) = app.core.favicon_for_host(&host) {
+                                    icons.insert(host, icon.clone());
+                                }
+                            }
+                            let missing = page
+                                .items
+                                .iter()
+                                .filter(|item| {
+                                    !item.host.is_empty() && !icons.contains_key(&item.host)
+                                })
+                                .filter_map(|item| item.url.clone());
+                            app.core.prefetch_missing_favicons(missing);
+                            to_value(page).map(|mut view| {
+                                view["icons"] = json!(icons);
+                                view
+                            })
+                        }
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(err.into()),
+                    };
+                    responder.send(reply);
+                },
+            );
+            None
+        }
         "bookmarks.tree" => {
             core.db_then(
                 |conn| {
@@ -973,18 +1018,12 @@ pub fn handle(
                 to_value(bookmarks::get(conn, id.id).map_err(bookmark_error)?)
             })
         }
-        "bookmarks.folders" => db(core, responder, |conn| {
-            fn walk(nodes: &[bookmarks::BookmarkNode], depth: usize, out: &mut Vec<Value>) {
-                for node in nodes.iter().filter(|n| n.bookmark.is_folder) {
-                    out.push(json!({ "id": node.bookmark.id, "title": node.bookmark.title, "depth": depth }));
-                    walk(&node.children, depth + 1, out);
-                }
-            }
-            let tree = bookmarks::tree(conn).map_err(bookmark_error)?;
-            let mut folders = Vec::new();
-            walk(&tree, 0, &mut folders);
-            Ok(Value::Array(folders))
-        }),
+        "bookmarks.folders" => {
+            let exclude = raw.get("exclude").and_then(Value::as_i64);
+            db(core, responder, move |conn| {
+                to_value(bookmarks::view::destinations(conn, exclude).map_err(bookmark_error)?)
+            })
+        }
         "bookmarks.add" => {
             #[derive(Deserialize)]
             struct Add {

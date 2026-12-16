@@ -439,7 +439,29 @@ async function installMockHost(page, overrides = {}) {
         const message = JSON.parse(text);
         mock.token = message.t;
         mock.calls.push({ cmd: message.cmd, args: message.args });
-        const stored = mock.fixtures[message.cmd];
+        let stored = mock.fixtures[message.cmd];
+        // Derive the visible folder and editor choices from the test library.
+        if ((message.cmd === "bookmarks.view" && stored === undefined) ||
+            (message.cmd === "bookmarks.folders" && "exclude" in message.args)) {
+          const folders = [];
+          const roots = mock.fixtures["bookmarks.tree"];
+          const pages = new Map();
+          const visit = (nodes, path) => {
+            for (const node of nodes) {
+              if (!node.is_folder || node.id === message.args.exclude) continue;
+              const entry = { id: node.id, title: node.title, depth: path.length };
+              folders.push(entry);
+              const items = (node.children || []).map(({ children, ...row }) => ({ ...row, child_count: children?.length || 0 }));
+              if (node.id === 1 && roots[1]?.children?.length) {
+                items.push({ id: 2, is_folder: true, child_count: roots[1].children.length });
+              }
+              pages.set(node.id, { path: [...path, entry], items });
+              visit(node.children || [], [...path, entry]);
+            }
+          };
+          visit(roots, []);
+          stored = message.cmd === "bookmarks.view" ? pages.get(message.args.id) || pages.get(1) : folders;
+        }
         // `{ __delay: ms, __data: answer }` answers later, like a long
         // operation of the host.
         const delay = stored && typeof stored.__delay === "number" ? stored.__delay : 0;

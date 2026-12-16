@@ -22,10 +22,10 @@ await initPage("page.bookmarks");
 
 /** Root folders that cannot be renamed, moved or deleted. */
 const ROOTS = new Set([1, 2]);
-let tree = [];
+let view = { path: [], items: [] };
 let folder = 1;
 let searchRevision = 0;
-let treeRevision = 0;
+let viewRevision = 0;
 let found = null;
 
 const crumbs = h("div.crumbs");
@@ -66,29 +66,15 @@ mount(
   )
 );
 
-function find(nodes, id, trail) {
-  for (const node of nodes) {
-    const path = [...trail, node];
-    if (node.id === id) return path;
-    const inner = find(node.children || [], id, path);
-    if (inner) return inner;
-  }
-  return null;
-}
-
-/**
- * Every folder as `[id, "Bookmarks bar › Work"]`: a nested one by its path.
- * The folder `skip` is left out with everything in it: a folder cannot be
- * put into itself or into a folder of its own.
- */
-function folders(nodes, trail, out, skip) {
-  for (const node of nodes) {
-    if (!node.is_folder || node.id === skip) continue;
-    const path = [...trail, rootName(node)];
-    out.push([node.id, path.join(" › ")]);
-    folders(node.children || [], path, out, skip);
-  }
-  return out;
+// Rust returns folders in display order, excluding invalid destinations.
+// Only the two translated root names and the path separator are UI details.
+function optionsFor(folders) {
+  const path = [];
+  return folders.map((entry) => {
+    path.length = entry.depth;
+    path.push(rootName(entry));
+    return [entry.id, path.join(" › ")];
+  });
 }
 
 function rootName(node) {
@@ -136,7 +122,6 @@ async function moveTo(item, parent, position) {
 function dropOn(item, target, spot, siblings, parent) {
   if (!item || item.id === target.id) return;
   if (spot === "into") {
-    if (find([item], target.id, [])) return; // a folder into itself or its own subfolder
     moveTo(item, target.id, null);
     return;
   }
@@ -196,7 +181,7 @@ function dropTarget(row, target, siblings, parent) {
 /** A folder of the path above the list takes a dragged item into it. */
 function crumbTarget(node, crumb) {
   crumb.addEventListener("dragover", (event) => {
-    if (!dragged || dragged.id === node.id || find([dragged], node.id, [])) return;
+    if (!dragged || dragged.id === node.id) return;
     event.preventDefault();
     crumb.classList.add("drop-into");
   });
@@ -204,7 +189,7 @@ function crumbTarget(node, crumb) {
   crumb.addEventListener("drop", (event) => {
     event.preventDefault();
     crumb.classList.remove("drop-into");
-    if (dragged && dragged.id !== node.id && !find([dragged], node.id, [])) moveTo(dragged, node.id, null);
+    if (dragged && dragged.id !== node.id) moveTo(dragged, node.id, null);
   });
   return crumb;
 }
@@ -216,11 +201,7 @@ function itemRow(item) {
     ? h("button.linkish.title", {
         text: rootName(item),
         onclick: () => {
-          folder = item.id;
-          searchRevision++;
-          search.value = "";
-          found = null;
-          render();
+          navigate(item.id);
         },
       })
     : link(item.url, item.title || item.url, "title");
@@ -231,7 +212,7 @@ function itemRow(item) {
     h(
       "div.grow",
       title,
-      h("div.sub", { text: item.is_folder ? tn("bm.items", (item.children || []).length) : item.url })
+      h("div.sub", { text: item.is_folder ? tn("bm.items", item.child_count) : item.url })
     ),
     ROOTS.has(item.id)
       ? null
@@ -247,7 +228,8 @@ const visibleRows = new Map();
 
 function render() {
   visibleRows.clear();
-  const path = find(tree, folder, []) || find(tree, 1, []) || [];
+  // The other root is reached from the bar. Keep the return path visible.
+  const path = view.path[0]?.id === 2 ? [{ id: 1 }, ...view.path] : view.path;
   mount(
     crumbs,
     found
@@ -258,32 +240,28 @@ function render() {
             node,
             h("button.linkish", {
               text: rootName(node),
-              onclick: () => {
-                folder = node.id;
-                render();
-              },
+              onclick: () => navigate(node.id),
             })
           ),
         ])
   );
   const current = path[path.length - 1];
-  const items = found || (current ? current.children || [] : []);
-  // Inside "Bookmarks bar" also offer the other root, so both are reachable
-  // (once there is anything in it).
-  const extra = !found && current && current.id === 1 ? tree.filter((node) => node.id === 2 && (node.children || []).length > 0) : [];
-  if (items.length === 0 && extra.length === 0) {
+  const items = found || view.items;
+  // The link to the other root is navigation, never a reorder destination.
+  const siblings = items.at(-1)?.id === 2 ? items.slice(0, -1) : items;
+  if (!items.length) {
     mount(list, found ? emptySearch(t("bm.no_match"), search, runSearch) : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
     mount(
       list,
-      [...items, ...extra].map((item, index) => {
+      items.map((item) => {
         const row = itemRow(item);
         visibleRows.set(item.id, row);
         // Only the rows of the folder on screen are in an order to change.
-        if (!found && current && !ROOTS.has(item.id) && index < items.length) {
+        if (!found && current && !ROOTS.has(item.id)) {
           row.tabIndex = 0;
-          draggable(row, item, items, current.id);
-          dropTarget(row, item, items, current.id);
+          draggable(row, item, siblings, current.id);
+          dropTarget(row, item, siblings, current.id);
         }
         return row;
       })
@@ -310,24 +288,49 @@ async function runSearch() {
   }
 }
 
+function navigate(id) {
+  searchRevision++;
+  search.value = "";
+  found = null;
+  folder = id;
+  return load();
+}
+
 async function load() {
-  const revision = ++treeRevision;
+  const revision = ++viewRevision;
   try {
-    const next = await call("bookmarks.tree");
-    if (revision !== treeRevision) return;
-    tree = next;
-    if (!find(tree, folder, [])) folder = 1;
+    const next = await call("bookmarks.view", { id: folder });
+    if (revision !== viewRevision) return;
+    for (const item of next.items) {
+      if (item.host) item.favicon = next.icons?.[item.host] || null;
+    }
+    folder = next.path.at(-1).id;
+    view = next;
     await runSearch();
   } catch (error) {
-    if (revision === treeRevision) showError(error);
+    if (revision === viewRevision) {
+      folder = view.path.at(-1)?.id || 1;
+      showError(error);
+    }
   }
 }
 
+let openingEditor = false;
 async function edit(item, isFolder) {
   const title = h("input.input", { type: "text", maxLength: 300, value: item ? item.title : "" });
   const url = h("input.input", { type: "url", value: item && item.url ? item.url : "", placeholder: "https://", spellcheck: false });
   let parent = item ? item.parent_id : folder;
-  const options = folders(tree, [], [], item && item.is_folder ? item.id : null);
+  if (openingEditor) return;
+  openingEditor = true;
+  let options;
+  try {
+    options = optionsFor(await call("bookmarks.folders", { exclude: item?.is_folder ? item.id : null }));
+  } catch (error) {
+    showError(error);
+    return;
+  } finally {
+    openingEditor = false;
+  }
   await dialog({
     title: t(item ? (isFolder ? "bm.edit_folder" : "bm.edit_bookmark") : isFolder ? "bm.new_folder" : "bm.add"),
     iconName: isFolder ? "folder" : "bookmark",
@@ -362,7 +365,7 @@ async function edit(item, isFolder) {
 }
 
 async function remove(item) {
-  const count = (item.children || []).length;
+  const count = item.child_count;
   if (item.is_folder && count > 0) {
     const ok = await confirmDialog({
       title: t("bm.delete_folder.title"),
@@ -429,7 +432,6 @@ function applyFavicon(nodes, host, data, changed) {
       node.favicon = data;
       changed.set(node.id, node.url);
     }
-    if (node.children) applyFavicon(node.children, host, data, changed);
   }
 }
 
@@ -438,7 +440,7 @@ on("favicons.changed", (payload) => {
   if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
   const { host, data } = payload;
   const changed = new Map();
-  applyFavicon(tree, host, data, changed);
+  applyFavicon(view.items, host, data, changed);
   applyFavicon(found, host, data, changed);
   for (const [id, url] of changed) {
     const current = visibleRows.get(id)?.querySelector(".favicon");
