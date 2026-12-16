@@ -214,3 +214,24 @@ test("a SOCKS4 line fills the address and says the type is not supported", async
   await expect(f.kind).toHaveValue("http");
   await expect(dialog.locator(".paste-note.warn")).toContainText("SOCKS4 is not supported");
 });
+
+test("changing proxy type keeps provider ports even when another scheme uses that default", async ({ page }) => {
+  const { errors, dialog } = await openAdd(page);
+  const f = fields(dialog);
+  await f.kind.selectOption("https");
+  await expect(f.port).toHaveValue("443");
+  await expect(dialog.locator(".safety-notes")).toContainText("its certificate is verified");
+  await paste(f.host, "https://user:example@proxy.example:443");
+  await f.kind.selectOption("socks5");
+  await expect(f.port).toHaveValue("443");
+  await expect(dialog.locator(".safety-notes")).toContainText("travel to the proxy unencrypted");
+  await f.port.fill("1080");
+  await f.kind.selectOption("https");
+  await expect(f.port).toHaveValue("1080");
+  await f.port.clear();
+  await f.kind.selectOption("http");
+  await expect(f.port).toHaveValue("8080");
+  await f.kind.selectOption("https");
+  await expect(f.port).toHaveValue("443");
+  expect(errors).toEqual([]);
+});

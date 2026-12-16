@@ -548,6 +548,21 @@ pub fn security_notes(kind: ProxyKind, has_auth: bool) -> Vec<&'static str> {
     notes
 }
 
+/// Static metadata for the manager's editor. It never needs a password
+/// or a round trip per field edit to explain transport security.
+pub fn editor_options() -> serde_json::Value {
+    use serde_json::json;
+    let mut options = json!({});
+    for kind in ProxyKind::ALL.into_iter().filter(|kind| kind.has_form()) {
+        options[kind.as_str()] = json!({
+            "port":kind.default_port(),
+            "anonymous":security_notes(kind,false),
+            "authenticated":security_notes(kind,true),
+        });
+    }
+    options
+}
+
 /// The same for a VLESS profile, from what its link says.
 pub fn vless_notes(config: &super::vless::VlessConfig) -> Vec<&'static str> {
     use super::vless::Security;
@@ -587,6 +602,27 @@ pub fn hysteria2_notes(config: &super::hysteria2::Hysteria2Config) -> Vec<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_uses_the_same_ports_and_warnings_as_stored_profiles() {
+        let options = editor_options();
+        for kind in ProxyKind::ALL {
+            if !kind.has_form() {
+                assert!(options.get(kind.as_str()).is_none());
+                continue;
+            }
+            let form = &options[kind.as_str()];
+            assert_eq!(form["port"], kind.default_port());
+            assert_eq!(
+                form["authenticated"],
+                serde_json::json!(security_notes(kind, true))
+            );
+            assert_eq!(
+                form["anonymous"],
+                serde_json::json!(security_notes(kind, false))
+            );
+        }
+    }
 
     #[test]
     fn check_summary_ignores_failed_and_absent_timings_and_rounds_halves_up() {

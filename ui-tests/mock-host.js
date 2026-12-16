@@ -138,6 +138,11 @@ const defaults = {
   ],
   "bookmarks.item": { id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1 },
   "proxy.state": {
+    editor: {
+      http: { port: 8080, anonymous: ["link_unencrypted", "operator_sees_destinations"], authenticated: ["link_unencrypted", "credentials_cleartext", "operator_sees_destinations"] },
+      https: { port: 443, anonymous: ["link_encrypted", "operator_sees_destinations"], authenticated: ["link_encrypted", "operator_sees_destinations"] },
+      socks5: { port: 1080, anonymous: ["link_unencrypted", "operator_sees_destinations"], authenticated: ["link_unencrypted", "credentials_cleartext", "operator_sees_destinations"] },
+    },
     replacements: { ids: [7, 8, 9], usable: 2 },
     mode: "fixed",
     active_id: 7,

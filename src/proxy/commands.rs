@@ -392,6 +392,9 @@ pub fn handle(
             }
             let mut state = core.proxy.state(&core.settings);
             if let Some(object) = state.as_object_mut() {
+                if raw.get("editor").and_then(Value::as_bool) == Some(true) {
+                    object.insert("editor".into(), super::model::editor_options());
+                }
                 object.insert("restart_pending".into(), core.restart_wanted().into());
                 // The route of the page in the active tab, which a site
                 // rule may have chosen: the route popup says so.

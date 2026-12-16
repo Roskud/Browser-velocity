@@ -34,12 +34,9 @@ import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, rules
 
 const info = await initPage("page.proxy");
 
-const KINDS = [
-  ["http", "HTTP"],
-  ["https", "HTTPS"],
-  ["socks5", "SOCKS5"],
-];
-const DEFAULT_PORT = { http: 8080, https: 443, socks5: 1080 };
+// The host supplies the protocol defaults and warnings on first load.
+let editor = null;
+const formKinds = () => Object.keys(editor).map(kind => [kind, kind.toUpperCase()]);
 
 let state = null;
 let profilesById = new Map();
@@ -1349,19 +1346,6 @@ function safetyNotes(codes, isKey) {
   });
 }
 
-function noteList(kind, hasAuth) {
-  // Mirrors `security_notes` of the host; shown while editing, before the
-  // proxy exists.
-  const notes = [];
-  if (kind === "https") notes.push("link_encrypted");
-  else {
-    notes.push("link_unencrypted");
-    if (hasAuth) notes.push("credentials_cleartext");
-  }
-  notes.push("operator_sees_destinations");
-  return safetyNotes(notes);
-}
-
 /** The subscription errors that come with the panel's own notice. */
 const DEVICE_CODES = ["device_not_accepted", "device_limit"];
 
@@ -1734,7 +1718,7 @@ async function editProxy(proxy) {
   const name = h("input.input", { type: "text", maxLength: 80, value: proxy ? proxy.name : "", placeholder: t("pm.field.name_placeholder") });
   const host = h("input.input", { type: "text", value: proxy ? proxy.host : "", placeholder: "proxy.example.com", spellcheck: false });
   // A new proxy starts as HTTP, with the usual port of that type.
-  const port = h("input.input", { type: "number", min: 1, max: 65535, value: proxy ? proxy.port : DEFAULT_PORT.http });
+  const port = h("input.input", { type: "number", min: 1, max: 65535, value: proxy ? proxy.port : editor.http.port });
   const username = h("input.input", { type: "text", value: proxy ? proxy.username : "", autocomplete: "off", spellcheck: false });
   const kept = !!(proxy && proxy.has_password);
   const password = h("input.input", {
@@ -1748,11 +1732,18 @@ async function editProxy(proxy) {
   const favorite = h("input.check", { type: "checkbox", checked: proxy ? proxy.favorite : false });
   const safety = h("div.safety-notes");
   const result = h("div.test-result");
-  const kind = select(KINDS, proxy ? proxy.kind : "http", (value) => {
-    if (!port.value || Object.values(DEFAULT_PORT).includes(Number(port.value))) port.value = DEFAULT_PORT[value];
+  // Once supplied by a user, saved profile or pasted address, a port is
+  // explicit, even when it happens to be another protocol's default.
+  let explicitPort = editing;
+  port.addEventListener("input", () => { explicitPort = !!port.value; });
+  const kind = select(formKinds(), proxy ? proxy.kind : "http", (value) => {
+    if (!explicitPort) port.value = editor[value].port;
     refreshNotes();
   });
-  const refreshNotes = () => mount(safety, noteList(kind.value, !!username.value.trim()));
+  const refreshNotes = () => {
+    const options = editor[kind.value];
+    mount(safety, safetyNotes(username.value.trim() ? options.authenticated : options.anonymous));
+  };
   username.addEventListener("input", refreshNotes);
   refreshNotes();
 
@@ -1769,6 +1760,7 @@ async function editProxy(proxy) {
     if (parsed.kind && parsed.kind !== kind.value) kind.value = parsed.kind;
     host.value = parsed.host;
     port.value = String(parsed.port);
+    explicitPort = true;
     if (parsed.username !== null) {
       username.value = parsed.username;
       password.value = parsed.password;
@@ -1901,7 +1893,7 @@ async function importDialog() {
     kind.disabled = value === "json";
     refresh();
   });
-  const kind = select(KINDS, kindValue, (value) => {
+  const kind = select(formKinds(), kindValue, (value) => {
     kindValue = value;
     refresh();
   });
@@ -2999,7 +2991,8 @@ function reload() {
     do {
       dirty = false;
       try {
-        const next = await call("proxy.state");
+        const next = await call("proxy.state", { editor: !editor });
+        if (next.editor) editor = next.editor;
         if (!dirty) {
           profilesById = new Map(next.proxies.map(p => [p.id, p]));
           subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
