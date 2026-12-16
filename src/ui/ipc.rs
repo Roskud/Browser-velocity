@@ -16,7 +16,7 @@
 //! meantime the call finds nothing and privileged data is not handed to a
 //! page that merely defines a well-known callback name.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::security::ipc::{is_valid_command_name, MAX_MESSAGE_BYTES};
@@ -167,10 +167,11 @@ fn origin_guard() -> &'static str {
     })
 }
 
-fn call_script(token: &str, payload: &Value) -> Option<String> {
+fn call_script(token: &str, payload: &impl Serialize) -> Option<String> {
     if !is_valid_token(token) {
         return None;
     }
+    let payload = serde_json::to_string(payload).ok()?;
     // serde_json output is a valid JavaScript expression (JSON is a subset of
     // ECMAScript), and the token is hex, so the script cannot be broken out of.
     Some(format!(
@@ -181,18 +182,31 @@ fn call_script(token: &str, payload: &Value) -> Option<String> {
 
 /// Script delivering the reply to request `id`.
 pub fn reply_script(token: &str, id: u64, result: &CmdResult) -> Option<String> {
-    let payload = match result {
-        Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-        Err(err) => {
-            json!({ "id": id, "ok": false, "error": { "code": err.code, "message": err.message } })
-        }
-    };
-    call_script(token, &payload)
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        data: &'a Value,
+        id: u64,
+        ok: bool,
+    }
+
+    match result {
+        Ok(data) => call_script(token, &Reply { data, id, ok: true }),
+        Err(err) => call_script(
+            token,
+            &json!({ "id": id, "ok": false, "error": { "code": err.code, "message": err.message } }),
+        ),
+    }
 }
 
 /// Script delivering a pushed event.
 pub fn event_script(token: &str, event: &str, data: &Value) -> Option<String> {
-    call_script(token, &json!({ "event": event, "data": data }))
+    #[derive(Serialize)]
+    struct Event<'a> {
+        data: &'a Value,
+        event: &'a str,
+    }
+
+    call_script(token, &Event { data, event })
 }
 
 #[cfg(test)]

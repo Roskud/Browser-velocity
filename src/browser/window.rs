@@ -1987,9 +1987,9 @@ impl BrowserWindow {
         let nav = match active {
             Some(tab) => {
                 let mut display = navigation::display_url(&tab.url);
-                if meta.and_then(|m| m.cert_error_host.as_deref())
-                    == Some(navigation::host_of(&tab.url).as_str())
-                    && !navigation::host_of(&tab.url).is_empty()
+                if meta
+                    .and_then(|m| m.cert_error_host.as_deref())
+                    .is_some_and(|host| !host.is_empty() && host == navigation::host_of(&tab.url))
                 {
                     display.security = navigation::Security::CertificateError;
                 }
@@ -2011,10 +2011,8 @@ impl BrowserWindow {
                 "bookmarked": false, "can_bookmark": false, "blocked": 0, "error": null,
             }),
         };
-        json!({
-            "tabs": tabs,
+        let mut snapshot = json!({
             "active": self.strip.active_id(),
-            "nav": nav,
             "window": {
                 "maximized": self.window.is_maximized(),
                 "fullscreen": self.fullscreen || self.page_fullscreen,
@@ -2047,7 +2045,11 @@ impl BrowserWindow {
                 "counted": self.find.counted,
             },
             "overlay": self.overlay_open.as_ref().map(|o| o.kind.clone()),
-        })
+        });
+        // json! would serialize these existing values into a second tree.
+        snapshot["tabs"] = Value::Array(tabs);
+        snapshot["nav"] = nav;
+        snapshot
     }
 
     /// Sends an event to the toolbar document.
