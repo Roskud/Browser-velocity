@@ -1557,7 +1557,7 @@ function renderPopupState(kind) {
   expandedButton = next;
 }
 
-function render() {
+function render(updateStrip) {
   if (!state) return;
   root.dataset.maximized = state.window.maximized ? "1" : "0";
   root.dataset.fullscreen = state.window.fullscreen ? "1" : "0";
@@ -1571,8 +1571,10 @@ function render() {
   }
   setIcon($("#wc-max"), state.window.maximized ? "win-restore" : "win-maximize");
   $("#wc-max").title = t(state.window.maximized ? "window.restore" : "window.maximize");
-  renderTabs();
-  reportTabBounds();
+  if (updateStrip || settling || drag) {
+    renderTabs();
+    reportTabBounds();
+  }
   renderToolbar();
   renderPopupState(state.overlay);
   renderBookmarks();
@@ -1773,12 +1775,79 @@ function wire() {
   }).observe(els.bookmarks);
 }
 
-// Host events.
-on("state", (snapshot) => {
+// The first state of a document is complete. Each later edit applies only
+// to the immediately preceding revision, including bookmark-only updates.
+let synchronizing = false;
+let deferredState = null;
+
+function receiveState(snapshot, baseline = false) {
+  const full = Array.isArray(snapshot.tabs);
+  if (state && snapshot.rev <= state.rev) return;
+  if (!baseline && synchronizing && snapshot.rev != null) {
+    // A delayed ready reply may already include this event. Keep only the
+    // newest one; a gap after the reply will request another full state.
+    if (!deferredState || snapshot.rev > deferredState.rev) deferredState = snapshot;
+    return;
+  }
+  // Even a full array may omit bookmarks from an earlier revision.
+  if (!baseline && state && snapshot.rev > state.rev + 1) return requestSnapshot();
+  let updateStrip = true;
+  if (!full) {
+    if (!state || snapshot.rev !== state.rev + 1 || !Array.isArray(snapshot.tab_changes)) {
+      requestSnapshot();
+      return;
+    }
+    const { tab_changes: changes, tab_order: order } = snapshot;
+    if (order) {
+      const byId = new Map(state.tabs.map(tab => [tab.id, tab]));
+      for (const tab of changes) byId.set(tab.id, tab);
+      snapshot.tabs = order.map(id => byId.get(id));
+      if (snapshot.tabs.some(tab => !tab)) return requestSnapshot();
+    } else if (changes.length) {
+      const edits = new Map(changes.map(tab => [tab.id, tab]));
+      snapshot.tabs = state.tabs.map(tab => {
+        const edit = edits.get(tab.id);
+        edits.delete(tab.id);
+        return edit || tab;
+      });
+      if (edits.size) return requestSnapshot();
+    } else {
+      snapshot.tabs = state.tabs;
+      updateStrip = snapshot.active !== state.active ||
+        snapshot.window.fullscreen !== state.window.fullscreen ||
+        snapshot.window.maximized !== state.window.maximized;
+    }
+  }
   takeBookmarks(snapshot);
   state = snapshot;
-  render();
-});
+  render(updateStrip);
+}
+
+async function requestSnapshot() {
+  if (synchronizing) return;
+  synchronizing = true;
+  try {
+    const snapshot = await call("chrome.ready");
+    if (!state || state.rev == null || snapshot.rev > state.rev) {
+      favicons.clear();
+      for (const [id, data] of Object.entries(snapshot.favicons || {})) favicons.set(Number(id), data);
+      const icons = snapshot.extension_icons;
+      extensionIcons = icons && typeof icons === "object" ? icons : {};
+      extensionIconsRev++;
+      receiveState(snapshot, true);
+    }
+  } catch (error) {
+    console.error("chrome.ready failed", error);
+  } finally {
+    synchronizing = false;
+  }
+  const next = deferredState;
+  deferredState = null;
+  if (next) receiveState(next);
+}
+
+// Host events.
+on("state", snapshot => receiveState(snapshot));
 // A tab dragged from another window over this one's tabs: a mark shows
 // where it would go if let go there.
 let dropMark = null;
@@ -1847,13 +1916,4 @@ on("find.focus", () => {
 
 localize();
 wire();
-call("chrome.ready")
-  .then((snapshot) => {
-    takeBookmarks(snapshot);
-    state = snapshot;
-    for (const [id, data] of Object.entries(snapshot.favicons || {})) favicons.set(Number(id), data);
-    const icons = snapshot.extension_icons;
-    extensionIcons = icons && typeof icons === "object" ? icons : {};
-    render();
-  })
-  .catch((error) => console.error("chrome.ready failed", error));
+requestSnapshot();

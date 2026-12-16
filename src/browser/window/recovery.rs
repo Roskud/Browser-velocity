@@ -154,7 +154,7 @@ impl BrowserWindow {
                 // carries everything, the bookmarks bar included.
                 self.chrome = view;
                 self.chrome_token = None;
-                self.forget_sent_bookmarks();
+                self.forget_toolbar_state();
                 self.dirty = true;
                 true
             }
@@ -171,7 +171,7 @@ impl BrowserWindow {
     pub fn reload_chrome_document(&mut self, core: &mut Core) {
         tracing::info!("toolbar document loaded again after its renderer ended");
         self.chrome_token = None;
-        self.forget_sent_bookmarks();
+        self.forget_toolbar_state();
         let query = core.ui_query(self.private);
         self.chrome
             .load_document(core.flavor, &format!("chrome.html?{query}"));

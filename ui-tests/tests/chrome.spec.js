@@ -2391,3 +2391,56 @@ test("toolbar updates leave unchanged tabs alone and refresh fallback letters", 
   await expect(first.locator(".letter")).toHaveText("E");
   expect(errors).toEqual([]);
 });
+
+test("the toolbar applies incremental tab updates, selection and order without replacing live nodes", async ({ page }) => {
+  const errors = await open(page, { "chrome.ready": { ...snapshot, rev: 1 } });
+  const first = await page.locator(".tab").first().elementHandle();
+  const { tabs, ...base } = snapshot;
+  const push = (change) => page.evaluate(s => window.__mock.emit("state", s), { ...base, ...change });
+  await push({ rev: 2, tab_changes: [{ ...tabs[0], title: "New title" }] });
+  await expect(page.locator(".tab").first()).toHaveAttribute("aria-label", "New title");
+  await push({ rev: 3, active: 1, tab_changes: [] });
+  await expect(page.locator(".tab").first()).toHaveAttribute("aria-selected", "true");
+  await push({ rev: 4, active: 1, tab_changes: [{ ...tabs[1], id: 8, title: "Added" }], tab_order: [8, 1, 3, 4] });
+  await expect(page.locator(".tab")).toHaveCount(4);
+  await expect(page.locator(".tab").first()).toHaveAttribute("aria-label", "Added");
+  expect(await first.evaluate(el => el === document.querySelectorAll(".tab")[1])).toBe(true);
+  await push({ rev: 5, active: 1, tab_changes: [], tab_order: [4, 3, 1] });
+  await expect(page.locator(".tab")).toHaveCount(3);
+  await expect(page.locator(".tab").last()).toHaveAttribute("aria-label", "New title");
+  expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("a missing tab revision requests one fresh toolbar snapshot and ignores late replies", async ({ page }) => {
+  const errors = await open(page, { "chrome.ready": { ...snapshot, rev: 1 } });
+  await page.evaluate(model => {
+    const recovered = { ...model, rev: 5, tabs: [{ ...model.tabs[1], title: "Recovered" }] };
+    window.__mock.fixtures["chrome.ready"] = { __delay: 100, __data: recovered };
+    const { tabs, ...base } = model;
+    for (const rev of [3, 4]) window.__mock.emit("state", { ...base, rev, tab_changes: [] });
+  }, snapshot);
+  await expect(page.locator(".tab")).toHaveCount(1);
+  await page.evaluate(model => window.__mock.emit("state", { ...model, rev: 2 }), snapshot);
+  await expect(page.locator(".tab")).toHaveAttribute("aria-label", "Recovered");
+  expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(2);
+  expect(errors).toEqual([]);
+});
+
+test("the toolbar applies a newer tab edit arriving before the initial snapshot reply", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page, { "chrome.ready": { __delay: 200, __data: { ...snapshot, rev: 1 } } });
+  await page.addInitScript(model => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = text => {
+      post(text);
+      if (JSON.parse(text).cmd !== "chrome.ready") return;
+      const { tabs, ...rest } = model;
+      window.__mock.emit("state", { ...rest, rev: 2, tab_changes: [{ ...tabs[0], title: "During start" }] });
+    };
+  }, snapshot);
+  await page.goto("/chrome.html?theme=dark&lang=en&frame=custom&platform=windows");
+  await expect(page.locator(".tab").first()).toHaveAttribute("aria-label", "During start");
+  expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
+  expect(errors).toEqual([]);
+});

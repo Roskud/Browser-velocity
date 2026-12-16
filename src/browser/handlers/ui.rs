@@ -87,7 +87,7 @@ pub fn handle(
         // ---- toolbar -----------------------------------------------------
         "chrome.ready" => {
             core.metrics.mark("chrome_ready");
-            win.forget_sent_bookmarks();
+            win.forget_toolbar_state();
             let mut snapshot = win.next_snapshot(core);
             let favicons: serde_json::Map<String, Value> = win
                 .strip

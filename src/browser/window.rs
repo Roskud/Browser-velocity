@@ -27,7 +27,7 @@ use crate::{
         session::{SessionWindow, WindowPlacement},
         InputCheck, InsertAt, Tab, TabId, TabState, TabStrip, DEFAULT_CONTEXT,
     },
-    ui::ipc::event_script,
+    ui::{ipc::event_script, toolbar_tabs::ToolbarTabs},
     webview::{
         events::ViewId,
         host::{
@@ -339,6 +339,7 @@ pub struct BrowserWindow {
     chrome_height: ChromeHeight,
     /// Number of the last state snapshot sent to the toolbar.
     chrome_rev: u64,
+    chrome_tabs: ToolbarTabs,
     /// The theme the toolbar document last said it shows, and its language.
     chrome_theme: String,
     chrome_language: String,
@@ -555,6 +556,7 @@ impl BrowserWindow {
                 rev: 0,
             },
             chrome_rev: 0,
+            chrome_tabs: ToolbarTabs::default(),
             chrome_theme: String::new(),
             chrome_language: String::new(),
             chrome_bookmarks: 0,
@@ -845,7 +847,8 @@ impl BrowserWindow {
     /// The next state snapshot for the toolbar, numbered.
     pub fn next_snapshot(&mut self, core: &Core) -> Value {
         self.chrome_rev += 1;
-        let mut snapshot = self.snapshot(core);
+        let mut snapshot = self.toolbar_state(core);
+        self.chrome_tabs.write(self.strip.tabs(), &mut snapshot);
         snapshot["rev"] = json!(self.chrome_rev);
         // The bookmarks bar, with its sites' icons, only when it changed
         // since the toolbar was last sent it: it is most of a state's
@@ -860,9 +863,9 @@ impl BrowserWindow {
         snapshot
     }
 
-    /// The toolbar document starts again (it loaded, or loaded anew): its
-    /// next state carries the bookmarks bar whatever was sent before.
-    pub fn forget_sent_bookmarks(&mut self) {
+    /// A new or recovering toolbar needs a complete baseline for both lists.
+    pub fn forget_toolbar_state(&mut self) {
+        self.chrome_tabs = ToolbarTabs::default();
         self.chrome_bookmarks_rev = None;
     }
 
@@ -1959,26 +1962,8 @@ impl BrowserWindow {
         self.update_title();
     }
 
-    /// The state snapshot the toolbar renders.
-    pub fn snapshot(&self, core: &Core) -> Value {
-        let tabs: Vec<Value> = self
-            .strip
-            .tabs()
-            .iter()
-            .map(|tab| {
-                json!({
-                    "id": tab.id,
-                    "title": tab.title,
-                    "url": tab.url,
-                    "loading": tab.loading,
-                    "pinned": tab.pinned,
-                    "audible": tab.audible,
-                    "muted": tab.muted,
-                    "state": tab.state,
-                    "context": tab.context,
-                })
-            })
-            .collect();
+    /// Fields sent every time. The tab strip and bookmarks are added by next_snapshot.
+    fn toolbar_state(&self, core: &Core) -> Value {
         let active = self.strip.active();
         let meta = active.and_then(|tab| self.nav.get(&tab.id));
         // Whether the page in the active tab is protected: the shield
@@ -2046,8 +2031,7 @@ impl BrowserWindow {
             },
             "overlay": self.overlay_open.as_ref().map(|o| o.kind.clone()),
         });
-        // json! would serialize these existing values into a second tree.
-        snapshot["tabs"] = Value::Array(tabs);
+        // Move the existing navigation tree without reserializing it.
         snapshot["nav"] = nav;
         snapshot
     }
@@ -2183,6 +2167,7 @@ impl BrowserWindow {
         match role {
             ViewRole::Chrome => {
                 if self.chrome_token.as_deref() != Some(token) {
+                    self.forget_toolbar_state();
                     self.chrome_token = Some(token.to_string());
                     self.dirty = true;
                 }
