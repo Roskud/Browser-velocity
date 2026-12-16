@@ -919,7 +919,8 @@ const views = {
       }
       const own = item.custom !== null && item.custom !== undefined;
       send("contextmenu.select", own ? { request_id: data.request_id, custom: item.custom } : { request_id: data.request_id, id: item.id });
-      close();
+      // Selection may already have replaced this menu with a link preview.
+      send("overlay.close", { reason: "done", kind: "page_menu" });
     };
     const items = (data.items || []).map((item) => {
       if (item.kind === "separator") return "-";

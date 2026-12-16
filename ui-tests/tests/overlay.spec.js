@@ -1154,6 +1154,17 @@ test("the shield's switch shows what the host did, not what was asked", async ({
   expect(errors).toEqual([]);
 });
 
+test("page menu: choosing preview must not dismiss the new preview header", async ({ page }) => {
+  const items = [{ kind: "item", label: "page_menu.peek", icon: "eye", enabled: true, custom: 0 }];
+  const errors = await openPopup(page, "page_menu", { request_id: 48, items });
+  await page.getByText("Preview link", { exact: true }).click();
+  expect(await page.evaluate(() => window.__mock.last("contextmenu.select"))).toEqual({ request_id: 48, custom: 0 });
+  // Rust closes the menu and opens the peek in the same IPC handler.
+  // Any subsequent dismissal must be restricted to the old menu.
+  expect(await page.evaluate(() => window.__mock.calls.filter(c => c.cmd === "overlay.close" && c.args.kind !== "page_menu"))).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
 test("page menu: the browser's entries and the engine's answer differently", async ({ page }) => {
   const items = [
     { kind: "item", label: "Open link in new tab", icon: "tab", hint: "", enabled: true, checked: null, id: null, custom: 0 },
