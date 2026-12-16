@@ -14,6 +14,7 @@
 pub mod assets;
 pub mod ipc;
 pub mod protocol;
+pub mod suggestions;
 
 pub use ipc::{CmdError, IpcRequest};
 pub use protocol::{serve, AssetResponse, Bundle};

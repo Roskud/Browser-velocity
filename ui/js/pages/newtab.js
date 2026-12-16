@@ -84,7 +84,7 @@ const query = debounce(async (mine, text) => {
   try {
     const result = await call("omnibox.query", { text });
     if (mine !== seq) return;
-    items = (result.items || []).slice(0, 7);
+    items = result.items || [];
     renderSuggestions();
   } catch (error) {
     if (mine === seq) console.warn("Suggestions unavailable", error?.code);

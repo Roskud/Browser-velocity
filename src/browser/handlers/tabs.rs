@@ -545,11 +545,11 @@ fn omnibox_query(
 
     // 2. Open tabs (switch instead of opening a duplicate).
     let own_tab = caller.tab.or(win.strip.active_id());
+    let folded = crate::history::fold(&text);
     for tab in win.strip.tabs() {
         if Some(tab.id) == own_tab || tab.url == "velocity://newtab" {
             continue;
         }
-        let folded = crate::history::fold(&lower);
         if crate::history::fold(&tab.title).contains(&folded)
             || crate::history::fold(&tab.url).contains(&folded)
         {
@@ -577,8 +577,8 @@ fn omnibox_query(
 
     // 4. Bookmarks and history (database). Private windows still read them:
     // the user's own data is not hidden from the user.
-    let search_text = text.clone();
-    let primary_is_search = items.first().and_then(|i| i["type"].as_str()) == Some("search");
+    let search_text = text;
+    let principal = caller.principal;
     core.db_then(
         move |conn| {
             let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_default();
@@ -641,23 +641,20 @@ fn omnibox_query(
                     continue;
                 }
                 seen.push(suggestion.url.clone());
+                let detail = navigation::display_url(&suggestion.url).short;
                 items.push(json!({
                     "type": "history",
-                    "title": if suggestion.title.is_empty() { navigation::display_url(&suggestion.url).short } else { suggestion.title.clone() },
+                    "title": if suggestion.title.is_empty() { &detail } else { &suggestion.title },
                     "url": suggestion.url,
-                    "detail": navigation::display_url(&suggestion.url).short,
+                    "detail": detail,
                     "favicon": app.core.favicon_for_url(&suggestion.url),
                 }));
             }
-            // A strong history match outranks "search for <text>".
-            if primary_is_search && autocomplete.is_some() && items.len() > 1 {
-                if let Some(index) = items.iter().position(|i| i["type"] == "history") {
-                    let item = items.remove(index);
-                    items.insert(0, item);
-                }
-            }
-            items.truncate(9);
-            responder.send(Ok(json!({ "items": items, "autocomplete": autocomplete })));
+            responder.send(Ok(crate::ui::suggestions::reply(
+                principal,
+                items,
+                autocomplete,
+            )));
         },
     );
     None
