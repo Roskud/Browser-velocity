@@ -1004,7 +1004,8 @@ const views = {
         send("tabs.activate", { id: entry.tab.id });
         close();
       } else if (entry.kind === "closed") {
-        send("tabs.reopen_closed", { nth: entry.nth });
+        const id = entry.tab.closed_id;
+        send("tabs.reopen_closed", id == null ? { nth: entry.nth } : { closed_id: id });
         close();
       } else {
         openPage(entry.item.url, event && event.ctrlKey ? "background" : "foreground");

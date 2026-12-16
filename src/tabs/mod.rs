@@ -170,7 +170,10 @@ pub struct TabStrip {
     active: Option<TabId>,
     /// Activation order, most recent last.
     mru: Vec<TabId>,
-    closed: VecDeque<ClosedTab>,
+    // Window-local identities live only as long as this strip. Restored
+    // sessions get new ones, leaving the on-disk ClosedTab format unchanged.
+    closed: VecDeque<(u64, ClosedTab)>,
+    last_closed_id: u64,
     next_id: TabId,
 }
 
@@ -306,6 +309,23 @@ impl TabStrip {
     /// when the user came straight from it, otherwise the right neighbor,
     /// otherwise the left one.
     pub fn close(&mut self, id: TabId, now_ms: i64) -> Option<CloseOutcome> {
+        let outcome = self.take(id)?;
+        let closed = &outcome.closed;
+        if is_restorable(&closed.url) {
+            self.push_closed(ClosedTab {
+                url: closed.url.clone(),
+                title: closed.title.clone(),
+                pinned: closed.pinned,
+                context: closed.context.clone(),
+                index: outcome.index,
+                closed_at_ms: now_ms,
+            });
+        }
+        Some(outcome)
+    }
+
+    /// Detach without pushing to the bounded list, even temporarily.
+    pub fn take(&mut self, id: TabId) -> Option<CloseOutcome> {
         let index = self.index_of(id)?;
         let was_active = self.active == Some(id);
         let previous_active = self.mru.iter().rev().find(|t| **t != id).copied();
@@ -336,16 +356,6 @@ impl TabStrip {
                 activated = Some(next);
             }
         }
-        if is_restorable(&closed.url) {
-            self.push_closed(ClosedTab {
-                url: closed.url.clone(),
-                title: closed.title.clone(),
-                pinned: closed.pinned,
-                context: closed.context.clone(),
-                index,
-                closed_at_ms: now_ms,
-            });
-        }
         Some(CloseOutcome {
             closed,
             index,
@@ -353,21 +363,9 @@ impl TabStrip {
         })
     }
 
-    /// Takes a tab out to move it to another window: as [`close`], but it
-    /// is not remembered among the closed tabs.
-    ///
-    /// [`close`]: TabStrip::close
-    pub fn take(&mut self, id: TabId) -> Option<CloseOutcome> {
-        let closed_before = self.closed.len();
-        let outcome = self.close(id, 0)?;
-        while self.closed.len() > closed_before {
-            self.closed.pop_back();
-        }
-        Some(outcome)
-    }
-
     pub fn push_closed(&mut self, tab: ClosedTab) {
-        self.closed.push_back(tab);
+        self.last_closed_id += 1;
+        self.closed.push_back((self.last_closed_id, tab));
         while self.closed.len() > CLOSED_TABS_LIMIT {
             self.closed.pop_front();
         }
@@ -375,17 +373,25 @@ impl TabStrip {
 
     /// Most recently closed tab, removed from the list.
     pub fn pop_closed(&mut self) -> Option<ClosedTab> {
-        self.closed.pop_back()
+        self.closed.pop_back().map(|(_, tab)| tab)
     }
 
     /// Takes the closed tab `nth` from the one closed last (0 is that one).
     pub fn take_closed(&mut self, nth: usize) -> Option<ClosedTab> {
-        let index = self.closed.len().checked_sub(nth + 1)?;
-        self.closed.remove(index)
+        let index = self.closed.len().checked_sub(nth.checked_add(1)?)?;
+        self.closed.remove(index).map(|(_, tab)| tab)
     }
 
     pub fn closed(&self) -> impl Iterator<Item = &ClosedTab> {
-        self.closed.iter().rev()
+        self.closed_entries().map(|(_, tab)| tab)
+    }
+
+    pub fn closed_entries(&self) -> impl Iterator<Item = (u64, &ClosedTab)> {
+        self.closed.iter().rev().map(|(id, tab)| (*id, tab))
+    }
+
+    pub fn closed_position(&self, id: u64) -> Option<usize> {
+        self.closed_entries().position(|(key, _)| key == id)
     }
 
     pub fn clear_closed(&mut self) {
@@ -715,6 +721,32 @@ mod tests {
         assert_eq!(strip.by_number(0), None);
         let (strip, _) = strip_with(2);
         assert_eq!(strip.by_number(5), None);
+    }
+
+    #[test]
+    fn closed_selection_tracks_identical_urls_after_another_close() {
+        let (mut strip, ids) = strip_with(3);
+        strip.get_mut(ids[1]).unwrap().url = strip.get(ids[0]).unwrap().url.clone();
+        strip.close(ids[0], 42).unwrap();
+        let key = strip.closed_entries().next().unwrap().0;
+        strip.close(ids[1], 42).unwrap();
+        assert_eq!(strip.closed_position(key), Some(1));
+        strip.take_closed(1).unwrap();
+        assert_eq!(strip.closed_position(key), None);
+        strip.clear_closed();
+        strip.close(ids[2], 42).unwrap();
+        assert_eq!(strip.closed_position(key), None);
+    }
+
+    #[test]
+    fn moving_a_tab_preserves_even_a_full_closed_list() {
+        let (mut strip, ids) = strip_with(CLOSED_TABS_LIMIT + 2);
+        for id in &ids[..CLOSED_TABS_LIMIT] {
+            strip.close(*id, 1).unwrap();
+        }
+        let previous: Vec<_> = strip.closed().cloned().collect();
+        strip.take(ids[CLOSED_TABS_LIMIT]).unwrap();
+        assert_eq!(strip.closed().cloned().collect::<Vec<_>>(), previous);
     }
 
     #[test]

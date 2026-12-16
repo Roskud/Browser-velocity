@@ -2561,3 +2561,19 @@ test("the address bar keeps only the last pending query during a burst", async (
   expect(await sent()).toEqual(["r", "rust"]);
   expect(errors).toEqual([]);
 });
+
+test("tab search reopens the chosen closed tab even after Delete shifts the list", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": {
+      tabs: [{ id: 1, title: "First" }, { id: 2, title: "Second" }],
+      closed: [{ title: "Notes", url: "https://notes.example/", closed_id: 42 }],
+    },
+  });
+  const input = page.getByRole("combobox");
+  await input.press("Delete");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await input.press("End");
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ closed_id: 42 });
+  expect(errors).toEqual([]);
+});
