@@ -729,10 +729,11 @@ pub fn handle(
         "proxy.key_add" => {
             let request = parse!(KeysArgs);
             let read = keys::read_limited(&request.text, request.allow_insecure);
+            let total = read.keys.len();
             let accepted: Vec<_> = read
                 .keys
-                .iter()
-                .filter_map(|key| key.outcome.as_ref().ok().cloned())
+                .into_iter()
+                .filter_map(|key| key.outcome.ok())
                 .collect();
             if accepted.is_empty() {
                 return Some(Err(invalid(
@@ -740,7 +741,7 @@ pub fn handle(
                     "the text holds no key that can be used",
                 )));
             }
-            let rejected = read.keys.len() - accepted.len();
+            let rejected = total - accepted.len();
             let truncated = read.truncated;
             if let Some(source) = request.subscription {
                 // Keys of a subscription: the subscription is kept, and its

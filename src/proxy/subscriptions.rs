@@ -73,6 +73,7 @@ pub struct Subscription {
 }
 
 /// What it takes to fetch a subscription again.
+#[derive(PartialEq, Eq)]
 pub struct Source {
     pub id: i64,
     pub url: Secret,
@@ -238,6 +239,16 @@ pub fn source(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<Opt
         allow_insecure,
         group,
     }))
+}
+
+/// A deleted SQLite row id can be reused before the network response
+/// arrives. Recheck the address and consent on the database worker.
+pub fn source_is_current(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    expected: &Source,
+) -> Result<bool> {
+    Ok(source(conn, vault, expected.id)?.as_ref() == Some(expected))
 }
 
 /// Every subscription, the oldest first.
@@ -647,6 +658,29 @@ mod tests {
         let rules = store::list_rules(&conn).unwrap();
         assert!(rules[0].enabled);
         assert_eq!(rules[0].proxy_id, Some(two));
+    }
+
+    #[test]
+    fn deleted_subscription_cannot_refresh_another_source_with_a_reused_id() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let old = source(&conn, &vault, id).unwrap().unwrap();
+        assert!(source_is_current(&conn, &vault, &old).unwrap());
+        delete(&conn, &vault, id).unwrap();
+        assert!(!source_is_current(&conn, &vault, &old).unwrap());
+        let next = remember(
+            &conn,
+            &vault,
+            &NewSubscription {
+                url: "https://another.example/list",
+                ..new()
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(next, id);
+        assert!(!source_is_current(&conn, &vault, &old).unwrap());
     }
 
     #[test]

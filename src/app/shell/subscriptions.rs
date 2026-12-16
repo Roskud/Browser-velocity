@@ -97,60 +97,61 @@ impl App {
             .then(|| DeviceHeaders::for_this_install(self.core.paths.root()).ok())
             .flatten();
         let events = self.core.events.clone();
-        let allow_insecure = source.allow_insecure;
-        let group = source.group;
         self.core
             .proxy
             .fetch_keys(address, trusted, device, move |result| {
                 // On the network runtime: the rest happens on the window's
                 // thread.
                 let _ = events.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
-                    app.apply_subscription(id, result, allow_insecure, group, reply)
+                    app.apply_subscription(source, result, reply)
                 })));
             });
     }
 
     fn apply_subscription(
         &mut self,
-        id: i64,
+        source: subscriptions::Source,
         result: Result<FetchedSubscription, FetchError>,
-        allow_insecure: bool,
-        group: String,
         reply: Option<Responder>,
     ) {
-        let fetched = match result {
-            Ok(fetched) => fetched,
-            Err(err) => {
-                tracing::info!(id, code = err.code(), "a subscription could not be fetched");
-                self.subscription_failed(id, err.code(), reply, true);
-                return;
-            }
-        };
-        // Read with the consent given when the subscription was added: a
-        // key that needs more is left out, never taken silently.
-        let read = keys::read_limited(&fetched.text, allow_insecure);
-        let accepted: Vec<_> = read
-            .keys
-            .iter()
-            .filter_map(|key| key.outcome.as_ref().ok().cloned())
-            .collect();
-        let rejected = read.keys.len() - accepted.len();
-        let meta = fetched.meta;
+        let id = source.id;
         let vault = self.core.vault.clone();
         let now = now_ms();
         self.core.db_then(
             move |conn| {
-                let applied = subscriptions::apply(
-                    conn,
-                    vault.as_ref(),
-                    id,
-                    &accepted,
-                    rejected,
-                    &meta,
-                    &group,
-                    now,
-                )?;
-                Ok((applied, service::load(conn, vault.as_ref())?))
+                let vault = vault.as_ref();
+                let applied = if !subscriptions::source_is_current(conn, vault, &source)? {
+                    Err("not_found")
+                } else {
+                    match result {
+                        Err(err) => {
+                            subscriptions::record_failure(conn, id, err.code(), now)?;
+                            Err(err.code())
+                        }
+                        Ok(fetched) => {
+                            // Parse off the window thread and move each key straight
+                            // into the batch, without cloning credentials.
+                            let read = keys::read_limited(&fetched.text, source.allow_insecure);
+                            let total = read.keys.len();
+                            let accepted: Vec<_> = read
+                                .keys
+                                .into_iter()
+                                .filter_map(|key| key.outcome.ok())
+                                .collect();
+                            subscriptions::apply(
+                                conn,
+                                vault,
+                                id,
+                                &accepted,
+                                total - accepted.len(),
+                                &fetched.meta,
+                                &source.group,
+                                now,
+                            )?
+                        }
+                    }
+                };
+                Ok((applied, service::load(conn, vault)?))
             },
             move |app, result| {
                 app.core.proxy.end_refresh(id);
@@ -163,7 +164,7 @@ impl App {
                                 Ok(applied) => Ok(json!(applied)),
                                 Err(code) => Err(CmdError::new(
                                     code,
-                                    "the subscription gave no key that can be used",
+                                    "the subscription could not be updated",
                                 )),
                             });
                         }
