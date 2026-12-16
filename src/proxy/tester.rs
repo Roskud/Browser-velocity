@@ -430,14 +430,29 @@ pub async fn check(
     tls: &TlsSettings,
     timeout: Duration,
 ) -> CheckResult {
+    probe(upstream, check_url, tls, timeout).await.0
+}
+
+/// A failed measurement need not mean a failed route. Only count an
+/// upstream fault against the proxy. The deadline covers the entire request,
+/// including a potentially slow origin, so expiry alone is inconclusive.
+pub(super) async fn probe(
+    upstream: Option<&Upstream>,
+    check_url: &str,
+    tls: &TlsSettings,
+    timeout: Duration,
+) -> (CheckResult, Option<bool>) {
     let started = Instant::now();
     let url = match url::Url::parse(check_url) {
         Ok(url) => url,
         Err(_) => {
-            return CheckResult::failed(
-                CheckStatus::BadResponse,
-                "the check address is not a valid URL",
-                0,
+            return (
+                CheckResult::failed(
+                    CheckStatus::BadResponse,
+                    "the check address is not a valid URL",
+                    0,
+                ),
+                None,
             )
         }
     };
@@ -448,19 +463,25 @@ pub async fn check(
     };
     let outcome = tokio::time::timeout(timeout, fetch(upstream, &url, tls, &options, &CHECK)).await;
     let total_ms = millis(started.elapsed());
-    let failed = |status, error: String| CheckResult::failed(status, error, total_ms);
+    let failed =
+        |status, error: String, health| (CheckResult::failed(status, error, total_ms), health);
     let fetched = match outcome {
         Err(_) => {
             return failed(
                 CheckStatus::Timeout,
                 format!("no answer within {} s", timeout.as_secs().max(1)),
+                None,
             )
         }
-        Ok(Err(FetchError::Connect(error))) => return failed(error.check_status(), error.detail),
+        Ok(Err(FetchError::Connect(error))) => {
+            let health = error.is_proxy_fault().then_some(false);
+            return failed(error.check_status(), error.detail, health);
+        }
         Ok(Err(FetchError::Tls(detail))) => {
             return failed(
                 CheckStatus::TlsError,
                 format!("secure connection to the check service failed: {detail}"),
+                None,
             )
         }
         Ok(Err(FetchError::Exchange(detail))) => {
@@ -471,9 +492,12 @@ pub async fn check(
                     CheckStatus::TargetUnreachable
                 },
                 detail,
+                None,
             )
         }
-        Ok(Err(FetchError::BadUrl(detail))) => return failed(CheckStatus::BadResponse, detail),
+        Ok(Err(FetchError::BadUrl(detail))) => {
+            return failed(CheckStatus::BadResponse, detail, None)
+        }
         Ok(Ok(fetched)) => fetched,
     };
     let mut result = CheckResult {
@@ -526,7 +550,15 @@ pub async fn check(
             result.error = Some(format!("the check service answered HTTP {status}"));
         }
     }
-    result
+    // A verified HTTPS response even to a rate-limited request proves
+    // the tunnel worked, but does not supply a successful IP measurement.
+    let health = match result.status {
+        CheckStatus::Ok => Some(true),
+        CheckStatus::AuthRequired | CheckStatus::AuthFailed => Some(false),
+        CheckStatus::BadResponse if url.scheme() == "https" => Some(true),
+        _ => None,
+    };
+    (result, health)
 }
 
 #[cfg(test)]
@@ -815,9 +847,19 @@ mod tests {
         assert_eq!(proxy.requests()[0].method, "CONNECT");
         assert_eq!(proxy.requests()[0].target, "localhost:443");
 
+        origin.set_behavior(OriginBehavior {
+            status: 429,
+            ..OriginBehavior::text("rate limited")
+        });
+        let (limited, health) = probe(Some(&up), url, &trusted, TIMEOUT).await;
+        assert_eq!(limited.status, CheckStatus::BadResponse);
+        assert!(!limited.ok);
+        assert_eq!(health, Some(true));
+
         // An untrusted certificate is a failed check, not a warning.
-        let result = check(Some(&up), url, &tls(), TIMEOUT).await;
+        let (result, health) = probe(Some(&up), url, &tls(), TIMEOUT).await;
         assert!(!result.ok);
+        assert_eq!(health, None);
         assert_eq!(result.status, CheckStatus::TlsError);
         assert_eq!(result.external_ip, None);
     }

@@ -496,10 +496,16 @@ impl Router {
                 std::mem::replace(&mut *slot, compiled.clone())
             };
             after_swap();
-            // Forget health of proxies that no longer exist.
-            dynamic
-                .health
-                .retain(|id, _| compiled.config.proxies.contains_key(id));
+            // A refreshed subscription can change an endpoint or its key
+            // while retaining its id (and all the user's site rules).
+            dynamic.health.retain(|id, _| {
+                previous
+                    .config
+                    .proxies
+                    .get(id)
+                    .zip(compiled.config.proxies.get(id))
+                    .is_some_and(|(old, new)| old.same_connection(new))
+            });
             let before = dynamic.current;
             let config = &compiled.config;
             let selection_changed =
@@ -967,9 +973,20 @@ impl Router {
     /// configured failure threshold just like regular connection failures; an
     /// already-down proxy stays down until a check succeeds.
     pub fn mark_checked(&self, proxy: i64, ok: bool, error: &str) {
+        self.apply_check(proxy, None, ok, error);
+    }
+
+    pub(super) fn mark_probed(&self, probed: &Upstream, ok: bool, error: &str) {
+        self.apply_check(probed.id, Some(probed), ok, error);
+    }
+
+    fn apply_check(&self, proxy: i64, probed: Option<&Upstream>, ok: bool, error: &str) {
         let events = {
             let (compiled, mut dynamic) = self.snapshot();
-            if !compiled.config.proxies.contains_key(&proxy) {
+            let Some(current) = compiled.config.proxies.get(&proxy) else {
+                return;
+            };
+            if probed.is_some_and(|old| !old.same_connection(current)) {
                 return;
             }
             if ok {
@@ -1404,6 +1421,26 @@ mod tests {
         for _ in 0..times {
             router.report(proxy, Err(&proxy_fault()));
         }
+    }
+
+    #[test]
+    fn renewed_profile_does_not_inherit_failures_or_late_results_from_the_old_connection() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1]);
+        cfg.failover.failure_threshold = 1;
+        let old = cfg.proxies[&1].clone();
+        router.configure(cfg.clone());
+        router.mark_probed(&old, false, "old failure");
+        assert_eq!(router.status().down, [1]);
+        let current = Arc::make_mut(cfg.proxies.get_mut(&1).unwrap());
+        current.name = "Renamed".to_string();
+        router.configure(cfg.clone());
+        assert_eq!(router.status().down, [1]);
+        Arc::make_mut(cfg.proxies.get_mut(&1).unwrap()).port += 1;
+        router.configure(cfg);
+        router.mark_probed(&old, false, "late");
+        assert!(router.status().down.is_empty());
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(1)));
     }
 
     #[test]

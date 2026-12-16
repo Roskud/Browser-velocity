@@ -70,6 +70,15 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub(super) fn same_connection(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.host == other.host
+            && self.port == other.port
+            && self.credentials == other.credentials
+            && self.vless == other.vless
+            && self.hysteria2 == other.hysteria2
+    }
+
     pub fn endpoint(&self) -> String {
         format_endpoint(&self.host, self.port)
     }

@@ -207,19 +207,24 @@ impl Shared {
             .read()
             .map(|url| url.clone())
             .unwrap_or_default();
-        let result = match upstream {
+        let (result, health) = match upstream.as_deref() {
             Some(upstream) => {
                 let _permit = self.checks.acquire().await;
-                tester::check(Some(&upstream), &url, &self.tls, CHECK_TIMEOUT).await
+                tester::probe(Some(upstream), &url, &self.tls, CHECK_TIMEOUT).await
             }
-            None => CheckResult::failed(
-                CheckStatus::SecretUnavailable,
-                "the stored password cannot be read on this device; enter it again",
-                0,
+            None => (
+                CheckResult::failed(
+                    CheckStatus::SecretUnavailable,
+                    "the stored password cannot be read on this device; enter it again",
+                    0,
+                ),
+                None,
             ),
         };
-        self.router
-            .mark_checked(id, result.ok, result.error.as_deref().unwrap_or(""));
+        if let (Some(probed), Some(healthy)) = (upstream.as_deref(), health) {
+            self.router
+                .mark_probed(probed, healthy, result.error.as_deref().unwrap_or(""));
+        }
         let db = self.db.lock().ok().and_then(|db| db.clone());
         if let Some(db) = db {
             let stored = result.clone();
@@ -2829,6 +2834,47 @@ mod tests {
             fx.service.router().peek(Scope::Default, "a.example").via(),
             Some(Via::Proxy(id))
         );
+    }
+
+    #[test]
+    fn a_rate_limited_check_service_does_not_disable_site_rules() {
+        let mut fx = fixture();
+        fx.service.runtime_handle().unwrap();
+        let (_origin, proxy) = fx.block_on(async {
+            let origin = HttpOrigin::start(OriginBehavior {
+                status: 429,
+                ..OriginBehavior::text("slow down")
+            })
+            .await;
+            let proxy = MockProxy::http(ProxyBehavior {
+                map_all_to: Some(origin.port()),
+                ..ProxyBehavior::default()
+            })
+            .await;
+            (origin, proxy)
+        });
+        let id = fx.add_proxy(ProxyKind::Http, proxy.port(), None);
+        fx.settings.proxy_mode = ProxyMode::Direct;
+        fx.settings.proxy_failover.failure_threshold = 1;
+        fx.settings.proxy_check_url = "http://check.invalid/".into();
+        add_rule(&fx, "example.org", RuleAction::Proxy, Some(id));
+        fx.start();
+        assert_eq!(fx.service.check(&[id]), [id]);
+        let ProxyEvent::Checked { result, .. } =
+            fx.wait_for(|event| matches!(event, ProxyEvent::Checked { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(!result.ok);
+        assert_eq!(result.status, CheckStatus::BadResponse);
+        assert_eq!(
+            fx.service
+                .router()
+                .peek(Scope::Default, "example.org")
+                .via(),
+            Some(Via::Proxy(id))
+        );
+        assert!(fx.service.router().status().down.is_empty());
     }
 
     #[test]
