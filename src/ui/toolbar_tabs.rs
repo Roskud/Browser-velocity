@@ -1,0 +1,202 @@
+//! One window's most recent toolbar projection. Compare only the fields
+//! the strip displays. In particular never cache a copy of a favicon.
+use crate::tabs::{Tab, TabId, TabState};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Flags {
+    loading: bool,
+    pinned: bool,
+    audible: bool,
+    muted: bool,
+    state: TabState,
+}
+
+impl From<&Tab> for Flags {
+    fn from(tab: &Tab) -> Self {
+        Self {
+            loading: tab.loading,
+            pinned: tab.pinned,
+            audible: tab.audible,
+            muted: tab.muted,
+            state: tab.state,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Row {
+    #[serde(skip)]
+    position: usize,
+    id: TabId,
+    title: String,
+    url: String,
+    context: String,
+    #[serde(flatten)]
+    flags: Flags,
+}
+
+impl Row {
+    fn new(position: usize, tab: &Tab) -> Self {
+        Self {
+            position,
+            id: tab.id,
+            title: tab.title.clone(),
+            url: tab.url.clone(),
+            context: tab.context.clone(),
+            flags: tab.into(),
+        }
+    }
+
+    fn matches(&self, tab: &Tab) -> bool {
+        self.flags == Flags::from(tab)
+            && self.title == tab.title
+            && self.url == tab.url
+            && self.context == tab.context
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ToolbarTabs {
+    rows: Option<HashMap<TabId, Row>>,
+}
+
+impl ToolbarTabs {
+    /// A new document (or one recovering a missed revision) always starts
+    /// with a complete array. Later revisions carry edits and, only when
+    /// membership or order changed, the definitive sequence of IDs.
+    pub fn write(&mut self, tabs: &[Tab], snapshot: &mut Value) {
+        let Some(rows) = self.rows.as_mut() else {
+            let mut rows = HashMap::with_capacity(tabs.len());
+            let mut full = Vec::with_capacity(tabs.len());
+            for (position, tab) in tabs.iter().enumerate() {
+                let row = Row::new(position, tab);
+                full.push(json!(row));
+                rows.insert(tab.id, row);
+            }
+            self.rows = Some(rows);
+            snapshot["tabs"] = Value::Array(full);
+            return;
+        };
+
+        let mut reordered = rows.len() != tabs.len();
+        let mut changes = Vec::new();
+        for (position, tab) in tabs.iter().enumerate() {
+            if let Some(row) = rows.get_mut(&tab.id) {
+                reordered |= row.position != position;
+                row.position = position;
+                if row.matches(tab) {
+                    continue;
+                }
+            } else {
+                reordered = true;
+            }
+            let row = Row::new(position, tab);
+            changes.push(json!(row));
+            rows.insert(tab.id, row);
+        }
+        if reordered {
+            rows.retain(|id, row| tabs.get(row.position).is_some_and(|tab| tab.id == *id));
+        }
+        // If every tab changed (often a single open tab), the original
+        // array already carries the order and is smaller than a patch.
+        if changes.len() == tabs.len() {
+            snapshot["tabs"] = Value::Array(changes);
+        } else {
+            if reordered {
+                snapshot["tab_order"] =
+                    Value::Array(tabs.iter().map(|tab| tab.id.into()).collect());
+            }
+            snapshot["tab_changes"] = Value::Array(changes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(cache: &mut ToolbarTabs, tabs: &[Tab]) -> Value {
+        let mut state = json!({});
+        cache.write(tabs, &mut state);
+        state
+    }
+
+    #[test]
+    fn only_toolbar_fields_trigger_edits() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs = [Tab::new(1, "https://example.com/"), Tab::new(2, "b")];
+        tabs[0].favicon = Some("large image".into());
+        let first = update(&mut cache, &tabs);
+        let row = &first["tabs"][0];
+        assert_eq!(row.as_object().unwrap().len(), 9);
+        assert!(row.get("favicon").is_none());
+        tabs[0].blocked += 1;
+        tabs[0].zoom = 1.5;
+        assert_eq!(update(&mut cache, &tabs), json!({"tab_changes":[]}));
+        macro_rules! edit {
+            ($field:ident, $value:expr) => {{
+                tabs[0].$field = $value;
+                let delta = update(&mut cache, &tabs);
+                let full = update(&mut ToolbarTabs::default(), &tabs);
+                assert_eq!(delta, json!({"tab_changes":[full["tabs"][0]]}));
+            }};
+        }
+        edit!(title, "Title".into());
+        edit!(url, "https://example.org/".into());
+        edit!(context, "proxy:1".into());
+        edit!(loading, true);
+        edit!(pinned, true);
+        edit!(audible, true);
+        edit!(muted, true);
+        edit!(state, TabState::Sleeping);
+    }
+
+    #[test]
+    fn order_changes_do_not_resend_unchanged_tabs() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs = vec![Tab::new(1, "a"), Tab::new(2, "b")];
+        update(&mut cache, &tabs);
+        tabs.swap(0, 1);
+        assert_eq!(
+            update(&mut cache, &tabs),
+            json!({"tab_order":[2,1],"tab_changes":[]})
+        );
+        tabs[0] = Tab::new(3, "c");
+        let replaced = update(&mut cache, &tabs);
+        assert_eq!(replaced["tab_order"], json!([3, 1]));
+        assert_eq!(replaced["tab_changes"][0]["id"], 3);
+        assert_eq!(cache.rows.as_ref().unwrap().len(), 2);
+        tabs.clear();
+        assert_eq!(update(&mut cache, &tabs), json!({"tabs":[]}));
+        assert!(cache.rows.unwrap().is_empty());
+    }
+
+    #[test]
+    fn measure_tab_payloads() {
+        for count in [1, 10, 20, 50, 100] {
+            let mut tabs: Vec<_> = (1..=count)
+                .map(|id| {
+                    let mut tab = Tab::new(id, format!("https://s{id}.example/"));
+                    tab.title = format!("Example {id}");
+                    tab
+                })
+                .collect();
+            let mut cache = ToolbarTabs::default();
+            let size = |v: Value| serde_json::to_vec(&v).unwrap().len();
+            let full = size(update(&mut cache, &tabs));
+            let unchanged = size(update(&mut cache, &tabs));
+            tabs[0].loading = true;
+            let single = size(update(&mut cache, &tabs));
+            tabs.pop();
+            let close = size(update(&mut cache, &tabs));
+            eprintln!("{count}: full={full} unchanged={unchanged} single={single} close={close}");
+            assert!(unchanged < full);
+            if count > 1 {
+                assert!(single < full && close < full);
+            }
+        }
+    }
+}
