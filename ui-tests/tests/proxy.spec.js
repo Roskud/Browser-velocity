@@ -1295,3 +1295,56 @@ test("a change during a slow proxy refresh is not lost and a burst needs one fol
   expect(await count(page, "proxy.state")).toBe(initial + 2);
   expect(errors).toEqual([]);
 });
+
+test("check all keeps results received before the list of started checks", async ({ page }) => {
+  const errors = await open(page, { "proxy.test": { __delay: 350, __data: { started: [7, 8] } } });
+  await page.locator('[data-action="test-all"]').click();
+  await page.evaluate(() => {
+    for (const id of [9, 7, 7, 8]) {
+      window.__mock.emit("proxy.checked", { id, result: { ok: true, status: "ok", checked_at: Date.now(), latency_ms: 5 } });
+    }
+  });
+  await expect(page.locator(".pm-batch")).toContainText("All proxies checked");
+  await expect(page.locator(".pm-batch-counts")).toHaveText("Working: 2Unreachable: 0Failed: 0");
+  expect(errors).toEqual([]);
+});
+
+test("removing a subscription with its keys waits for confirmed deletion and reassigns site rules", async ({ page }) => {
+  const state = subscriptionState();
+  state.mode = "fixed";
+  state.active_id = 12;
+  state.rules[0].proxy_id = 13;
+  const errors = await open(page, {
+    "proxy.state": state, "proxy.delete": { deleted: 2 }, "proxy.activate": { restart: false },
+    "proxy.subscription_delete": { deleted: true },
+  });
+  const remove = async () => {
+    await page.locator('.sub-card [data-action="more"]').click();
+    await page.locator('.page-menu [data-action="sub-delete-keys"]').click();
+  };
+  await remove();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(await count(page, "proxy.delete")).toBe(0);
+  expect(await count(page, "proxy.subscription_delete")).toBe(0);
+  await remove();
+  await page.locator('.dialog select').first().selectOption("proxy:7");
+  await page.locator('.dialog label.field', { hasText: "Connection for all sites instead" }).locator("select").selectOption("proxy:7");
+  await page.getByRole("button", { name: "Apply and delete" }).click();
+  await expect.poll(() => last(page, "proxy.subscription_delete")).toEqual({ id: 1 });
+  expect(await last(page, "proxy.delete")).toEqual({ ids: [12, 13], resolutions: [{ rule_id: 1, action: "proxy", proxy_id: 7 }] });
+  expect(await last(page, "proxy.activate")).toEqual({ id: 7 });
+  expect(errors).toEqual([]);
+});
+
+test("site rules keep a candidate when only the check service refused a request", async ({ page }) => {
+  const state = JSON.parse(JSON.stringify(defaults["proxy.state"]));
+  const candidate = state.proxies.find(p => p.id === 7);
+  candidate.last_check = { ok: false, status: "bad_response", error: "HTTP 429", checked_at: Date.now() };
+  const failed = state.proxies.find(p => p.id === 9);
+  failed.down = true;
+  failed.checking = true;
+  await open(page, { "proxy.state": state });
+  await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
+  await expect(page.locator(".dialog select").first()).toHaveValue("proxy:7");
+  await expect(page.locator(".replacement-row").first()).toContainText("check service");
+});

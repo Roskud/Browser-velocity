@@ -643,9 +643,9 @@ async function deleteSubscription(subscription, withKeys) {
   const keys = subscription.key_ids;
   if (withKeys && keys.length) {
     // Through the dialog that looks after the rules of the keys.
-    const before = state.proxies.length;
-    await removeProxies(keys);
-    if (state.proxies.length === before) return;
+    // A concurrent refresh can add or remove other profiles. Use the
+    // acknowledged deletion, never a change in the length of the list.
+    if (!(await removeProxies(keys))) return;
   } else {
     const ok = await confirmDialog({
       title: t("pm.sub.delete_title"),
@@ -812,7 +812,7 @@ function proxiesView() {
                 // its accessible name and its tooltip.
                 title: t("pm.test_all"),
                 attrs: { "data-action": "test-all", "aria-label": t("pm.test_all") },
-                disabled: !!(batch && !batchDone()),
+                disabled: !!startingChecks || !!(batch && !batchDone()),
                 onclick: () => testAll(),
               },
               icon("activity"),
@@ -891,6 +891,7 @@ async function activate(proxy) {
  * Nothing of the proxies' settings changes.
  */
 let batch = null;
+let startingChecks = null;
 
 /** Failures that mean the proxy could not be reached at all. */
 const UNREACHABLE = new Set(["dns_failure", "refused", "unreachable", "timeout"]);
@@ -911,17 +912,25 @@ function batchCounts() {
 
 /** Checks every proxy, or only `ids` (those that did not work last time). */
 async function testAll(ids = []) {
+  if (startingChecks || (batch && !batchDone())) return;
+  // A fast error can be delivered before the reply to proxy.test. Only
+  // keep early results for IDs the host actually started in this batch.
+  startingChecks = new Map();
   try {
     const result = await call("proxy.test", { ids });
     if (!result.started.length) {
       toast(t("pm.nothing_to_test"));
       return;
     }
-    batch = { ids: result.started, results: new Map(), started: Date.now() };
+    const started = new Set(result.started);
+    const results = new Map([...startingChecks].filter(([id]) => started.has(id)));
+    batch = { ids: [...started], results, started: Date.now() };
   } catch (error) {
     showError(error);
+  } finally {
+    startingChecks = null;
+    await reload();
   }
-  await reload();
 }
 
 function batchPanel() {
@@ -981,9 +990,13 @@ function proxyStatusMeta(proxy) {
   if (!proxy) return { state: "deleted", text: t("pm.state.deleted"), latency: null };
   if (proxy.enabled === false) return { state: "disabled", text: t("pm.state.disabled"), latency: null };
   if (proxy.password_unreadable) return { state: "failed", text: t("pm.password_unreadable"), latency: null };
-  if (proxy.checking) return { state: "checking", text: t("pm.checking"), latency: null };
+  // Rechecking a known-down proxy does not make it a safe replacement.
   if (proxy.down) return { state: "down", text: t("pm.state.down"), latency: null };
+  if (proxy.checking) return { state: "checking", text: t("pm.checking"), latency: null };
   const check = proxy.last_check;
+  if (check && !check.ok && ["bad_response", "target_unreachable", "target_blocked"].includes(check.status)) {
+    return { state: "unknown", text: statusText(check.status), latency: null };
+  }
   if (check && !check.ok) return { state: "failed", text: t("pm.state.failed", { reason: statusText(check.status) }), latency: null };
   if (check && check.ok) {
     const latency = check.latency_ms === null || check.latency_ms === undefined ? null : formatMs(check.latency_ms);
@@ -1098,8 +1111,8 @@ async function removeProxies(ids) {
     const ok = await confirmDialog({ title: t("pm.delete.title"), text: baseText, confirmLabel: t("common.delete"), danger: true });
     if (!ok) return;
     for (const id of ids) selected.delete(id);
-    await mutate("proxy.delete", { ids });
-    return;
+    const result = await mutate("proxy.delete", { ids });
+    return result?.deleted === ids.length;
   }
 
   const ranked = rankReplacements(ids);
@@ -1251,6 +1264,7 @@ async function removeProxies(ids) {
     ].filter(Boolean);
     if (parts.length) toast(parts.join(" "), off ? "warn" : "ok");
   }
+  return result?.deleted === ids.length;
 }
 
 /**
@@ -3013,7 +3027,8 @@ on("proxy.changed", () => {
   reload();
 });
 on("proxy.checked", ({ id, result }) => {
-  if (batch && batch.ids.includes(id) && result) batch.results.set(id, result);
+  if (startingChecks && result) startingChecks.set(id, result);
+  else if (batch && batch.ids.includes(id) && result) batch.results.set(id, result);
   const proxy = state && proxyById(id);
   if (proxy) {
     proxy.checking = false;

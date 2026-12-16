@@ -937,17 +937,16 @@ impl ProxyService {
     /// Starts checks of the given proxies. Results arrive as
     /// [`ProxyEvent::Checked`]. Returns the ids actually started.
     pub fn check(&mut self, ids: &[i64]) -> Vec<i64> {
-        let wanted: Vec<i64> = ids
-            .iter()
-            .copied()
-            .filter(|id| self.exists(*id) && !self.checking.contains(id))
-            .collect();
         let Some(handle) = self.runtime_handle() else {
             return Vec::new();
         };
-        for id in &wanted {
-            self.checking.insert(*id);
-            handle.spawn(self.shared.clone().check_proxy(*id));
+        let available: HashSet<_> = self.profiles.iter().map(|p| p.id).collect();
+        let mut wanted = Vec::new();
+        for &id in ids {
+            if available.contains(&id) && self.checking.insert(id) {
+                wanted.push(id);
+                handle.spawn(self.shared.clone().check_proxy(id));
+            }
         }
         wanted
     }
@@ -3031,7 +3030,7 @@ mod tests {
         fx.settings.proxy_check_url = "http://check.invalid/".into();
         fx.start();
 
-        let mut started = fx.service.check(&[good, bad, 999]);
+        let mut started = fx.service.check(&[good, bad, 999, good]);
         started.sort_unstable();
         assert_eq!(started, vec![good, bad]);
         // A second request while the first is running does not double up.
