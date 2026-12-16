@@ -304,6 +304,7 @@ test("palette opens with the current address selected", async ({ page }) => {
 
 test("proxy switcher shows the route and switches proxies", async ({ page }) => {
   const errors = await openPopup(page, "proxy");
+  expect(await page.evaluate(() => window.__mock.last("proxy.state"))).toEqual({ quick: true });
   await expect(page.locator(".proxy-current .name")).toHaveText("Frankfurt 1");
   await expect(page.locator(".proxy-option")).toHaveCount(6); // direct, system, rotation + 3 proxies
   await expect(page.locator(".proxy-option.active")).toContainText("Frankfurt 1");

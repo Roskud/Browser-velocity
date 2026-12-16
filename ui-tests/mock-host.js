@@ -440,6 +440,23 @@ async function installMockHost(page, overrides = {}) {
         mock.token = message.t;
         mock.calls.push({ cmd: message.cmd, args: message.args });
         let stored = mock.fixtures[message.cmd];
+        if (message.cmd === "proxy.state" && message.args.quick && stored?.proxies) {
+          const s = stored;
+          const all = s.proxies.map(p => ({ ...p, selected: s.mode === "fixed" && s.active_id === p.id,
+            expire: (s.subscriptions || []).find(sub => sub.id === p.subscription_id)?.expire }));
+          const choices = all.filter(p => p.enabled !== false).sort((a, b) => Number(b.favorite) - Number(a.favorite));
+          const favorites = choices.filter(p => p.favorite);
+          const others = choices.filter(p => !p.favorite).slice(0, Math.max(0, 12 - favorites.length));
+          const active = all.find(p => p.selected);
+          if (active && !favorites.includes(active) && !others.includes(active)) (active.favorite ? favorites : others).push(active);
+          stored = {
+            ...s, choices, favorites, others, current: all.find(p => p.id === s.current_id),
+            can_rotate: all.length > 1, pool_count: s.pool?.length || 0,
+            protected: s.kill_switch && ["fixed", "rotation"].includes(s.mode) && !["restart", "fallback"].includes(s.status),
+            remaining: all.length - favorites.length - others.length,
+            rule_name: all.find(p => p.id === s.site?.rule?.proxy_id)?.name,
+          };
+        }
         // Derive the visible folder and editor choices from the test library.
         if ((message.cmd === "bookmarks.view" && stored === undefined) ||
             (message.cmd === "bookmarks.folders" && "exclude" in message.args)) {

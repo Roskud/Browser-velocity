@@ -383,6 +383,13 @@ pub fn handle(
     }
     match command {
         "proxy.state" => {
+            if raw.get("quick").and_then(Value::as_bool) == Some(true) {
+                return Some(Ok(core.proxy.quick_state(
+                    &core.settings,
+                    site_of_active_tab(win, core),
+                    core.proxy_summary(win.strip.active()),
+                )));
+            }
             let mut state = core.proxy.state(&core.settings);
             if let Some(object) = state.as_object_mut() {
                 object.insert("restart_pending".into(), core.restart_wanted().into());

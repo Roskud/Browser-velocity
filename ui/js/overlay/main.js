@@ -1262,7 +1262,7 @@ const views = {
   },
 
   async proxy() {
-    const state = await call("proxy.state");
+    const state = await call("proxy.state", { quick: true });
     const note = h("div.bubble-note.hidden");
     const apply = async (cmd, args) => {
       try {
@@ -1293,22 +1293,7 @@ const views = {
         h("span.name", { text: label }),
         meta ? h("span.meta", { text: meta }) : null
       );
-    // Favorites first; the popup is a quick switch, the full list lives in
-    // the Proxy Manager.
-    const all = (state.proxies || []).slice().sort((a, b) => Number(b.favorite) - Number(a.favorite));
-    // Every favorite is offered (that is what marking one is for), then
-    // others up to a dozen rows; the proxy in use is always among them.
-    // A proxy switched off in the Proxy Manager carries nothing; it is
-    // switched on there, not chosen here.
-    const offered = all.filter((proxy) => proxy.enabled !== false);
-    const proxies = offered.filter((proxy) => proxy.favorite);
-    for (const proxy of offered) {
-      if (proxies.length >= 12) break;
-      if (!proxy.favorite) proxies.push(proxy);
-    }
-    const inUse = state.mode === "fixed" ? all.find((proxy) => proxy.id === state.active_id) : null;
-    if (inUse && !proxies.includes(inUse)) proxies.push(inUse);
-    const current = all.find((proxy) => proxy.id === state.current_id) || null;
+    const { current, favorites, others } = state;
     const statusKey = state.paused
       ? "proxy.tip.paused"
       : { blocked: "proxy.status.blocked", fallback: "proxy.status.fallback", failover: "proxy.status.failover", restart: "proxy.tip.restart" }[state.status];
@@ -1326,9 +1311,6 @@ const views = {
       : current
         ? `${["vless", "hysteria2"].includes(current.kind) ? t("pm.key.kind") : current.kind.toUpperCase()} · ${current.host.includes(":") ? `[${current.host}]` : current.host}:${current.port}`
         : "";
-    // "No direct connections" only where it is what happens: a proxy that
-    // is in force, with the kill switch on.
-    const killSwitch = !!state.kill_switch && (state.mode === "fixed" || state.mode === "rotation") && state.status !== "restart" && state.status !== "fallback";
     // The list below chooses the route of every site without a rule of its
     // own; the page in the active tab may have one, and then it is said.
     const page = state.page || {};
@@ -1348,23 +1330,19 @@ const views = {
       option(t("proxy.direct"), state.mode === "direct", "", () => apply("proxy.set_mode", { mode: "direct" })),
       option(t("proxy.system"), state.mode === "system", "", () => apply("proxy.set_mode", { mode: "system" })),
     ];
-    if (all.length > 1) {
+    if (state.can_rotate) {
       rows.push(
         option(
           t("proxy.rotation"),
           state.mode === "rotation",
-          tn("proxy.pool", (state.pool || []).length),
+          tn("proxy.pool", state.pool_count),
           () => apply("proxy.set_mode", { mode: "rotation" })
         )
       );
     }
-    const favorites = proxies.filter((proxy) => proxy.favorite);
-    const others = proxies.filter((proxy) => !proxy.favorite);
-    // A key of a VPN subscription says how long it has left.
     const subscriptionLeft = (proxy) => {
-      const subscription = proxy.subscription_id == null ? null : (state.subscriptions || []).find((s) => s.id === proxy.subscription_id);
-      if (!subscription || !subscription.expire) return "";
-      const ms = subscription.expire * 1000 - Date.now();
+      if (!proxy.expire) return "";
+      const ms = proxy.expire * 1000 - Date.now();
       if (ms <= 0) return t("pm.sub.expired");
       const days = Math.floor(ms / 86_400_000);
       const hours = Math.floor((ms % 86_400_000) / 3_600_000);
@@ -1376,7 +1354,7 @@ const views = {
       const meta = metaParts.join(" · ");
       const dot = !check ? "" : check.ok ? "ok" : "danger";
       rows.push(
-        option(proxy.name, state.mode === "fixed" && state.active_id === proxy.id, meta, () => apply("proxy.activate", { id: proxy.id }), dot)
+        option(proxy.name, proxy.selected, meta, () => apply("proxy.activate", { id: proxy.id }), dot)
       );
     };
     if (favorites.length) {
@@ -1390,17 +1368,16 @@ const views = {
     const siteBlock = (() => {
       const site = state.site;
       if (!site || site.bound) return null;
-      const usable = all.filter((proxy) => proxy.enabled !== false);
+      const usable = state.choices;
       const head = h("div.proxy-site-head", icon("globe"), h("span.proxy-site-name", { text: site.site, title: site.host }));
       if (!site.rules_apply) {
         return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.not_in_mode") }));
       }
       const rule = site.rule;
       if (rule) {
-        const via = all.find((proxy) => proxy.id === rule.proxy_id);
         const words =
           rule.action === "proxy"
-            ? t("proxy.site.rule_proxy", { name: via ? via.name : "—" })
+            ? t("proxy.site.rule_proxy", { name: state.rule_name ?? "—" })
             : rule.action === "direct"
               ? t("proxy.site.rule_direct")
               : t("proxy.site.rule_block");
@@ -1423,7 +1400,7 @@ const views = {
       if (!usable.length) {
         return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.no_proxies") }));
       }
-      const preferred = usable.find((proxy) => proxy.id === state.current_id) || usable[0];
+      const preferred = usable.find((proxy) => proxy.id === current?.id) || usable[0];
       const chooser =
         usable.length > 1
           ? h(
@@ -1458,14 +1435,14 @@ const views = {
           h("div.name", { text: headline }),
           detail ? h("div.bubble-note", { text: detail }) : null,
           statusKey ? h("div.bubble-note.proxy-status", { text: t(statusKey) }) : null,
-          killSwitch ? h("div.proxy-flag", { title: t("proxy.kill_switch_tip") }, icon("lock"), h("span", { text: t("proxy.kill_switch_short") })) : null
+          state.protected ? h("div.proxy-flag", { title: t("proxy.kill_switch_tip") }, icon("lock"), h("span", { text: t("proxy.kill_switch_short") })) : null
         )
       ),
       pageNote ? h("div.bubble-note.proxy-page", { text: pageNote }) : null,
       siteBlock,
       h("div.proxy-list", rows),
-      all.length > proxies.length
-        ? h("div.bubble-note", { text: t("proxy.more_in_manager", { n: all.length - proxies.length }) })
+      state.remaining > 0
+        ? h("div.bubble-note", { text: t("proxy.more_in_manager", { n: state.remaining }) })
         : null,
       note,
       h(

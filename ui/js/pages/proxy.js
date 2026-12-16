@@ -2979,20 +2979,28 @@ function render() {
 }
 
 let loading = null;
-async function reload() {
-  // Coalesce bursts (a batch of checks finishing, several settings saved).
-  if (!loading) {
-    loading = (async () => {
-      try {
-        state = await call("proxy.state");
-        render();
-      } catch (error) {
-        showError(error);
-      } finally {
-        loading = null;
-      }
-    })();
+let dirty = false;
+function reload() {
+  // A notification during a request invalidates its snapshot. Coalesce
+  // concurrent invalidations into one follow-up, including after a failure.
+  if (loading) {
+    dirty = true;
+    return loading;
   }
+  loading = (async () => {
+    do {
+      dirty = false;
+      try {
+        const next = await call("proxy.state");
+        if (!dirty) {
+          state = next;
+          render();
+        }
+      } catch (error) {
+        if (!dirty) showError(error);
+      }
+    } while (dirty);
+  })().finally(() => { loading = null; });
   return loading;
 }
 

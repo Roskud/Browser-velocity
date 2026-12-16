@@ -1227,8 +1227,11 @@ impl ProxyService {
 
     /// Short description of the default route as it is right now, and its
     /// status.
-    fn default_label(&self, settings: &Settings) -> (DefaultLabel, &'static str) {
-        let status = self.shared.router.status();
+    fn default_label(
+        &self,
+        settings: &Settings,
+        status: &router::Status,
+    ) -> (DefaultLabel, &'static str) {
         if self.restart_needed(settings) {
             // The settings were changed during this run; the engine still
             // reaches the network the way it was started. Whatever the
@@ -1395,8 +1398,9 @@ impl ProxyService {
                     (label, page.status, page.proxied, page.country)
                 }
                 None => {
-                    let (label, status) = self.default_label(settings);
-                    let current = self.shared.router.status().current;
+                    let routing = self.shared.router.status();
+                    let (label, status) = self.default_label(settings, &routing);
+                    let current = routing.current;
                     // Until the restart nothing is proxied, whatever is
                     // selected.
                     let in_force = status != "restart";
@@ -1561,7 +1565,7 @@ impl ProxyService {
     pub fn state(&self, settings: &Settings) -> Value {
         let status = self.shared.router.status();
         let traffic = self.shared.router.traffic();
-        let (label, state) = self.default_label(settings);
+        let (label, state) = self.default_label(settings, &status);
         let proxies: Vec<Value> = self
             .profiles
             .iter()
@@ -1666,6 +1670,85 @@ impl ProxyService {
                 .collect::<Vec<_>>(),
         })
     }
+
+    /// The toolbar switcher never needs the manager's rules, traffic,
+    /// connection details, user notes or full check history.
+    pub fn quick_state(&self, settings: &Settings, site: Value, page: Value) -> Value {
+        let status = self.shared.router.status();
+        let (label, state) = self.default_label(settings, &status);
+        let selected = settings
+            .proxy_active_id
+            .filter(|_| settings.proxy_mode == ProxyMode::Fixed);
+        let current = status.current.and_then(|id| self.profile(id));
+        let expires: HashMap<_, _> = self
+            .subscriptions
+            .iter()
+            .filter_map(|s| s.expire.map(|time| (s.id, time)))
+            .collect();
+        let row = |profile: &ProxyProfile| {
+            let check = profile.last_check.as_ref();
+            json!({
+                "id": profile.id, "name": profile.name, "favorite": profile.favorite,
+                "selected": Some(profile.id) == selected,
+                "expire": profile.subscription_id.and_then(|id| expires.get(&id)),
+                "last_check": check.map(|c| json!({
+                    "country": c.country, "ok": c.ok, "latency_ms": c.latency_ms
+                })),
+            })
+        };
+        // Include all enabled favorites, fill up to twelve, and keep the
+        // selected profile visible even when it falls outside the shortlist.
+        let mut favorites = Vec::new();
+        let mut others = Vec::new();
+        let mut choices = Vec::new();
+        let need_choices =
+            site["rules_apply"] == true && site["bound"] != true && site["rule"].is_null();
+        let mut selected_visible = false;
+        for favorite in [true, false] {
+            for profile in self
+                .profiles
+                .iter()
+                .filter(|p| p.enabled && p.favorite == favorite)
+            {
+                if need_choices {
+                    choices.push(json!({"id": profile.id, "name": profile.name}));
+                }
+                if favorite || favorites.len() + others.len() < 12 {
+                    selected_visible |= Some(profile.id) == selected;
+                    if favorite {
+                        favorites.push(row(profile));
+                    } else {
+                        others.push(row(profile));
+                    }
+                }
+            }
+        }
+        if !selected_visible {
+            if let Some(profile) = selected.and_then(|id| self.profile(id)) {
+                if profile.favorite {
+                    favorites.push(row(profile));
+                } else {
+                    others.push(row(profile));
+                }
+            }
+        }
+        let rule_name = site["rule"]["proxy_id"]
+            .as_i64()
+            .and_then(|id| self.profile(id))
+            .map(|p| p.name.as_str());
+        json!({
+            "mode": settings.proxy_mode, "status": state,
+            "paused": self.route_paused(settings),
+            "label": label.name, "label_kind": label.kind, "pool_size": label.pool,
+            "protected": settings.proxy_kill_switch && matches!(settings.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
+                && !matches!(state, "restart" | "fallback"),
+            "current": current.map(|p| json!({"id":p.id, "host":p.host, "port":p.port, "kind":p.kind})),
+            "can_rotate": self.profiles.len() > 1, "pool_count": status.pool.len(),
+            "remaining": self.profiles.len().saturating_sub(favorites.len() + others.len()),
+            "favorites": favorites, "others": others, "choices": choices,
+            "site": site, "page": page, "rule_name": rule_name,
+        })
+    }
 }
 
 impl Drop for ProxyService {
@@ -1747,6 +1830,76 @@ mod tests {
             vault,
             settings,
             events,
+        }
+    }
+
+    #[test]
+    fn switcher_preserves_favorites_selection_and_site_choices() {
+        let mut fx = fixture();
+        for port in 8010..8030 {
+            fx.add_proxy(ProxyKind::Http, port, Some(("not-for-popup", PASSWORD)));
+        }
+        fx.service.profiles = fx.db.call(|conn| store::list(conn)).unwrap();
+        for (i, p) in fx.service.profiles.iter_mut().enumerate() {
+            p.favorite = i >= 14;
+            p.enabled = i != 3;
+        }
+        let selected = fx.service.profiles[13].id;
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_active_id = Some(selected);
+        let site = json!({"rules_apply":true, "bound":false, "rule":null});
+        let data = fx.service.quick_state(&fx.settings, site, Value::Null);
+        assert_eq!(data["favorites"].as_array().unwrap().len(), 6);
+        assert_eq!(data["others"].as_array().unwrap().len(), 7);
+        assert_eq!(data["others"][6]["id"], selected);
+        assert_eq!(data["others"][6]["selected"], true);
+        assert_eq!(data["remaining"], 7);
+        let choices = data["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 19);
+        assert_eq!(choices[0]["id"], fx.service.profiles[14].id);
+        assert!(!choices.iter().any(|c| c["id"] == fx.service.profiles[3].id));
+        assert!(!data.to_string().contains("not-for-popup"));
+        let rule = json!({"rules_apply":true,"rule":{"proxy_id":selected}});
+        let data = fx.service.quick_state(&fx.settings, rule, Value::Null);
+        assert_eq!(data["rule_name"], fx.service.profiles[13].name);
+        assert_eq!(data["choices"], json!([]));
+        for profile in &mut fx.service.profiles {
+            profile.favorite = true;
+        }
+        let data = fx
+            .service
+            .quick_state(&fx.settings, Value::Null, Value::Null);
+        assert_eq!(data["favorites"].as_array().unwrap().len(), 19);
+        assert_eq!(data["others"], json!([]));
+    }
+
+    #[test]
+    fn measure_quick_state() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8888, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        for n in [1, 10, 100, 1000] {
+            fx.service.profiles = (1..=n)
+                .map(|id| {
+                    let mut p = template.clone();
+                    p.id = id;
+                    p.name = format!("Server {id}");
+                    p
+                })
+                .collect();
+            let full = fx.service.state(&fx.settings).to_string().len();
+            let popup = fx
+                .service
+                .quick_state(&fx.settings, Value::Null, Value::Null)
+                .to_string()
+                .len();
+            let site = fx
+                .service
+                .quick_state(&fx.settings, json!({"rules_apply":true}), Value::Null)
+                .to_string()
+                .len();
+            assert!(popup < full && site < full);
+            eprintln!("{n} profiles: manager {full}, popup {popup}, with site choices {site}");
         }
     }
 

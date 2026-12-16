@@ -1280,3 +1280,18 @@ test("a subscription is forgotten keeping its keys, or deleted with them", async
   expect(await last(page, "proxy.subscription_delete")).toEqual({ id: 1 });
   expect(await count(page, "proxy.delete")).toBe(0);
 });
+
+test("a change during a slow proxy refresh is not lost and a burst needs one follow-up", async ({ page }) => {
+  const errors = await open(page);
+  const initial = await count(page, "proxy.state");
+  await page.evaluate(() => {
+    const state = window.__mock.fixtures["proxy.state"];
+    window.__mock.fixtures["proxy.state"] = { __delay: 300, __data: state };
+    window.__mock.emit("proxy.changed");
+    window.__mock.fixtures["proxy.state"] = { ...state, proxies: state.proxies.map(p => p.id === 7 ? { ...p, name: "Latest server" } : p) };
+    for (let i = 0; i < 10; i++) window.__mock.emit("proxy.changed");
+  });
+  await expect(page.locator("tbody")).toContainText("Latest server");
+  expect(await count(page, "proxy.state")).toBe(initial + 2);
+  expect(errors).toEqual([]);
+});
