@@ -2530,6 +2530,12 @@ fn step_tabs(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     Poll::Pending
 }
 
+/// A prepared view may report a completed navigation for its initial
+/// document. Wait for the title of the specific fixture we want to exercise.
+fn fixture_loaded(tab: &crate::tabs::Tab, title: &str) -> bool {
+    !tab.loading && tab.title == title && tab.state == TabState::Live
+}
+
 /// Before a background tab is put to sleep or unloaded, its page is asked
 /// whether it holds text the user typed and has not sent: through the real
 /// engine, which runs the question in a hidden view and hands the answer
@@ -2543,7 +2549,7 @@ fn step_typed_input(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     fn loaded(win: &BrowserWindow, id: TabId, title: &str) -> bool {
         win.strip
             .get(id)
-            .is_some_and(|tab| !tab.loading && tab.title == title && tab.state == TabState::Live)
+            .is_some_and(|tab| fixture_loaded(tab, title))
     }
     let core = &mut app.core;
     let Some(win) =
@@ -9732,7 +9738,7 @@ fn step_reader_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     thread_local! {
         static CHECK: std::cell::RefCell<Option<Check>> = const { std::cell::RefCell::new(None) };
     }
-    const PROBE: &str = "String(!!document.querySelector('velocity-reader'))";
+    const PROBE: &str = "!!document.querySelector('velocity-reader')";
     let Some(window) = main_window_id(&app.windows, test.first_tab) else {
         return Poll::Fail("no window".into());
     };
@@ -9770,7 +9776,8 @@ fn step_reader_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         }
     };
     let reply = answer.lock().ok().and_then(|mut slot| slot.take());
-    let shown = reply.map(|reply| reply.contains("true"));
+    // An empty or malformed reply cannot prove that the reader closed.
+    let shown = reply.and_then(|reply| reply.trim().parse::<bool>().ok());
     let next = |stage: u8| {
         CHECK.with_borrow_mut(|check| {
             *check = Some((stage, tab, front, answer.clone(), Instant::now()))
@@ -9779,7 +9786,14 @@ fn step_reader_view(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     match stage {
         // The article has loaded: F9.
         0 => {
-            if win.strip.get(tab).is_none_or(|t| t.loading) {
+            if win.strip.active_id() != Some(tab) {
+                return Poll::Fail("the article tab lost focus before F9".into());
+            }
+            if !win
+                .strip
+                .get(tab)
+                .is_some_and(|t| fixture_loaded(t, "Velocity Article"))
+            {
                 return Poll::Pending;
             }
             win.run_command(core, Command::ReaderMode);
@@ -13489,6 +13503,19 @@ mod tests {
     #[cfg(windows)]
     use super::is_stray_top_level_window;
     use super::{has_internet_zone, is_non_loopback_url, zone_identifier};
+
+    #[test]
+    fn reader_waits_for_the_article_even_when_the_initial_document_is_idle() {
+        let mut tab = crate::tabs::Tab::new(1, "http://localhost/article");
+        tab.state = crate::tabs::TabState::Live;
+        assert!(!tab.loading);
+        assert!(!super::fixture_loaded(&tab, "Velocity Article"));
+        tab.title = "Velocity Article".into();
+        tab.loading = true;
+        assert!(!super::fixture_loaded(&tab, "Velocity Article"));
+        tab.loading = false;
+        assert!(super::fixture_loaded(&tab, "Velocity Article"));
+    }
 
     #[test]
     fn program_download_zone_identifier_checks_non_loopback_urls_and_zone_id_3() {
