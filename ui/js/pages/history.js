@@ -116,6 +116,8 @@ async function forget(command, id, keep) {
   }
 }
 
+let deletingSelection = false;
+
 function renderBulkBar() {
   const ids = [...selected];
   if (ids.length === 0) {
@@ -126,7 +128,7 @@ function renderBulkBar() {
   mount(
     bulkBar,
     h("span", { text: tn("hist.selected", ids.length) }),
-    h("button.btn.small.danger", { text: t("hist.delete_selected"), onclick: () => deleteSelected(ids) }),
+    h("button.btn.small.danger", { text: t("hist.delete_selected"), disabled: deletingSelection, onclick: () => deleteSelected(ids) }),
     h("button.linkish", {
       text: t("hist.clear_selection"),
       onclick: () => {
@@ -137,9 +139,8 @@ function renderBulkBar() {
   );
 }
 
-/** Deletes several specific visits in one confirmation, each through the
- * same command a single row's "Remove from history" uses. */
 async function deleteSelected(ids) {
+  if (deletingSelection) return;
   const ok = await confirmDialog({
     title: t("hist.delete_selected.title"),
     text: tn("hist.delete_selected.text", ids.length),
@@ -147,13 +148,20 @@ async function deleteSelected(ids) {
     danger: true,
   });
   if (!ok) return;
-  const outcomes = await Promise.allSettled(ids.map((id) => call("history.delete_visit", { id })));
-  const failed = outcomes.some((outcome) => outcome.status === "rejected");
-  const removed = new Set(ids.filter((id, index) => outcomes[index].status === "fulfilled"));
-  visits = visits.filter((visit) => !removed.has(visit.visit_id));
-  for (const id of removed) selected.delete(id);
-  if (failed) showError(outcomes.find((outcome) => outcome.status === "rejected").reason);
-  afterRemoval();
+  deletingSelection = true;
+  renderBulkBar();
+  try {
+    await call("history.delete_selected", { ids });
+    const removed = new Set(ids);
+    visits = visits.filter((visit) => !removed.has(visit.visit_id));
+    for (const id of removed) selected.delete(id);
+    afterRemoval();
+  } catch (error) {
+    showError(error);
+  } finally {
+    deletingSelection = false;
+    renderBulkBar();
+  }
 }
 
 function afterRemoval() {

@@ -496,12 +496,26 @@ test("history: several specific visits are ticked and deleted together, across d
   await expect(dialog).toContainText("2 visits will be removed from history.");
   await dialog.getByRole("button", { name: "Delete" }).click();
 
-  const calls = await page.evaluate(() => window.__mock.calls.filter((c) => c.cmd === "history.delete_visit").map((c) => c.args));
-  expect(calls).toEqual(expect.arrayContaining([{ id: 31 }, { id: 29 }]));
+  await expect.poll(() => count(page, "history.delete_selected")).toBe(1);
+  expect(await last(page, "history.delete_selected")).toEqual({ ids: [31, 29] });
+  expect(await count(page, "history.delete_visit")).toBe(0);
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText("Docs.rs");
   await expect(page.locator(".bulk-bar")).toBeHidden();
   expect(errors).toEqual([]);
+});
+
+test("history: a failed batch keeps every selected visit for retry", async ({ page }) => {
+  await open(page, "history", { "history.delete_selected": { __error: { code: "internal", message: "Disk full" } } });
+  const rows = page.locator(".list-item");
+  await rows.nth(0).locator(".check").check();
+  await rows.nth(1).locator(".check").check();
+  await page.locator(".bulk-bar").getByRole("button", { name: "Delete selected" }).click();
+  await page.locator(".dialog").getByRole("button", { name: "Delete" }).click();
+  await expect.poll(() => count(page, "history.delete_selected")).toBe(1);
+  await expect(page.locator(".bulk-bar").getByRole("button", { name: "Delete selected" })).toBeEnabled();
+  await expect(rows).toHaveCount(3);
+  await expect(page.locator(".check:checked")).toHaveCount(2);
 });
 
 test("history: clearing a selection, or deleting one of its rows by itself, leaves the bulk bar correct", async ({ page }) => {
