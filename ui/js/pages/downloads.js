@@ -250,7 +250,7 @@ function render() {
   clear.hidden = !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
   // Progress is polled only while something is running.
   clearTimeout(timer);
-  if (items.some((item) => item.state === "in_progress")) timer = setTimeout(requestLoad, 1000);
+  if (!document.hidden && items.some((item) => item.state === "in_progress")) timer = setTimeout(requestLoad, 1000);
 }
 
 // One request at a time, and not more often than every LOAD_GAP: every
@@ -262,6 +262,7 @@ let lastLoad = 0;
 let pending = 0;
 
 function requestLoad() {
+  if (document.hidden) return;
   if (loading) {
     again = true;
     return;
@@ -297,5 +298,12 @@ async function load() {
   }
 }
 
-on("downloads.changed", () => requestLoad());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return requestLoad();
+  clearTimeout(timer);
+  clearTimeout(pending);
+  pending = 0;
+  again = false;
+});
+on("downloads.changed", requestLoad);
 await load();

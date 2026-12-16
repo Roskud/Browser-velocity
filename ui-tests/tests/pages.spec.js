@@ -1349,3 +1349,26 @@ test("downloads: two rapid Retry clicks send one request until the host answers"
   await expect(retry).toBeEnabled();
   expect(errors).toEqual([]);
 });
+
+test("hidden downloads stop polling and catch up once on return", async ({ page }) => {
+  await page.clock.install();
+  const errors = await open(page, "downloads");
+  await expect(page.locator(".download.in_progress").first()).toBeVisible();
+  const calls = () => page.evaluate(() => window.__mock.count("downloads.list"));
+  const before = await calls();
+  await page.evaluate(() => {
+    window.__mock.emit("downloads.changed", {});
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.__mock.emit("downloads.changed", {});
+  });
+  await page.clock.runFor(3000);
+  expect(await calls()).toBe(before);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(250);
+  expect(await calls()).toBe(before + 1);
+  expect(errors).toEqual([]);
+});
