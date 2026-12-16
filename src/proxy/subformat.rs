@@ -205,22 +205,31 @@ fn is_routing_only(kind: &str) -> bool {
 // ------------------------------------------------------------------- JSON --
 
 fn json_links(text: &str) -> Option<String> {
-    let root: Value = serde_json::from_str(text).ok()?;
     let mut lines = Vec::new();
-    match &root {
-        Value::Array(items) => {
-            for item in items {
-                if item.get("outbounds").is_some() {
-                    // A list of whole configurations (Happ, Streisand).
-                    config_links(item, &mut lines);
-                } else {
-                    outbound_link(item, "", &mut lines);
-                }
+    // Some panels stream one complete configuration per line. Reject a
+    // broken document as a whole instead of treating a prefix as a refresh.
+    for document in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        let root = document.ok()?;
+        let items = match &root {
+            Value::Array(items) => items.as_slice(),
+            Value::Object(_)
+                if root.get("outbounds").is_none() && root.get("configs").is_some() =>
+            {
+                root["configs"].as_array()?.as_slice()
+            }
+            Value::Object(_) => std::slice::from_ref(&root),
+            _ => return None,
+        };
+        for item in items {
+            if lines.len() > super::keys::MAX_KEYS {
+                break;
+            }
+            if item.get("outbounds").is_some() {
+                config_links(item, &mut lines);
+            } else {
+                outbound_link(item, "", &mut lines);
             }
         }
-        Value::Object(_) if root.get("outbounds").is_some() => config_links(&root, &mut lines),
-        Value::Object(_) => outbound_link(&root, "", &mut lines),
-        _ => return None,
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -383,7 +392,14 @@ fn xray_vless(ob: &Value, name: &str, server: &Value, user: &Value) -> Option<St
     if let Some(reality) = stream.get("realitySettings") {
         params.push(("sni", s(reality.get("serverName")).to_string()));
         params.push(("fp", s(reality.get("fingerprint")).to_string()));
-        params.push(("pbk", s(reality.get("publicKey")).to_string()));
+        // Current Xray client configs also call the public key password.
+        let public = s(reality.get("publicKey"));
+        let public = if public.is_empty() {
+            s(reality.get("password"))
+        } else {
+            public
+        };
+        params.push(("pbk", public.to_string()));
         params.push(("sid", s(reality.get("shortId")).to_string()));
         params.push(("spx", s(reality.get("spiderX")).to_string()));
     }

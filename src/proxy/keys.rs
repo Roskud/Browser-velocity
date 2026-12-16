@@ -379,6 +379,35 @@ mod tests {
     }
 
     #[test]
+    fn reads_streamed_and_wrapped_xray_profiles_with_both_reality_key_names() {
+        let config = |name: &str, field: &str| {
+            serde_json::json!({
+                "remarks":name,
+                "outbounds":[{"protocol":"vless","tag":"proxy",
+                    "settings":{"address":"shared.example","port":443,"id":ID},
+                    "streamSettings":{"network":"raw","security":"reality",
+                        "realitySettings":{"serverName":"example.org",field:PBK,"shortId":"6ba85179","fingerprint":"chrome"}}
+                }]
+            })
+        };
+        let a = config("One", "password");
+        let b = config("Two", "publicKey");
+        for text in [
+            format!("{a}\n{b}"),
+            serde_json::json!({"configs":[a,b]}).to_string(),
+        ] {
+            let keys = read(&text, false);
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys[0].outcome.as_ref().unwrap().name(), "One");
+            assert_eq!(keys[1].outcome.as_ref().unwrap().name(), "Two");
+            assert_eq!(
+                keys[0].outcome.as_ref().unwrap().link(),
+                keys[1].outcome.as_ref().unwrap().link()
+            );
+        }
+    }
+
+    #[test]
     fn reads_xray_json_and_clash_yaml_subscriptions() {
         let json_sub = format!(
             r#"{{"outbounds":[
