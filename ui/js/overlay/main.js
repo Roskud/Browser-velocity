@@ -2158,7 +2158,8 @@ const views = {
   },
 
   async omnibox(data) {
-    current.fill = true;
+    const owner = current;
+    owner.fill = true;
     const input = h("input.palette-input", {
       type: "text",
       spellcheck: false,
@@ -2177,7 +2178,8 @@ const views = {
     let items = [];
     let selected = 0;
     let typed = data.text || "";
-    let querySeq = 0;
+    let running = false;
+    let pending = null;
 
     const ICON = { nav: "globe", search: "search", history: "history", bookmark: "star", tab: "tab", page: "zap" };
     const renderList = () => {
@@ -2224,20 +2226,42 @@ const views = {
       close();
     };
 
+    // A slow history lookup must not queue a database job for every key.
+    // Invalidate the selectable rows synchronously, before Enter can reuse one.
     const query = async (allowAutocomplete) => {
-      const seq = ++querySeq;
-      const text = typed;
-      const result = await call("omnibox.query", { text });
-      if (seq !== querySeq || !current) return;
-      items = result.items || [];
       selected = 0;
-      // Inline completion of the host when the user is typing forward.
-      const completion = result.autocomplete;
-      if (allowAutocomplete && completion && completion.toLowerCase().startsWith(text.toLowerCase()) && input.value === text) {
-        input.value = text + completion.slice(text.length);
-        input.setSelectionRange(text.length, input.value.length);
+      if (items.length) {
+        items = [];
+        renderList();
       }
-      renderList();
+      pending = { text: typed, allowAutocomplete };
+      if (running) return;
+      running = true;
+      try {
+        while (pending && current === owner) {
+          const request = pending;
+          pending = null;
+          const { text } = request;
+          if (!text.trim()) continue;
+          let result;
+          try {
+            result = await call("omnibox.query", { text });
+          } catch (error) {
+            if (!pending && current === owner) console.warn("Suggestions unavailable", error?.code);
+            continue;
+          }
+          if (pending || current !== owner) continue;
+          items = result.items || [];
+          const completion = result.autocomplete;
+          if (request.allowAutocomplete && completion && completion.toLowerCase().startsWith(text.toLowerCase()) && input.value === text) {
+            input.value = text + completion.slice(text.length);
+            input.setSelectionRange(text.length, input.value.length);
+          }
+          renderList();
+        }
+      } finally {
+        running = false;
+      }
     };
 
     input.addEventListener("input", (event) => {
@@ -2245,12 +2269,10 @@ const views = {
       query(event.inputType && event.inputType.startsWith("insert"));
     });
     input.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (items.length === 0) return;
-        // The user is now navigating this list: results still in flight for
-        // earlier keystrokes must not replace it under the cursor.
-        querySeq++;
         selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
         const item = items[selected];
         input.value = item.type === "search" ? item.query || typed : item.url || typed;
@@ -2288,6 +2310,7 @@ const views = {
     });
 
     setTimeout(() => {
+      if (current !== owner) return;
       input.focus();
       input.select();
     }, 0);

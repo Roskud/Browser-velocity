@@ -2529,3 +2529,35 @@ test("downloads popup ignores repeated Retry while the same download is being re
   await expect(button).toBeEnabled();
   expect(errors).toEqual([]);
 });
+
+test("editing a selected suggestion makes Enter use the new text immediately", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "rust" });
+  const input = page.locator(".palette-input");
+  await expect(page.locator(".suggestion")).toHaveCount(4);
+  await input.press("ArrowDown");
+  await page.evaluate(() => {
+    window.__mock.fixtures["omnibox.query"] = { __delay: 1000, __data: { items: [] } };
+  });
+  await input.fill("fresh query");
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("nav.go").input)).toBe("fresh query");
+  await expect(input).toHaveAttribute("aria-expanded", "false");
+  expect(errors).toEqual([]);
+});
+
+test("the address bar keeps only the last pending query during a burst", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "" });
+  const sent = () => page.evaluate(() => window.__mock.calls.filter(c => c.cmd === "omnibox.query").map(c => c.args.text));
+  await page.evaluate(() => {
+    const input = document.querySelector(".palette-input");
+    const fixtures = window.__mock.fixtures;
+    fixtures["omnibox.query"] = { __delay: 150, __data: fixtures["omnibox.query"] };
+    for (const text of ["r", "ru", "rus", "rust"]) {
+      input.value = text;
+      input.dispatchEvent(new InputEvent("input", { inputType: "insertText" }));
+    }
+  });
+  await expect(page.locator(".palette-input")).toHaveValue("rust-lang.org");
+  expect(await sent()).toEqual(["r", "rust"]);
+  expect(errors).toEqual([]);
+});
