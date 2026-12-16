@@ -775,6 +775,7 @@ pub fn handle(
             let before = query
                 .before
                 .map(|time| (time, query.before_id.unwrap_or(i64::MIN)));
+            let window = win.id();
             core.db_then(
                 move |conn| {
                     if picker {
@@ -784,15 +785,23 @@ pub fn handle(
                     }
                 },
                 move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|visits| {
+                    responder.send(result.map_err(CmdError::from).map(|mut visits| {
+                        if picker {
+                            let Some(win) = app.windows.get(&window) else {
+                                return json!([]);
+                            };
+                            let open = win.strip.tabs().iter().map(|tab| tab.url.as_str());
+                            let closed = win.strip.closed().take(10).map(|tab| tab.url.as_str());
+                            history::picker_rows(&mut visits, open.chain(closed));
+                        }
                         Value::Array(
                             visits
                                 .into_iter()
                                 .map(|visit| {
-                                    let favicon = app.core.favicon_for_host(&visit.host).cloned();
                                     let mut value =
                                         serde_json::to_value(&visit).unwrap_or(Value::Null);
-                                    value["favicon"] = json!(favicon);
+                                    value["favicon"] =
+                                        json!(app.core.favicon_for_host(&visit.host));
                                     value
                                 })
                                 .collect(),

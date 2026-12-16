@@ -10,6 +10,9 @@ use serde::Serialize;
 
 use crate::storage::Result;
 
+mod picker;
+pub use picker::{picker_rows, tab_search};
+
 /// How a visit came about. Typed visits weigh more in suggestions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
@@ -353,34 +356,6 @@ pub fn query_visits(
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
-}
-
-/// Preserve literal matches from the whole history. Only scan the most
-/// recent visits for abbreviations, then let the picker rank all sources.
-pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
-    let mut hits = query_visits(conn, text, None, limit)?;
-    let mut seen = std::collections::HashSet::new();
-    hits.retain(|visit| seen.insert(visit.url_id));
-    let query = fold(text);
-    if !query
-        .split_whitespace()
-        .any(|word| word.chars().count() >= 3)
-    {
-        return Ok(hits);
-    }
-    for visit in query_visits(conn, "", None, 100)? {
-        if !seen.insert(visit.url_id) {
-            continue;
-        }
-        let fields = search_text(&visit.url, &visit.title);
-        if query.split_whitespace().all(|word| {
-            let mut letters = fields.chars();
-            word.chars().all(|ch| letters.any(|next| next == ch))
-        }) {
-            hits.push(visit);
-        }
-    }
-    Ok(hits)
 }
 
 /// Strips the scheme and a leading `www.` for prefix matching.
@@ -950,6 +925,88 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn picker_fills_all_ten_rows_after_excluding_other_sections() {
+        let conn = conn();
+        for i in 0..15 {
+            record_visit(
+                &conn,
+                &format!("https://s{i}.example/"),
+                "Ёлка",
+                i,
+                Transition::Link,
+            )
+            .unwrap();
+        }
+        let mut hits = tab_search(&conn, "елка example", 30).unwrap();
+        picker_rows(
+            &mut hits,
+            ["https://s14.example/", "https://s12.example/"].into_iter(),
+        );
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].host, "s13.example");
+        assert_eq!(hits[1].host, "s11.example");
+        assert_eq!(hits[9].host, "s3.example");
+        assert_eq!(query_visits(&conn, "елка", None, 30).unwrap().len(), 15);
+    }
+
+    #[test]
+    fn picker_matches_the_local_tab_ranking() {
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            title: String,
+            url: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Cases {
+            newest_first: Vec<Entry>,
+            queries: Vec<(String, Vec<usize>)>,
+        }
+        let cases: Cases =
+            serde_json::from_str(include_str!("../../ui-tests/tab-search-cases.json")).unwrap();
+        let conn = conn();
+        for (i, row) in cases.newest_first.iter().rev().enumerate() {
+            record_visit(&conn, &row.url, &row.title, i as i64, Transition::Link).unwrap();
+        }
+        for (query, expected) in cases.queries {
+            let hits = tab_search(&conn, &query, 30).unwrap();
+            let urls: Vec<_> = hits.iter().map(|v| &v.url).collect();
+            let want: Vec<_> = expected
+                .iter()
+                .map(|&i| &cases.newest_first[i].url)
+                .collect();
+            assert_eq!(urls, want, "{query}");
+        }
+    }
+
+    #[test]
+    fn picker_avoids_transferring_unusable_matches() {
+        let conn = conn();
+        for i in 0..100 {
+            let title = if i < 10 {
+                "Документы"
+            } else {
+                "Длинное описание книги"
+            };
+            record_visit(
+                &conn,
+                &format!("https://s{i}.example/"),
+                title,
+                i,
+                Transition::Link,
+            )
+            .unwrap();
+        }
+        let hits = tab_search(&conn, "док", 30).unwrap();
+        eprintln!(
+            "picker rows={}, bytes without icons={}",
+            hits.len(),
+            serde_json::to_vec(&hits).unwrap().len()
+        );
+        assert_eq!(hits.len(), 10);
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+  "newestFirst": [
+    { "title": "Проект Гитхаб", "url": "https://team.example/" },
+    { "title": "Гитхаб", "url": "https://repo.example/" },
+    { "title": "Архив ГТХБ", "url": "https://archive.example/" },
+    { "title": "ГТХБ", "url": "https://literal.example/" },
+    { "title": "Г1234тхб", "url": "https://gaps.example/" },
+    { "title": "Ёлка в лесу", "url": "https://tree.example/" },
+    { "title": "🚲---я", "url": "https://bike.example/" },
+    { "title": "хб", "url": "https://cross.example/гт" }
+  ],
+  "queries": [
+    ["гтхб", [3, 2, 0, 1]],
+    ["ГХ", []],
+    ["гитхаб", [1, 0]],
+    ["елка TREE", [5]],
+    ["🚲я", [6]],
+    ["гт ХБ", [3, 7, 2]]
+  ]
+}

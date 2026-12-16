@@ -4,6 +4,9 @@ const { installMockHost, collectErrors, defaults, extensionsMenu, extensionIcon 
 
 async function openPopup(page, kind, data = {}, overrides = {}) {
   const errors = collectErrors(page);
+  // The picker receives ranked history rows from Rust. The history page
+  // fixture instead contains unfiltered visits, including repeated URLs.
+  if (kind === "tab_search") overrides = { "history.query": [], ...overrides };
   await installMockHost(page, overrides);
   await page.goto("/overlay.html?theme=dark&lang=en");
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
@@ -511,7 +514,6 @@ test("tab search ranks literal matches first and finds abbreviations across sour
       closed: [{ title: "Гитхаб команды", url: "https://team.example" }],
     },
     "history.query": [
-      { title: "Гитхаб команды", url: "https://team.example" },
       { title: "Гитхаб проекта", url: "https://project.example" },
     ],
   });
@@ -519,6 +521,7 @@ test("tab search ranks literal matches first and finds abbreviations across sour
   await input.fill("гтхб");
   const labels = page.locator(".tab-search-list .menu-item .label");
   await expect(labels).toHaveText(["ГТХБ", "Гитхаб", "Гитхаб команды", "Гитхаб проекта"]);
+  await page.evaluate(() => { window.__mock.fixtures["history.query"] = []; });
   await input.fill("гх");
   await expect(labels).toHaveCount(0);
   expect(errors).toEqual([]);
@@ -531,7 +534,7 @@ test("the tab search lists the tabs closed last after the open ones, and opens o
     { title: "Weather forecast", url: "https://weather.example/today" },
     { title: "Rust release notes", url: "https://blog.rust-lang.org/" },
   ];
-  await installMockHost(page, { "tabs.list": { ...list, closed } });
+  await installMockHost(page, { "tabs.list": { ...list, closed }, "history.query": [] });
   await page.goto("/overlay.html?theme=dark&lang=en");
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
   await page.evaluate(() => window.__mock.emit("overlay.show", { kind: "tab_search", data: {}, generation: 3, max_width: 900, max_height: 600, anchor_width: 0 }));
@@ -548,11 +551,11 @@ test("the tab search lists the tabs closed last after the open ones, and opens o
 });
 
 test("the tab search searches recent history alongside tabs and supports Home, End, and Delete", async ({ page }) => {
-  await openPopup(page, "tab_search");
+  await openPopup(page, "tab_search", {}, { "history.query": [defaults["history.query"][1]] });
   const input = page.locator(".tab-search-input");
   const rows = page.locator(".tab-search-list .menu-item");
 
-  // Matching a history entry not open as a tab shows the History section and deduplicates repeats.
+  // A ranked history result appears in its own section.
   await input.fill("docs");
   await expect(rows).toHaveCount(1);
   await expect(page.locator(".tab-search-list .menu-title")).toHaveText("History");
@@ -595,7 +598,7 @@ test("private tab search never requests ordinary history", async ({ page }) => {
 });
 
 test("tab search coalesces changes while history is busy", async ({ page }) => {
-  const errors = await openPopup(page, "tab_search");
+  const errors = await openPopup(page, "tab_search", {}, { "history.query": [defaults["history.query"][1]] });
   await page.locator(".tab-search-input").evaluate((field) => {
     for (const value of ["d", "do", "doc", "docs.rs"]) {
       field.value = value;
@@ -611,7 +614,7 @@ test("tab search coalesces changes while history is busy", async ({ page }) => {
 });
 
 test("tab search cannot open a stale history match while the new query is pending", async ({ page }) => {
-  const errors = await openPopup(page, "tab_search");
+  const errors = await openPopup(page, "tab_search", {}, { "history.query": [defaults["history.query"][1]] });
   const input = page.locator(".tab-search-input");
   await input.fill("docs.rs");
   await expect(page.locator(".tab-search-list .menu-item")).toHaveCount(1);
@@ -2498,6 +2501,7 @@ test("tab search keeps readable rows and reuses buttons across filtering and his
   expect(await first.evaluate(el => el.isConnected)).toBe(true);
   await input.press("End");
   await expect(rows.last()).toBeInViewport();
+  await page.evaluate(() => { window.__mock.fixtures["history.query"] = []; });
   await input.fill("unique");
   await expect(rows).toHaveCount(1);
   expect(await first.evaluate(el => el.isConnected)).toBe(true);
@@ -2575,5 +2579,33 @@ test("tab search reopens the chosen closed tab even after Delete shifts the list
   await input.press("End");
   await input.press("Enter");
   expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ closed_id: 42 });
+  expect(errors).toEqual([]);
+});
+
+test("tab search preserves the host's history order and opens the selected URL", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { tabs: [] },
+    "history.query": [
+      { title: "Latest notes", url: "https://one.example/" },
+      { title: "Notes", url: "https://two.example/" },
+    ],
+  });
+  const input = page.getByRole("combobox");
+  await input.fill("notes");
+  await expect(page.locator(".tab-search-list .label")).toHaveText(["Latest notes", "Notes"]);
+  await input.press("ArrowDown");
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.open").url)).toBe("https://two.example/");
+  expect(errors).toEqual([]);
+});
+
+test("tab search uses the same ranking cases for local tabs and Rust history", async ({ page }) => {
+  const { newestFirst, queries } = require("../tab-search-cases.json");
+  const tabs = newestFirst.map((tab, id) => ({ ...tab, id: id + 1 }));
+  const errors = await openPopup(page, "tab_search", {}, { "tabs.list": { tabs } });
+  for (const [text, expected] of queries) {
+    await page.getByRole("combobox").fill(text);
+    await expect(page.locator(".tab-search-list .label"), text).toHaveText(expected.map(i => tabs[i].title));
+  }
   expect(errors).toEqual([]);
 });

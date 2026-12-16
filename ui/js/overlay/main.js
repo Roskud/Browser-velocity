@@ -1067,17 +1067,17 @@ const views = {
     };
     const draw = (appendHistory = false) => {
       const words = searchWords(input.value);
-      const historyMatches = words.length ? rankEntries(historyEntries, words, fields).slice(0, 10) : [];
+      // The host ranks and limits history before attaching icons.
       // A late history reply only extends the local results. Keep their DOM
       // and the user's scroll position, even when selection is off screen.
       const start = appendHistory ? found.length : 0;
       if (start) {
-        if (!historyMatches.length) return;
-        found.push(...historyMatches);
+        if (!historyEntries.length) return;
+        found.push(...historyEntries);
       } else {
         const openMatches = rankEntries(openEntries, words, fields);
         const closedMatches = rankEntries(closedEntries, words, fields);
-        found = [...openMatches, ...closedMatches, ...historyMatches];
+        found = [...openMatches, ...closedMatches, ...historyEntries];
       }
       selected = Math.min(selected, Math.max(0, found.length - 1));
       const next = found.slice(start).map(row);
@@ -1137,18 +1137,8 @@ const views = {
       if (current !== mine) return;
       // Only the latest text needs another database query after a burst.
       if (q !== input.value.trim()) return refreshHistory();
-      const seen = new Set([
-        ...openEntries.map((e) => e.tab.url).filter(Boolean),
-        ...closedEntries.map((e) => e.tab.url).filter(Boolean),
-      ]);
-      const next = [];
-      for (const item of visits) {
-        if (!item || !item.url || seen.has(item.url)) continue;
-        seen.add(item.url);
-        next.push({ kind: "history", item });
-      }
-      if (!next.length) return;
-      historyEntries = next;
+      if (!visits.length) return;
+      historyEntries = visits.map(item => ({ kind: "history", item }));
       draw(true);
     };
     input.addEventListener("input", () => {
