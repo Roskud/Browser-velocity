@@ -1372,3 +1372,27 @@ test("hidden downloads stop polling and catch up once on return", async ({ page 
   expect(await calls()).toBe(before + 1);
   expect(errors).toEqual([]);
 });
+
+test("performance waits for slow samples and resumes immediately when shown", async ({ page }) => {
+  await page.clock.install();
+  const errors = await open(page, "performance");
+  await expect(page.locator(".tile").first()).toBeVisible();
+  await page.evaluate(() => {
+    const fixtures = window.__mock.fixtures;
+    fixtures["perf.snapshot"] = { __delay: 4500, __data: fixtures["perf.snapshot"] };
+  });
+  await page.clock.runFor(6500);
+  expect(await count(page, "perf.snapshot")).toBe(2);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(6000);
+  expect(await count(page, "perf.snapshot")).toBe(2);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(await count(page, "perf.snapshot")).toBe(3);
+  expect(errors).toEqual([]);
+});

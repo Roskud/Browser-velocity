@@ -746,3 +746,39 @@ export function pickTextFile(accept) {
     }
   });
 }
+
+// Schedule the next sample only after this one settles. Coalesce requests
+// during a slow sample, including a return from a hidden tab.
+export function pollWhileVisible(sample, delay) {
+  let timer = 0;
+  let running = false;
+  let queued = false;
+  let stopped = false;
+
+  async function refresh() {
+    clearTimeout(timer);
+    if (stopped || document.hidden) return;
+    if (running) {
+      queued = true;
+      return;
+    }
+    running = true;
+    queued = false;
+    try {
+      await sample();
+    } finally {
+      running = false;
+      if (!stopped && !document.hidden) timer = setTimeout(refresh, queued ? 0 : delay);
+    }
+  }
+
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", refresh);
+  }
+
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
+  return { refresh, stop };
+}

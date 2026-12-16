@@ -11,7 +11,7 @@ import { call } from "../lib/bridge.js";
 import { h, mount } from "../lib/dom.js";
 import { t, tn, has } from "../lib/i18n.js";
 import { formatBytes, formatDuration, formatMs, formatNumber } from "../lib/format.js";
-import { initPage, section, showError } from "../lib/page.js";
+import { pollWhileVisible, initPage, section, showError } from "../lib/page.js";
 
 await initPage("page.performance");
 
@@ -199,7 +199,7 @@ async function unload(id) {
   } catch (error) {
     showError(error);
   }
-  refresh();
+  samples.refresh();
 }
 
 /** The graphics: the acceleration as set and as the engine runs, its
@@ -400,28 +400,16 @@ function update(snapshot, tabs) {
   counters.db.set(formatNumber(snapshot.database.jobs), t("perf.db.detail", { max: formatMs(snapshot.database.max_micros / 1000) }));
 }
 
-// Refreshes may overlap when the host is slow: only the latest answer is
-// shown, never an older one after it.
-let latest = 0;
 let built = false;
-
-async function refresh() {
-  const mine = ++latest;
+const samples = pollWhileVisible(async () => {
   try {
     const [snapshot, tabs] = await Promise.all([call("perf.snapshot"), call("tabs.list")]);
-    if (mine !== latest) return;
     if (!built) {
       build();
       built = true;
     }
     update(snapshot, tabs);
   } catch (error) {
-    if (mine === latest) showError(error);
+    showError(error);
   }
-}
-
-await refresh();
-// Refresh while the page is visible; an inactive tab costs nothing.
-setInterval(() => {
-  if (!document.hidden) refresh();
 }, 3000);

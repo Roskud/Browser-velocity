@@ -4,7 +4,7 @@ import { call, send, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce, queryParam, brandLogo, hueOf } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
 import { applyUi } from "../lib/appearance.js";
-import { initPage, openUrl, dialog, toggle, select, notice, showError, errorText, toast, withContextMenu } from "../lib/page.js";
+import { pollWhileVisible, initPage, openUrl, dialog, toggle, select, notice, showError, errorText, toast, withContextMenu } from "../lib/page.js";
 
 const info = await initPage("page.newtab");
 const app = document.getElementById("app");
@@ -406,7 +406,7 @@ const WIDGETS = ["weather", "rates", "system", "note"];
 const NOTE_MAX = 2000;
 const widgetsRow = h("div.nt-widgets", { attrs: { "aria-label": t("widgets.label") } });
 let widgetConfig = { widgets: [], city: "", note: "", currency: "USD", currencies: [] };
-let systemTimer = 0;
+let systemPoll = null;
 
 /** The look and words of a WMO weather code. */
 function weatherKind(code, day) {
@@ -509,11 +509,7 @@ function systemCard() {
       total ? meter(t("widgets.memory"), (used / total) * 100, t("widgets.memory_value", { used: gb(used), total: gb(total) })) : null
     );
   };
-  update();
-  // Every two seconds while the page is looked at.
-  systemTimer = setInterval(() => {
-    if (document.visibilityState === "visible") update();
-  }, 2000);
+  systemPoll = pollWhileVisible(update, 2000);
   return card;
 }
 
@@ -625,8 +621,8 @@ function noteCard() {
 }
 
 function renderWidgets() {
-  clearInterval(systemTimer);
-  systemTimer = 0;
+  systemPoll?.stop();
+  systemPoll = null;
   const cards = { weather: weatherCard, rates: ratesCard, system: systemCard, note: noteCard };
   const shown = widgetConfig.widgets.filter((id) => cards[id]);
   widgetsRow.classList.toggle("hidden", shown.length === 0);
