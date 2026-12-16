@@ -164,6 +164,32 @@ pub struct CheckResult {
     pub error: Option<String>,
 }
 
+/// The history dialog needs only the public result columns. Keep rounding
+/// identical to Math.round on nonnegative timings and exclude failed checks.
+pub fn check_history(checks: &[CheckResult]) -> serde_json::Value {
+    use serde_json::json;
+    let (mut ok, mut samples, mut sum) = (0usize, 0u64, 0u64);
+    let rows: Vec<_> = checks
+        .iter()
+        .map(|check| {
+            if check.ok {
+                ok += 1;
+                if let Some(ms) = check.latency_ms {
+                    sum += u64::from(ms);
+                    samples += 1;
+                }
+            }
+            json!({
+                "checked_at": check.checked_at, "ok": check.ok, "status": check.status,
+                "latency_ms": check.latency_ms, "external_ip": check.external_ip,
+                "country": check.country, "error": check.error,
+            })
+        })
+        .collect();
+    let average = (sum + samples / 2).checked_div(samples);
+    json!({ "checks": rows, "ok": ok, "average": average })
+}
+
 impl CheckResult {
     pub fn failed(status: CheckStatus, error: impl Into<String>, total_ms: u32) -> CheckResult {
         CheckResult {
@@ -561,6 +587,25 @@ pub fn hysteria2_notes(config: &super::hysteria2::Hysteria2Config) -> Vec<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_summary_ignores_failed_and_absent_timings_and_rounds_halves_up() {
+        let mut failed = CheckResult::failed(CheckStatus::Timeout, "timeout", 100);
+        failed.latency_ms = Some(999);
+        let mut empty = failed.clone();
+        empty.ok = true;
+        empty.latency_ms = None;
+        assert!(check_history(&[failed.clone(), empty.clone()])["average"].is_null());
+        let mut first = empty.clone();
+        first.latency_ms = Some(20);
+        let mut last = empty.clone();
+        last.latency_ms = Some(21);
+        let report = check_history(&[first, failed, empty, last]);
+        assert_eq!(report["average"], 21);
+        assert_eq!(report["ok"], 3);
+        assert_eq!(report["checks"].as_array().unwrap().len(), 4);
+        assert!(report["checks"][0].get("source").is_none());
+    }
 
     fn input(host: &str, port: u32) -> ProxyInput {
         ProxyInput {

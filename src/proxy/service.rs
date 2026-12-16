@@ -1566,21 +1566,40 @@ impl ProxyService {
         let status = self.shared.router.status();
         let traffic = self.shared.router.traffic();
         let (label, state) = self.default_label(settings, &status);
+        // Index subscription membership while visiting the profiles once.
+        #[derive(Default)]
+        struct Members {
+            ids: Vec<i64>,
+            missing: Vec<i64>,
+        }
+        let mut membership: HashMap<i64, Members> = HashMap::new();
         let proxies: Vec<Value> = self
             .profiles
             .iter()
             .map(|profile| {
+                if let Some(subscription) = profile.subscription_id {
+                    let members = membership.entry(subscription).or_default();
+                    members.ids.push(profile.id);
+                    if profile.subscription_missing {
+                        members.missing.push(profile.id);
+                    }
+                }
                 let mut value = serde_json::to_value(profile).unwrap_or(Value::Null);
                 let totals = traffic
                     .get(&Via::Proxy(profile.id))
                     .copied()
                     .unwrap_or_default();
                 if let Some(object) = value.as_object_mut() {
-                    object.insert("down".into(), status.down.contains(&profile.id).into());
-                    object.insert(
-                        "error".into(),
-                        self.shared.router.proxy_error(profile.id).into(),
-                    );
+                    // Router::status returns sorted ids. Only a down proxy
+                    // can have an error to fetch under the health lock.
+                    let down = status.down.binary_search(&profile.id).is_ok();
+                    object.insert("down".into(), down.into());
+                    let error = if down {
+                        self.shared.router.proxy_error(profile.id)
+                    } else {
+                        None
+                    };
+                    object.insert("error".into(), error.into());
                     object.insert(
                         "password_unreadable".into(),
                         self.unusable.contains(&profile.id).into(),
@@ -1589,7 +1608,11 @@ impl ProxyService {
                         "checking".into(),
                         self.checking.contains(&profile.id).into(),
                     );
-                    let upstream = self.upstream(profile.id);
+                    let upstream = if profile.kind.is_key() {
+                        self.upstream(profile.id)
+                    } else {
+                        None
+                    };
                     let notes = match upstream.as_deref() {
                         Some(Upstream {
                             vless: Some(config),
@@ -1660,6 +1683,9 @@ impl ProxyService {
                 .map(|subscription| {
                     let mut value = serde_json::to_value(subscription).unwrap_or(Value::Null);
                     if let Some(object) = value.as_object_mut() {
+                        let members = membership.remove(&subscription.id).unwrap_or_default();
+                        object.insert("key_ids".into(), json!(members.ids));
+                        object.insert("missing_ids".into(), json!(members.missing));
                         object.insert(
                             "refreshing".into(),
                             self.refreshing.contains(&subscription.id).into(),
@@ -1871,6 +1897,51 @@ mod tests {
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert_eq!(data["favorites"].as_array().unwrap().len(), 19);
         assert_eq!(data["others"], json!([]));
+    }
+
+    #[test]
+    fn subscription_membership_and_missing_keys_follow_profile_order() {
+        let mut fx = fixture();
+        for port in 8110..8114 {
+            fx.add_proxy(ProxyKind::Http, port, None);
+        }
+        fx.service.profiles = fx.db.call(|conn| store::list(conn)).unwrap();
+        for (i, p) in fx.service.profiles.iter_mut().enumerate() {
+            p.id = 10 + i as i64;
+            p.subscription_id = [Some(1), None, Some(2), Some(1)][i];
+            p.subscription_missing = i >= 2;
+        }
+        fx.service.subscriptions = (1..=3)
+            .map(|id| crate::proxy::subscriptions::Subscription {
+                id,
+                title: format!("Group {id}"),
+                host: "example.org".into(),
+                group: String::new(),
+                auto_update: false,
+                interval_hours: 1,
+                upload: None,
+                download: None,
+                total: None,
+                expire: Some(12345),
+                updated_at: None,
+                attempted_at: None,
+                last_error: None,
+                created_at: 1,
+                keys: 0,
+                missing: 0,
+            })
+            .collect();
+        let state = fx.service.state(&fx.settings);
+        let subs = &state["subscriptions"];
+        assert_eq!(subs[0]["key_ids"], json!([10, 13]));
+        assert_eq!(subs[0]["missing_ids"], json!([13]));
+        assert_eq!(subs[1]["missing_ids"], json!([12]));
+        assert_eq!(subs[2]["key_ids"], json!([]));
+        let quick = fx
+            .service
+            .quick_state(&fx.settings, Value::Null, Value::Null);
+        assert_eq!(quick["others"][0]["expire"], 12345);
+        assert!(quick["others"][1]["expire"].is_null());
     }
 
     #[test]

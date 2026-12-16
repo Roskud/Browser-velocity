@@ -42,6 +42,8 @@ const KINDS = [
 const DEFAULT_PORT = { http: 8080, https: 443, socks5: 1080 };
 
 let state = null;
+let profilesById = new Map();
+let subscriptionsById = new Map();
 let current = ["proxies", "rules", "rotation", "safety", "tools"].includes(info.section)
   ? info.section
   : "proxies";
@@ -71,7 +73,7 @@ mount(document.getElementById("app"), nav.node, h("div.main", main));
 // ---------------------------------------------------------------- helpers --
 
 function proxyById(id) {
-  return state.proxies.find((proxy) => proxy.id === id) || null;
+  return profilesById.get(id) || null;
 }
 
 function endpoint(proxy) {
@@ -265,16 +267,14 @@ function historyButton(proxy, content) {
 }
 
 async function showHistory(proxy) {
-  let checks;
+  let report;
   try {
-    checks = await call("proxy.history", { id: proxy.id });
+    report = await call("proxy.history", { id: proxy.id, summary: true });
   } catch (error) {
     showError(error);
     return;
   }
-  const ok = checks.filter((check) => check.ok).length;
-  const latencies = checks.filter((check) => check.ok && typeof check.latency_ms === "number").map((check) => check.latency_ms);
-  const average = latencies.length ? Math.round(latencies.reduce((sum, ms) => sum + ms, 0) / latencies.length) : null;
+  const { checks, ok, average } = report;
   await dialog({
     title: t("pm.history.title", { name: proxy.name }),
     iconName: "history",
@@ -568,7 +568,7 @@ function renderBulkBar() {
 // allowance and the expiry is shown with it and beside each of its keys.
 
 function subscriptionById(id) {
-  return (state.subscriptions || []).find((subscription) => subscription.id === id) || null;
+  return subscriptionsById.get(id) || null;
 }
 
 /** How long a subscription has left: `{ text, short, level }`, or null when it never runs out. */
@@ -640,7 +640,7 @@ async function refreshSubscription(subscription) {
 
 async function deleteSubscription(subscription, withKeys) {
   const name = subscription.title || subscription.host;
-  const keys = state.proxies.filter((proxy) => proxy.subscription_id === subscription.id).map((proxy) => proxy.id);
+  const keys = subscription.key_ids;
   if (withKeys && keys.length) {
     // Through the dialog that looks after the rules of the keys.
     const before = state.proxies.length;
@@ -687,7 +687,7 @@ function subscriptionCard(subscription) {
     { label: t("pm.sub.delete"), icon: "close", action: "sub-delete", onclick: () => deleteSubscription(subscription, false) },
     { label: t("pm.sub.delete_with_keys"), icon: "trash", action: "sub-delete-keys", onclick: () => deleteSubscription(subscription, true) },
   ]);
-  const missing = state.proxies.filter((proxy) => proxy.subscription_id === subscription.id && proxy.subscription_missing);
+  const missing = subscription.missing_ids;
   return h(
     "div.sub-card",
     { class: left ? left.level : "", dataset: { subscriptionId: subscription.id } },
@@ -709,7 +709,7 @@ function subscriptionCard(subscription) {
       ? notice(
           "warn",
           tn("pm.sub.missing", missing.length),
-          h("button.btn.small", { attrs: { "data-action": "sub-remove-missing" }, onclick: () => removeProxies(missing.map((proxy) => proxy.id)) }, t("pm.sub.remove_missing"))
+          h("button.btn.small", { attrs: { "data-action": "sub-remove-missing" }, onclick: () => removeProxies(missing) }, t("pm.sub.remove_missing"))
         )
       : null
   );
@@ -2993,6 +2993,8 @@ function reload() {
       try {
         const next = await call("proxy.state");
         if (!dirty) {
+          profilesById = new Map(next.proxies.map(p => [p.id, p]));
+          subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
           state = next;
           render();
         }

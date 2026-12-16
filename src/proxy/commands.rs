@@ -686,12 +686,14 @@ pub fn handle(
                 id: i64,
             }
             let history = parse!(History);
+            let summary = raw.get("summary").and_then(Value::as_bool) == Some(true);
             core.db_reply(responder, move |conn| {
-                Ok(json!(store::checks(
-                    conn,
-                    history.id,
-                    store::CHECK_HISTORY
-                )?))
+                let checks = store::checks(conn, history.id, store::CHECK_HISTORY)?;
+                Ok(if summary {
+                    super::model::check_history(&checks)
+                } else {
+                    json!(checks)
+                })
             });
             None
         }

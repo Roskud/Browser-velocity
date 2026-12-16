@@ -1118,15 +1118,15 @@ test("in Russian, numbers carry Russian units and the table fits a narrow window
 test("the result of a check opens the proxy's check history", async ({ page }) => {
   const now = Date.now();
   const errors = await open(page, {
-    "proxy.history": [
+    "proxy.history": { ok: 2, average: 100, checks: [
       { checked_at: now - 60000, ok: true, status: "ok", latency_ms: 80, external_ip: "203.0.113.10", country: "DE", error: null },
       { checked_at: now - 3600000, ok: false, status: "auth_failed", latency_ms: null, external_ip: null, country: null, error: "rejected" },
       { checked_at: now - 7200000, ok: true, status: "ok", latency_ms: 120, external_ip: "203.0.113.10", country: null, error: null },
-    ],
+    ] },
   });
   const row = page.locator("tbody tr", { hasText: "Frankfurt 1" });
   await row.locator('[data-action="history"]').first().click();
-  expect(await page.evaluate(() => window.__mock.last("proxy.history"))).toEqual({ id: 7 });
+  expect(await page.evaluate(() => window.__mock.last("proxy.history"))).toEqual({ id: 7, summary: true });
   const box = page.locator(".dialog");
   await expect(box).toContainText("Check history — Frankfurt 1");
   await expect(box).toContainText("Succeeded: 2 of 3, average latency 100 ms");
@@ -1214,7 +1214,7 @@ function subscriptionState({ expireIn = 2 * 86_400_000 + 5 * 3_600_000 + 600_000
       id: 1, title: "3ALUPA VPN", host: "subs.example", group: "", auto_update: true, interval_hours: 1,
       upload: 0, download: 271_795_136, total: 0, expire: Math.floor((Date.now() + expireIn) / 1000),
       updated_at: Date.now() - 300_000, attempted_at: Date.now() - 300_000, last_error: lastError, created_at: 1,
-      keys: 2, missing: missing ? 1 : 0, refreshing: false,
+      keys: 2, missing: missing ? 1 : 0, refreshing: false, key_ids: [12, 13], missing_ids: missing ? [13] : [],
     },
   ];
   return state;
