@@ -9679,6 +9679,10 @@ fn step_site_volume(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         DEFAULT_CONTEXT,
     );
     let inherited = win.strip.get(second).map(|t| t.volume);
+    let url = test.server.url("/page2");
+    let lazy = win.add_unloaded_tab(core, &url, "", DEFAULT_CONTEXT);
+    let restored = win.strip.get(lazy).map(|t| t.volume);
+    win.close_tab(core, lazy);
     win.set_tab_volume(core, second, 100);
     let forgotten = !core.site_volume.contains_key(&host);
     win.close_tab(core, second);
@@ -9692,6 +9696,9 @@ fn step_site_volume(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail(format!(
             "the site's next tab opened at {inherited:?}, not 150%"
         ));
+    }
+    if restored != Some(150) {
+        return Poll::Fail(format!("restored tab volume was {restored:?}, not 150%"));
     }
     if !forgotten {
         return Poll::Fail("100% was kept for the site instead of forgetting it".into());

@@ -1255,6 +1255,21 @@ impl BrowserWindow {
 
     // ----------------------------------------------------------------- tabs --
 
+    fn tab_for_site(&mut self, core: &Core, display_url: &str) -> Tab {
+        let mut tab = Tab::new(self.strip.allocate_id(), display_url);
+        if let Some(icon) = core.favicon_for_url(display_url) {
+            tab.favicon = Some(icon.clone());
+        }
+        // A site opens at the zoom and the volume chosen for it - set here:
+        // the tab starts with its address, so no change of site follows.
+        let host = navigation::host_of(display_url);
+        if let Some(zoom) = core.site_zoom.get(&host) {
+            tab.zoom = *zoom;
+        }
+        tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
+        tab
+    }
+
     /// Adds a tab that loads only when it is first shown: no WebView is made
     /// for it now (a restored session can hold dozens).
     pub fn add_unloaded_tab(
@@ -1264,14 +1279,11 @@ impl BrowserWindow {
         title: &str,
         context: &str,
     ) -> TabId {
-        let id = self.strip.allocate_id();
-        let mut tab = Tab::new(id, display_url);
+        let mut tab = self.tab_for_site(core, display_url);
+        let id = tab.id;
         tab.context = context.to_string();
         if !title.is_empty() {
             tab.title = title.to_string();
-        }
-        if let Some(icon) = core.favicon_for_url(display_url) {
-            tab.favicon = Some(icon.clone());
         }
         self.strip.insert(tab, InsertAt::End, false);
         self.dirty = true;
@@ -1290,21 +1302,11 @@ impl BrowserWindow {
         opener: Option<TabId>,
         context: &str,
     ) -> TabId {
-        let id = self.strip.allocate_id();
-        let mut tab = Tab::new(id, display_url);
+        let mut tab = self.tab_for_site(core, display_url);
+        let id = tab.id;
         tab.opener = opener;
         tab.context = context.to_string();
         tab.last_active_ms = now_ms();
-        if let Some(icon) = core.favicon_for_url(display_url) {
-            tab.favicon = Some(icon.clone());
-        }
-        // A site opens at the zoom and the volume chosen for it - set here:
-        // the tab starts with its address, so no change of site follows.
-        let host = navigation::host_of(display_url);
-        if let Some(zoom) = core.site_zoom.get(&host) {
-            tab.zoom = *zoom;
-        }
-        tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
         self.strip.insert(tab, at, false);
         core.metrics.count_tab_created();
         if activate {
@@ -1327,18 +1329,12 @@ impl BrowserWindow {
         opener: TabId,
     ) -> TabId {
         let context = self.context_of(Some(opener));
-        let id = self.strip.allocate_id();
-        let mut tab = Tab::new(id, display_url);
+        let mut tab = self.tab_for_site(core, display_url);
+        let id = tab.id;
         tab.opener = Some(opener);
         tab.context = context;
         tab.last_active_ms = now_ms();
-        if let Some(icon) = core.favicon_for_url(display_url) {
-            tab.favicon = Some(icon.clone());
-        }
-        let host = navigation::host_of(display_url);
-        let zoom = core.site_zoom.get(&host).copied().unwrap_or(1.0);
-        tab.zoom = zoom;
-        tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
+        let zoom = tab.zoom;
         self.strip.insert(tab, InsertAt::AfterOpener(opener), false);
         core.metrics.count_tab_created();
         core.view_windows.insert(view.id, self.window.id());
