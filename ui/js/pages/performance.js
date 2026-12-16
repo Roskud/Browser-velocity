@@ -264,13 +264,11 @@ function updateMemory(memory) {
   memoryNote.classList.toggle("is-short", !!memory.short);
 }
 
-function update(snapshot, tabs) {
+function update(snapshot) {
   const engine = snapshot.engine_processes || [];
   updateGraphics(snapshot.gpu, engine);
   const engineMemory = engine.reduce((sum, process) => sum + (process.working_set || 0), 0);
-  const live = tabs.tabs.filter((tab) => tab.state === "live").length;
-  const asleep = tabs.tabs.filter((tab) => tab.state === "sleeping").length;
-  const unloaded = tabs.tabs.filter((tab) => tab.state === "unloaded").length;
+  const { rows, live, asleep, unloaded } = snapshot.tab_report;
 
   tiles.uptime.set(formatDuration(snapshot.uptime_ms / 1000));
   tiles.host.set(
@@ -278,7 +276,7 @@ function update(snapshot, tabs) {
     snapshot.process ? t("perf.private", { size: formatBytes(snapshot.process.private_bytes) }) : ""
   );
   tiles.engine.set(engine.length ? formatBytes(engineMemory) : "–", tn("perf.processes", engine.length));
-  tiles.tabs.set(String(tabs.tabs.length), t("perf.tabs.detail", { live, asleep, unloaded }));
+  tiles.tabs.set(String(snapshot.tabs), t("perf.tabs.detail", { live, asleep, unloaded }));
   updateMemory(snapshot.system_memory);
 
   // Start-up milestones, on one scale: the latest is the whole bar.
@@ -328,7 +326,7 @@ function update(snapshot, tabs) {
   syncRows(
     tabBody,
     tabRows,
-    tabs.tabs,
+    rows,
     (tab) => tab.id,
     () => {
       const title = h("div.cell-main");
@@ -344,11 +342,10 @@ function update(snapshot, tabs) {
       setText(row.address, tab.url);
       setTitle(row.address, tab.url);
       setText(row.state, named("perf.state", tab.state));
-      const unloadable = tab.id !== tabs.active && tab.state !== "unloaded";
-      if (unloadable && !row.button) {
+      if (tab.can_unload && !row.button) {
         row.button = h("button.btn.small", { text: t("perf.unload"), title: t("perf.unload.hint"), onclick: () => unload(tab.id) });
         row.action.appendChild(row.button);
-      } else if (!unloadable && row.button) {
+      } else if (!tab.can_unload && row.button) {
         row.button.remove();
         row.button = null;
       }
@@ -403,12 +400,12 @@ function update(snapshot, tabs) {
 let built = false;
 const samples = pollWhileVisible(async () => {
   try {
-    const [snapshot, tabs] = await Promise.all([call("perf.snapshot"), call("tabs.list")]);
+    const snapshot = await call("perf.snapshot");
     if (!built) {
       build();
       built = true;
     }
-    update(snapshot, tabs);
+    update(snapshot);
   } catch (error) {
     showError(error);
   }

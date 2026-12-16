@@ -612,12 +612,15 @@ test("performance: the rows follow the measurements", async ({ page }) => {
   // A process ends, another starts; the tabs change state.
   snapshot.engine_processes = snapshot.engine_processes.filter((process) => process.kind !== "gpu");
   snapshot.engine_processes.push({ pid: 4242, name: "msedgewebview2.exe", kind: "utility", cpu_ms: 5, private_bytes: 1048576, working_set: 2097152 });
-  const tabs = clone(defaults["tabs.list"]);
-  tabs.tabs[0].state = "unloaded";
-  await page.evaluate(({ snapshot, tabs }) => {
+  snapshot.tab_report.rows[0].state = "unloaded";
+  snapshot.tab_report.rows[0].can_unload = false;
+  snapshot.tab_report.live--;
+  snapshot.tab_report.unloaded++;
+  // A running download can also make a live tab unavailable for unloading.
+  snapshot.tab_report.rows[2].can_unload = false;
+  await page.evaluate((snapshot) => {
     window.__mock.fixtures["perf.snapshot"] = snapshot;
-    window.__mock.fixtures["tabs.list"] = tabs;
-  }, { snapshot, tabs });
+  }, snapshot);
   const rows = page.locator(".table").first().locator("tbody tr");
   await expect(rows.nth(3)).toContainText("4242", { timeout: 6000 });
   await expect(rows).toHaveCount(4);
@@ -625,6 +628,9 @@ test("performance: the rows follow the measurements", async ({ page }) => {
   // An unloaded tab offers no "Unload".
   await expect(page.locator(".perf-tabs tbody tr").first()).toContainText("Unloaded");
   await expect(page.locator(".perf-tabs tbody tr").first().getByRole("button")).toHaveCount(0);
+  await expect(page.locator(".perf-tabs tbody tr").nth(2).getByRole("button")).toHaveCount(0);
+  await expect(page.locator(".tile", { hasText: "2 active" })).toContainText("2 unloaded");
+  expect(await count(page, "tabs.list")).toBe(0);
   expect(errors).toEqual([]);
 });
 

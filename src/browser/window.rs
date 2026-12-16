@@ -1600,18 +1600,31 @@ impl BrowserWindow {
         self.tab_changed();
     }
 
+    /// Recheck at click time as a call or download can start between samples.
+    pub(crate) fn can_discard_tab(&self, tab: &Tab) -> bool {
+        self.strip.active_id() != Some(tab.id)
+            && !tab.audible
+            && !matches!(
+                tab.input_check,
+                InputCheck::Unsaved | InputCheck::Pending { .. }
+            )
+            && !self.nav.get(&tab.id).is_some_and(|meta| meta.media_capture)
+            && self
+                .views
+                .get(&tab.id)
+                .is_some_and(|view| !view_has_downloads(view))
+    }
+
     /// Unloads a background tab's WebView; it reloads when activated.
     pub fn discard_tab(&mut self, core: &mut Core, id: TabId) -> bool {
         if core.memory_short {
             self.drop_spare_view();
         }
-        if self.strip.active_id() == Some(id) {
-            return false;
-        }
-        let Some(view) = self.views.get(&id) else {
-            return false;
-        };
-        if view_has_downloads(view) {
+        if !self
+            .strip
+            .get(id)
+            .is_some_and(|tab| self.can_discard_tab(tab))
+        {
             return false;
         }
         self.remove_view(id);

@@ -337,6 +337,10 @@ const defaults = {
   "bookmarks.search": [{ id: 20, parent_id: 11, position: 0, is_folder: false, title: "Tracker", url: "https://tracker.example/", created_at: 1 }],
   "bookmarks.export": { html: "<!DOCTYPE NETSCAPE-Bookmark-file-1>" },
   "perf.snapshot": {
+    tab_report: {
+      live: 3, asleep: 0, unloaded: 1,
+      rows: snapshot.tabs.map(({ id, title, url, state }) => ({ id, title, url, state, can_unload: id === 1 || id === 3 })),
+    },
     uptime_ms: 754000,
     startup: [
       { name: "storage_ready", at_ms: 11 }, { name: "window_visible", at_ms: 41 }, { name: "chrome_view_created", at_ms: 357 },

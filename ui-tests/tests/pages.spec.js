@@ -870,6 +870,9 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   await expect(page.locator("th", { hasText: "Private" })).toHaveAttribute("title", "Memory that belongs to this process alone");
   await page.locator(".table").nth(1).getByRole("button", { name: "Unload" }).first().click();
   expect(await last(page, "tabs.discard")).toEqual({ id: 1 });
+  await expect.poll(() => count(page, "perf.snapshot")).toBeGreaterThan(1);
+  expect(await count(page, "tabs.list")).toBe(0);
+  await expect(page.locator(".perf-tabs tbody tr").nth(1).getByRole("button")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -897,9 +900,12 @@ test("performance: the memory of the system, and what a shortage of it did", asy
 
 test("performance: Russian units, and a long address does not widen the page", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 700 });
-  const tabs = JSON.parse(JSON.stringify(defaults["tabs.list"]));
-  tabs.tabs.push({ id: 9, title: "", url: "https://example.com/" + "a".repeat(400), state: "live", context: "default" });
-  const errors = await open(page, "performance", { "tabs.list": tabs }, "ru");
+  const snapshot = JSON.parse(JSON.stringify(defaults["perf.snapshot"]));
+  snapshot.tab_report.rows.push({ id: 9, title: "", url: "https://example.com/" + "a".repeat(400), state: "live", can_unload: true });
+  snapshot.tab_report.live++;
+  snapshot.tabs++;
+  const errors = await open(page, "performance", { "perf.snapshot": snapshot }, "ru");
+  await expect(page.locator(".perf-tabs tbody tr")).toHaveCount(5);
   await expect(page.locator(".mark", { hasText: "Панель инструментов готова" })).toContainText("644 мс");
   await expect(page.locator(".content")).not.toContainText(/\d\s(ms|MB|KB)\b/);
   const overflow = await page.evaluate(() => {
