@@ -492,61 +492,152 @@ pub struct KeysOutcome {
     pub all_ids: Vec<i64>,
 }
 
-/// Stores VPN keys as profiles, in one transaction.
-///
-/// A server is one profile: a key for an address that already has a profile
-/// of the same protocol replaces that profile's link (a subscription fetched
-/// again brings the current keys), and its name if the link carries one.
+/// Manually pasted keys never take ownership of a subscription's profiles.
 pub fn save_keys(
     conn: &mut Connection,
     vault: &dyn SecretVault,
     keys: &[super::keys::ServerKey],
     group: &str,
 ) -> Result<KeysOutcome> {
-    let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
     let tx = conn.transaction()?;
+    let outcome = save_keys_in(&tx, vault, &keys.iter().collect::<Vec<_>>(), group, None)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+pub(super) fn key_name(key: &super::keys::ServerKey) -> String {
+    if key.name().is_empty() {
+        super::model::format_endpoint(key.host(), key.port())
+    } else {
+        key.name().chars().take(super::model::MAX_NAME).collect()
+    }
+}
+
+/// A host and port can serve many independent profiles. Reserve exact
+/// matches before any updates, even when the server reordered the list.
+/// Never guess which of several unrelated profiles should inherit a rule.
+pub(super) fn save_keys_in(
+    tx: &rusqlite::Transaction<'_>,
+    vault: &dyn SecretVault,
+    keys: &[&super::keys::ServerKey],
+    group: &str,
+    subscription: Option<i64>,
+) -> Result<KeysOutcome> {
+    use std::collections::{HashMap, HashSet};
+    struct Candidate {
+        id: i64,
+        name: String,
+        link: Option<Secret>,
+    }
+    let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
     let mut outcome = KeysOutcome::default();
-    for key in keys {
-        let kind = key.kind();
-        let text = key.link();
-        let secret = Secret::new(text.clone());
-        let name: String = if key.name().is_empty() {
-            super::model::format_endpoint(key.host(), key.port())
-        } else {
-            key.name().chars().take(super::model::MAX_NAME).collect()
+    let mut links = Vec::new();
+    let mut positions = HashMap::<_, Vec<usize>>::new();
+    let mut seen = HashSet::new();
+    for &key in keys {
+        let link = Secret::new(key.link());
+        // Only a transient digest is needed to collapse exact duplicate lines.
+        let digest = ring::digest::digest(&ring::digest::SHA256, link.expose().as_bytes());
+        // VLESS stores the label in the profile, outside its canonical URL.
+        // One subscription can intentionally label the same route twice.
+        let name = key_name(key);
+        if !seen.insert((digest.as_ref().to_vec(), name.clone())) {
+            outcome.existing += 1;
+            continue;
+        }
+        let endpoint = (
+            key.kind().as_str().to_string(),
+            key.host().to_string(),
+            key.port(),
+        );
+        positions.entry(endpoint).or_default().push(links.len());
+        links.push((key, link, name));
+    }
+    let mut existing = HashMap::<_, Vec<Candidate>>::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id,scheme,host,port,name,secret FROM proxies
+            WHERE subscription_id IS ?1 AND scheme IN ('vless','hysteria2') ORDER BY id",
+        )?;
+        let mut rows = stmt.query([subscription])?;
+        while let Some(row) = rows.next()? {
+            let endpoint = (
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?.clamp(0, 65535) as u16,
+            );
+            if !positions.contains_key(&endpoint) {
+                continue;
+            }
+            let link = row
+                .get::<_, Option<Vec<u8>>>(5)?
+                .and_then(|blob| vault.unprotect(&blob).ok());
+            existing.entry(endpoint).or_default().push(Candidate {
+                id: row.get(0)?,
+                name: row.get(4)?,
+                link,
+            });
+        }
+    }
+    let mut matches = vec![None; links.len()];
+    for (endpoint, indices) in positions {
+        let Some(mut rows) = existing.remove(&endpoint) else {
+            continue;
         };
-        match find_identity(&tx, kind, key.host(), key.port(), "")? {
-            Some(id) => {
-                let stored: Option<Vec<u8>> =
-                    tx.query_row("SELECT secret FROM proxies WHERE id = ?1", [id], |row| {
-                        row.get(0)
-                    })?;
-                let same = stored
-                    .and_then(|blob| vault.unprotect(&blob).ok())
-                    .is_some_and(|stored| stored.expose() == text);
-                outcome.all_ids.push(id);
-                if same {
-                    outcome.existing += 1;
+        let single = rows.len() == 1 && indices.len() == 1;
+        // A labelled match has priority over the same URL under another
+        // label. Still accept an unambiguous exact URL after a local rename.
+        for require_label in [true, false] {
+            for &i in &indices {
+                if matches[i].is_some() {
                     continue;
                 }
+                let mut candidates = rows.iter().enumerate().filter(|(_, r)| {
+                    r.link.as_ref() == Some(&links[i].1) && (!require_label || r.name == links[i].2)
+                });
+                if let Some((pos, _)) = candidates.next() {
+                    if candidates.next().is_none() {
+                        matches[i] = Some((rows.swap_remove(pos).id, true));
+                    }
+                }
+            }
+        }
+        for i in indices {
+            if matches[i].is_some() {
+                continue;
+            }
+            let mut candidates = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| single || r.name == links[i].2);
+            if let Some((pos, _)) = candidates.next() {
+                if candidates.next().is_none() {
+                    matches[i] = Some((rows.swap_remove(pos).id, false));
+                }
+            }
+        }
+    }
+    for ((key, secret, name), matched) in links.into_iter().zip(matches) {
+        let id = match matched {
+            Some((id, true)) => {
+                outcome.existing += 1;
+                outcome.all_ids.push(id);
+                continue;
+            }
+            Some((id, false)) => {
                 let blob = vault.protect(&secret).map_err(vault_error)?;
                 tx.execute(
-                    "UPDATE proxies SET secret = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id, blob, now_ms()],
+                    "UPDATE proxies SET secret=?2, updated_at=?3, last_check=NULL,
+                    name=COALESCE(?4,name) WHERE id=?1",
+                    params![id, blob, now_ms(), (!key.name().is_empty()).then_some(name)],
                 )?;
-                if !key.name().is_empty() {
-                    tx.execute(
-                        "UPDATE proxies SET name = ?2 WHERE id = ?1",
-                        params![id, name],
-                    )?;
-                }
                 outcome.updated += 1;
-                outcome.ids.push(id);
+                id
             }
             None => {
                 let draft = ProxyDraft {
                     name,
-                    kind,
+                    kind: key.kind(),
                     host: key.host().to_string(),
                     port: key.port(),
                     username: String::new(),
@@ -555,14 +646,13 @@ pub fn save_keys(
                     favorite: false,
                     notes: String::new(),
                 };
-                let id = insert(&tx, vault, &draft)?;
-                outcome.ids.push(id);
-                outcome.all_ids.push(id);
                 outcome.added += 1;
+                insert(tx, vault, &draft)?
             }
-        }
+        };
+        outcome.ids.push(id);
+        outcome.all_ids.push(id);
     }
-    tx.commit()?;
     Ok(outcome)
 }
 

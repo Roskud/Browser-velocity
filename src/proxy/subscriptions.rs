@@ -384,8 +384,13 @@ pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
-             SELECT subscription_id, scheme, host, port FROM proxies
-             WHERE id IN ({list}) AND subscription_id IS NOT NULL"
+             SELECT p.subscription_id,
+               CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
+                 WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
+                   AND sibling.host=p.host AND sibling.port=p.port AND sibling.id<>p.id)
+               THEN p.scheme || ':' || p.name ELSE p.scheme END,
+               p.host, p.port FROM proxies p
+             WHERE p.id IN ({list}) AND p.subscription_id IS NOT NULL"
         ),
         [],
     )?;
@@ -425,20 +430,35 @@ pub fn apply(
         record_failure(conn, id, "no_keys", now)?;
         return Ok(Err("no_keys"));
     }
-    let dropped = dropped(conn, id)?;
-    let wanted: Vec<ServerKey> = keys
+    // A refresh may finish after the user has deleted the subscription.
+    // Key writes and membership changes must commit together.
+    let tx = conn.transaction()?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM proxy_subscriptions WHERE id=?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(Err("not_found"));
+    }
+    let dropped = dropped(&tx, id)?;
+    let wanted: Vec<_> = keys
         .iter()
         .filter(|key| {
-            !dropped.contains(&(
-                key.kind().as_str().to_string(),
-                key.host().to_string(),
-                key.port(),
-            ))
+            if dropped.is_empty() {
+                return true;
+            }
+            let scheme = key.kind().as_str();
+            // Old exclusions cover a whole endpoint. New exclusions on
+            // shared endpoints identify the particular named profile.
+            !dropped.contains(&(scheme.to_string(), key.host().to_string(), key.port()))
+                && !dropped.contains(&(
+                    format!("{scheme}:{}", store::key_name(key)),
+                    key.host().to_string(),
+                    key.port(),
+                ))
         })
-        .cloned()
         .collect();
-    let outcome = store::save_keys(conn, vault, &wanted, group)?;
-    let tx = conn.transaction()?;
+    let outcome = store::save_keys_in(&tx, vault, &wanted, group, Some(id))?;
     let list = outcome
         .all_ids
         .iter()
@@ -550,6 +570,106 @@ mod tests {
         assert_eq!(source.url.expose(), URL);
         assert!(source.device);
         assert_eq!(source.group, "VPN");
+    }
+
+    #[test]
+    fn a_shared_endpoint_keeps_distinct_profiles_rules_and_subscription_owners() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let sub = remember(&conn, &vault, &new(), 1).unwrap();
+        let other = remember(
+            &conn,
+            &vault,
+            &NewSubscription {
+                url: "https://other.example/sub",
+                ..new()
+            },
+            1,
+        )
+        .unwrap();
+        let server = |uuid, name| vless("shared.example", 443, uuid, name);
+        let first = server(UUID_A, "One");
+        let second = server(UUID_B, "Two");
+        let update = |conn: &mut Connection, id, lines: &[&str]| {
+            apply(
+                conn,
+                &vault,
+                id,
+                &read(&lines.join("\n")),
+                0,
+                &meta(100),
+                "VPN",
+                2,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let report = update(&mut conn, sub, &[&first, &second, &first]);
+        assert_eq!((report.added, report.updated, report.existing), (2, 0, 1));
+        let id = |conn: &Connection, name: &str| {
+            store::list(conn)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.subscription_id == Some(sub) && p.name == name)
+                .unwrap()
+                .id
+        };
+        let one = id(&conn, "One");
+        let two = id(&conn, "Two");
+        store::insert_rule(
+            &conn,
+            &store::RuleInput {
+                pattern: "video.example".into(),
+                action: crate::proxy::rules::RuleAction::Proxy,
+                proxy_id: Some(two),
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(update(&mut conn, other, &[&first]).added, 1);
+        assert_eq!(update(&mut conn, sub, &[&second, &first]).existing, 2);
+        let renewed = server(UUID_A, "Two");
+        let report = update(&mut conn, sub, &[&renewed, &first]);
+        assert_eq!((report.updated, report.existing), (1, 1));
+        assert_eq!(id(&conn, "One"), one);
+        assert_eq!(id(&conn, "Two"), two);
+        store::delete(&conn, &[one]).unwrap();
+        let report = update(&mut conn, sub, &[&first, &renewed]);
+        assert_eq!((report.dropped, report.existing, report.missing), (1, 1, 0));
+        assert!(delete(&conn, &vault, sub).unwrap());
+        assert_eq!(store::list(&conn).unwrap().len(), 2);
+        assert_eq!(
+            store::get(&conn, two).unwrap().unwrap().subscription_id,
+            None
+        );
+        let rules = store::list_rules(&conn).unwrap();
+        assert!(rules[0].enabled);
+        assert_eq!(rules[0].proxy_id, Some(two));
+    }
+
+    #[test]
+    fn late_refresh_and_failed_membership_write_leave_no_orphan_keys() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let keys = read(&vless("test.example", 443, UUID_A, "test"));
+        conn.execute_batch(
+            "CREATE TRIGGER reject_membership BEFORE UPDATE OF subscription_id ON proxies
+            BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        )
+        .unwrap();
+        assert!(apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 2).is_err());
+        assert_eq!(store::count(&conn).unwrap(), 0);
+        delete(&conn, &vault, id).unwrap();
+        assert_eq!(
+            apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 3)
+                .unwrap()
+                .unwrap_err(),
+            "not_found"
+        );
+        assert_eq!(store::count(&conn).unwrap(), 0);
     }
 
     #[test]
