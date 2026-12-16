@@ -181,15 +181,22 @@ function hideTabCard() {
 }
 
 function renderTabIcon(node, tab) {
-  const signature = [tab.loading, tab.state, favicons.get(tab.id) || "", tab.url, tab.context].join("|");
-  if (node.dataset.iconSig === signature) return;
-  node.dataset.iconSig = signature;
+  const data = favicons.get(tab.id);
+  const { loading, state, url, context } = tab;
+  const label = tab.title || url;
+  // Keep the image reference off the DOM. Only a letter tile depends on the title.
+  const prev = node.parts.icon;
+  if (prev && prev.loading === loading && prev.state === state && prev.url === url &&
+      prev.context === context && prev.data === data &&
+      (prev.label === label || loading || state === "crashed" || url.startsWith("velocity://") ||
+        node.parts.iconBox.querySelector("img"))) return;
+  node.parts.icon = { loading, state, url, context, data, label };
   const box = node.parts.iconBox;
   let content;
   if (tab.loading) content = h("span.spinner");
   else if (tab.state === "crashed") content = icon("alert");
   else if (tab.url.startsWith("velocity://")) content = icon(internalIcon(tab.url));
-  else content = favicon(favicons.get(tab.id), tab.title || tab.url);
+  else content = favicon(data, label);
   mount(box, content, tab.context !== "default" ? h("span.tab-proxy-dot") : null);
 }
 
@@ -257,10 +264,12 @@ function renderTabs() {
     const active = tab.id === state.active;
     const cls = tabClasses(tab, active) + (tabTransitions.has(node) ? " settling" : "");
     if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
-    node.setAttribute("aria-selected", active ? "true" : "false");
+    const selected = String(active);
+    if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
     // Roving tabindex: only the active tab is in the Tab order, like
     // segmented() in lib/page.js - arrow keys move within the strip.
-    node.setAttribute("tabindex", active ? "0" : "-1");
+    const index = active ? "0" : "-1";
+    if (node.getAttribute("tabindex") !== index) node.setAttribute("tabindex", index);
     const title = tab.title || tab.url || t("chrome.new_tab");
     if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
     // The card says what the tab is (see tabCardWanted); no system tooltip

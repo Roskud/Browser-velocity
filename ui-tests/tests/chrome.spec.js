@@ -2369,3 +2369,25 @@ test("crowded tabs grow smoothly after a close and stay aligned on state refresh
   await expect(page.locator(".close-glide, .leaving")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("toolbar updates leave unchanged tabs alone and refresh fallback letters", async ({ page }) => {
+  const errors = await open(page);
+  const changes = await page.evaluate((model) => {
+    const observer = new MutationObserver(() => {});
+    observer.observe(document.querySelector("#tabs"), { attributes: true, childList: true, subtree: true });
+    model.nav.blocked++;
+    window.__mock.emit("state", model);
+    const count = observer.takeRecords().length;
+    observer.disconnect();
+    model.tabs[0].title = "Example";
+    model.active = 1;
+    window.__mock.emit("state", model);
+    return count;
+  }, snapshot);
+  expect.soft(changes).toBe(0);
+  const first = page.locator(".tab").first();
+  await expect(first).toHaveAttribute("aria-selected", "true");
+  await expect(first).toHaveAttribute("tabindex", "0");
+  await expect(first.locator(".letter")).toHaveText("E");
+  expect(errors).toEqual([]);
+});
