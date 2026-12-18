@@ -28,25 +28,23 @@ mount(
 );
 
 function swatches(colors, chosen, onPick) {
-  const node = h("div.swatches");
-  const draw = (active) =>
-    mount(
-      node,
-      colors.map((color) =>
-        h("button.swatch", {
-          class: color === active ? "active" : "",
-          style: { background: color },
-          attrs: { "aria-label": t("prof.color"), "aria-pressed": String(color === active) },
-          onclick: (event) => {
-            event.preventDefault();
-            draw(color);
-            onPick(color);
-          },
-        })
-      )
-    );
-  draw(chosen);
-  return node;
+  const buttons = colors.map((color) =>
+    h("button.swatch", {
+      class: color === chosen ? "active" : "",
+      style: { background: color },
+      attrs: { "aria-label": t("prof.color"), "aria-pressed": String(color === chosen) },
+      onclick: (event) => {
+        event.preventDefault();
+        for (const [index, button] of buttons.entries()) {
+          const active = colors[index] === color;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-pressed", String(active));
+        }
+        onPick(color);
+      },
+    })
+  );
+  return h("div.swatches", buttons);
 }
 
 function card(profile) {
@@ -111,7 +109,7 @@ async function editProfile(profile) {
     nameError.classList.add("hidden");
   });
   let color = profile ? profile.color : data.colors[0];
-  await dialog({
+  const saved = await dialog({
     title: t(profile ? "prof.edit" : "prof.new"),
     iconName: "user",
     build: () =>
@@ -144,7 +142,7 @@ async function editProfile(profile) {
       },
     ],
   });
-  await load();
+  if (saved === true) await load();
 }
 
 async function deleteProfile(profile) {

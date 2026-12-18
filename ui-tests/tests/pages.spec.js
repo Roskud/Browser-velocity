@@ -808,6 +808,54 @@ test("bookmarks: a folder shown empty still needs confirmation before deletion",
   expect(errors).toEqual([]);
 });
 
+test("profiles: a keyboard color selection keeps its focus", async ({ page }) => {
+  const profiles = defaults["profiles.list"];
+  const color = profiles.colors[1];
+  const errors = await open(page, "profiles", {
+    "profiles.list": { ...profiles, colors: [...profiles.colors, "#10b981"] },
+    "profiles.create": null,
+  });
+  await expect(page.locator(".profile-card.current")).toBeVisible();
+  await page.locator(".page-header .btn.primary").press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator("input")).toBeFocused();
+  await page.keyboard.type("Keyboard profile");
+  const swatches = dialog.locator(".swatch");
+  await page.keyboard.press("Tab");
+  await expect(swatches.nth(0)).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(swatches.nth(1)).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(swatches.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(swatches.nth(1)).toBeFocused();
+  expect(await count(page, "profiles.create")).toBe(0);
+  await page.keyboard.press("Tab");
+  await expect(swatches.nth(2)).toBeFocused();
+  await dialog.getByRole("button", { name: "Create" }).click();
+  expect(await last(page, "profiles.create")).toEqual({ name: "Keyboard profile", color });
+  expect(errors).toEqual([]);
+});
+
+test("profiles: dismissing an edit restores focus without reloading", async ({ page }) => {
+  const errors = await open(page, "profiles");
+  const edit = page.locator(".profile-card.current").getByTitle("Edit");
+  await edit.focus();
+  const listCalls = await count(page, "profiles.list");
+  for (const dismiss of ["Escape", "Cancel"]) {
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.locator("input")).toBeFocused();
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await dialog.getByRole("button", { name: "Cancel" }).press("Enter");
+    await expect(dialog).toHaveCount(0);
+    expect(await count(page, "profiles.list")).toBe(listCalls);
+    await expect(edit).toBeFocused();
+  }
+  expect(await count(page, "profiles.rename")).toBe(0);
+  expect(await count(page, "profiles.set_color")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("profiles: deleting needs the profile's name typed", async ({ page }) => {
   const errors = await open(page, "profiles", { "profiles.delete": null });
   await expect(page.locator(".profile-card")).toHaveCount(2);
