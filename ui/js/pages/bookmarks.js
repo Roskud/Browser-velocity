@@ -200,9 +200,7 @@ function itemRow(item) {
   const title = item.is_folder
     ? h("button.linkish.title", {
         text: rootName(item),
-        onclick: () => {
-          navigate(item.id);
-        },
+        onclick: (event) => navigate(item.id, event.currentTarget),
       })
     : link(item.url, item.title || item.url, "title");
   return h(
@@ -226,7 +224,10 @@ function itemRow(item) {
 
 const visibleRows = new Map();
 
-function render() {
+function render(focusFolder = false) {
+  const currentCrumb = '[aria-current="location"]';
+  const previous = crumbs.querySelector(currentCrumb);
+  const keepFolderFocus = previous && document.activeElement === previous;
   visibleRows.clear();
   // The other root is reached from the bar. Keep the return path visible.
   const path = view.path[0]?.id === 2 ? [{ id: 1 }, ...view.path] : view.path;
@@ -235,13 +236,15 @@ function render() {
     found
       ? h("span.muted", { text: tn("bm.results", found.length) })
       : path.map((node, index) => [
-          index ? h("span.sep", { text: "›" }) : null,
+          index ? h("span.sep", { text: "›", attrs: { "aria-hidden": "true" } }) : null,
           crumbTarget(
             node,
-            h("button.linkish", {
-              text: rootName(node),
-              onclick: () => navigate(node.id),
-            })
+            index === path.length - 1
+              ? h("strong", { text: rootName(node), tabIndex: -1, attrs: { "aria-current": "location" } })
+              : h("button.linkish", {
+                  text: rootName(node),
+                  onclick: (event) => navigate(node.id, event.currentTarget),
+                })
           ),
         ])
   );
@@ -272,6 +275,9 @@ function render() {
       if (again) again.focus();
     }
   }
+  if (focusFolder || keepFolderFocus) {
+    crumbs.querySelector(currentCrumb)?.focus({ preventScroll: !focusFolder });
+  }
 }
 
 async function runSearch() {
@@ -288,15 +294,15 @@ async function runSearch() {
   }
 }
 
-function navigate(id) {
+function navigate(id, trigger) {
   searchRevision++;
   search.value = "";
   found = null;
   folder = id;
-  return load();
+  return load(trigger);
 }
 
-async function load() {
+async function load(trigger = null) {
   const revision = ++viewRevision;
   try {
     const next = await call("bookmarks.view", { id: folder });
@@ -309,7 +315,10 @@ async function load() {
     view = next;
     // Typing already schedules a search. The initial folder has no old
     // results to refresh, and must not wait on a second copy of that query.
-    if (first) render();
+    // Navigation removes the focused row or parent crumb. Move focus only
+    // if the user has not gone somewhere else while the folder was loading.
+    const focusFolder = trigger && document.activeElement === trigger && !search.value.trim();
+    if (first || focusFolder) render(focusFolder);
     else await runSearch();
   } catch (error) {
     if (revision === viewRevision) {

@@ -788,6 +788,44 @@ test("bookmarks: folders, editing and a guarded folder delete", async ({ page })
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: keyboard navigation keeps focus in the folder path", async ({ page }) => {
+  const tree = structuredClone(defaults["bookmarks.tree"]);
+  tree[0].children.find(item => item.title === "Work").children = [];
+  const errors = await open(page, "bookmarks", { "bookmarks.tree": tree });
+  const crumbs = page.locator(".crumbs");
+  const work = page.locator(".list").getByRole("button", { name: "Work" });
+  const current = crumbs.locator('[aria-current="location"]');
+
+  await work.press("Enter");
+  await expect(page.getByText("This folder is empty", { exact: true })).toBeVisible();
+  await expect(current).toHaveText("Work");
+  await expect(current).toBeFocused();
+
+  await crumbs.getByRole("button", { name: "Bookmarks bar" }).press("Enter");
+  await expect(work).toBeVisible();
+  await expect(current).toHaveText("Bookmarks bar");
+  await expect(current).toBeFocused();
+
+  // If the user goes to search while the folder request is still in flight,
+  // completion must not take focus away from the search box.
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const { cmd, args } = JSON.parse(text);
+      if (cmd === "bookmarks.view" && args.id === 11) window.releaseBookmarkFolder = () => post(text);
+      else post(text);
+    };
+  });
+  await work.press("Enter");
+  await page.waitForFunction(() => !!window.releaseBookmarkFolder);
+  const search = page.getByRole("searchbox", { name: "Search bookmarks" });
+  await search.focus();
+  await page.evaluate(() => window.releaseBookmarkFolder());
+  await expect(current).toHaveText("Work");
+  await expect(search).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
 test("bookmarks: a folder shown empty still needs confirmation before deletion", async ({ page }) => {
   const tree = structuredClone(defaults["bookmarks.tree"]);
   const work = tree[0].children.find(item => item.title === "Work");
