@@ -263,9 +263,75 @@ pub async fn fetch_with_meta(
     trusted: Option<[u8; 32]>,
     device: Option<&DeviceHeaders>,
 ) -> Result<FetchedSubscription, FetchError> {
-    tokio::time::timeout(TIMEOUT, fetch_within(address, route, tls, trusted, device))
-        .await
-        .unwrap_or(Err(FetchError::Timeout))
+    tokio::time::timeout(
+        TIMEOUT,
+        fetch_within(
+            address,
+            route,
+            tls,
+            trusted,
+            device,
+            extended_list(address, device.is_some()),
+        ),
+    )
+    .await
+    .unwrap_or(Err(FetchError::Timeout))
+}
+
+/// OpenGate returns a short list for generic clients and separate Xray
+/// pools for Happ. Both requests must use the same consent and identity.
+fn extended_list(address: &url::Url, device: bool) -> bool {
+    device
+        && address.scheme() == "https"
+        && address.host_str() == Some("import.opengate.org")
+        && address.path().starts_with("/sub/")
+}
+
+/// Keep the original links first (including aliases bound to site rules).
+/// Overlapping Xray pools can repeat a route under many different tags.
+/// Compare normalized connections, but keep the original lines for import
+/// so certificate consent and unsupported settings are still checked.
+fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
+    use crate::proxy::{keys, subformat};
+    let Some(mut links) = subformat::links(&base.text) else {
+        return;
+    };
+    let Some(pool) = subformat::links(extra) else {
+        return;
+    };
+    if links.len() > MAX_TEXT_BYTES || pool.len() > MAX_TEXT_BYTES {
+        return;
+    }
+    let primary = keys::read_limited(&links, false);
+    if primary.truncated || primary.keys.len() >= keys::MAX_KEYS {
+        return;
+    }
+    let mut seen: std::collections::HashSet<_> = primary
+        .keys
+        .iter()
+        .filter_map(|row| row.outcome.as_ref().ok().map(keys::ServerKey::link))
+        .collect();
+    let mut changed = false;
+    let mut lines = pool.trim().lines().enumerate();
+    for row in keys::read(&pool, false) {
+        let Some((_, line)) = lines.find(|(index, _)| *index + 1 == row.line) else {
+            break;
+        };
+        if let Ok(key) = row.outcome {
+            if !seen.insert(key.link()) {
+                continue;
+            }
+        }
+        if links.len() + 1 + line.len() > MAX_TEXT_BYTES {
+            break;
+        }
+        links.push('\n');
+        links.push_str(line);
+        changed = true;
+    }
+    if changed {
+        base.text = links;
+    }
 }
 
 async fn fetch_within(
@@ -274,9 +340,30 @@ async fn fetch_within(
     tls: &TlsSettings,
     trusted: Option<[u8; 32]>,
     device: Option<&DeviceHeaders>,
+    extended: bool,
 ) -> Result<FetchedSubscription, FetchError> {
-    let first = fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
+    let started = tokio::time::Instant::now();
+    let mut first =
+        fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
     if !worth_another_agent(&first, device.is_some()) {
+        if let Ok(base) = &mut first {
+            if extended {
+                // Leave time for parsing and for returning the primary list
+                // even when the optional, larger response stalls.
+                let budget = TIMEOUT
+                    .saturating_sub(started.elapsed() + Duration::from_secs(2))
+                    .min(Duration::from_secs(8));
+                let request =
+                    fetch_with_agent(address, route, tls, trusted, device, FALLBACK_AGENTS[0]);
+                match tokio::time::timeout(budget, request).await {
+                    Ok(Ok(extra)) => extend_routes(base, &extra.text),
+                    Ok(Err(
+                        err @ (FetchError::DeviceLimit(_) | FetchError::DeviceNotAccepted(_)),
+                    )) => return Err(err),
+                    _ => {}
+                }
+            }
+        }
         return first.map(with_body_meta);
     }
     let mut last_error = None;
@@ -958,6 +1045,56 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.text, list);
         assert_eq!(fetched.meta.title.as_deref(), Some("3ALUPA VPN"));
+    }
+
+    #[test]
+    fn extended_lists_are_scoped_to_the_provider_and_consent() {
+        let url = |s| url::Url::parse(s).unwrap();
+        let server = url("https://import.opengate.org/sub/test");
+        assert!(extended_list(&server, true));
+        assert!(!extended_list(&server, false));
+        for other in [
+            "http://import.opengate.org/sub/test",
+            "https://import.opengate.org.example/sub/test",
+            "https://import.opengate.org/home",
+            "https://another.example/sub/test",
+        ] {
+            assert!(!extended_list(&url(other), true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_list_and_xray_pools_keep_aliases_and_add_unique_routes() {
+        let base = "vless://00000000-0000-4000-8000-000000000001@one.example:443?encryption=none#A\nvless://00000000-0000-4000-8000-000000000001@one.example:443?encryption=none#B";
+        let (origin, roots) = HttpOrigin::start_tls(OriginBehavior::text(base), "localhost").await;
+        let pool = |label: &str| {
+            serde_json::json!({
+                "remarks": label,
+                "outbounds": [
+                    {"tag":"one","protocol":"vless","settings":{"address":"one.example","port":443,"id":"00000000-0000-4000-8000-000000000001"}},
+                    {"tag":"two","protocol":"vless","settings":{"address":"two.example","port":443,"id":"00000000-0000-4000-8000-000000000001"}}
+                ]
+            })
+        };
+        origin.answer_agent(
+            "Happ/",
+            &serde_json::json!([pool("First"), pool("Second")]).to_string(),
+        );
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", origin.port())).unwrap();
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let reply = fetch_within(&address, None, &tls, None, Some(&device()), true)
+            .await
+            .unwrap();
+        let keys = crate::proxy::keys::read(&reply.text, false);
+        let names: Vec<_> = keys
+            .iter()
+            .map(|k| k.outcome.as_ref().unwrap().name())
+            .collect();
+        assert_eq!(names, ["A", "B", "First two"]);
+        assert_eq!(origin.requests().len(), 2);
+        for request in origin.requests() {
+            assert_eq!(request.header("x-hwid"), Some(device().hwid.as_str()));
+        }
     }
 
     #[tokio::test]
