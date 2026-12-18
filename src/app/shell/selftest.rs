@@ -872,6 +872,8 @@ pub struct SelfTest {
     /// Scratch values carried between steps.
     tab_count: usize,
     first_tab: Option<TabId>,
+    // Original, pinned background and selected restored tabs.
+    restoring_tabs: Option<(TabId, TabId, TabId)>,
     download_dir: PathBuf,
     chrome_height_before: f64,
     /// What the window showed before the engine was made to fail: the
@@ -1719,6 +1721,7 @@ impl SelfTest {
             results: Vec::new(),
             tab_count: 0,
             first_tab: None,
+            restoring_tabs: None,
             download_dir,
             chrome_height_before: 0.0,
             minimize_phase: 0,
@@ -13330,6 +13333,29 @@ fn step_append_saved_session(test: &mut SelfTest, app: &mut App, _first: bool) -
     let Some(win) = app.windows.get_mut(&id) else {
         return Poll::Fail("browser window disappeared".into());
     };
+    if let Some((original, pinned, selected)) = test.restoring_tabs {
+        if win.strip.active_id() != Some(selected)
+            || win.view(selected).is_none()
+            || win.view(pinned).is_some()
+            || win.strip.get(original).is_none()
+        {
+            return Poll::Fail("restored tabs changed while the page was loading".into());
+        }
+        // A newly attached spare view can still be blank. Closing it before
+        // the fixture navigates cancels the very load we want to verify.
+        let Some((_, url, title, loading)) = active_tab(win) else {
+            return Poll::Fail("restored selection disappeared".into());
+        };
+        if loading || title != "Velocity Test Page 2" || url != test.server.url("/page2") {
+            return Poll::Pending;
+        }
+        win.activate_tab(&mut app.core, original);
+        win.close_tabs(&mut app.core, &[pinned, selected]);
+        test.restoring_tabs = None;
+        return Poll::Pass(
+            "original tabs kept; restored selection loaded and pinned tab stayed lazy".into(),
+        );
+    }
     let Some(original) = win.strip.active_id() else {
         return Poll::Fail("no original tab".into());
     };
@@ -13366,15 +13392,15 @@ fn step_append_saved_session(test: &mut SelfTest, app: &mut App, _first: bool) -
         && win.strip.get(added[0]).is_some_and(|tab| {
             tab.pinned && tab.title == "Restored background" && tab.zoom == 1.25
         });
-    win.activate_tab(&mut app.core, original);
-    win.close_tabs(&mut app.core, &added);
-    if ok {
-        Poll::Pass(
-            "original tabs kept; restored selection loaded and pinned tab stayed lazy".into(),
-        )
-    } else {
-        Poll::Fail("restored tabs did not keep their selection, metadata or lazy state".into())
+    if !ok {
+        win.activate_tab(&mut app.core, original);
+        win.close_tabs(&mut app.core, &added);
+        return Poll::Fail(
+            "restored tabs did not keep their selection, metadata or lazy state".into(),
+        );
     }
+    test.restoring_tabs = Some((original, added[0], added[1]));
+    Poll::Pending
 }
 
 #[cfg(all(windows, feature = "cef-engine"))]
