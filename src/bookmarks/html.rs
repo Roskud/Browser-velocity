@@ -80,19 +80,30 @@ fn unescape(text: &str) -> String {
 }
 
 fn write_folder(conn: &Connection, parent: i64, depth: usize, out: &mut String) -> Result<()> {
-    if depth > 64 {
-        return Ok(());
-    }
-    let indent = "    ".repeat(depth);
-    for item in children(conn, parent)? {
+    // Limit whitespace, not the contents of the backup. Keep the traversal on
+    // the heap so deeply nested folders do not grow the call stack.
+    const MAX_INDENT_LEVELS: usize = 64;
+    let spaces = "    ".repeat(MAX_INDENT_LEVELS);
+    let indent = |level: usize| &spaces[..4 * level.min(MAX_INDENT_LEVELS)];
+    let mut stack = vec![children(conn, parent)?.into_iter()];
+    while !stack.is_empty() {
+        let level = depth + stack.len() - 1;
+        let Some(item) = stack.last_mut().and_then(Iterator::next) else {
+            stack.pop();
+            if !stack.is_empty() {
+                out.push_str(indent(level - 1));
+                out.push_str("</DL><p>\n");
+            }
+            continue;
+        };
+        let indent = indent(level);
         let added = item.created_at / 1000;
         if item.is_folder {
             out.push_str(&format!(
                 "{indent}<DT><H3 ADD_DATE=\"{added}\">{}</H3>\n{indent}<DL><p>\n",
                 escape(&item.title)
             ));
-            write_folder(conn, item.id, depth + 1, out)?;
-            out.push_str(&format!("{indent}</DL><p>\n"));
+            stack.push(children(conn, item.id)?.into_iter());
         } else if let Some(url) = &item.url {
             out.push_str(&format!(
                 "{indent}<DT><A HREF=\"{}\" ADD_DATE=\"{added}\">{}</A>\n",
@@ -487,6 +498,59 @@ mod tests {
                 ["url"]
         );
         assert_eq!(count(&source).unwrap(), count(&target).unwrap());
+    }
+
+    #[test]
+    fn export_preserves_bookmarks_in_deep_folders() {
+        let source = conn();
+        add(
+            &source,
+            BAR_ID,
+            "Before",
+            Some("https://example.test/before"),
+            None,
+        )
+        .unwrap();
+        let mut parent = BAR_ID;
+        for i in 0..80 {
+            parent = add(&source, parent, &format!("Folder {i}"), None, None).unwrap();
+        }
+        let url = "https://example.test/deep?a=1&b=2";
+        add(&source, parent, "Deep & safe", Some(url), None).unwrap();
+        add(
+            &source,
+            BAR_ID,
+            "After",
+            Some("https://example.test/after"),
+            None,
+        )
+        .unwrap();
+
+        let exported = export_html(&source).unwrap();
+        assert!(exported.contains("Deep &amp; safe"));
+        let target = conn();
+        let stats = import_html(&target, &exported, OTHER_ID).unwrap();
+        assert_eq!(
+            (stats.folders, stats.bookmarks, stats.truncated),
+            (80, 3, false)
+        );
+        let top = children(&target, BAR_ID).unwrap();
+        assert_eq!(
+            top.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(),
+            ["Before", "Folder 0", "After"]
+        );
+        let mut parent = top[1].id;
+        for i in 1..80 {
+            let nested = children(&target, parent).unwrap();
+            assert_eq!(nested.len(), 1);
+            assert!(nested[0].is_folder);
+            assert_eq!(nested[0].title, format!("Folder {i}"));
+            parent = nested[0].id;
+        }
+        let leaf = children(&target, parent).unwrap();
+        assert_eq!(leaf.len(), 1);
+        assert_eq!(leaf[0].url.as_deref(), Some(url));
+        assert_eq!(leaf[0].title, "Deep & safe");
     }
 
     #[test]
