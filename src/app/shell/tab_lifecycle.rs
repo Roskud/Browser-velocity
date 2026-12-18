@@ -5,7 +5,7 @@ use super::{App, WindowId, MEMORY_WARNING_GAP};
 use crate::{
     storage::now_ms,
     tabs::{
-        lifecycle::{self, LifecycleAction, LifecyclePolicy},
+        lifecycle::{self, LifecycleAction, LifecyclePolicy, PressureBatch},
         TabId, TabState,
     },
 };
@@ -116,10 +116,9 @@ impl App {
         // Limit how many background renderers are woken for input probes /
         // sleep in one pass so a 50-100 tab session on a 4-8 GB machine does
         // not cause a swap/IPC storm while relieving memory.
-        const MAX_PRESSURE_ACTIONS_PER_PASS: usize = 8;
         // The tab to unload: left the longest ago, of all windows.
         let mut oldest: Option<(i64, WindowId, TabId)> = None;
-        let mut pending: Vec<(i64, WindowId, TabId, bool)> = Vec::new();
+        let mut pending = PressureBatch::new();
         for (&window_id, win) in &self.windows {
             for tab in win.strip.tabs() {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
@@ -134,19 +133,15 @@ impl App {
                         }
                     }
                     LifecycleAction::CheckInput => {
-                        pending.push((tab.last_active_ms, window_id, tab.id, false))
+                        pending.push(tab.last_active_ms, (window_id, tab.id, false))
                     }
                     LifecycleAction::Sleep => {
-                        pending.push((tab.last_active_ms, window_id, tab.id, true))
+                        pending.push(tab.last_active_ms, (window_id, tab.id, true))
                     }
                 }
             }
         }
-        if pending.len() > MAX_PRESSURE_ACTIONS_PER_PASS {
-            pending.sort_by_key(|(last_active_ms, _, _, _)| *last_active_ms);
-            pending.truncate(MAX_PRESSURE_ACTIONS_PER_PASS);
-        }
-        for (_, window_id, tab, sleep) in pending {
+        for (window_id, tab, sleep) in pending.actions() {
             if let Some(win) = self.windows.get_mut(&window_id) {
                 if sleep {
                     win.sleep_tab(&mut self.core, tab);

@@ -193,6 +193,55 @@ pub fn decide(
     LifecycleAction::Keep
 }
 
+/// Only this many background renderers may be probed or suspended per pass.
+#[cfg(any(shell, test))]
+const MAX_PRESSURE_ACTIONS_PER_PASS: usize = 8;
+
+/// Keep the oldest actions without allocating or sorting all candidate tabs.
+/// A small pass retains traversal order; on overflow, equal timestamps
+/// retain that order too, including at the cutoff.
+#[cfg(any(shell, test))]
+pub(crate) struct PressureBatch<T> {
+    entries: [Option<(i64, T)>; MAX_PRESSURE_ACTIONS_PER_PASS],
+    len: usize,
+    sorted: bool,
+}
+
+#[cfg(any(shell, test))]
+impl<T: Copy> PressureBatch<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: [None; MAX_PRESSURE_ACTIONS_PER_PASS],
+            len: 0,
+            sorted: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, time: i64, action: T) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = Some((time, action));
+            self.len += 1;
+            return;
+        }
+        if !self.sorted {
+            self.entries.sort_by_key(|entry| entry.map(|(at, _)| at));
+            self.sorted = true;
+        }
+        let index = self
+            .entries
+            .partition_point(|entry| entry.is_some_and(|(at, _)| at <= time));
+        if index < self.entries.len() {
+            let last = self.entries.len() - 1;
+            self.entries.copy_within(index..last, index + 1);
+            self.entries[index] = Some((time, action));
+        }
+    }
+
+    pub(crate) fn actions(self) -> impl Iterator<Item = T> {
+        self.entries.into_iter().flatten().map(|(_, action)| action)
+    }
+}
+
 /// How long a tab must have been left before a shortage of memory may put
 /// it to sleep or unload it: the tab the user has just left is the one they
 /// are the most likely to go back to.
@@ -303,6 +352,35 @@ mod tests {
 
     fn idle() -> TabActivity {
         TabActivity::default()
+    }
+
+    #[test]
+    fn pressure_batch_matches_stable_sort_and_truncate() {
+        for size in [0, 1, 8, 9, 10, 20, 50, 100] {
+            let stamps: [fn(usize) -> i64; 4] = [
+                |id| id as i64,
+                |id| -(id as i64),
+                |id| ((id * 17) % 9) as i64 - 4,
+                |_| 0,
+            ];
+            for stamp in stamps {
+                let mut expected = Vec::new();
+                let mut batch = PressureBatch::new();
+                for id in 0..size {
+                    let time = stamp(id);
+                    expected.push((time, id));
+                    batch.push(time, id);
+                }
+                if size > MAX_PRESSURE_ACTIONS_PER_PASS {
+                    expected.sort_by_key(|(time, _)| *time);
+                    expected.truncate(MAX_PRESSURE_ACTIONS_PER_PASS);
+                }
+                assert_eq!(
+                    batch.actions().collect::<Vec<_>>(),
+                    expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]
