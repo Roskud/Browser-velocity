@@ -1447,6 +1447,32 @@ test("a device refusal can be retried with consent without pasting the subscript
   await expect(device).toBeEnabled();
 });
 
+test("country picker displays local flag images and leaves unknown codes readable", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  const codes = ["KZ", "KR", "SG", "US", "TR", "ZZ"];
+  state.countries = codes.map((code, index) => ({ id: 8, country: [1, code, 100], ids: [8], count: 1, ms: index + 10, selected: false }));
+  await open(page, { "proxy.state": state });
+  for (const code of codes) {
+    const emblem = page.locator(`.country-emblem[data-code="${code}"]`);
+    const background = await emblem.evaluate(async node => {
+      const style = getComputedStyle(node, "::before").backgroundImage;
+      const url = style.match(/^url\("(.*)"\)$/)?.[1];
+      if (!url) return { style };
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      return { file: new URL(url).pathname, width: image.naturalWidth };
+    });
+    if (code === "ZZ") {
+      expect(background.style).toBe("none");
+      await expect(emblem).toHaveText("ZZ");
+    } else {
+      expect(background.file).toBe(`/img/flags/${code.toLowerCase()}.svg`);
+      expect(background.width).toBeGreaterThan(0);
+    }
+  }
+});
+
 test("country picker collapses subscription servers and retains manual selection", async ({page}) => {
   const state = structuredClone(defaults["proxy.state"]);
   state.countries = [{id:8, country:[1,"DE",100], ids:[8,7], count:2, ms:26, selected:true}];

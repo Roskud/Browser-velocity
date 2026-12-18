@@ -623,6 +623,11 @@ html[data-animations="on"] .icon-btn:not(:disabled):active > .icon {
 .country-emblem[data-code="JP"] { --flag: radial-gradient(circle,#c51b3f 37%,white 38%); }
 .country-emblem[data-code="AE"] { --flag: linear-gradient(90deg,#e33133 30%,transparent 30%),linear-gradient(#198043 33%,white 33% 66%,#151515 66%); }
 .country-emblem[data-code="IN"] { --flag: radial-gradient(circle,#274896 15%,transparent 16%),linear-gradient(#ff9638 33%,white 33% 66%,#158642 66%); }
+.country-emblem[data-code="KZ"] { --flag: center / cover no-repeat url("../img/flags/kz.svg"); }
+.country-emblem[data-code="KR"] { --flag: center / cover no-repeat url("../img/flags/kr.svg"); }
+.country-emblem[data-code="SG"] { --flag: center / cover no-repeat url("../img/flags/sg.svg"); }
+.country-emblem[data-code="TR"] { --flag: center / cover no-repeat url("../img/flags/tr.svg"); }
+.country-emblem[data-code="US"] { --flag: center / cover no-repeat url("../img/flags/us.svg"); }
 .country-emblem::before {
   content: "";
   position: absolute;
