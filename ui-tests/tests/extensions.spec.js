@@ -1,6 +1,6 @@
 // velocity://extensions: the list of extensions and installing one.
 const { test, expect } = require("@playwright/test");
-const { installMockHost, collectErrors, extensionList, extensionOffer } = require("../mock-host");
+const { installMockHost, collectErrors, defaults, extensionList, extensionOffer } = require("../mock-host");
 
 async function open(page, overrides = {}, lang = "en") {
   const errors = collectErrors(page);
@@ -100,6 +100,35 @@ test("the list says what each extension may do and offers what it can", async ({
   expect(await last(page, "extensions.remove")).toEqual({ id: "ddkjiahejlhfcafbddmgiahcphecmpfh" });
   expect(errors).toEqual([]);
 });
+
+for (const theme of ["light", "dark"]) {
+  test(`disabled-extension names and descriptions stay readable in ${theme}`, async ({ page }) => {
+    const list = clone(extensionList);
+    list.extensions[1].description = "Keeps short notes.";
+    await installMockHost(page, {
+      "extensions.list": list,
+      "page.init": { ...defaults["page.init"], ui: { ...defaults["page.init"].ui, theme } },
+    });
+    await page.goto(`/pages/extensions.html?theme=${theme}&lang=en`);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const card = page.locator(".ext-card.off");
+    await expect(card.locator(".ext-description")).toHaveText("Keeps short notes.");
+    const ratios = await card.evaluate(node => {
+      const channels = color => color.match(/[\d.]+/g).slice(0, 3).map(Number);
+      const luminance = rgb => rgb.map(c => c / 255)
+        .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+        .reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+      const surface = channels(getComputedStyle(node).backgroundColor);
+      return [".ext-name", ".ext-description"].map(selector => {
+        const { color, opacity } = getComputedStyle(node.querySelector(selector));
+        const blended = channels(color).map((c, i) => c * opacity + surface[i] * (1 - opacity));
+        const [low, high] = [luminance(blended), luminance(surface)].sort((a, b) => a - b);
+        return (high + 0.05) / (low + 0.05);
+      });
+    });
+    for (const ratio of ratios) expect(ratio).toBeGreaterThanOrEqual(4.5);
+  });
+}
 
 test("an extension from the store is shown before it is installed, and only a yes installs it", async ({ page }) => {
   const errors = await open(page);

@@ -16,12 +16,10 @@
   border-radius: var(--radius-l);
   background: var(--bg-1);
 }
-/* A switched-off extension: its name and picture fade, its controls do not. */
-.ext-card.off .ext-icon,
-.ext-card.off .ext-name,
-.ext-card.off .ext-description {
-  opacity: 0.55;
-}
+/* Keep disabled extensions subdued without losing text contrast. */
+.ext-card.off .ext-icon { opacity: 0.55; }
+.ext-card.off .ext-name { color: var(--text-2); }
+.ext-card.off .ext-description { color: var(--text-3); }
 .ext-icon {
   display: grid;
   flex: none;
