@@ -64,33 +64,31 @@ export function reconcileDownloads(list, nodes) {
 }
 
 export function stateLine(item) {
-  const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
-  const done = formatBytes(Math.max(0, item.received_bytes || 0));
-  switch (item.state) {
-    case "in_progress":
-      if (!(item.received_bytes > 0)) return t("downloads.starting");
-      if (finalizing(item)) return t("dl.state.finalizing", { total: size });
-      return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
-    case "paused": {
-      if (item.error) {
-        // Stopped by the engine - a network or server failure it can go on
-        // from - not paused by the user: said so, with the reason.
-        const reason = failureReason(item.error);
-        const head = reason ? t("dl.state.interrupted_reason", { reason }) : t("dl.state.interrupted");
-        const progress = size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
-        return `${head} · ${progress}`;
-      }
-      return size ? t("dl.state.paused", { done, total: size }) : t("dl.state.paused_unknown", { done });
-    }
-    case "completed":
-      return [size, relativeTime(item.ended_at || item.started_at)].filter(Boolean).join(" · ");
-    case "cancelled":
-      return t("dl.state.cancelled");
-    default: {
-      const reason = failureReason(item.error);
-      return reason ? t("dl.state.failed_reason", { reason }) : t("dl.state.failed");
-    }
+  if (item.state === "cancelled") return t("dl.state.cancelled");
+  if (item.state === "completed") {
+    const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
+    return [size, relativeTime(item.ended_at || item.started_at)].filter(Boolean).join(" · ");
   }
+  if (item.state !== "in_progress" && item.state !== "paused") {
+    const reason = failureReason(item.error);
+    return reason ? t("dl.state.failed_reason", { reason }) : t("dl.state.failed");
+  }
+  if (item.state === "in_progress" && !(item.received_bytes > 0)) return t("downloads.starting");
+  const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
+  if (finalizing(item)) return t("dl.state.finalizing", { total: size });
+  const done = formatBytes(Math.max(0, item.received_bytes || 0));
+  if (item.state === "paused") {
+    if (item.error) {
+      // Stopped by the engine - a network or server failure it can go on
+      // from - not paused by the user: said so, with the reason.
+      const reason = failureReason(item.error);
+      const head = reason ? t("dl.state.interrupted_reason", { reason }) : t("dl.state.interrupted");
+      const progress = size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
+      return `${head} · ${progress}`;
+    }
+    return size ? t("dl.state.paused", { done, total: size }) : t("dl.state.paused_unknown", { done });
+  }
+  return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
 }
 
 /** File kinds by the extension of the name, for the colour of a file's
