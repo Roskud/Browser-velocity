@@ -221,6 +221,27 @@ test.describe("section addresses", () => {
 });
 
 test.describe("fields keep what was typed", () => {
+  test("a custom search address stays editable from a search result", async ({ page }) => {
+    const errors = await open(page);
+    await page.locator('[data-action="search"]').fill("адресной строки");
+    await expect(page.locator(".page-header h1")).toHaveText("Результаты поиска");
+    const engine = page.locator(".row", { hasText: "Поисковая система" }).locator("select");
+    await engine.selectOption("custom");
+    const field = page.locator('[data-field="custom-search"]');
+    await expect(field).toBeVisible();
+    await expect(field).toBeFocused();
+    expect(await count(page, "settings.set")).toBe(0);
+    await field.fill("www.example.com/search?q=%s");
+    await field.press("Enter");
+    await expect.poll(() => count(page, "settings.set")).toBe(2);
+    const calls = await page.evaluate(() => window.__mock.calls.filter(c => c.cmd === "settings.set").map(c => c.args));
+    expect(calls).toEqual([
+      { key: "custom_search_url", value: "https://www.example.com/search?q=%s" },
+      { key: "search_engine", value: "custom" },
+    ]);
+    expect(errors).toEqual([]);
+  });
+
   test("a custom search address that fails the check stays in the field, marked", async ({ page }) => {
     const errors = await open(page);
     await page.locator(".row", { hasText: "Поисковая система" }).locator("select").selectOption("custom");

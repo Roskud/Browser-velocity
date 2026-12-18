@@ -1835,6 +1835,8 @@ function searchEngineRows() {
       h("div.inline-form", input, h("button.btn.primary", { text: t("common.save"), attrs: { "data-action": "save-custom-search" }, onclick: apply })),
       "stack sub"
     );
+    // A user who picked Custom in the results needs its editor there too.
+    if (customSearch.draft) keywords(node, `${t("set.search.engine")} ${t("set.search.engine.desc")}`);
     if (error) node.append(error);
     rows.push(node);
   }
