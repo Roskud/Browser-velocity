@@ -6,7 +6,7 @@
 
 import { call, send, on } from "../lib/bridge.js";
 import { installEditMenu } from "../lib/edit-menu.js";
-import { h, icon, mount, $, favicon, debounce } from "../lib/dom.js";
+import { h, icon, mount, $, favicon } from "../lib/dom.js";
 import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
 import { routeName } from "../lib/route.js";
@@ -1196,6 +1196,27 @@ function fitBookmarks() {
 // --------------------------------------------------------------- find bar --
 
 let findOpen = false;
+let findTimer;
+
+function cancelFind() {
+  clearTimeout(findTimer);
+  findTimer = undefined;
+}
+
+function queueFind() {
+  cancelFind();
+  findTimer = setTimeout(() => {
+    findTimer = undefined;
+    if (findOpen) send("find.start", { text: els.findInput.value });
+  }, 90);
+}
+
+function findCommand(command) {
+  cancelFind();
+  if (!findOpen) return;
+  if (command === "find.stop") send(command);
+  else send(command, { text: els.findInput.value });
+}
 
 function renderFind() {
   const find = state.find;
@@ -1211,13 +1232,14 @@ function renderFind() {
       });
     }
   }
-  if (!open) return;
+  if (!open) {
+    cancelFind();
+    return;
+  }
   const hasText = els.findInput.value.length > 0;
   els.findCount.classList.toggle("none", hasText && find.matches === 0 && find.counted);
   els.findCount.textContent = !hasText || !find.counted ? "" : `${find.active}/${find.matches}`;
 }
-
-const sendFind = debounce(() => send("find.start", { text: els.findInput.value }), 90);
 
 // -------------------------------------------------------------- info bars --
 
@@ -1706,19 +1728,19 @@ function wire() {
   });
 
   // Find bar.
-  els.findInput.addEventListener("input", sendFind);
+  els.findInput.addEventListener("input", queueFind);
   els.findInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();
-      send(event.shiftKey ? "find.prev" : "find.next", { text: els.findInput.value });
+      findCommand(event.shiftKey ? "find.prev" : "find.next");
     } else if (event.key === "Escape") {
       event.preventDefault();
-      send("find.stop");
+      findCommand("find.stop");
     }
   });
-  $("#find-prev").addEventListener("click", () => send("find.prev", { text: els.findInput.value }));
-  $("#find-next").addEventListener("click", () => send("find.next", { text: els.findInput.value }));
-  $("#find-close").addEventListener("click", () => send("find.stop"));
+  $("#find-prev").addEventListener("click", () => findCommand("find.prev"));
+  $("#find-next").addEventListener("click", () => findCommand("find.next"));
+  $("#find-close").addEventListener("click", () => findCommand("find.stop"));
 
   // Keyboard shortcuts typed while the toolbar has focus are resolved by the
   // host with the same table it uses everywhere else.

@@ -2726,6 +2726,10 @@ impl BrowserWindow {
 
     /// Searches the active page for the next (or previous) match.
     pub fn find_in_page(&mut self, text: &str, backwards: bool) {
+        // A toolbar message queued before close must not restart highlighting.
+        if !self.find.open {
+            return;
+        }
         self.find.text = text.to_string();
         let Some(view) = self.active_view() else {
             return;

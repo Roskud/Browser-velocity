@@ -615,6 +615,34 @@ test("the find bar's prev/next/close buttons, and their keyboard equivalents, ac
   expect(await page.evaluate(() => window.__mock.count("find.stop"))).toBe(2);
 });
 
+for (const [action, expected] of [
+  ["Escape", "find.stop"], ["#find-close", "find.stop"],
+  ["Enter", "find.next"], ["Shift+Enter", "find.prev"],
+  ["#find-next", "find.next"], ["#find-prev", "find.prev"],
+  ["host-close", null], ["idle", "find.start"],
+]) {
+  test(`find timer: ${action} never sends a stale search`, async ({ page }) => {
+    await open(page);
+    await page.clock.install();
+    const shown = { ...snapshot, find: { ...snapshot.find, open: true } };
+    await page.evaluate(({ shown, closed, action }) => {
+      window.__mock.emit("state", shown);
+      const input = document.querySelector("#find-input");
+      input.value = "renewed query";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      if (action.startsWith("#")) document.querySelector(action).click();
+      else if (action === "host-close") window.__mock.emit("state", closed);
+      else if (action !== "idle") input.dispatchEvent(new KeyboardEvent("keydown", {
+        key: action.endsWith("Enter") ? "Enter" : action,
+        shiftKey: action.startsWith("Shift+"), bubbles: true, cancelable: true,
+      }));
+    }, { shown, closed: snapshot, action });
+    await page.clock.runFor(100);
+    const calls = await page.evaluate(() => window.__mock.calls.filter(({ cmd }) => cmd.startsWith("find.")));
+    expect(calls).toEqual(expected ? [{ cmd: expected, args: expected === "find.stop" ? {} : { text: "renewed query" } }] : []);
+  });
+}
+
 test("the window control buttons send minimize, maximize and close", async ({ page }) => {
   const errors = await open(page);
   await page.locator("#wc-min").click();
