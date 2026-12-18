@@ -1683,6 +1683,29 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
   await expect(page.locator(".menu-title").first()).toHaveCSS("text-transform", "none");
 });
 
+test("long tab proxy names wrap without hiding the checked route in a narrow menu", async ({ page }) => {
+  const name = "Сервер для ИИ Нидерланды 19 / очень длинное имя ключа 443";
+  const data = tabMenu(2, { default_proxy: false, proxies: [{ id: 8, name, checked: true }] });
+  await openPopup(page, "tab_menu", data, {}, "ru");
+  await page.evaluate((data) => window.__mock.emit("overlay.show", {
+    kind: "tab_menu", data, generation: 19, max_width: 285, max_height: 205, anchor_width: 0,
+  }), data);
+  await expect.poll(() => page.evaluate(() => window.__mock.last("overlay.resize")?.generation)).toBe(19);
+  const size = await page.evaluate(() => window.__mock.last("overlay.resize"));
+  await page.setViewportSize({ width: size.width, height: size.height });
+
+  const row = page.getByRole("menuitemcheckbox", { name, exact: true });
+  await expect(row).toHaveAttribute("aria-checked", "true");
+  await expect(row.locator(".check-mark")).toBeVisible();
+  expect((await row.boundingBox()).height).toBeGreaterThan(30);
+  await expect(row.locator(".label")).toHaveAttribute("title", name);
+  expect(await misfits(page)).toEqual([]);
+  await row.focus();
+  await expect(row).toBeInViewport();
+  await row.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.set_proxy"))).toEqual({ id: 2, proxy_id: 8 });
+});
+
 test("a volume slider keeps its keyboard controls in a short tab menu", async ({ page }) => {
   const errors = await openPopup(page, "tab_menu", tabMenu(2, { volume: 125 }));
   await page.evaluate((data) => window.__mock.emit("overlay.show", {

@@ -180,7 +180,7 @@ function menuItem(spec) {
     "button.menu-item",
     // `name`: what the row does, for a menu drawn anew to find it again.
     {
-      class: [spec.danger ? "danger" : "", checkable ? "checkable" : ""].filter(Boolean).join(" "),
+      class: [spec.danger ? "danger" : "", checkable ? "checkable" : "", spec.wrapLabel ? "wrap-label" : ""].filter(Boolean).join(" "),
       disabled: !!spec.disabled,
       attrs: {
         role: checkable ? "menuitemcheckbox" : "menuitem",
@@ -196,7 +196,7 @@ function menuItem(spec) {
       : spec.icon
         ? icon(spec.icon)
         : h("span.icon"),
-    h("span.label", { text: spec.label }),
+    h("span.label", { text: spec.label, title: spec.wrapLabel ? spec.label : null }),
     spec.hint ? h("span.hint", { text: spec.hint }) : null
   );
   button.addEventListener("click", () => {
@@ -829,6 +829,7 @@ const views = {
     const proxyItems = tab.proxies.map((proxy) => ({
       label: proxy.name,
       checked: proxy.checked,
+      wrapLabel: true,
       action: act("tabs.set_proxy", { proxy_id: proxy.id }),
     }));
     return menu([

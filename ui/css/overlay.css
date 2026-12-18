@@ -75,6 +75,22 @@ html[data-surfaces="on"] .popup {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Keep provider names readable without growing a single choice indefinitely. */
+.menu-item.wrap-label {
+  height: auto;
+  min-height: 30px;
+  padding-block: 4px;
+}
+.menu-item.wrap-label .icon {
+  flex-shrink: 0;
+}
+.menu-item.wrap-label .label {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
 .menu-item .hint {
   margin-left: 24px;
   color: var(--text-3);
