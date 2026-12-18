@@ -600,23 +600,34 @@ pub fn list(
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM downloads WHERE private = ?1 ORDER BY started_at DESC, id DESC"
     ))?;
-    let mut rows = stmt.query_map([private], row_to_download)?;
+    let mut rows = stmt.query([private])?;
     let mut found = Vec::new();
     let mut skipped = 0;
     while found.len() < limit {
-        let Some(download) = rows.next().transpose()? else {
+        let Some(row) = rows.next()? else {
             break;
         };
-        if !crate::history::fold(&download.url).contains(&needle)
-            && !crate::history::fold(&download.path).contains(&needle)
-        {
+        // Most entries in a filtered search will not be shown. Read only
+        // their searchable text, and build/classify a Download after paging.
+        let matches = |column| -> rusqlite::Result<bool> {
+            let value = row.get_ref(column)?;
+            let text = value.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    value.data_type(),
+                    Box::new(error),
+                )
+            })?;
+            Ok(crate::history::fold(text).contains(&needle))
+        };
+        if !matches(1)? && !matches(2)? {
             continue;
         }
         if skipped < offset {
             skipped += 1;
             continue;
         }
-        found.push(download);
+        found.push(row_to_download(row)?);
     }
     Ok(found)
 }
@@ -1571,6 +1582,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["100%_done.txt", "ПЛАН.docx"]
         );
+    }
+
+    #[test]
+    fn search_pages_only_matching_rows_of_the_requested_privacy_mode() {
+        let conn = conn();
+        let add =
+            |url: &str, path: &str, private| insert(&conn, url, path, "", -1, private).unwrap();
+        let oldest = add("https://example.com/report", "/d/first.txt", false);
+        add("https://example.com/other", "/d/no-match.txt", false);
+        let middle = add("https://example.com/file", "/d/Report.exe", false);
+        let hidden = add("https://example.com/report", "/d/private.txt", true);
+        let newest = add("https://example.com/report", "/d/new.txt", false);
+        conn.execute("UPDATE downloads SET started_at = 100", [])
+            .unwrap();
+
+        let all = list(&conn, " REPORT ", 10, 0, false).unwrap();
+        assert_eq!(
+            all.iter().map(|download| download.id).collect::<Vec<_>>(),
+            [newest, middle, oldest],
+        );
+        let page = list(&conn, "report", 1, 1, false).unwrap();
+        assert_eq!(page, [get(&conn, middle).unwrap().unwrap()]);
+        assert_eq!(page[0].danger, Danger::Executable);
+        assert!(list(&conn, "report", 0, 0, false).unwrap().is_empty());
+        assert_eq!(list(&conn, "report", 10, 0, true).unwrap()[0].id, hidden);
     }
 
     fn file_name_of(path: &str) -> String {
