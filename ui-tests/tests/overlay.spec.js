@@ -50,6 +50,44 @@ test("Russian page menu requests translation only after an explicit selection", 
   expect(errors).toEqual([]);
 });
 
+test("the main menu has a legible keyboard focus ring in both themes and every accent", async ({ page }) => {
+  await openPopup(page, "main_menu", { zoom: 1, web_page: true });
+  await page.keyboard.press("Tab");
+  const focused = page.locator(".main-menu .menu-item:focus-visible");
+  await expect(focused).toHaveCount(1);
+  await expect(focused).toHaveCSS("outline-offset", "-1px");
+  const results = await focused.evaluate(node => {
+    const root = document.documentElement;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    const luminance = color => {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const channels = [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(byte => {
+        const c = byte / 255;
+        return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4;
+      });
+      return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+    };
+    const result = [];
+    for (const theme of ["dark", "light"]) {
+      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose"]) {
+        root.dataset.theme = theme;
+        root.dataset.accent = accent;
+        const style = getComputedStyle(node);
+        const focus = luminance(style.outlineColor);
+        const background = luminance(getComputedStyle(document.body).backgroundColor);
+        const ratio = (Math.max(focus, background) + .05) / (Math.min(focus, background) + .05);
+        result.push({ theme, accent, ratio });
+      }
+    }
+    return result;
+  });
+  for (const { theme, accent, ratio } of results) expect(ratio, `${theme}/${accent}`).toBeGreaterThanOrEqual(3);
+});
+
 /** The paths of an icon of the set, as `icon()` draws them. */
 function iconPaths(page, name) {
   return page.evaluate(async (glyph) => {

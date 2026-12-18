@@ -567,6 +567,7 @@ const views = {
     const tools = [...node.children].find((child) => child.textContent.includes(t("menu.find")));
     node.insertBefore(zoomRow, tools);
     node.insertBefore(h("div.menu-sep"), tools);
+    node.classList.add("main-menu");
     return node;
   },
 

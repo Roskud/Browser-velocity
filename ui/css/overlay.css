@@ -8,7 +8,7 @@
  * measured the viewport still has the size of the previous popup.
  */
 body.overlay {
-  background: var(--bg-elevated);
+  background: var(--menu-surface);
   overflow: hidden;
 }
 
@@ -22,11 +22,12 @@ body.overlay {
   max-width: var(--max-w, 800px);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
-  background: var(--bg-elevated);
+  background: linear-gradient(160deg, var(--menu-glint), transparent 68px), var(--menu-surface);
 }
 html[data-surfaces="on"] .popup {
   box-shadow: var(--rim);
-  background: color-mix(in srgb, var(--bg-elevated) 94%, transparent);
+  background: linear-gradient(160deg, var(--menu-glint), transparent 68px),
+    color-mix(in srgb, var(--menu-surface) 94%, transparent);
   backdrop-filter: blur(20px);
 }
 .popup-scroll {
@@ -79,11 +80,17 @@ html[data-surfaces="on"] .popup {
   color: var(--text-3);
   font-size: var(--font-size-xs);
 }
-.menu-item:hover,
-.menu-item.selected {
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg-3));
+.menu-item:not(:disabled):hover {
+  background: var(--menu-hover);
 }
-.menu-item:hover .icon,
+.menu-item.selected:not(:disabled) {
+  background: var(--menu-choice);
+}
+.menu-item:focus-visible {
+  outline: 1px solid var(--menu-focus);
+  outline-offset: -1px;
+}
+.menu-item:focus-visible .icon,
 .menu-item.selected .icon {
   color: var(--accent);
 }
@@ -98,8 +105,21 @@ html[data-surfaces="on"] .popup {
 .menu-item.danger .icon {
   color: var(--danger);
 }
+.menu-item.danger:not(:disabled):is(:hover, :focus-visible, .selected) {
+  background: var(--menu-danger);
+}
+.menu-item.danger:focus-visible .icon { color: var(--danger); }
 .menu-item .check-mark {
   color: var(--accent);
+}
+.main-menu .menu-item .hint {
+  flex: none;
+  margin-left: 12px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--menu-shortcut);
+  font-variant-numeric: tabular-nums;
 }
 /* The search over the window's tabs. */
 .tab-search {
@@ -177,14 +197,14 @@ html[data-surfaces="on"] .popup {
 .menu-sep {
   height: 1px;
   margin: 4px;
-  background: var(--line);
+  background: linear-gradient(90deg, transparent, var(--line) 10% 90%, transparent);
 }
 /* A group heading inside a menu: quiet, in sentence case. */
 .menu-title {
   padding: 6px 10px 3px;
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--font-size-s);
-  font-weight: 500;
+  font-weight: 600;
 }
 .menu-zoom {
   display: flex;

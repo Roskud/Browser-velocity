@@ -827,7 +827,7 @@ html[data-animations="off"] .bar.indeterminate > span {
   padding: 4px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
-  background: var(--bg-elevated);
+  background: linear-gradient(160deg, var(--menu-glint), transparent 68px), var(--menu-surface);
   box-shadow: var(--shadow-2);
   animation: fade-in var(--fast) var(--ease);
 }
@@ -844,10 +844,13 @@ html[data-animations="off"] .bar.indeterminate > span {
   text-align: left;
   white-space: nowrap;
 }
-.page-menu-item:hover,
+.page-menu-item:not(:disabled):hover {
+  background: var(--menu-hover);
+}
 .page-menu-item:focus-visible {
-  outline: none;
-  background: var(--bg-3);
+  outline: 1px solid var(--menu-focus);
+  outline-offset: -1px;
+  background: var(--menu-choice);
 }
 .page-menu-item .icon {
   flex: none;
@@ -868,10 +871,13 @@ html[data-animations="off"] .bar.indeterminate > span {
 .page-menu-item.danger .icon {
   color: var(--danger);
 }
+.page-menu-item.danger:not(:disabled):is(:hover, :focus-visible) {
+  background: var(--menu-danger);
+}
 .page-menu-sep {
   height: 1px;
   margin: 4px 6px;
-  background: var(--line);
+  background: linear-gradient(90deg, transparent, var(--line) 10% 90%, transparent);
 }
 
 .page-toast .toast-action {
