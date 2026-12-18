@@ -455,6 +455,32 @@ fn suggestion_candidates(conn: &Connection, pattern: &str) -> Result<Vec<Candida
     Ok(all)
 }
 
+// Keep the incoming order on equal scores, including at the cutoff.
+fn best_suggestions(mut rows: Vec<Suggestion>, limit: usize) -> Vec<Suggestion> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let descending = |a: &f64, b: &f64| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal);
+    // Small lists use the original sort. For a long list, find the cutoff
+    // using only scores, then stably keep just enough ties to fill the page.
+    if rows.len() >= 64 && limit.saturating_mul(4) < rows.len() {
+        let mut scores: Vec<_> = rows.iter().map(|row| row.score).collect();
+        let (above, cutoff, _) = scores.select_nth_unstable_by(limit - 1, descending);
+        let cutoff = *cutoff;
+        let mut ties = limit - above.iter().filter(|score| **score > cutoff).count();
+        rows.retain(|row| {
+            row.score > cutoff
+                || (row.score == cutoff && ties > 0 && {
+                    ties -= 1;
+                    true
+                })
+        });
+    }
+    rows.sort_by(|a, b| descending(&a.score, &b.score));
+    rows.truncate(limit);
+    rows
+}
+
 /// Address-bar suggestions for `text`, best first.
 pub fn suggest(
     conn: &Connection,
@@ -462,6 +488,9 @@ pub fn suggest(
     now_ms: i64,
     limit: usize,
 ) -> Result<Vec<Suggestion>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let needle = fold(text.trim());
     if needle.is_empty() {
         return Ok(Vec::new());
@@ -496,13 +525,7 @@ pub fn suggest(
             host_prefix_match,
         });
     }
-    suggestions.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    suggestions.truncate(limit);
-    Ok(suggestions)
+    Ok(best_suggestions(suggestions, limit))
 }
 
 /// Most visited sites (one entry per host) for the new tab page. Each entry
@@ -934,6 +957,24 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn address_bar_top_results_match_the_stable_full_sort_including_ties() {
+        let input: Vec<_> = (0..400)
+            .map(|index| Suggestion {
+                url: format!("https://example.com/{index}"),
+                title: index.to_string(),
+                score: ((index * 17) % 31) as f64,
+                host_prefix_match: index % 2 == 0,
+            })
+            .collect();
+        for limit in [0, 1, 6, 48, 399, 400, 800] {
+            let mut reference = input.clone();
+            reference.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+            reference.truncate(limit);
+            assert_eq!(best_suggestions(input.clone(), limit), reference,);
+        }
     }
 
     #[test]
