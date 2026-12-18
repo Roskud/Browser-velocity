@@ -31,7 +31,8 @@ impl App {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
                     continue;
                 }
-                let decision = lifecycle::decide(policy, tab, win.tab_activity(tab), now);
+                let decision =
+                    lifecycle::decide_with_activity(policy, tab, now, || win.tab_activity(tab));
                 if decision != LifecycleAction::Keep {
                     decisions.push((tab.id, decision));
                 }
@@ -124,8 +125,9 @@ impl App {
                 if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
                     continue;
                 }
-                let activity = win.tab_activity(tab);
-                match lifecycle::under_pressure(policy, tab, activity, now) {
+                match lifecycle::under_pressure_with_activity(policy, tab, now, || {
+                    win.tab_activity(tab)
+                }) {
                     LifecycleAction::Keep => {}
                     LifecycleAction::Discard => {
                         if oldest.is_none_or(|(time, _, _)| tab.last_active_ms < time) {

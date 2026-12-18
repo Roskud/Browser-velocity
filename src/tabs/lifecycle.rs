@@ -98,22 +98,33 @@ pub fn finish_input_check(tab: &mut Tab, since_ms: i64, now_ms: i64, holds_input
     tab.input_check == InputCheck::Clean
 }
 
-/// A tab that is in use one way or another, whatever the timers or the
-/// memory say: shown, sounding (or a few minutes ago), downloading, in a
-/// call, loading, pinned - or without a page to suspend or unload.
-fn in_use(tab: &Tab, activity: TabActivity, now_ms: i64) -> bool {
+/// Reasons to skip a tab using only its model state. Window activity is
+/// checked separately, only for tabs that would need work.
+fn protected_by_model(tab: &Tab, now_ms: i64) -> bool {
     // Sound a few minutes ago: music between two tracks, a call gone quiet.
     const RECENTLY_AUDIBLE_MS: i64 = 5 * 60_000;
     let recently_audible = tab.last_audible_ms > 0
         && (0..RECENTLY_AUDIBLE_MS).contains(&(now_ms - tab.last_audible_ms));
-    activity.is_active
-        || recently_audible
-        || activity.has_active_download
-        || activity.is_capturing
+    recently_audible
         || tab.loading
         || tab.audible
         || tab.pinned
         || !matches!(tab.state, TabState::Live | TabState::Sleeping)
+}
+
+fn protect_active_work(
+    candidate: LifecycleAction,
+    activity: impl FnOnce() -> TabActivity,
+) -> LifecycleAction {
+    if candidate == LifecycleAction::Keep {
+        return candidate;
+    }
+    let activity = activity();
+    if activity.is_active || activity.has_active_download || activity.is_capturing {
+        LifecycleAction::Keep
+    } else {
+        candidate
+    }
 }
 
 pub fn decide(
@@ -122,7 +133,20 @@ pub fn decide(
     activity: TabActivity,
     now_ms: i64,
 ) -> LifecycleAction {
-    if in_use(tab, activity, now_ms) {
+    decide_with_activity(policy, tab, now_ms, || activity)
+}
+
+pub(crate) fn decide_with_activity(
+    policy: LifecyclePolicy,
+    tab: &Tab,
+    now_ms: i64,
+    activity: impl FnOnce() -> TabActivity,
+) -> LifecycleAction {
+    protect_active_work(timer_candidate(policy, tab, now_ms), activity)
+}
+
+fn timer_candidate(policy: LifecyclePolicy, tab: &Tab, now_ms: i64) -> LifecycleAction {
+    if protected_by_model(tab, now_ms) {
         return LifecycleAction::Keep;
     }
     // A tab that was never activated (opened in the background) is measured
@@ -257,7 +281,7 @@ pub const PRESSURE_SLEEP_MS: i64 = 30_000;
 /// (`performance::memory::is_short`): what the timers would do with it,
 /// without waiting for their minutes - once it has been left for
 /// [`PRESSURE_IDLE_MS`]. Everything that keeps a tab from the timers keeps
-/// it from this too: being in use ([`in_use`]), typed input (it may sleep,
+/// it from this too: being in use, typed input (it may sleep,
 /// it is not unloaded), and timers the user turned off (no sleep and no
 /// unloading at all: nothing; no unloading: sleep only).
 ///
@@ -269,7 +293,20 @@ pub fn under_pressure(
     activity: TabActivity,
     now_ms: i64,
 ) -> LifecycleAction {
-    if in_use(tab, activity, now_ms) {
+    under_pressure_with_activity(policy, tab, now_ms, || activity)
+}
+
+pub(crate) fn under_pressure_with_activity(
+    policy: LifecyclePolicy,
+    tab: &Tab,
+    now_ms: i64,
+    activity: impl FnOnce() -> TabActivity,
+) -> LifecycleAction {
+    protect_active_work(pressure_candidate(policy, tab, now_ms), activity)
+}
+
+fn pressure_candidate(policy: LifecyclePolicy, tab: &Tab, now_ms: i64) -> LifecycleAction {
+    if protected_by_model(tab, now_ms) {
         return LifecycleAction::Keep;
     }
     if now_ms.saturating_sub(tab.last_active_ms) < PRESSURE_IDLE_MS {
@@ -339,6 +376,58 @@ mod tests {
         can_suspend: true,
     };
     const MIN: i64 = 60_000;
+
+    #[test]
+    fn only_lifecycle_candidates_query_window_activity() {
+        let now = 20 * MIN;
+        for pressure in [false, true] {
+            let choose = |tab: &Tab, activity, calls: &mut usize| {
+                let read = || {
+                    *calls += 1;
+                    activity
+                };
+                if pressure {
+                    under_pressure_with_activity(POLICY, tab, now, read)
+                } else {
+                    decide_with_activity(POLICY, tab, now, read)
+                }
+            };
+            let mut calls = 0;
+            for index in 0..100 {
+                let mut tab = live_tab();
+                if index != 99 {
+                    tab.last_active_ms = now - MIN;
+                }
+                let expected = if index == 99 {
+                    LifecycleAction::Sleep
+                } else {
+                    LifecycleAction::Keep
+                };
+                assert_eq!(choose(&tab, idle(), &mut calls), expected);
+            }
+            assert_eq!(calls, 1, "only the one old tab needs window activity");
+            for activity in [
+                TabActivity {
+                    is_active: true,
+                    ..idle()
+                },
+                TabActivity {
+                    has_active_download: true,
+                    ..idle()
+                },
+                TabActivity {
+                    is_capturing: true,
+                    ..idle()
+                },
+            ] {
+                assert_eq!(
+                    choose(&live_tab(), activity, &mut calls),
+                    LifecycleAction::Keep
+                );
+            }
+            assert_eq!(calls, 4);
+        }
+    }
 
     /// A running tab whose page has been asked and holds nothing typed:
     /// the timers alone decide.
