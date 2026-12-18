@@ -10,7 +10,7 @@ import { h, icon, mount, favicon } from "../lib/dom.js";
 import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
-import { routeName, routeText } from "../lib/route.js";
+import { routeName, routeText, countryRows } from "../lib/route.js";
 import { fileBadge, finalizing, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial } from "../lib/profile.js";
@@ -1358,6 +1358,20 @@ const views = {
         option(proxy.name, proxy.selected, meta, () => apply("proxy.activate", { id: proxy.id }), dot)
       );
     };
+    const countries = countryRows(state.countries);
+    if (countries.length) {
+      rows.push(h("div.menu-title", { text: t("pm.countries") }));
+      for (const group of countries) {
+        const meta = group.checking ? t("pm.checking") : group.ms == null ? "" : formatMs(group.ms);
+        const button = option(group.name, group.selected, meta,
+          () => apply("proxy.activate", { id: group.id, country: group.country }), group.selected ? "ok" : "");
+        button.dataset.country = group.code;
+        button.querySelector(".dot").replaceWith(h("span.country-emblem", { text: group.code, dataset: { code: group.code } }));
+        if (group.selected) button.append(icon("check"));
+        rows.push(button);
+      }
+      if (favorites.length || others.length) rows.push(h("div.menu-sep"));
+    }
     if (favorites.length) {
       rows.push(h("div.menu-title", { text: t("pm.rot.pool.favorites") }));
       for (const proxy of favorites) addProxyOption(proxy);

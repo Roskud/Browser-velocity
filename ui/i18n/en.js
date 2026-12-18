@@ -581,6 +581,9 @@ export default {
   "permission.kind.other": "Other",
 
   // ---- Proxy Manager page ----
+  "pm.countries": "Countries",
+  "pm.countries.hint": "Choose a country to check its servers and connect to the one with the lowest latency.",
+  "pm.countries.manual": "Choose a server manually",
   "pm.nav.proxies": "Proxies",
   "pm.nav.rules": "Site rules",
   "pm.nav.rotation": "Rotation",

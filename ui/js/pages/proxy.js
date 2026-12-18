@@ -29,6 +29,7 @@ import {
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
+import { countryRows } from "../lib/route.js";
 import { parseProxyLine } from "../lib/proxy-line.js";
 import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, rulesForPresets, mergePresets } from "../lib/presets.js";
 
@@ -345,7 +346,7 @@ function statusNotices() {
   }
   // With no proxy at all there is nothing to choose: the blocked or direct
   // notice above says what happens to traffic.
-  if (state.mode === "fixed" && state.active_id === null && state.proxies.length) {
+  if (state.mode === "fixed" && !state.auto_country && state.active_id === null && state.proxies.length) {
     out.push(notice("", t(state.kill_switch ? "pm.notice.choose_proxy_blocked" : "pm.notice.choose_proxy")));
   }
   if (state.mode === "rotation" && state.pool.length === 0) {
@@ -406,10 +407,39 @@ function modeControl() {
 
 // --------------------------------------------------------------- proxies --
 
+let showServers = false;
+let groupedIds = new Set();
+
+function countryPicker() {
+  const regions = countryRows(state.countries);
+  if (!regions.length) return null;
+  return h("section.country-picker",
+    h("div.mode-head",
+      h("div", h("div.mode-title", { text: t("pm.countries") }), h("div.mode-desc", { text: t("pm.countries.hint") })),
+      h("button.btn.small", {
+        attrs: { "data-action": "countries-toggle", "aria-pressed": String(showServers) },
+        onclick: () => { showServers = !showServers; render(); },
+      }, icon(showServers ? "globe" : "proxy"), t(showServers ? "pm.countries" : "pm.countries.manual"))
+    ),
+    showServers ? null : h("div.country-grid", regions.map(region => h("button.country-row", {
+      attrs: { "aria-pressed": String(region.selected), "data-country": region.code },
+      title: region.title || region.name,
+      onclick: () => activate(region),
+    },
+      h("span.country-emblem", { text: region.code, dataset: { code: region.code } }),
+      h("span.country-name", { text: region.name }),
+      h("span.country-count", { text: String(region.count), title: tn("proxy.pool", region.count) }),
+      region.selected ? icon("check") : null,
+      region.checking ? h("span.spinner") : h("span.country-time", { text: region.ms == null ? "—" : formatMs(region.ms) })
+    )))
+  );
+}
+
 function visibleProxies() {
   const needle = filter.text.trim().toLowerCase();
   return state.proxies
     .filter((proxy) => {
+      if (!showServers && !needle && !filter.favorites && !filter.group && groupedIds.has(proxy.id)) return false;
       if (filter.favorites && !proxy.favorite) return false;
       if (filter.group && proxy.group !== filter.group) return false;
       if (!needle) return true;
@@ -423,7 +453,7 @@ function visibleProxies() {
 
 function proxyRow(proxy) {
   const isCurrent = state.current_id === proxy.id && (state.mode === "fixed" || state.mode === "rotation");
-  const isSelected = state.active_id === proxy.id && state.mode === "fixed";
+  const isSelected = state.active_id === proxy.id && state.mode === "fixed" && !state.countries?.some(c => c.selected);
   // The selected proxy stood in for by a backup, or nothing at all.
   const selectedDown = isSelected && !isCurrent && (proxy.down || state.failed_over || state.blocked || state.direct_fallback);
   const failure = proxy.last_check && !proxy.last_check.ok ? statusText(proxy.last_check.status) : "";
@@ -719,6 +749,7 @@ function subscriptionsSection() {
 }
 
 function proxiesView() {
+  groupedIds = new Set((state.countries || []).flatMap(group => group.ids));
   const visible = visibleProxies();
   const search = h("input.input", {
     type: "search",
@@ -743,6 +774,8 @@ function proxiesView() {
         )
       );
       mount(table, empty);
+    } else if (!rows.length && groupedIds.size && !showServers && !filter.text.trim() && !filter.favorites && !filter.group) {
+      mount(table, null);
     } else if (rows.length === 0) {
       mount(table, emptyState("search", t("pm.no_match"), ""));
     } else {
@@ -777,7 +810,7 @@ function proxiesView() {
             rows.map((proxy) => {
               const row = proxyRow(proxy);
               // The whole list in its own order: rows can be moved.
-              if (!filter.text.trim() && !filter.group && !filter.favorites) reorderable(row, proxy);
+              if ((!groupedIds.size || showServers) && !filter.text.trim() && !filter.group && !filter.favorites) reorderable(row, proxy);
               return row;
             })
           )
@@ -824,6 +857,7 @@ function proxiesView() {
     batchPanel(),
     modeControl(),
     subscriptionsSection(),
+    countryPicker(),
     h(
       "div.tools",
       h("div.search-box", icon("search"), search),
@@ -870,7 +904,7 @@ async function mutate(command, args) {
 
 async function activate(proxy) {
   try {
-    const result = await call("proxy.activate", { id: proxy.id });
+    const result = await call("proxy.activate", { id: proxy.id, ...(proxy.country ? { country: proxy.country } : {}) });
     toast(result.restart ? t("proxy.restart_needed") : t("toast.proxy_switched", { name: proxy.name }), "ok");
   } catch (error) {
     showError(error);
@@ -1094,7 +1128,8 @@ async function removeProxies(ids) {
   const excluded = new Set(ids);
   const affectedRules = state.rules.filter((rule) => rule.action === "proxy" && excluded.has(rule.proxy_id));
   // The proxy every site goes through, when it is one of these.
-  const losesSelected = state.mode === "fixed" && excluded.has(state.active_id);
+  const auto = state.countries?.find(group => group.selected);
+  const losesSelected = state.mode === "fixed" && (auto ? auto.ids.every(id => excluded.has(id)) : excluded.has(state.active_id));
   const baseText = [
     one ? t("pm.delete.one", { name: names[0].name }) : tn("pm.delete.many", names.length),
     t(one ? "pm.delete.stores_one" : "pm.delete.stores"),
@@ -1267,7 +1302,7 @@ async function setEnabled(ids, enabled) {
   const proxies = ids.map((id) => proxyById(id)).filter(Boolean);
   if (proxies.length === 0) return;
   if (!enabled) {
-    if (state.mode === "fixed" && ids.includes(state.active_id)) {
+    if (state.mode === "fixed" && !state.auto_country && ids.includes(state.active_id)) {
       toast(t("error.proxy_selected"), "warn");
       return;
     }

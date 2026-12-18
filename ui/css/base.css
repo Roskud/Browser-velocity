@@ -597,3 +597,46 @@ html[data-animations="on"] .icon-btn:not(:disabled):active > .icon {
 .edit-menu-item:disabled {
   opacity: 0.45;
 }
+
+/* Windows fonts often render regional indicators as pairs of letters. */
+.country-emblem {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #8883;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+  background: var(--accent-soft);
+}
+.country-emblem[data-code="DE"] { --flag: linear-gradient(#1b1b1d 33%,#e13139 33% 66%,#ffce31 66%); }
+.country-emblem[data-code="FR"] { --flag: linear-gradient(90deg,#1947a0 33%,white 33% 66%,#ed3845 66%); }
+.country-emblem[data-code="NL"] { --flag: linear-gradient(#b9263b 33%,white 33% 66%,#24519f 66%); }
+.country-emblem[data-code="RU"] { --flag: linear-gradient(white 33%,#2356ac 33% 66%,#e0373d 66%); }
+.country-emblem[data-code="PL"] { --flag: linear-gradient(white 50%,#e5214c 50%); }
+.country-emblem[data-code="EE"] { --flag: linear-gradient(#3a90df 33%,#141414 33% 66%,white 66%); }
+.country-emblem[data-code="FI"] { --flag: linear-gradient(90deg,transparent 30%,#17478d 30% 48%,transparent 48%),linear-gradient(white 40%,#17478d 40% 60%,white 60%); }
+.country-emblem[data-code="SE"] { --flag: linear-gradient(90deg,transparent 30%,#ffd134 30% 48%,transparent 48%),linear-gradient(#1265a0 40%,#ffd134 40% 60%,#1265a0 60%); }
+.country-emblem[data-code="JP"] { --flag: radial-gradient(circle,#c51b3f 37%,white 38%); }
+.country-emblem[data-code="AE"] { --flag: linear-gradient(90deg,#e33133 30%,transparent 30%),linear-gradient(#198043 33%,white 33% 66%,#151515 66%); }
+.country-emblem[data-code="IN"] { --flag: radial-gradient(circle,#274896 15%,transparent 16%),linear-gradient(#ff9638 33%,white 33% 66%,#158642 66%); }
+.country-emblem::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--flag,transparent);
+  border-radius: inherit;
+  box-shadow: inherit;
+}
+.country-emblem { position: relative; }
+.country-emblem[data-code="GB"] {
+  --flag: linear-gradient(90deg,transparent 42%,#c4213c 42% 58%,transparent 58%),
+    linear-gradient(transparent 42%,#c4213c 42% 58%,transparent 58%),
+    linear-gradient(90deg,transparent 36%,white 36% 64%,transparent 64%),
+    linear-gradient(transparent 36%,white 36% 64%,transparent 64%),
+    linear-gradient(34deg,transparent 42%,white 42% 47%,#c4213c 47% 53%,white 53% 58%,transparent 58%),
+    linear-gradient(-34deg,#224482 42%,white 42% 47%,#c4213c 47% 53%,white 53% 58%,#224482 58%);
+}

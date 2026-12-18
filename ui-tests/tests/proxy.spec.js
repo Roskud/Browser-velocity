@@ -1399,3 +1399,22 @@ test("a device refusal can be retried with consent without pasting the subscript
   expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: true });
   await expect(device).toBeEnabled();
 });
+
+test("country picker collapses subscription servers and retains manual selection", async ({page}) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.countries = [{id:8, country:[1,"DE",100], ids:[8,7], count:2, ms:26, selected:true}];
+  const errors = await open(page, {"proxy.state":state,"proxy.activate":{restart:false}});
+  const country=page.locator(".country-row");
+  await expect(country).toHaveCount(1);
+  await expect(country).toContainText("Germany");
+  await expect(country).toContainText("26 ms");
+  await expect(country).toHaveAttribute("aria-pressed","true");
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(1);
+  await country.click();
+  await expect.poll(()=>last(page,"proxy.activate")).toEqual({id:8,country:[1,"DE",100]});
+  await page.locator('[data-action="countries-toggle"]').click();
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+  await page.locator(".proxy-table tbody tr").first().locator("button.use").click();
+  await expect.poll(()=>last(page,"proxy.activate")).toEqual({id:7});
+  expect(errors).toEqual([]);
+});
