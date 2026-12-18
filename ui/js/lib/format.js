@@ -3,19 +3,23 @@
 import { lang, t } from "./i18n.js";
 
 const locale = { ru: "ru-RU", uk: "uk-UA", en: "en-US" }[lang];
+const byteUnits = ["unit.b", "unit.kb", "unit.mb", "unit.gb", "unit.tb"];
+// Reuse the locale's formatting rules across rows and progress updates.
+// Create only the precisions this document actually uses.
+const byteFormats = [];
 
 /** 1536 -> "1.5 KB" ("1,5 КБ"); the number and the unit never part. */
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
-  const units = ["unit.b", "unit.kb", "unit.mb", "unit.gb", "unit.tb"];
   let value = bytes;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  while (value >= 1024 && unit < byteUnits.length - 1) {
     value /= 1024;
     unit += 1;
   }
   const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
-  return withUnit(value.toLocaleString(locale, { maximumFractionDigits: digits }), units[unit]);
+  const format = (byteFormats[digits] ??= new Intl.NumberFormat(locale, { maximumFractionDigits: digits }));
+  return withUnit(format.format(value), byteUnits[unit]);
 }
 
 /** A number and its unit, which never part at a line break. */

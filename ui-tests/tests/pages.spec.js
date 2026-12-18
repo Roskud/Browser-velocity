@@ -14,6 +14,29 @@ async function open(page, name, overrides = {}, lang = "en") {
 const last = (page, cmd) => page.evaluate((cmd) => window.__mock.last(cmd), cmd);
 const count = (page, cmd) => page.evaluate((cmd) => window.__mock.count(cmd), cmd);
 
+for (const [lang, locale] of [["en", "en-US"], ["ru", "ru-RU"], ["uk", "uk-UA"]]) {
+  test(`downloads: cached byte formatting keeps locale and rounding for ${lang}`, async ({ page }) => {
+    await open(page, "downloads", {}, lang);
+    const mismatches = await page.evaluate(async locale => {
+      const { formatBytes } = await import("/js/lib/format.js");
+      const { t } = await import("/js/lib/i18n.js");
+      const units = ["unit.b", "unit.kb", "unit.mb", "unit.gb", "unit.tb"];
+      const samples = [-1, -0, 0, 1.5, 1023, 1024, 1025, 1024 * 10 - 1, 1024 * 10,
+        1024 * 100 - 1, 1024 * 100, 1024 ** 2, 1024 ** 3, 1024 ** 4, Infinity, NaN];
+      return samples.flatMap(bytes => {
+        if (!Number.isFinite(bytes) || bytes < 0) return formatBytes(bytes) === "" ? [] : [String(bytes)];
+        let value = bytes;
+        let unit = 0;
+        while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+        const digits = unit === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+        const expected = `${value.toLocaleString(locale, { maximumFractionDigits: digits })}\u00a0${t(units[unit])}`;
+        return formatBytes(bytes) === expected ? [] : [String(bytes)];
+      });
+    }, locale);
+    expect(mismatches).toEqual([]);
+  });
+}
+
 test("settings: changes go to the host one key at a time", async ({ page }) => {
   const errors = await open(page, "settings", { "settings.set": { restart_required: false } });
   await expect(page.locator(".page-header h1")).toHaveText("General");
