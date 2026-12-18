@@ -1465,6 +1465,7 @@ async function keyDialog(initial) {
     }
     if (fetchOwner !== null && fetchOwner !== value) {
       fetchOwner = null;
+      device.disabled = false;
       fetchSeq++;
       changed = true;
     }
@@ -1525,6 +1526,8 @@ async function keyDialog(initial) {
   };
   const fetchKeys = async (address, trusted) => {
     const seq = ++fetchSeq;
+    const sendDevice = /^https:\/\//i.test(address) && device.checked;
+    device.disabled = true;
     // Supersede any in-flight preview request before replacing status.
     previewSeq++;
     fetchOwner = address;
@@ -1533,7 +1536,7 @@ async function keyDialog(initial) {
       const answer = await call("proxy.key_fetch", {
         url: address,
         ...(trusted ? { trusted } : {}),
-        device: /^https:\/\//i.test(address) && device.checked,
+        device: sendDevice,
       });
       if (seq !== fetchSeq || text.value.trim() !== address) return;
       if (answer.untrusted) {
@@ -1565,7 +1568,7 @@ async function keyDialog(initial) {
         text: answer.text,
         subscription: {
           url: address,
-          device: /^https:\/\//i.test(address) && device.checked,
+          device: sendDevice,
           ...(trusted ? { trusted } : {}),
           ...(answer.meta ? { meta: answer.meta } : {}),
         },
@@ -1589,8 +1592,11 @@ async function keyDialog(initial) {
             h("div", { text: t("pm.key.fetch_failed", { reason: t(has(known) ? known : "pm.key.fetch_error.unknown") }) }),
             ...(panelNotice ? [h("div.mono", { text: panelNotice })] : [])
           )
-        )
+        ),
+        h("button.btn.small", { attrs: { "data-action": "fetch" }, onclick: () => fetchKeys(address, trusted) }, t("pm.key.fetch"))
       );
+    } finally {
+      if (seq === fetchSeq) device.disabled = false;
     }
   };
   const later = debounce(() => refresh().catch(showError), 250);

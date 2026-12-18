@@ -1374,3 +1374,28 @@ test("the rule editor never preselects the only missing key, but keeps it availa
   await select.selectOption("13");
   await expect(select).toHaveValue("13");
 });
+
+test("a device refusal can be retried with consent without pasting the subscription again", async ({ page }) => {
+  await open(page, {
+    "proxy.key_preview": { subscription: true, total: 0, usable: 0, needs_consent: 0, keys: [] },
+    "proxy.key_fetch": { __error: { code: "device_not_accepted", message: "HWID required" } },
+  });
+  await page.getByRole("button", { name: "VPN key" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("https://sub.example/x");
+  const device = dialog.locator("label.check-row", { hasText: "identifier" }).locator("input");
+  await device.uncheck();
+  const fetchButton = dialog.locator('[data-action="fetch"]');
+  await fetchButton.click();
+  await expect(dialog.locator(".notice.danger")).toContainText("HWID required");
+  await expect(device).not.toBeChecked();
+  await expect(fetchButton).toBeVisible();
+  await device.check();
+  await page.evaluate(() => {
+    window.__mock.fixtures["proxy.key_fetch"] = { __delay: 600, __data: { text: "FETCHED-KEYS" } };
+  });
+  await fetchButton.click();
+  await expect(device).toBeDisabled();
+  expect(await last(page, "proxy.key_fetch")).toEqual({ url: "https://sub.example/x", device: true });
+  await expect(device).toBeEnabled();
+});

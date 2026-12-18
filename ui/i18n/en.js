@@ -732,7 +732,7 @@ export default {
   "pm.key.fetch_error.bad_address": "this does not look like a subscription address",
   "pm.key.fetch_error.unknown": "an unexpected error",
   "pm.key.fetch_error.device_not_accepted": "the subscription server does not accept this device",
-  "pm.key.fetch_error.device_limit": "all devices of this subscription are in use",
+  "pm.key.fetch_error.device_limit": "the subscription server reported a device limit. Check your device list with the provider",
   "pm.key.fetch_error.device_id": "Velocity could not read or create its device identifier in the data folder; check that the folder is writable",
   "pm.key.unprotected": "The keys came from an unprotected address (http): they could have been replaced on the way.",
   "pm.key.untrusted.title": "The certificate of the subscription server could not be verified",
