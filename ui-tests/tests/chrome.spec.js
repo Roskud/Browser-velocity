@@ -143,6 +143,20 @@ test("toolbar buttons open their popups with an anchor rectangle", async ({ page
   expect(omnibox.data.text).toBe("https://www.rust-lang.org/learn");
 });
 
+test("address-bar buttons open only their own popup by keyboard", async ({ page }) => {
+  await open(page);
+  const next = structuredClone(snapshot);
+  next.nav.zoom = 1.25;
+  await page.evaluate(value => window.__mock.emit("state", value), next);
+  await expect(page.locator("#zoom-badge")).toBeVisible();
+  await page.locator("#site-info").press("Enter");
+  await page.locator("#zoom-badge").press("Space");
+  await page.locator("#btn-star").press("Enter");
+  await page.locator("#omnibox").press("Space");
+  expect(await page.evaluate(() => window.__mock.calls.filter(x => x.cmd === "overlay.open").map(x => x.args.kind)))
+    .toEqual(["site_info", "zoom", "bookmark", "omnibox"]);
+});
+
 /** The paths of an icon of the set, and those drawn in `locator`. */
 const iconPaths = (page, name) =>
   page.evaluate(async (glyph) => {

@@ -1629,7 +1629,9 @@ function wire() {
     openOmnibox();
   });
   els.omnibox.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") openOmnibox();
+    if (event.target !== els.omnibox || (event.key !== "Enter" && event.key !== " ")) return;
+    event.preventDefault();
+    openOmnibox();
   });
   els.omnibox.addEventListener("contextmenu", (event) => {
     if (event.target.closest("button")) return;
