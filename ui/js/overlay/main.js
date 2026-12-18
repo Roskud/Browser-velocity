@@ -239,6 +239,9 @@ function enableRowKeys(container, selector) {
   };
   const handler = (event) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
+    // The volume slider uses arrows, Home and End as native range controls.
+    // Leave those keys to it instead of scrolling to an unrelated menu row.
+    if (event.target instanceof HTMLInputElement && event.target.type === "range") return;
     const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
     if (list.length === 0) return;
     const lit = list.findIndex((row) => row.classList.contains("selected"));

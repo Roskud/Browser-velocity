@@ -1683,6 +1683,29 @@ test("menu rows without an icon keep the column empty instead of a bullet", asyn
   await expect(page.locator(".menu-title").first()).toHaveCSS("text-transform", "none");
 });
 
+test("a volume slider keeps its keyboard controls in a short tab menu", async ({ page }) => {
+  const errors = await openPopup(page, "tab_menu", tabMenu(2, { volume: 125 }));
+  await page.evaluate((data) => window.__mock.emit("overlay.show", {
+    kind: "tab_menu", data, generation: 18,
+    max_width: 360, max_height: 180, anchor_width: 0,
+  }), tabMenu(2, { volume: 125 }));
+  await expect.poll(() => page.evaluate(() => window.__mock.last("overlay.resize")?.generation)).toBe(18);
+  const slider = page.locator('[data-action="volume-slider"]');
+  await slider.focus();
+  await expect(slider).toBeInViewport();
+  await slider.press("ArrowUp");
+  await expect(slider).toHaveValue("130");
+  await slider.press("ArrowDown");
+  await expect(slider).toHaveValue("125");
+  await slider.press("Home");
+  await expect(slider).toHaveValue("0");
+  await slider.press("End");
+  await expect(slider).toHaveValue("300");
+  await expect(slider).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.volume"))).toEqual({ id: 2, percent: 300 });
+  expect(errors).toEqual([]);
+});
+
 test("the tab menu offers a smooth 0-300% volume slider with quick mute and reset", async ({ page }) => {
   const errors = await openPopup(page, "tab_menu", tabMenu(2));
   await expect(page.locator(".menu-title", { hasText: "Volume" })).toHaveCount(1);
