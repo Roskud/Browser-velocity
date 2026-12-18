@@ -241,3 +241,24 @@ test("the themed rule picker fits a narrow dialog and Escape closes the list bef
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
 });
+
+test("filtering templates by domain never submits the parent rule", async ({ page }) => {
+  await openRules(page);
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".rule-choice-option")).toHaveCount(0);
+  const picker = dialog.locator('[data-action="preset-insert"]');
+  await picker.click();
+  const search = dialog.getByRole("searchbox");
+  await search.fill("no-match.invalid");
+  await search.press("Enter");
+  await expect(dialog.getByRole("status")).toContainText("No matches");
+  await search.fill("YTIMG.COM");
+  await search.press("Enter");
+  await expect(dialog.locator("textarea")).toHaveValue(/youtube\.com/);
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
+  await expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  await picker.click();
+  await expect(search).toHaveValue("");
+  await expect(dialog.locator('[data-value="discord"]')).toBeVisible();
+});

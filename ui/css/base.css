@@ -640,3 +640,39 @@ html[data-animations="on"] .icon-btn:not(:disabled):active > .icon {
     linear-gradient(34deg,transparent 42%,white 42% 47%,#c4213c 47% 53%,white 53% 58%,transparent 58%),
     linear-gradient(-34deg,#224482 42%,white 42% 47%,#c4213c 47% 53%,white 53% 58%,#224482 58%);
 }
+
+/* Keep native keyboard and screen-reader semantics. Older WebKit versions
+   continue to use their platform picker. */
+@supports (appearance: base-select) {
+  select.select:not([multiple]):not([size]),
+  select.select:not([multiple]):not([size])::picker(select) {
+    appearance: base-select;
+  }
+  select.select::picker-icon { display: none; }
+  select.select::picker(select) {
+    max-height: min(360px, 50dvh);
+    max-width: calc(100vw - 24px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    padding: 5px;
+    background: var(--bg-elevated);
+    color: var(--text-1);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-m);
+    box-shadow: var(--shadow-2);
+  }
+  select.select optgroup { color: var(--text-2); padding: 4px; }
+  select.select option {
+    min-height: 32px;
+    padding: 6px 9px;
+    border-radius: var(--radius-s);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    background: transparent;
+  }
+  select.select option:checked { background: var(--accent-soft); }
+  select.select option:enabled:hover { background: var(--bg-4); }
+  select.select option:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  select.select option:disabled { color: var(--text-3); }
+}

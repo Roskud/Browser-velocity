@@ -1047,14 +1047,20 @@ pre.pac {
   display: grid;
   gap: 8px;
   margin-top: 5px;
-  max-height: min(230px, 33vh);
-  overflow: auto;
-  overscroll-behavior: contain;
+  grid-template-columns: minmax(0, 1fr);
   padding: 5px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-m);
   background: var(--bg-1);
 }
+.rule-choice-results {
+  max-height: min(230px, 33vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.rule-choice-results > .hint { padding: 8px; }
+.rule-choice-group + .rule-choice-group { margin-top: 8px; }
 .rule-choice-group .preset-group-title { padding: 4px 8px; }
 .rule-choice-option {
   display: flex;

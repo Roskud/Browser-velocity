@@ -2312,60 +2312,90 @@ function ruleChoice({ label, action, groups, value, onPick }) {
   }, selectedLabel, icon("chevron-down"));
   const panel = h("div.rule-choice-panel", { id: panelId, hidden: true });
   const control = h("div.rule-choice", { attrs: { "data-dialog-disclosure": true } }, trigger, panel);
+  const options = groups.flatMap((group) => group.options);
+  const search = h("input.input", {
+    type: "search", placeholder: t("common.search"), attrs: { "aria-label": t("common.search") },
+  });
+  const searchable = options.length > 10;
+  const list = h("div.rule-choice-results");
   const items = [];
+  panel.append(list);
+  const update = () => {
+    const selected = options.find((option) => option.value === value);
+    selectedLabel.textContent = selected ? selected.label : label;
+    if (value !== undefined) trigger.setAttribute("aria-label", selected ? label + ": " + selected.label : label);
+  };
   const close = (focus = false) => {
     panel.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
     if (focus) trigger.focus();
   };
+  // Build rows only for the open control. A subscription can have hundreds
+  // of keys, and inserting a template doesn't need any of those buttons.
+  const renderChoices = () => {
+    const query = search.value.trim().toLowerCase();
+    items.length = 0;
+    const fragment = document.createDocumentFragment();
+    for (const { heading, options } of groups) {
+      const group = h("div.rule-choice-group", heading ? { attrs: { role: "group", "aria-label": heading } } : {});
+      for (const option of options) {
+        if (query && ![option.label, heading, option.keywords].some((text) => text?.toLowerCase().includes(query))) continue;
+        if (!group.childElementCount && heading) group.append(h("div.preset-group-title", { text: heading, attrs: { "aria-hidden": "true" } }));
+        const row = h("button.rule-choice-option", {
+          type: "button",
+          dataset: { value: option.value },
+          onclick: () => {
+            if (value !== undefined) value = option.value;
+            update();
+            close(true);
+            onPick(option.value);
+          },
+        }, h("span", { text: option.label }), option.meta ? h("small", { text: option.meta }) : null);
+        if (value !== undefined) row.setAttribute("aria-pressed", String(option.value === value));
+        items.push(row);
+        group.append(row);
+      }
+      if (group.childElementCount) fragment.append(group);
+    }
+    if (!items.length) fragment.append(h("div.hint", { text: t("tab_search.none"), attrs: { role: "status" } }));
+    list.replaceChildren(fragment);
+    list.scrollTop = 0;
+  };
   const open = () => {
+    if (!panel.hidden) return;
+    search.value = "";
+    if (searchable) panel.prepend(search);
+    renderChoices();
     panel.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
   };
-  const update = () => {
-    for (const [option, node] of items) {
-      if (value !== undefined) node.setAttribute("aria-pressed", String(option.value === value));
-    }
-    const selected = items.find(([option]) => option.value === value);
-    selectedLabel.textContent = selected ? selected[0].label : label;
-    if (value !== undefined) {
-      trigger.setAttribute("aria-label", selected ? `${label}: ${selected[0].label}` : label);
-    }
-  };
-  for (const { heading, options } of groups) {
-    const group = h("div.rule-choice-group", heading ? { attrs: { role: "group", "aria-label": heading } } : {});
-    if (heading) group.append(h("div.preset-group-title", { text: heading, attrs: { "aria-hidden": "true" } }));
-    for (const option of options) {
-      const row = h("button.rule-choice-option", {
-        type: "button",
-        dataset: { value: option.value },
-        onclick: () => {
-          if (value !== undefined) value = option.value;
-          update();
-          close(true);
-          onPick(option.value);
-        },
-      }, h("span", { text: option.label }), option.meta ? h("small", { text: option.meta }) : null);
-      items.push([option, row]);
-      group.append(row);
-    }
-    panel.append(group);
-  }
-  trigger.disabled = !items.length;
-  trigger.addEventListener("click", () => panel.hidden ? open() : close());
+  search.addEventListener("input", renderChoices);
+  search.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat) items[0]?.click();
+  });
+  trigger.disabled = !options.length;
+  trigger.addEventListener("click", () => {
+    if (!panel.hidden) return close();
+    open();
+    if (searchable) search.focus();
+  });
   control.addEventListener("focusout", (event) => {
     if (!control.contains(event.relatedTarget)) close();
   });
   control.addEventListener("keydown", (event) => {
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !items.length) return;
+    if (event.isComposing || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (event.target === search && ["Home", "End"].includes(event.key)) return;
     if (panel.hidden && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
     event.preventDefault();
     open();
-    const at = items.findIndex(([, node]) => node === event.target);
+    if (!items.length) return;
+    const at = items.indexOf(event.target);
     const last = items.length - 1;
     const next = event.key === "Home" ? 0 : event.key === "End" ? last
       : event.key === "ArrowDown" ? Math.min(at + 1, last) : at < 0 ? last : Math.max(at - 1, 0);
-    items[next][1].focus();
+    items[next].focus();
   });
   update();
   return control;
@@ -2376,7 +2406,7 @@ function routeFields(rule) {
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
   const { ranked } = replacements();
   let selected = proxyById(rule?.proxy_id)?.id ?? state.replacements.recommended ?? null;
-  const options = ranked.map((proxy) => ({ value: proxy.id, label: proxyOptionLabel(proxy) }));
+  const options = ranked.map((proxy) => ({ value: proxy.id, label: proxyOptionLabel(proxy), keywords: proxy.host }));
   if (selected === null) options.unshift({ value: null, label: t("pm.rule.reassign") });
   const label = t("pm.rule.proxy");
   const picker = ruleChoice({
@@ -2413,6 +2443,7 @@ function presetPicker(onPick) {
       options: group.presets.map((preset) => ({
         value: preset.id,
         label: presetName(preset, t),
+        keywords: preset.domains.join(" "),
         meta: tn("pm.preset.sites", preset.domains.length),
       })),
     })),

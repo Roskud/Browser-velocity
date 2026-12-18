@@ -1421,3 +1421,18 @@ test("country picker collapses subscription servers and retains manual selection
   await expect.poll(()=>last(page,"proxy.activate")).toEqual({id:7});
   expect(errors).toEqual([]);
 });
+
+test("Escape dismisses the themed replacement list before the delete dialog", async ({ page }) => {
+  await page.setViewportSize({width: 720, height: 740});
+  await open(page, {}, "theme=light&lang=en");
+  await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByTitle("Delete").click();
+  const choice = page.locator(".dialog select").first();
+  await choice.click();
+  await expect(page.locator("select:open")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("select:open")).toHaveCount(0);
+  await expect(choice).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(choice).toBeHidden();
+  expect(await count(page, "proxy.delete")).toBe(0);
+});

@@ -332,7 +332,7 @@ const FOCUSABLE =
  * a list: there Enter is the list's own key (it opens it), as in Edge.
  */
 function submitsOnEnter(node) {
-  if (!(node instanceof HTMLInputElement)) return false;
+  if (!(node instanceof HTMLInputElement) || node.closest("[data-dialog-disclosure]")) return false;
   return !["checkbox", "radio", "button", "submit", "reset", "file", "image", "range", "color"].includes(node.type);
 }
 
@@ -430,6 +430,9 @@ export function dialog({ title, iconName, build, buttons, large }) {
     const onKey = (event) => {
       if (openDialogs[openDialogs.length - 1] !== backdrop) return;
       if (event.isComposing) return;
+      // A customizable select shares the dialog's key events. Let Chromium
+      // close its top-layer picker before handling keys in the dialog.
+      if (CSS.supports("selector(select:open)") && box.querySelector("select:open")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
