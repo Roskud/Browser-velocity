@@ -4,7 +4,9 @@ use super::*;
 use crate::proxy::config::CountryKey;
 
 fn region(name: &str) -> Option<String> {
-    let name = name.trim_start_matches(|c: char| {
+    // JSON labels may contain URL-encoded flags even after parsing the link.
+    let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+    let name = decoded.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '⚡' | 'Ⓐ' | 'ⓐ' | '🅰' | '\u{fe0f}')
     });
     // A flag in front of a service-specific profile is not permission
@@ -29,10 +31,13 @@ fn region(name: &str) -> Option<String> {
     {
         return None;
     }
-    let mut chars = name.chars();
-    let a = chars.next()?;
-    let b = chars.next()?;
-    if ('🇦'..='🇿').contains(&a) && ('🇦'..='🇿').contains(&b) {
+    // A provider can prefix a flag with its brand or a location number.
+    // Do not mistake a second flag in a relay chain for the exit country.
+    if let Some((offset, a)) = name.char_indices().find(|(_, c)| ('🇦'..='🇿').contains(c)) {
+        let b = name[offset + a.len_utf8()..].chars().next()?;
+        if !('🇦'..='🇿').contains(&b) {
+            return None;
+        }
         let code: String = [a, b]
             .into_iter()
             .map(|c| (b'A' + (c as u32 - '🇦' as u32) as u8) as char)
@@ -242,9 +247,14 @@ impl ProxyService {
 mod tests {
     use super::*;
     #[test]
-    fn only_a_country_prefix_counts() {
+    fn country_labels_do_not_depend_on_the_provider() {
         assert_eq!(region("🇩🇪 Ⓐ Германия ⚡ route").as_deref(), Some("DE"));
         assert_eq!(region("Германия · Сервер 45").as_deref(), Some("DE"));
+        assert_eq!(region("Node 5 | 🇯🇵 Japan").as_deref(), Some("JP"));
+        assert_eq!(
+            region("%F0%9F%87%AF%F0%9F%87%B5 Tokyo").as_deref(),
+            Some("JP")
+        );
         assert_eq!(region("DE-04").as_deref(), Some("DE"));
         assert_eq!(region("[DE] 04").as_deref(), Some("DE"));
         assert_eq!(region("🇳🇱 Сервер для торрентов"), None);

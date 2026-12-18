@@ -115,6 +115,7 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
 /// browser reads too.
 const FALLBACK_AGENTS: &[&str] = &[
     "Happ/3.10.2",
+    "INCY/1.0/Windows",
     "v2rayNG/1.10.16",
     "v2rayN/7.14.4",
     "Streisand/1.6.5",
@@ -347,7 +348,19 @@ async fn fetch_within(
         fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
     if !worth_another_agent(&first, device.is_some()) {
         if let Ok(base) = &mut first {
-            if extended {
+            // Some panels return ordinary links to generic clients and
+            // Xray pools to subscription clients. Only negotiate a second
+            // representation for identified HTTPS panels with consent.
+            let panel = device.is_some()
+                && address.scheme() == "https"
+                && !base.meta.is_empty()
+                && !base.text.trim_start().starts_with(['{', '['])
+                && crate::proxy::subformat::links(&base.text).is_some_and(|links| {
+                    links
+                        .lines()
+                        .any(|line| super::link::looks_like_link(line.trim()))
+                });
+            if extended || panel {
                 // Leave time for parsing and for returning the primary list
                 // even when the optional, larger response stalls.
                 let budget = TIMEOUT
@@ -356,7 +369,11 @@ async fn fetch_within(
                 let request =
                     fetch_with_agent(address, route, tls, trusted, device, FALLBACK_AGENTS[0]);
                 match tokio::time::timeout(budget, request).await {
-                    Ok(Ok(extra)) => extend_routes(base, &extra.text),
+                    Ok(Ok(extra))
+                        if extended || extra.text.trim_start().starts_with(['{', '[']) =>
+                    {
+                        extend_routes(base, &extra.text)
+                    }
                     Ok(Err(
                         err @ (FetchError::DeviceLimit(_) | FetchError::DeviceNotAccepted(_)),
                     )) => return Err(err),
@@ -376,7 +393,7 @@ async fn fetch_within(
             Ok(_) => {}
             // The panel said why it gives no keys (the device limit): that
             // answer is final, and the one to show.
-            Err(err @ FetchError::DeviceLimit(_)) => return Err(err),
+            Err(err @ (FetchError::DeviceLimit(_) | FetchError::Status(429))) => return Err(err),
             Err(err) => last_error = Some(err),
         }
     }
@@ -393,6 +410,7 @@ async fn fetch_within(
 fn worth_another_agent(first: &Result<FetchedSubscription, FetchError>, device: bool) -> bool {
     match first {
         Ok(res) => !crate::proxy::keys::looks_like_subscription_payload(&res.text),
+        Err(FetchError::Status(429)) => false,
         Err(FetchError::Exchange(_) | FetchError::Status(400..=599)) => true,
         // Some panels accept the device only from the clients they know.
         Err(FetchError::DeviceNotAccepted(_)) => device,
@@ -1095,6 +1113,44 @@ mod tests {
         for request in origin.requests() {
             assert_eq!(request.header("x-hwid"), Some(device().hwid.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn another_panel_can_advertise_an_extended_list_without_a_host_exception() {
+        let behavior = OriginBehavior {
+            headers: vec![("profile-title".into(), "Example".into())],
+            ..OriginBehavior::text(
+                "vless://00000000-0000-4000-8000-000000000001@one.example:443#First",
+            )
+        };
+        let (origin, roots) = HttpOrigin::start_tls(behavior, "localhost").await;
+        origin.answer_agent("Happ/",r#"[{"remarks":"🇫🇷 France","outbounds":[{"protocol":"vless","settings":{"id":"00000000-0000-4000-8000-000000000001","address":"two.example","port":443}}]}]"#);
+        let url = url::Url::parse(&format!("https://localhost:{}/feed", origin.port())).unwrap();
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let base = fetch(&url, None, &tls, None, None).await.unwrap();
+        assert_eq!(crate::proxy::keys::read(&base, false).len(), 1);
+        assert_eq!(origin.requests().len(), 1);
+        let full = fetch(&url, None, &tls, None, Some(&device()))
+            .await
+            .unwrap();
+        assert_eq!(crate::proxy::keys::read(&full, false).len(), 2);
+        assert_eq!(origin.requests().len(), 3);
+        assert!(!worth_another_agent(&Err(FetchError::Status(429)), true));
+    }
+
+    #[tokio::test]
+    async fn a_panel_that_returns_a_list_only_in_incy_format() {
+        let (origin, roots) =
+            HttpOrigin::start_tls(OriginBehavior::text("<html></html>"), "localhost").await;
+        origin.answer_agent("INCY/", KEYS);
+        let url = url::Url::parse(&format!("https://localhost:{}/feed", origin.port())).unwrap();
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        assert_eq!(fetch(&url, None, &tls, None, None).await.unwrap(), KEYS);
+        assert_eq!(origin.requests().len(), 3);
+        assert!(origin
+            .requests()
+            .iter()
+            .all(|r| r.header("x-hwid").is_none()));
     }
 
     #[tokio::test]

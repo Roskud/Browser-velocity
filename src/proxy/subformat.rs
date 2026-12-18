@@ -253,10 +253,25 @@ fn config_links(config: &Value, lines: &mut Vec<String>) {
             !kind.is_empty() && !is_routing_only(&kind)
         })
         .collect();
+    // A full Xray configuration can include unrelated helper outbounds.
+    // Selectors match tag prefixes, not just exact tags. Keep helpers as
+    // individual links, without inheriting the country from remarks.
+    let selectors: Vec<_> = config
+        .pointer("/routing/balancers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("selector")?.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
     let single = servers.len() == 1;
     for ob in servers {
         let tag = ob.get("tag").and_then(Value::as_str).unwrap_or("");
-        let name = if remarks.is_empty() {
+        let helper =
+            !selectors.is_empty() && !selectors.iter().any(|prefix| tag.starts_with(prefix));
+        let name = if remarks.is_empty() || helper {
             tag.to_string()
         } else if single || tag.is_empty() || tag == "proxy" {
             remarks.to_string()
@@ -849,6 +864,22 @@ mod tests {
         ] {
             assert_eq!(links(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn only_balancer_members_inherit_the_country() {
+        let outbound = |tag: &str| {
+            serde_json::json!({"tag":tag, "protocol":"vless",
+            "settings":{"id":"00000000-0000-4000-8000-000000000001","address":"server.example","port":443}})
+        };
+        let list = serde_json::json!([{"remarks":"🇩🇪 Germany","inbounds":[],
+            "outbounds":[outbound("exit-1"),outbound("exit-2"),outbound("aux")],
+            "routing":{"balancers":[{"selector":["exit-"],"strategy":{"type":"leastPing"}}]}}]);
+        let names: Vec<_> = crate::proxy::keys::read(&list.to_string(), false)
+            .into_iter()
+            .map(|k| k.outcome.unwrap().name().to_owned())
+            .collect();
+        assert_eq!(names, ["🇩🇪 Germany exit-1", "🇩🇪 Germany exit-2", "aux"]);
     }
 
     #[test]
