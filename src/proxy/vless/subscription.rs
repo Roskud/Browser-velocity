@@ -460,12 +460,16 @@ fn flag_set(head: &str, name: &str) -> bool {
 /// (the panel asks for the identifier) are informational: neither refuses
 /// anything, so neither is acted on here.
 fn device_refusal(head: &str) -> Option<FetchError> {
-    // The legacy `x-hwid-limit` means the same as `x-hwid-max-devices-reached`.
-    if flag_set(head, "x-hwid-max-devices-reached") || flag_set(head, "x-hwid-limit") {
+    // Some panels set the legacy limit flag on every HWID refusal.
+    // Only the explicit maximum takes priority over a missing identifier.
+    if flag_set(head, "x-hwid-max-devices-reached") {
         return Some(FetchError::DeviceLimit(panel_notice(head)));
     }
     if flag_set(head, "x-hwid-not-supported") {
         return Some(FetchError::DeviceNotAccepted(panel_notice(head)));
+    }
+    if flag_set(head, "x-hwid-limit") {
+        return Some(FetchError::DeviceLimit(panel_notice(head)));
     }
     None
 }
@@ -741,6 +745,20 @@ mod tests {
             failure.to_string(),
             "⚠️ Это приложение не поддерживает контроль устройств. Включите отправку HWID"
         );
+    }
+
+    #[test]
+    fn missing_hwid_is_more_specific_than_the_legacy_limit_flag() {
+        let head = "HTTP/1.1 200 OK\r\nx-hwid-not-supported: true\r\nx-hwid-limit: true\r\n";
+        let refusal = device_refusal(head).unwrap();
+        assert_eq!(refusal.code(), "device_not_accepted");
+        let reply = Err(refusal);
+        assert!(!worth_another_agent(&reply, false));
+        assert!(worth_another_agent(&reply, true));
+        let full = format!("{head}x-hwid-max-devices-reached: true\r\n");
+        let refusal = device_refusal(&full).unwrap();
+        assert_eq!(refusal.code(), "device_limit");
+        assert!(!worth_another_agent(&Err(refusal), true));
     }
 
     #[tokio::test]
