@@ -283,15 +283,18 @@ pub fn begin_supervised_run(
     Ok(last)
 }
 
-pub fn save_closed_tabs(conn: &mut Connection, strip: &TabStrip) -> storage::Result<()> {
+/// Saves the recent history in the newest-first order returned by `TabStrip::closed`.
+pub(crate) fn save_closed_tabs(
+    conn: &mut Connection,
+    newest_first: &[ClosedTab],
+) -> storage::Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM closed_tabs", [])?;
     {
         let mut stmt =
             tx.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
         // Oldest first so ids ascend with recency.
-        let closed: Vec<&ClosedTab> = strip.closed().collect();
-        for tab in closed.into_iter().rev() {
+        for tab in newest_first.iter().take(CLOSED_TABS_LIMIT).rev() {
             let data =
                 serde_json::to_string(tab).map_err(|e| storage::Error::Invalid(e.to_string()))?;
             stmt.execute(params![data, tab.closed_at_ms])?;
@@ -558,9 +561,12 @@ mod tests {
         let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
         let mut strip = sample_strip();
         let ids = strip.ids();
+        // Two tabs may close in the same millisecond. Recency comes from the
+        // order of the strip, not from sorting the timestamps.
         strip.close(ids[0], 100);
-        strip.close(ids[2], 200);
-        save_closed_tabs(&mut conn, &strip).unwrap();
+        strip.close(ids[2], 100);
+        let closed: Vec<_> = strip.closed().cloned().collect();
+        save_closed_tabs(&mut conn, &closed).unwrap();
         let loaded = load_closed_tabs(&conn).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].url, "https://a.example/");
@@ -571,6 +577,9 @@ mod tests {
             fresh.push_closed(tab);
         }
         assert_eq!(fresh.pop_closed().unwrap().url, "https://b.example/page");
+
+        save_closed_tabs(&mut conn, &[]).unwrap();
+        assert!(load_closed_tabs(&conn).unwrap().is_empty());
     }
 
     #[test]

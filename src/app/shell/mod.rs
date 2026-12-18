@@ -1842,11 +1842,7 @@ impl App {
             .unwrap_or_default();
         self.core.db.execute("save session", move |conn| {
             session::save(conn, "current", &snapshot)?;
-            let mut strip = crate::tabs::TabStrip::new();
-            for tab in closed.into_iter().rev() {
-                strip.push_closed(tab);
-            }
-            session::save_closed_tabs(conn, &strip)
+            session::save_closed_tabs(conn, &closed)
         });
     }
 
