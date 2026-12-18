@@ -413,6 +413,32 @@ test("what the stores do not have, and what cannot be fetched, is said in words 
   expect(errors.filter((error) => !/extensions\.fetch/.test(error))).toEqual([]);
 });
 
+test("while a manual permission review is open, a store offer waits", async ({ page }) => {
+  const errors = collectErrors(page);
+  await installMockHost(page);
+  await holdAnswers(page, ["extensions.fetch"]);
+  await page.goto("/pages/extensions.html?theme=dark&lang=en");
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(1);
+  await page.locator('[data-action="from-store"]').click();
+  await page.locator(".dialog input").fill("eimadpbcbfnmbkopoojfekhnkhdbieeh");
+  await page.locator('.dialog [data-action="fetch"]').click();
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(1);
+  await page.evaluate(offer => window.__answer(0, offer), extensionOffer);
+  await expect(page.locator(".dialog .ext-name")).toHaveText("Dark Reader");
+
+  const id = "ddkjiahejlhfcafbddmgiahcphecmpfh";
+  await storePageAsks(page, { id, store: "chrome_web_store" });
+  expect(await count(page, "extensions.take_offer")).toBe(1);
+  await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(() => count(page, "extensions.take_offer")).toBe(2);
+  await expect.poll(() => count(page, "extensions.fetch")).toBe(2);
+  expect(await last(page, "extensions.fetch")).toEqual({ text: id, store: "chrome_web_store" });
+  await page.evaluate(offer => window.__answer(1, offer), { ...extensionOffer, id, name: "Second extension" });
+  await expect(page.locator(".dialog-backdrop")).toHaveCount(1);
+  await expect(page.locator(".dialog .ext-name")).toHaveText("Second extension");
+  expect(errors).toEqual([]);
+});
+
 test("while the dialog fetches a package, a store page's offer waits and is taken after", async ({ page }) => {
   const errors = collectErrors(page);
   await installMockHost(page);

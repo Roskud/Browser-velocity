@@ -485,9 +485,15 @@ async function installRecommended(item) {
 // been pasted here. Not while something else is under way, nor while the
 // offer of another one is open: it waits with the host until then.
 let offering = false;
+let reviewingOffer = false;
+
+function offerBusy() {
+  return busy || offering || reviewingOffer;
+}
+
 async function takeStoreOffer() {
   if (data.held || !data.supported) return;
-  if (busy || offering) {
+  if (offerBusy()) {
     offerWaiting = true;
     return;
   }
@@ -506,7 +512,7 @@ async function takeStoreOffer() {
 
 /** The work is done: what came meanwhile is seen to now. */
 function idle() {
-  if (busy || offering) return;
+  if (offerBusy()) return;
   if (changedWaiting) {
     changedWaiting = false;
     reload();
@@ -710,6 +716,15 @@ async function storeDialog() {
 
 /** Shows what a package is and asks; installs on a yes. */
 async function offerDialog(offer) {
+  reviewingOffer = true;
+  try {
+    await reviewOffer(offer);
+  } finally {
+    reviewingOffer = false;
+  }
+}
+
+async function reviewOffer(offer) {
   const blocked = (offer.assessment.blockers || []).length > 0;
   const install = await dialog({
     title: t(offer.replaces ? "ext.offer.title.update" : "ext.offer.title"),
@@ -775,7 +790,7 @@ const STORES = ["chrome_web_store", "edge_addons"];
 
 /** Takes what settings handed over, when the page is free to see to it. */
 async function takeImport() {
-  if (data.held || !data.supported || busy || offering) {
+  if (data.held || !data.supported || offerBusy()) {
     // It waits with the host until then.
     importWaiting = true;
     return;
