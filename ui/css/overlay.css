@@ -125,7 +125,10 @@ html[data-surfaces="on"] .popup {
 .tab-search {
   width: min(420px, var(--max-w, 800px));
   gap: 6px;
+  overflow: hidden;
 }
+/* Only the results scroll when there is little room below the toolbar. */
+.tab-search > .tab-search-list { flex: 0 1 auto; }
 .tab-search-input {
   flex: none;
   height: 34px;

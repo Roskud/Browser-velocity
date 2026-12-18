@@ -626,6 +626,40 @@ test("the tab search lists the tabs closed last after the open ones, and opens o
   expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ nth: 1 });
 });
 
+test("short tab search scrolls recently closed results without hiding the search field", async ({ page }) => {
+  const closed = Array.from({ length: 12 }, (_, i) => ({
+    closed_id: 100 + i,
+    title: `Closed tab ${i + 1}`,
+    url: `https://example.test/closed/${i + 1}`,
+  }));
+  await installMockHost(page, { "tabs.list": { tabs: [], closed }, "history.query": [] });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() =>
+    window.__mock.emit("overlay.show", { kind: "tab_search", data: {}, generation: 3, max_width: 460, max_height: 160, anchor_width: 0 })
+  );
+  const input = page.getByRole("combobox");
+  const results = page.getByRole("listbox");
+  await expect(results.getByRole("option")).toHaveCount(closed.length);
+  await input.press("End");
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-11");
+  const layout = await results.evaluate(list => {
+    const menu = list.closest(".tab-search");
+    const popup = menu.closest(".popup").getBoundingClientRect();
+    const search = menu.querySelector(".tab-search-input").getBoundingClientRect();
+    return {
+      resultsScroll: list.scrollTop,
+      menuScroll: menu.scrollTop,
+      searchVisible: search.top >= popup.top && search.bottom <= popup.bottom,
+    };
+  });
+  expect(layout.menuScroll).toBe(0);
+  expect(layout.searchVisible).toBe(true);
+  expect(layout.resultsScroll).toBeGreaterThan(0);
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.reopen_closed"))).toEqual({ closed_id: 111 });
+});
+
 test("the tab search searches recent history alongside tabs and supports Home, End, and Delete", async ({ page }) => {
   await openPopup(page, "tab_search", {}, { "history.query": [defaults["history.query"][1]] });
   const input = page.locator(".tab-search-input");
