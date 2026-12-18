@@ -149,8 +149,16 @@ impl Metrics {
     }
 
     pub fn navigations(&self) -> Vec<NavTiming> {
-        self.with(|inner| inner.navigations.iter().cloned().collect())
-            .unwrap_or_default()
+        self.recent_navigations(NAV_HISTORY)
+    }
+
+    /// The latest recorded navigations, in their original (oldest-first) order.
+    pub fn recent_navigations(&self, limit: usize) -> Vec<NavTiming> {
+        self.with(|inner| {
+            let start = inner.navigations.len().saturating_sub(limit);
+            inner.navigations.iter().skip(start).cloned().collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Forgets recorded navigations (when history is cleared).
@@ -411,6 +419,25 @@ mod tests {
         assert_eq!(navs[0].host, "host20");
         metrics.clear_navigations();
         assert!(metrics.navigations().is_empty());
+    }
+
+    #[test]
+    fn recent_navigations_match_the_tail_without_trimming_stored_history() {
+        let metrics = Metrics::new();
+        const ROWS: usize = 15;
+        assert!(metrics.recent_navigations(ROWS).is_empty());
+        for i in 0..(NAV_HISTORY + 20) {
+            metrics.record_navigation(&format!("host{i}.example"), i as f64, i % 2 == 0);
+            let all = metrics.navigations();
+            assert_eq!(all.len(), (i + 1).min(NAV_HISTORY));
+            assert_eq!(
+                metrics.recent_navigations(ROWS),
+                all[all.len().saturating_sub(ROWS)..]
+            );
+        }
+        assert!(metrics.recent_navigations(0).is_empty());
+        metrics.clear_navigations();
+        assert!(metrics.recent_navigations(ROWS).is_empty());
     }
 
     #[test]

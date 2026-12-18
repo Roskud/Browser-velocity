@@ -9,6 +9,9 @@ use crate::{
     ui::ipc::CmdError,
 };
 
+// Match the number of rows rendered on the Performance page.
+const NAVIGATION_ROWS: usize = 15;
+
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
@@ -23,7 +26,7 @@ pub fn handle(
             Some(Ok(json!({
                 "uptime_ms": core.metrics.uptime_ms(),
                 "startup": core.metrics.marks(),
-                "navigations": core.metrics.navigations(),
+                "navigations": core.metrics.recent_navigations(NAVIGATION_ROWS),
                 "counters": core.metrics.counters(),
                 "process": super::current_process_usage(),
                 "engine_processes": engine,
