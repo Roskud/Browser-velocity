@@ -1647,6 +1647,14 @@ impl SelfTest {
                     timeout: second(40),
                     run: step_tab_move,
                 },
+                // Exercise both ways of bringing tabs into an existing window
+                // together. The later session snapshot must also prove the
+                // restored tabs have gone before renderer fault injection.
+                Step {
+                    name: "saved_tabs_restore_into_the_open_window",
+                    timeout: second(10),
+                    run: step_append_saved_session,
+                },
                 Step {
                     name: "extension_opens_a_window_of_its_own",
                     timeout: second(120),
@@ -1676,11 +1684,6 @@ impl SelfTest {
                     name: "session_saved",
                     timeout: second(10),
                     run: step_session,
-                },
-                Step {
-                    name: "saved_tabs_restore_into_the_open_window",
-                    timeout: second(10),
-                    run: step_append_saved_session,
                 },
                 Step {
                     name: "tray_hides_views_until_restore",
