@@ -2037,7 +2037,6 @@ export default {
   "about.build.release": "официальная сборка",
   "about.build.debug": "отладочная сборка",
   "about.arch.x86_64": "64 бит",
-  "about.arch.aarch64": "ARM64",
   "about.arch.x86": "32 бит",
   "about.engine_line": "{engine} · {version}",
   "about.keywords": "о браузере версия обновление обновления обновить velocity about version update",

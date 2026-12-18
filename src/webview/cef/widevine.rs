@@ -21,9 +21,6 @@ use std::{
 /// Maximum `manifest.json` size accepted when inspecting a candidate CDM.
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
-#[cfg(target_arch = "aarch64")]
-const PLATFORM_DIR: &str = "win_arm64";
-#[cfg(not(target_arch = "aarch64"))]
 const PLATFORM_DIR: &str = "win_x64";
 
 const CDM_BINARY: &str = "widevinecdm.dll";

@@ -18,8 +18,7 @@ on:
     paths-ignore:
       - "docs/**"
       - "**.md"
-      # The site has its own workflow (pages.yml), and so do the platforms
-      # beside Windows x64 while they are brought up (platforms.yml).
+      # The site and experimental Linux workflow do not affect Windows CI.
       - "site/**"
       - ".github/workflows/pages.yml"
       - ".github/workflows/platforms.yml"

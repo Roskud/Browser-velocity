@@ -2027,7 +2027,6 @@ export default {
   "about.build.release": "official build",
   "about.build.debug": "debug build",
   "about.arch.x86_64": "64-bit",
-  "about.arch.aarch64": "ARM64",
   "about.arch.x86": "32-bit",
   "about.engine_line": "{engine} · {version}",
   "about.keywords": "about version update updates velocity",

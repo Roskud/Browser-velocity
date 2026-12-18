@@ -1,8 +1,8 @@
 # shellcheck shell=bash disable=SC2034 # the variables are read by scripts/cef-build.sh
-# What the Windows platforms (windows64.sh, windowsarm64.sh) share: they are
+# What the Windows x64 platform (windows64.sh) uses: it is
 # built on GitHub's windows-2025 runners (x64), in Git Bash (the workflow's
 # shell). Sourced by them, once they have set ARCH_FLAG, OUT_CONFIG, ARCH_ENV,
-# BUILD_TARGETS and WINDOWS_CPU (x64 or arm64, the CPU built for).
+# BUILD_TARGETS and WINDOWS_CPU (the CPU built for).
 #
 # Adapted from the Windows parts of scripts/cef-build.sh of
 # https://github.com/qinuoyun/bottreas-cef (MIT).
@@ -115,15 +115,14 @@ use_roomiest_drive() {
 }
 
 # The compiler is Chromium's clang-cl, but the libraries (the C runtime, ATL) of
-# WINDOWS_CPU come from Visual Studio: installs them when the image's lacks
-# them (the arm64 ones are optional components).
+# WINDOWS_CPU come from Visual Studio and must be available on the image.
 #
 # Chromium is then told to use that Visual Studio, whatever the image has:
 # CEF's runhooks.patch makes build/vs_toolchain.py take GYP_MSVS_VERSION as
 # it is, and fail when that version is not installed (2022, as CEF's build
 # setup has it, on the image that only has 2026).
 ensure_visual_studio() {
-  local installer="/c/Program Files (x86)/Microsoft Visual Studio/Installer" vs cpu="$WINDOWS_CPU" component major year
+  local installer="/c/Program Files (x86)/Microsoft Visual Studio/Installer" vs cpu="$WINDOWS_CPU" major year
   vs="$("$installer/vswhere.exe" -latest -products '*' -property installationPath | tr -d '\r')"
   [[ -n "$vs" ]] || fail "vswhere found no Visual Studio."
   major="$("$installer/vswhere.exe" -latest -products '*' -property installationVersion | tr -d '\r' | cut -d. -f1)"
@@ -140,13 +139,7 @@ ensure_visual_studio() {
     echo "Visual Studio's $cpu libraries: present"
     return
   fi
-  [[ "$cpu" == arm64 ]] || fail "Visual Studio at $vs has no $cpu libraries (VC/Tools/MSVC/*/lib/$cpu, atlmfc/lib/$cpu)."
-  echo "Installing Visual Studio's arm64 libraries"
-  for component in Microsoft.VisualStudio.Component.VC.Tools.ARM64 Microsoft.VisualStudio.Component.VC.ATL.ARM64; do
-    "$installer/setup.exe" modify --installPath "$vs" --add "$component" --quiet --norestart --nocache ||
-      fail "The Visual Studio Installer failed to add $component."
-  done
-  has_vs_libraries "$vs" "$cpu" || fail "Visual Studio's arm64 libraries did not install."
+  fail "Visual Studio at $vs has no $cpu libraries (VC/Tools/MSVC/*/lib/$cpu, atlmfc/lib/$cpu)."
 }
 
 # Whether the Visual Studio at $1 has the C runtime and ATL libraries of CPU $2.

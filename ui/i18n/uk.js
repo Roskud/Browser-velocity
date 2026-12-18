@@ -2033,7 +2033,6 @@ export default {
   "about.build.release": "офіційна збірка",
   "about.build.debug": "налагоджувальна збірка",
   "about.arch.x86_64": "64 біт",
-  "about.arch.aarch64": "ARM64",
   "about.arch.x86": "32 біт",
   "about.engine_line": "{engine} · {version}",
   "about.keywords": "про браузер версія оновлення оновити velocity",

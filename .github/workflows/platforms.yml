@@ -1,19 +1,8 @@
-# Velocity Browser - the platforms beside Windows x64: Linux (WebKitGTK) on
-# x86_64 and ARM64, and Windows on ARM64. Each is built and its self-test is
-# run on a machine of that kind, as the Windows x64 build is in ci.yml; what
-# each job makes is kept as an artifact. Their packages join the releases
-# once these jobs pass (docs/LINUX.md).
+# Development-only Linux x86_64 smoke test; not part of Windows releases.
 
-name: Platforms
+name: Experimental Linux x64
 
 on:
-  push:
-    branches: ["**"]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "site/**"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 concurrency:
@@ -26,16 +15,8 @@ env:
 
 jobs:
   linux:
-    name: Linux ${{ matrix.arch }} - build, WebKitGTK self-test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-22.04
-          - arch: aarch64
-            runner: ubuntu-22.04-arm
-    runs-on: ${{ matrix.runner }}
+    name: Linux x86_64 - build, WebKitGTK self-test
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -61,7 +42,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-${{ matrix.arch }}
+          key: linux-x86_64
 
       - name: Release build
         run: |
@@ -72,7 +53,6 @@ jobs:
           VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
 
       - name: Clippy (the Linux shell, warnings are errors)
-        if: matrix.arch == 'x86_64'
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo clippy --release --no-default-features --features linux-dev-shell --all-targets -- -D warnings
@@ -95,7 +75,7 @@ jobs:
           code=$?
           set -e
           if [ -f "$out/report.json" ]; then
-            cp "$out/report.json" "dist/selftest-report-linux-${{ matrix.arch }}.json"
+            cp "$out/report.json" "dist/selftest-report-linux-x86_64.json"
             python3 - "$out/report.json" <<'EOF'
           import collections, json, sys
           steps = json.load(open(sys.argv[1])).get("steps", [])
@@ -108,97 +88,15 @@ jobs:
           sort "$out/dns-queries.log" | uniq -c || true
           if [ -f "$out/data/logs/velocity.log" ]; then
             tail -n 120 "$out/data/logs/velocity.log"
-            cp "$out/data/logs/velocity.log" "dist/selftest-browser-linux-${{ matrix.arch }}.log"
+            cp "$out/data/logs/velocity.log" "dist/selftest-browser-linux-x86_64.log"
           fi
-          cp target/release/velocity "dist/velocity-linux-${{ matrix.arch }}"
+          cp target/release/velocity "dist/velocity-linux-x86_64"
           exit $code
 
       - name: Upload build
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: velocity-browser-linux-${{ matrix.arch }}
-          path: dist/
-          if-no-files-found: ignore
-
-  windows-arm64:
-    name: Windows ARM64 - build, CEF self-test
-    runs-on: windows-11-arm
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Toolchain
-        shell: pwsh
-        run: |
-          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
-            Invoke-WebRequest -UseBasicParsing -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $init
-            & $init -y --profile minimal --default-host aarch64-pc-windows-msvc
-            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
-          }
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-arm64
-
-      - name: Tools for CEF
-        shell: pwsh
-        run: |
-          python -m pip install --quiet --upgrade cmake ninja
-          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $env:GITHUB_PATH
-
-      - name: Release build
-        shell: pwsh
-        run: |
-          $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-          rustup show
-          cargo build --release
-          Get-Item target\release\velocity.exe | Format-List Name, Length
-        env:
-          VELOCITY_REPORT_URL: ${{ vars.VELOCITY_REPORT_URL }}
-
-      - name: CEF's files next to the program
-        shell: bash
-        run: |
-          dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
-          echo "CEF from: $dll"
-          test -n "$dll"
-          from=$(dirname "$dll")
-          find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" -exec cp -f {} target/release/ \;
-          mkdir -p target/release/locales
-          cp -f "$from"/locales/* target/release/locales/
-
-      - name: End-to-end self-test (real Chromium/CEF)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          $data = Join-Path $env:RUNNER_TEMP 'velocity-selftest'
-          $report = Join-Path $env:RUNNER_TEMP 'selftest.json'
-          $process = Start-Process -FilePath .\target\release\velocity.exe `
-            -ArgumentList '--user-data-dir', $data, '--self-test', $report, '--log-level', 'debug', '--allow-extensions' `
-            -PassThru
-          $null = $process.Handle
-          $finished = $process.WaitForExit(240000)
-          if (-not $finished) { $process.Kill(); $process.WaitForExit() }
-          Write-Host "===== self-test: finished=$finished exit=$($process.ExitCode) ====="
-          if (Test-Path $report) {
-            Copy-Item $report 'dist\selftest-report-windows-arm64.json'
-            $steps = (Get-Content $report -Raw | ConvertFrom-Json).steps
-            $steps | Group-Object status | ForEach-Object { Write-Host "$($_.Name): $($_.Count)" }
-            foreach ($step in $steps) { Write-Host ("{0,-5} {1}: {2}" -f $step.status, $step.name, $step.detail) }
-          }
-          $log = Join-Path $data 'logs\velocity.log'
-          if (Test-Path $log) {
-            Get-Content $log -Tail 80 | Out-Host
-            Copy-Item $log 'dist\selftest-browser-windows-arm64.log'
-          }
-          Copy-Item target\release\velocity.exe 'dist\velocity-arm64.exe'
-          if (-not $finished -or $process.ExitCode -ne 0) { exit 1 }
-
-      - name: Upload build
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: velocity-browser-windows-arm64
+          name: velocity-browser-linux-x86_64
           path: dist/
           if-no-files-found: ignore

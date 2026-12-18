@@ -109,9 +109,9 @@ load_version() {
 # The platform
 #
 # scripts/platforms/<platform>.sh must set:
-#   ARCH_FLAG    the architecture's flag of automate-git.py and make_distrib.py (--arm64-build)
-#   OUT_CONFIG   Chromium's output directory, under out/ (Release_GN_arm64)
-#   ARCH_ENV     the variable that makes gclient_hook.py configure it (CEF_ENABLE_ARM64)
+#   ARCH_FLAG    the architecture's flag of automate-git.py and make_distrib.py (--x64-build)
+#   OUT_CONFIG   Chromium's output directory, under out/ (Release_GN_x64)
+#   ARCH_ENV     the variable that makes gclient_hook.py configure it (CEF_ENABLE_AMD64)
 #   WORK         where CEF and Chromium are checked out: the same path in every
 #                job, since the build files refer to it
 # and may set or redefine what follows, the defaults.
@@ -151,7 +151,7 @@ load_platform() {
   [[ -n "${PLATFORM:-}" ]] || fail "PLATFORM is required: one of $(cd "$ROOT/scripts/platforms" && find . -name '*.sh' | sed -e 's|^\./||' -e 's/\.sh$//' | sort | tr '\n' ' ')"
   file="$ROOT/scripts/platforms/$PLATFORM.sh"
   [[ -f "$file" ]] || fail "Unknown platform $PLATFORM: no scripts/platforms/$PLATFORM.sh."
-  # shellcheck source-path=SCRIPTDIR source=platforms/macosarm64.sh
+  # shellcheck source-path=SCRIPTDIR source=platforms/windows64.sh
   source "$file"
   for var in ARCH_FLAG OUT_CONFIG ARCH_ENV WORK; do
     [[ -n "${!var:-}" ]] || fail "scripts/platforms/$PLATFORM.sh does not set $var."
