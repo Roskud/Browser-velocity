@@ -284,7 +284,15 @@ impl TabStrip {
                 None => self.tabs.len(),
             },
         };
-        let index = self.clamp_index(wanted, tab.pinned, self.tabs.len());
+        let len = self.tabs.len();
+        // Appending an ordinary tab never crosses the pinned boundary.
+        // Appending to the pinned-only prefix during restore also needs no scan.
+        let index = if wanted == len && (!tab.pinned || self.tabs.last().is_some_and(|t| t.pinned))
+        {
+            len
+        } else {
+            self.clamp_index(wanted, tab.pinned, len)
+        };
         let id = tab.id;
         self.next_id = self.next_id.max(id + 1);
         self.tabs.insert(index, tab);
@@ -793,6 +801,29 @@ mod tests {
         assert_eq!(outcome.activated, None);
         assert_eq!(strip.active_id(), Some(ids[0]));
         assert!(strip.close(9999, 1).is_none());
+    }
+
+    #[test]
+    fn append_in_empty_pinned_and_mixed_strips_keeps_the_boundary() {
+        let mut strip = TabStrip::new();
+        let mut append = |pinned| {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, "https://example.com");
+            tab.pinned = pinned;
+            (id, strip.insert(tab, InsertAt::End, false))
+        };
+        let (first, index) = append(true);
+        assert_eq!(index, 0);
+        let (second, index) = append(true);
+        assert_eq!(index, 1);
+        let (plain, index) = append(false);
+        assert_eq!(index, 2);
+        let (third, index) = append(true);
+        assert_eq!(index, 2);
+        let (last, index) = append(false);
+        assert_eq!(index, 4);
+        assert_eq!(strip.ids(), [first, second, third, plain, last]);
+        assert_eq!(strip.active_id(), Some(first));
     }
 
     #[test]
