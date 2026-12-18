@@ -861,3 +861,16 @@ test("the tabs of the last session are switched on and off where the tabs are se
   expect(await last(page, "settings.set")).toEqual({ key: "startup_mode", value: "restore_session" });
   expect(errors).toEqual([]);
 });
+
+test("denied update launch explains the failure and lets the user retry", async ({ page }) => {
+  await open(page, {
+    "update.state": { current: "0.1.10", latest: "0.1.11", newer: true, installable: true },
+    "update.install": { __error: { code: "update_permission_denied", message: "Permission denied" } },
+  }, { section: "about" });
+  const button = page.locator('[data-action="install-update"]');
+  await button.click();
+  await expect(page.getByText(/Windows запретила запуск обновления/)).toBeVisible();
+  await expect(button).not.toHaveAttribute("aria-disabled", "true");
+  await button.click();
+  await expect.poll(() => count(page, "update.install")).toBe(2);
+});

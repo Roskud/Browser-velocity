@@ -1016,7 +1016,6 @@ impl App {
                 }
             }
             AppAction::Restart => self.restart(&[]),
-            AppAction::RestartToUpdate => self.restart(&["--apply-update"]),
             AppAction::Quit => self.quit_with_confirmation(),
             AppAction::ForceQuit => self.begin_exit(0),
             AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
@@ -1928,8 +1927,15 @@ impl App {
     }
 
     fn restart(&mut self, extra: &[&str]) {
+        match self.spawn_restart(extra) {
+            Ok(()) => self.begin_exit(0),
+            Err(err) => tracing::error!(%err, "cannot relaunch"),
+        }
+    }
+
+    pub(crate) fn spawn_restart(&self, extra: &[&str]) -> std::io::Result<()> {
         if self.exit_code.is_some() {
-            return;
+            return Err(std::io::Error::other("browser is already closing"));
         }
         let mut args: Vec<String> = extra.iter().map(|arg| arg.to_string()).collect();
         args.extend([
@@ -1950,11 +1956,7 @@ impl App {
         }
         // The instance lock is released when this process exits; the new
         // process waits for that before it starts.
-        if let Err(err) = platform::spawn_self(&args) {
-            tracing::error!(%err, "cannot relaunch");
-            return;
-        }
-        self.begin_exit(0);
+        platform::spawn_self(&args)
     }
 
     /// Runs after each batch of events.

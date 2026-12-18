@@ -19,6 +19,8 @@ use serde::Serialize;
 #[cfg(shell)]
 pub mod commands;
 pub mod delta;
+#[cfg(any(shell, test))]
+mod install;
 
 /// The repository releases are published to.
 pub const REPO: &str = "Roskud/Browser-velocity";

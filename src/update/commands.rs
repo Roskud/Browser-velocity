@@ -14,6 +14,15 @@ fn error(code: &str, message: impl std::fmt::Display) -> CmdError {
     CmdError::new(code, message.to_string())
 }
 
+fn launch_error(err: std::io::Error) -> CmdError {
+    let code = if err.kind() == std::io::ErrorKind::PermissionDenied {
+        "update_permission_denied"
+    } else {
+        "update_launch_failed"
+    };
+    error(code, err)
+}
+
 /// Starts a check for a newer version. `then` runs on the UI thread with the
 /// result, after it has been stored on the core.
 pub fn begin_check(core: &mut Core, then: impl FnOnce(&mut App, UpdateStatus) + Send + 'static) {
@@ -130,14 +139,27 @@ fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Respond
                                 )));
                                 return;
                             }
-                            responder.send(Ok(json!({
-                                "launched": true,
-                                "delta": true,
-                                "files": files,
-                                "bytes": bytes,
-                            })));
-                            app.core
-                                .queue(crate::app::shell::state::AppAction::RestartToUpdate);
+                            let launched = super::install::launch(
+                                || app.spawn_restart(&["--apply-update"]),
+                                |result| {
+                                    responder.send(
+                                        result
+                                            .map(|()| {
+                                                json!({
+                                                    "launched": true,
+                                                    "delta": true,
+                                                    "files": files,
+                                                    "bytes": bytes,
+                                                })
+                                            })
+                                            .map_err(launch_error),
+                                    )
+                                },
+                            );
+                            if launched {
+                                app.core
+                                    .queue(crate::app::shell::state::AppAction::ForceQuit);
+                            }
                         })));
                     }
                     Err(err) => fallback(&events, responder, err.to_string()),
@@ -180,7 +202,7 @@ fn install_with_installer(core: &mut Core, responder: Responder) {
                         let staged = match staged {
                             Ok(staged) => staged,
                             Err(err) => {
-                                responder.send(Err(error("update_launch_failed", err)));
+                                responder.send(Err(launch_error(err)));
                                 return;
                             }
                         };
@@ -198,7 +220,7 @@ fn install_with_installer(core: &mut Core, responder: Responder) {
                                 app.core.queue(crate::app::shell::state::AppAction::Quit);
                             }
                             Err(err) => {
-                                responder.send(Err(error("update_launch_failed", err)));
+                                responder.send(Err(launch_error(err)));
                             }
                         }
                     })));
