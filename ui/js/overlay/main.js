@@ -1471,6 +1471,8 @@ const views = {
   },
 
   async downloads() {
+    // An answer that comes once this popup is gone changes nothing.
+    const mine = current;
     const list = h("div.dl-list");
     let items = [];
     // The question for a file that can run programs, and what a row says
@@ -1489,6 +1491,7 @@ const views = {
       reportIfChanged();
     };
     const failed = (item) => (error) => {
+      if (current !== mine) return;
       notes.set(item.id, t(error && error.code === "file_missing" ? "downloads.file_missing" : "downloads.open_failed"));
       redraw();
     };
@@ -1496,8 +1499,9 @@ const views = {
       try {
         if (confirmed) await call("downloads.open", { id: item.id, confirmed: true });
         else await call("downloads.open", { id: item.id });
-        close();
+        if (current === mine) close();
       } catch (error) {
+        if (current !== mine) return;
         if (error && error.code === "confirm_required") {
           asking = item.id;
           redraw();
@@ -1506,8 +1510,6 @@ const views = {
         }
       }
     };
-    // An answer that comes once this popup is gone changes nothing.
-    const mine = current;
     // Takes a download that failed or was cancelled off the list, as the
     // downloads page does (the file, if any, stays where it is). The row
     // goes at once; the host's own refresh follows.

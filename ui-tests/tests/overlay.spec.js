@@ -1010,6 +1010,28 @@ test("downloads popup asks before opening a file that can run programs", async (
   expect(errors).toEqual([]);
 });
 
+test("a late download open does not close its replacement popup", async ({ page }) => {
+  const errors = await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd !== "downloads.open") return post(text);
+      window.finishDownloadOpen = () => window["__vb_" + message.t]({ id: message.id, ok: true, data: null });
+    };
+  });
+  await page.locator(".dl-item").nth(5).getByRole("button", { name: "Open" }).click();
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "main_menu", data: { zoom: 1.1, web_page: true }, generation: 8,
+    max_width: 900, max_height: 600, anchor_width: 640,
+  }));
+  await expect(page.getByText("New private window")).toBeVisible();
+  await page.evaluate(async () => { window.finishDownloadOpen(); await Promise.resolve(); });
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  await expect(page.getByText("New private window")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("downloads popup closes once a file is opened", async ({ page }) => {
   await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
   await page.locator(".dl-item").nth(5).getByRole("button", { name: "Open" }).click();
