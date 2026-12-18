@@ -2300,21 +2300,93 @@ function ruleRow(rule, index, count) {
   ]);
 }
 
-/**
- * The route of a rule as a form edits it: the action and, for "proxy", the
- * proxy (the working ones first; the first of them is offered when there is
- * no choice yet). Shared by the rule editor and the presets.
- */
+// Keep the picker inside its modal, so focus never leaves the dialog and
+// the list uses the browser's own page theme instead of the OS popup.
+let ruleChoiceId = 0;
+function ruleChoice({ label, action, groups, value, onPick }) {
+  const panelId = `rule-choice-${++ruleChoiceId}`;
+  const selectedLabel = h("span");
+  const trigger = h("button.btn.rule-choice-trigger", {
+    type: "button",
+    attrs: { "aria-label": label, "aria-expanded": "false", "aria-controls": panelId, "data-action": action },
+  }, selectedLabel, icon("chevron-down"));
+  const panel = h("div.rule-choice-panel", { id: panelId, hidden: true });
+  const control = h("div.rule-choice", { attrs: { "data-dialog-disclosure": true } }, trigger, panel);
+  const items = [];
+  const close = (focus = false) => {
+    panel.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    if (focus) trigger.focus();
+  };
+  const open = () => {
+    panel.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+  };
+  const update = () => {
+    for (const [option, node] of items) {
+      if (value !== undefined) node.setAttribute("aria-pressed", String(option.value === value));
+    }
+    const selected = items.find(([option]) => option.value === value);
+    selectedLabel.textContent = selected ? selected[0].label : label;
+    if (value !== undefined) {
+      trigger.setAttribute("aria-label", selected ? `${label}: ${selected[0].label}` : label);
+    }
+  };
+  for (const { heading, options } of groups) {
+    const group = h("div.rule-choice-group", heading ? { attrs: { role: "group", "aria-label": heading } } : {});
+    if (heading) group.append(h("div.preset-group-title", { text: heading, attrs: { "aria-hidden": "true" } }));
+    for (const option of options) {
+      const row = h("button.rule-choice-option", {
+        type: "button",
+        dataset: { value: option.value },
+        onclick: () => {
+          if (value !== undefined) value = option.value;
+          update();
+          close(true);
+          onPick(option.value);
+        },
+      }, h("span", { text: option.label }), option.meta ? h("small", { text: option.meta }) : null);
+      items.push([option, row]);
+      group.append(row);
+    }
+    panel.append(group);
+  }
+  trigger.disabled = !items.length;
+  trigger.addEventListener("click", () => panel.hidden ? open() : close());
+  control.addEventListener("focusout", (event) => {
+    if (!control.contains(event.relatedTarget)) close();
+  });
+  control.addEventListener("keydown", (event) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !items.length) return;
+    if (panel.hidden && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    open();
+    const at = items.findIndex(([, node]) => node === event.target);
+    const last = items.length - 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? last
+      : event.key === "ArrowDown" ? Math.min(at + 1, last) : at < 0 ? last : Math.max(at - 1, 0);
+    items[next][1].focus();
+  });
+  update();
+  return control;
+}
+
+/** The action and route chosen in the rule editor and preset dialog. */
 function routeFields(rule) {
   let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
-  const { ranked, recommended } = replacements();
-  const options = ranked.map((proxy) => [proxy.id, proxyOptionLabel(proxy)]);
-  const initial = proxyById(rule?.proxy_id)?.id ?? recommended;
-  // Without a placeholder a native select silently picks its first option,
-  // even when the host deliberately did not recommend any of the routes.
-  if (initial === null) options.unshift(["", t("pm.rule.reassign")]);
-  const proxySelect = select(options, initial ?? "", () => {});
-  const proxyField = h("label.field", h("span.field-label", { text: t("pm.rule.proxy") }), proxySelect);
+  const { ranked } = replacements();
+  let selected = proxyById(rule?.proxy_id)?.id ?? state.replacements.recommended ?? null;
+  const options = ranked.map((proxy) => ({ value: proxy.id, label: proxyOptionLabel(proxy) }));
+  if (selected === null) options.unshift({ value: null, label: t("pm.rule.reassign") });
+  const label = t("pm.rule.proxy");
+  const picker = ruleChoice({
+    label,
+    action: "rule-proxy",
+    groups: [{ options }],
+    value: selected,
+    onPick: (value) => { selected = value; },
+  });
+  const proxyField = h("div.field", h("span.field-label", { text: label }), picker);
   const sync = () => (proxyField.hidden = action !== "proxy");
   sync();
   const actionField = h(
@@ -2327,30 +2399,25 @@ function routeFields(rule) {
   );
   return {
     nodes: [actionField, proxyField],
-    route: () => ({ action, proxy_id: action === "proxy" && proxySelect.value ? Number(proxySelect.value) : null }),
+    route: () => ({ action, proxy_id: action === "proxy" ? selected : null }),
   };
 }
 
-/** A <select> of the presets by category, to add one's sites to a rule. */
+/** A themed list of the preset categories, to insert sites into one rule. */
 function presetPicker(onPick) {
-  const node = h(
-    "select.select.preset-picker",
-    { attrs: { "aria-label": t("pm.preset.insert"), "data-action": "preset-insert" } },
-    h("option", { value: "", text: t("pm.preset.insert") }),
-    PRESET_GROUPS.map((group) =>
-      h(
-        "optgroup",
-        { label: t(`pm.preset.cat.${group.id}`) },
-        group.presets.map((preset) => h("option", { value: preset.id, text: `${presetName(preset, t)} · ${preset.domains.length}` }))
-      )
-    )
-  );
-  node.addEventListener("change", () => {
-    const preset = presetById(node.value);
-    node.value = "";
-    if (preset) onPick(preset);
+  return ruleChoice({
+    label: t("pm.preset.insert"),
+    action: "preset-insert",
+    groups: PRESET_GROUPS.map((group) => ({
+      heading: t(`pm.preset.cat.${group.id}`),
+      options: group.presets.map((preset) => ({
+        value: preset.id,
+        label: presetName(preset, t),
+        meta: tn("pm.preset.sites", preset.domains.length),
+      })),
+    })),
+    onPick: (value) => onPick(presetById(value)),
   });
-  return node;
 }
 
 async function editRule(rule, opts = {}) {
@@ -2380,7 +2447,8 @@ async function editRule(rule, opts = {}) {
         "div.form",
         h(
           "div.field",
-          h("div.field-label-row", h("label.field-label", { text: t("pm.rule.pattern"), attrs: { for: "rule-pattern" } }), picker),
+          h("label.field-label", { text: t("pm.rule.pattern"), attrs: { for: "rule-pattern" } }),
+          picker,
           pattern,
           h("div.hint.pre", { text: t("pm.rule.syntax") })
         ),

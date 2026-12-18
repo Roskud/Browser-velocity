@@ -1621,7 +1621,8 @@ impl ProxyService {
         // Stable ties retain the order chosen by dragging rows.
         order.sort_by_key(|row| row.0);
         let ids: Vec<_> = order.into_iter().map(|(_, id)| id).collect();
-        json!({"ids":ids,"usable":usable})
+        let recommended = ids.first().copied().filter(|_| usable > 0);
+        json!({"ids":ids,"usable":usable,"recommended":recommended})
     }
 
     /// State for the proxy popup and the Proxy Manager page. Contains no
@@ -2119,6 +2120,11 @@ mod tests {
         let result = fx.service.replacement_order(&[6]);
         assert_eq!(result["ids"], json!([2, 3, 1, 10, 5, 8, 4, 9, 6, 7]));
         assert_eq!(result["usable"], 6);
+        assert_eq!(result["recommended"], json!(2));
+        fx.service.profiles.retain(|p| p.subscription_missing);
+        let missing_only = fx.service.replacement_order(&[]);
+        assert_eq!(missing_only["ids"], json!([4]));
+        assert!(missing_only["recommended"].is_null());
         assert!(fx
             .service
             .quick_state(&fx.settings, Value::Null, Value::Null)

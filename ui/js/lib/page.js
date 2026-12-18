@@ -433,6 +433,17 @@ export function dialog({ title, iconName, build, buttons, large }) {
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
+        // A disclosure inside the dialog closes before its parent modal.
+        const disclosure = event.target instanceof Element
+          ? event.target.closest("[data-dialog-disclosure]")?.querySelector("button[aria-expanded=true]")
+          : null;
+        if (disclosure) {
+          if (!event.repeat) {
+            disclosure.click();
+            disclosure.focus();
+          }
+          return;
+        }
         if (!busy && !event.repeat) finish(null);
       } else if (event.key === "Enter" && event.repeat) {
         // A held key can otherwise activate the next focused footer button.

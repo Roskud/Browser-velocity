@@ -147,7 +147,8 @@ test("presets are added as a rule of each, noted with their names, through the p
   await dialog.locator('[data-preset="telegram"]').click();
   await expect(dialog.locator(".preset-summary")).toContainText("Chosen: 2");
   // "Through a proxy" is the default; the proxy is one of the list.
-  await dialog.locator("select.select").last().selectOption("8");
+  await dialog.locator('[data-action="rule-proxy"]').click();
+  await dialog.locator('[data-value="8"]').click();
   await dialog.locator('[data-action="preset-separate"]').click();
   await expect(dialog).toHaveCount(0);
   const added = await calls(page, "proxy.rule_add");
@@ -189,7 +190,9 @@ test("a preset inserted in the rule editor adds its sites after those typed, and
   const dialog = page.locator(".dialog");
   const sites = dialog.locator("textarea");
   await sites.fill("my.example\nyoutube.com");
-  await dialog.locator('[data-action="preset-insert"]').selectOption("youtube");
+  const picker = dialog.locator('[data-action="preset-insert"]');
+  await picker.click();
+  await dialog.locator('[data-value="youtube"]').click();
   const lines = (await sites.inputValue()).split("\n");
   expect(lines[0]).toBe("my.example");
   expect(lines.filter((line) => line === "youtube.com")).toHaveLength(1);
@@ -198,11 +201,36 @@ test("a preset inserted in the rule editor adds its sites after those typed, and
   await expect(note).toHaveValue("YouTube");
   // A note already written is kept.
   await note.fill("Mine");
-  await dialog.locator('[data-action="preset-insert"]').selectOption("discord");
+  await picker.click();
+  await dialog.locator('[data-value="discord"]').click();
   await expect(note).toHaveValue("Mine");
-  await expect(dialog.locator('[data-action="preset-insert"]')).toHaveValue("");
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
   await dialog.getByRole("button", { name: "Save" }).click();
   const added = await calls(page, "proxy.rule_add");
   expect(added[0].rule.note).toBe("Mine");
   expect(added[0].rule.pattern).toContain("discord.gg");
+});
+
+test("the themed rule picker fits a narrow dialog and Escape closes the list before the dialog", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 600 });
+  await openRules(page);
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.getByRole("dialog");
+  const picker = dialog.locator('[data-action="preset-insert"]');
+  await picker.focus();
+  await picker.press("ArrowDown");
+  await expect(picker).toHaveAttribute("aria-expanded", "true");
+  await expect(dialog.locator(".rule-choice-option:focus")).toHaveCount(1);
+
+  const panel = dialog.locator(".rule-choice-panel:visible");
+  const [dialogBox, panelBox] = await Promise.all([dialog.boundingBox(), panel.boundingBox()]);
+  expect(panelBox.x).toBeGreaterThan(dialogBox.x);
+  expect(panelBox.x + panelBox.width).toBeLessThan(dialogBox.x + dialogBox.width);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeVisible();
+  await expect(picker).toBeFocused();
+  await expect(picker).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
 });
