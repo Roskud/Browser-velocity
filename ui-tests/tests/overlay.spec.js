@@ -1066,6 +1066,24 @@ test("downloads popup tells a download the network stopped from one the user pau
   expect(errors).toEqual([]);
 });
 
+test("downloads popup keeps an initial list error visible and can retry", async ({ page }) => {
+  await installMockHost(page, { "downloads.list": { __error: { code: "busy", message: "test storage error" } } });
+  await page.goto("/overlay.html?theme=dark&lang=en");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "downloads", data: {}, generation: 7, max_width: 900, max_height: 600, anchor_width: 640,
+  }));
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(page.getByRole("status")).toHaveText("Could not load downloads.");
+  await expect(retry).toBeVisible();
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  await page.evaluate(items => { window.__mock.fixtures["downloads.list"] = items; }, DOWNLOADS);
+  await retry.press("Enter");
+  await expect(page.locator(".dl-item")).toHaveCount(DOWNLOADS.length);
+  await expect(page.getByRole("button", { name: "All downloads" })).toBeFocused();
+  expect(await page.evaluate(() => window.__mock.count("downloads.list"))).toBe(2);
+});
+
 test("a full transfer waits for CEF completion without offering a nonexistent review dialog", async ({ page }) => {
   const errors = await openPopup(page, "downloads", {}, {
     "downloads.list": [

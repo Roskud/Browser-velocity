@@ -328,6 +328,7 @@ export default {
 
   // ---- Завантаження (панель) ----
   "downloads.title": "Завантаження",
+  "downloads.list_failed": "Не вдалося завантажити список завантажень.",
   "downloads.empty": "Завантажень поки немає",
   "downloads.show_all": "Усі завантаження",
   "downloads.open": "Відкрити",

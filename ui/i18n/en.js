@@ -326,6 +326,7 @@ export default {
 
   // ---- Downloads (toolbar) ----
   "downloads.title": "Downloads",
+  "downloads.list_failed": "Could not load downloads.",
   "downloads.empty": "No downloads yet",
   "downloads.show_all": "All downloads",
   "downloads.open": "Open",

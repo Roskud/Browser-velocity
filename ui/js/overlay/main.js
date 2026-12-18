@@ -1513,6 +1513,7 @@ const views = {
     const list = h("div.dl-list");
     const rowControl = (id, action) =>
       list.querySelector(`.dl-item[data-id="${CSS.escape(String(id))}"] [data-action="${action}"]`);
+    const showAll = h("button.btn.small", { text: t("downloads.show_all"), onclick: () => openPage("velocity://downloads") });
     let items = [];
     // The question for a file that can run programs, and what a row says
     // when its file cannot be opened: kept while progress redraws the list.
@@ -1751,24 +1752,50 @@ const views = {
     // latest is drawn.
     const REFRESH_GAP = 300;
     let loading = false;
+    let loaded = false;
     let again = false;
     let lastLoad = 0;
     let timer = 0;
+    const retryList = h("button.btn.small", {
+      text: t("dl.retry"),
+      onclick: () => {
+        if (current !== mine || loading) return;
+        clearTimeout(timer);
+        void refresh();
+      },
+    });
+    const loadFailure = h(
+      "div.empty",
+      h("div", { attrs: { role: "status" }, text: t("downloads.list_failed") }),
+      h("div.bubble-actions", retryList)
+    );
     const refresh = async (initial = false) => {
       timer = 0;
       loading = true;
+      if (retryList.isConnected) retryList.setAttribute("aria-disabled", "true");
       lastLoad = performance.now();
       try {
         const answer = await call("downloads.list", { limit: 8 });
         if (current !== mine) return;
+        const focusAfterRetry = document.activeElement === retryList;
+        loaded = true;
         items = answer;
         if (initial) draw();
         else redraw();
+        if (focusAfterRetry) showAll.focus({ preventScroll: true });
       } catch (error) {
-        if (initial) throw error;
-        if (current === mine) console.warn("Could not refresh downloads", error?.code);
+        if (current !== mine) return;
+        // An initial error is not an empty list. Later refresh errors leave
+        // the most recent good rows and their controls in place.
+        if (!loaded && !loadFailure.isConnected) {
+          mount(list, loadFailure);
+          if (!initial) reportIfChanged();
+        } else if (loaded) {
+          console.warn("Could not refresh downloads", error?.code);
+        }
       } finally {
         loading = false;
+        retryList.removeAttribute("aria-disabled");
         if (again && current === mine) {
           again = false;
           requestRefresh();
@@ -1789,7 +1816,7 @@ const views = {
       "div.bubble.wide",
       h("div.bubble-title", icon("download"), t("downloads.title")),
       list,
-      h("div.bubble-actions", h("button.btn.small", { text: t("downloads.show_all"), onclick: () => openPage("velocity://downloads") }))
+      h("div.bubble-actions", showAll)
     );
   },
 

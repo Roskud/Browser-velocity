@@ -330,6 +330,7 @@ export default {
 
   // ---- Загрузки (панель) ----
   "downloads.title": "Загрузки",
+  "downloads.list_failed": "Не удалось загрузить список загрузок.",
   "downloads.empty": "Загрузок пока нет",
   "downloads.show_all": "Все загрузки",
   "downloads.open": "Открыть",
