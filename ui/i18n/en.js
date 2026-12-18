@@ -812,7 +812,7 @@ export default {
   "pm.export.save": "Save to file",
   "pm.rule.intro": "Choose which sites open through a proxy or directly, and which are blocked. Rules are checked top to bottom; the first match applies.",
   "pm.rule.whole_tab_hint": "To proxy a whole tab, right-click its title and choose Proxy for this tab. The tab reloads in a separate container, so you may need to sign in again.",
-  "pm.rule.scope": "A rule applies to every connection to the sites it lists. Files a page loads from other domains (CDNs, analytics) follow the rules for those domains.",
+  "pm.rule.scope": "Rules match the destination of each connection, not the tab. Requests to other domains, including sign-in and API requests, follow the rules for those domains. If no rule matches, the browser uses its default route, which may be direct.",
   "pm.rule.native_mode": "Site rules do not apply while the system proxy or a PAC script is in use.",
   "pm.rule.add": "Add rule",
   "pm.rule.edit": "Edit rule",

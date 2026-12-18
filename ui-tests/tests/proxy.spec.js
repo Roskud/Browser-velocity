@@ -504,7 +504,10 @@ test("site rules: list, toggle, add and inspect a route", async ({ page }) => {
   await expect(rules.nth(1)).toContainText("*.ads.example");
   await expect(rules.nth(1)).toContainText("tracker.example");
   // What a rule does and does not cover is stated on the page.
-  await expect(page.locator(".notice").first()).toContainText("follow the rules for those domains");
+  const ruleScope = page.locator(".notice").first();
+  await expect(ruleScope).toContainText("the destination of each connection, not the tab");
+  await expect(ruleScope).toContainText("default route, which may be direct");
+  await expect(page.getByText("To proxy a whole tab", { exact: false })).toBeVisible();
 
   await rules.nth(2).locator(".switch").click();
   expect(await last(page, "proxy.rule_update")).toMatchObject({ id: 3, rule: { pattern: "192.168.0.0/16", enabled: true } });
