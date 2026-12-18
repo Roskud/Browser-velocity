@@ -1489,6 +1489,43 @@ test("provider auto profiles choose their own keys while manual members remain a
   await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
 });
 
+for (const [theme, lang, label] of [
+  ["dark", "ru", "Сервер для ИИ с автоматическим переключением между резервными узлами"],
+  ["light", "en", "AI profile with automatic switching across several backup servers"],
+]) {
+  test(`country cards fit long profile names and latency in a narrow ${theme} window`, async ({ page }) => {
+    await page.setViewportSize({ width: 440, height: 800 });
+    const state = structuredClone(defaults["proxy.state"]);
+    state.countries = [
+      { id: 8, country: [1, "pool:ai", 100], ids: [8, 7], provider_pool: true, pool_name: label, count: 12, selected: true, ms: 1024 },
+    ];
+    await open(page, {
+      "proxy.state": state,
+      "proxy.activate": { restart: false },
+      "page.init": { ...defaults["page.init"], ui: { ...defaults["page.init"].ui, theme, lang } },
+    }, `theme=${theme}&lang=${lang}`);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    const card = page.getByRole("button", { name: new RegExp(label) });
+    await expect(card).toHaveAttribute("aria-pressed", "true");
+    const sizes = await card.evaluate(row => {
+      const name = row.querySelector(".country-name");
+      const time = row.querySelector(".country-time");
+      const bounds = row.getBoundingClientRect();
+      return {
+        fullName: name.scrollWidth <= name.clientWidth + 1 && name.scrollHeight <= name.clientHeight + 1,
+        fullTime: time.getBoundingClientRect().right <= bounds.right,
+      };
+    });
+    expect(sizes).toEqual({ fullName: true, fullTime: true });
+    await page.locator('[data-action="countries-toggle"]').focus();
+    await page.keyboard.press("Tab");
+    await expect(card).toBeFocused();
+    expect(await card.evaluate(node => getComputedStyle(node).outlineStyle)).not.toBe("none");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => last(page, "proxy.activate")).toEqual({ id: 8, country: [1, "pool:ai", 100] });
+  });
+}
+
 test("country picker collapses subscription servers and retains manual selection", async ({page}) => {
   const state = structuredClone(defaults["proxy.state"]);
   state.countries = [{id:8, country:[1,"DE",100], ids:[8,7], count:2, ms:26, selected:true}];
