@@ -214,6 +214,8 @@ async function load(reset) {
   const requested = search.value.trim();
   if (!reset && (loading || requested !== query)) return;
   const mine = ++latest;
+  // Input can change before the debounce starts the next request.
+  const isCurrent = () => mine === latest && requested === search.value.trim();
   loading = true;
   try {
     // Where the list ends: visits of the same millisecond are told apart
@@ -225,14 +227,14 @@ async function load(reset) {
       before_id: end ? end.visit_id : null,
       limit: PAGE,
     });
-    if (mine !== latest) return;
+    if (!isCurrent()) return;
     if (reset) selected.clear();
     query = requested;
     visits = reset ? page : visits.concat(page);
     exhausted = page.length < PAGE;
     render();
   } catch (error) {
-    if (mine === latest) showError(error);
+    if (isCurrent()) showError(error);
   } finally {
     if (mine === latest) loading = false;
   }

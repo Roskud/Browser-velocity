@@ -562,6 +562,37 @@ test("history: the latest search wins over an earlier one still on its way", asy
   expect(errors).toEqual([]);
 });
 
+test("history: editing the input invalidates a reply even before debounce sends the next search", async ({ page }) => {
+  const errors = await open(page, "history", {
+    init: () => {
+      const original = window.ipc.postMessage.bind(window.ipc);
+      window.ipc.postMessage = (text) => {
+        const message = JSON.parse(text);
+        if (message.cmd !== "history.query" || message.args.text !== "old") return original(text);
+        window.deliverOldHistory = () => window["__vb_" + message.t]({
+          id: message.id,
+          ok: true,
+          data: [{ visit_id: 999, url_id: 999, url: "https://old.example/", title: "Stale search result", host: "old.example", visit_time: Date.now(), favicon: null }],
+        });
+      };
+    },
+  });
+  const now = new Date();
+  await page.clock.install({ time: now });
+  await page.clock.pauseAt(new Date(now.getTime() + 1000));
+  const search = page.locator('input[type="search"]');
+  await search.fill("old");
+  await page.clock.runFor(190);
+  await expect.poll(() => page.evaluate(() => typeof window.deliverOldHistory)).toBe("function");
+  await search.fill("new");
+  await page.evaluate(() => window.deliverOldHistory());
+  await expect(page.getByText("Stale search result", { exact: true })).toHaveCount(0);
+  expect((await calls(page, "history.query")).map((args) => args.text)).not.toContain("new");
+  await page.clock.runFor(190);
+  await expect.poll(() => last(page, "history.query")).toMatchObject({ text: "new" });
+  expect(errors).toEqual([]);
+});
+
 test("history: the next page begins after the last visit shown, by its time and id", async ({ page }) => {
   const visits = Array.from({ length: 150 }, (_, index) => ({ visit_id: 1000 - index, url_id: 1, url: "https://a.example/", title: "A", host: "a.example", visit_time: 1700000000000 - Math.floor(index / 2) * 1000, favicon: null }));
   const errors = await open(page, "history", { overrides: { "history.query": visits } });

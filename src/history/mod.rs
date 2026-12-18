@@ -305,6 +305,19 @@ pub fn update_title(conn: &Connection, url: &str, title: &str) -> Result<()> {
     Ok(())
 }
 
+/// Keep the same eight-word search budget. Repeated folded words do not
+/// need another LIKE predicate when walking visits.
+fn visit_search_patterns(text: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for word in text.split_whitespace().take(8) {
+        let pattern = format!("%{}%", escape_like(&fold(word)));
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    patterns
+}
+
 /// Visits for the history page, newest first: by time, and visits of the
 /// same millisecond by id. `text` filters by URL/title (every
 /// whitespace-separated word must match).
@@ -320,11 +333,7 @@ pub fn query_visits(
     before: Option<(i64, i64)>,
     limit: u32,
 ) -> Result<Vec<Visit>> {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| format!("%{}%", escape_like(&fold(w))))
-        .take(8)
-        .collect();
+    let words = visit_search_patterns(text);
     // `visit_time <= ?1` on its own lets the time index start the walk at
     // the right place; the rest picks up where the last page left off.
     let mut sql = String::from(
@@ -925,6 +934,15 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn history_words_fold_and_deduplicate_without_changing_the_search_budget() {
+        assert_eq!(
+            visit_search_patterns("Ёлка елка ЁЛКА rust RuSt rust RUST Rust excluded"),
+            ["%елка%", "%rust%"],
+        );
+        assert_eq!(visit_search_patterns("% _ %"), [r"%\%%", r"%\_%"]);
     }
 
     #[test]
