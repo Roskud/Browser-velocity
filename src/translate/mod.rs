@@ -403,6 +403,42 @@ fn encoded_query_len(text: &str) -> usize {
         .sum()
 }
 
+/// Prefix that fits one translation request, preserving UTF-8 boundaries.
+/// Prefer a nearby word boundary so the translated fragment ends cleanly.
+pub fn selection_prefix(text: &str) -> (&str, bool) {
+    let mut bytes = 0;
+    let mut word_end = 0;
+    for (index, ch) in text.char_indices() {
+        let mut buf = [0; 4];
+        bytes += encoded_query_len(ch.encode_utf8(&mut buf));
+        if bytes > MAX_BATCH_BYTES {
+            let end = if word_end > 0 && index - word_end <= 128 {
+                word_end
+            } else {
+                index
+            };
+            return (text[..end].trim_end(), true);
+        }
+        if ch.is_whitespace() {
+            word_end = index;
+        }
+    }
+    (text, false)
+}
+
+#[cfg(test)]
+#[test]
+fn selection_is_bounded_by_encoded_bytes_and_keeps_paragraphs() {
+    let short = "Привет!\nКак дела? 🌍";
+    assert_eq!(selection_prefix(short), (short, false));
+    let long = short.repeat(200);
+    let (prefix, shortened) = selection_prefix(&long);
+    assert!(shortened && long.starts_with(prefix));
+    assert!(prefix.contains('\n'));
+    assert!(encoded_query_len(prefix) <= MAX_BATCH_BYTES);
+    assert!(prefix.len() < MAX_BATCH_BYTES / 2);
+}
+
 /// Splits `texts` into runs of indices for [`translate_batch_url`], each
 /// under both limits above (an empty list makes no runs). A caller zips a
 /// batch's own answer back to `texts[run]`, in order.

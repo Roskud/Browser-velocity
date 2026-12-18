@@ -1172,6 +1172,10 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   align-items: flex-start;
   gap: 6px;
 }
+.sel-context-translation {
+  width: min(390px, 100%);
+  padding: 12px;
+}
 .sel-translation-text {
   max-height: 200px;
   overflow-y: auto;

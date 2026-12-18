@@ -14,13 +14,13 @@ function tabMenu(id, changes = {}) {
   };
 }
 
-async function openPopup(page, kind, data = {}, overrides = {}) {
+async function openPopup(page, kind, data = {}, overrides = {}, locale = "en") {
   const errors = collectErrors(page);
   // The picker receives ranked history rows from Rust. The history page
   // fixture instead contains unfiltered visits, including repeated URLs.
   if (kind === "tab_search") overrides = { "history.query": [], ...overrides };
   await installMockHost(page, overrides);
-  await page.goto("/overlay.html?theme=dark&lang=en");
+  await page.goto(`/overlay.html?theme=dark&lang=${locale}`);
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.ready"))).toBe(1);
   await page.evaluate(
     ([kind, data]) =>
@@ -30,6 +30,25 @@ async function openPopup(page, kind, data = {}, overrides = {}) {
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(0);
   return errors;
 }
+
+test("Russian page menu requests translation only after an explicit selection", async ({ page }) => {
+  const errors = await openPopup(page, "page_menu", {
+    request_id: 29, items: [{ label: "page_menu.translate_selection", custom: 2, icon: "globe" }],
+  }, { "selection.translate_menu": { text: "Переведённый фрагмент", language: "ru", truncated: true } }, "ru");
+  await expect(page.getByText("Перевести выделенное")).toBeVisible();
+  expect(await page.evaluate(() => window.__mock.count("selection.translate_menu"))).toBe(0);
+  await page.getByText("Перевести выделенное").click();
+  expect(await page.evaluate(() => window.__mock.last("contextmenu.select"))).toEqual({ request_id: 29, custom: 2 });
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "selection_translation", generation: 51, data: {}, max_width: 900, max_height: 600, anchor_width: 480,
+  }));
+  await expect(page.getByText("Переведённый фрагмент")).toBeVisible();
+  await expect(page.getByText("Переведена только первая часть выделения.")).toBeVisible();
+  expect(await page.evaluate(() => window.__mock.last("selection.translate_menu"))).toEqual({ generation: 51 });
+  await page.getByRole("button", { name: "Копировать" }).click();
+  expect(await page.evaluate(() => window.__mock.last("selection.copy"))).toEqual({ text: "Переведённый фрагмент" });
+  expect(errors).toEqual([]);
+});
 
 /** The paths of an icon of the set, as `icon()` draws them. */
 function iconPaths(page, name) {

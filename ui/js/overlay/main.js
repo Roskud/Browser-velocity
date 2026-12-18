@@ -628,6 +628,39 @@ const views = {
    * notes - and, when the text is a sum or a quantity, its value or the
    * quantity in other units, a click copying them.
    */
+  selection_translation() {
+    const mine = current;
+    const answer = h("div.sel-translation", { attrs: { "aria-live": "polite" } });
+    const draw = (...nodes) => {
+      if (current !== mine) return;
+      mount(answer, ...nodes);
+      reportSize();
+    };
+    const translate = async () => {
+      draw(h("span.sel-wait", h("span.spinner"), t("sel.translating")));
+      try {
+        const result = await call("selection.translate_menu", { generation: mine.generation });
+        draw(
+          h("div.sel-translation-text", { text: result.text }),
+          result.truncated ? h("div.hint", { text: t("sel.translation_partial") }) : null,
+          h("button.btn.ghost.sel-small", { text: t("sel.copy"), onclick: async (event) => {
+            const button = event.currentTarget;
+            try {
+              await call("selection.copy", { text: result.text });
+              if (current === mine) button.textContent = t("sel.copied");
+            } catch (error) {
+              if (current === mine) button.title = errorWords(error);
+            }
+          } })
+        );
+      } catch (error) {
+        draw(h("span", { text: errorWords(error) }), h("button.btn.small", { text: t("sel.translation_retry"), onclick: translate }));
+      }
+    };
+    translate();
+    return h("div.menu.sel-context-translation", answer);
+  },
+
   selection(data) {
     const text = String(data.text || "").trim();
     if (!text) return null;
@@ -724,6 +757,7 @@ const views = {
               h(
                 "div.sel-translation",
                 h("div.sel-translation-text", { text: result.text }),
+                result.truncated ? h("div.hint", { text: t("sel.translation_partial") }) : null,
                 h("button.btn.ghost.sel-small", { attrs: { "data-action": "sel-copy-translation" }, onclick: () => copyValue(result.text) }, icon("copy"), h("span", { text: t("sel.copy") }))
               )
             )

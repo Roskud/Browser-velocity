@@ -1728,6 +1728,7 @@ fn tab_event(
                 source_url: (!target.source_url.is_empty()).then(|| target.source_url.clone()),
                 is_image: !target.source_url.is_empty(),
                 selection: (!target.selection.is_empty()).then(|| target.selection.clone()),
+                editable: target.editable,
             };
             let (x, y) = (f64::from(target.x) / scale, f64::from(target.y) / scale);
             state.menus.borrow_mut().insert(request, target);

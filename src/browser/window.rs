@@ -2502,12 +2502,13 @@ impl BrowserWindow {
         // The engine's part of the request is settled either way: with its
         // command, or with none when the choice is one of the browser's own.
         let engine_choice = id.filter(|_| custom.is_none());
+        let anchor = self.overlay_anchor();
         if let Some(view) = self.active_view() {
             view.select_context_menu_item(request, engine_choice);
         }
         self.close_overlay(core, "the page menu was answered");
         match custom {
-            Some(index) => self.run_page_menu_action(core, request, index),
+            Some(index) => self.run_page_menu_action(core, request, index, anchor),
             None => self.page_menu = None,
         }
     }
@@ -2515,7 +2516,13 @@ impl BrowserWindow {
     /// Runs one of the browser's own page-menu actions. The action is looked
     /// up by index in what the host itself put into the menu, so the popup
     /// can only choose among what it was offered.
-    pub fn run_page_menu_action(&mut self, core: &mut Core, request: u64, index: usize) {
+    fn run_page_menu_action(
+        &mut self,
+        core: &mut Core,
+        request: u64,
+        index: usize,
+        anchor: Option<Rect>,
+    ) {
         use super::context_menu::{is_web_url, ContextAction};
         let Some(state) = self
             .page_menu
@@ -2568,6 +2575,20 @@ impl BrowserWindow {
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
                 let context = self.context_of(opener);
                 self.open_tab(core, &url, at, true, opener, &context);
+            }
+            ContextAction::TranslateSelection(text) => {
+                if let (Some(tab), Some(anchor)) = (opener, anchor) {
+                    if self.strip.active_id() == Some(tab) {
+                        self.open_overlay(
+                            core,
+                            "selection_translation",
+                            anchor,
+                            PopupAlign::Start,
+                            json!({ "tab": tab, "text": text }),
+                            None,
+                        );
+                    }
+                }
             }
             _ => {}
         }

@@ -77,33 +77,59 @@ pub fn handle(
             win.open_url(core, &url, Disposition::Foreground, opener);
             done()
         }
-        "selection.translate" => {
-            let text = match args::<Text>(raw).and_then(clean) {
-                Ok(text) => text,
-                Err(err) => return Some(Err(err)),
-            };
-            // The text goes in the address of one request: no more than one
-            // batch of a page's translation holds, cut between characters.
-            let mut text = text;
-            if text.len() > crate::translate::MAX_BATCH_BYTES {
-                let mut end = crate::translate::MAX_BATCH_BYTES;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+        "selection.translate" | "selection.translate_menu" => {
+            let active = win.strip.active();
+            let text = if command == "selection.translate_menu" {
+                let data = win.overlay_data().filter(|data| {
+                    win.overlay_kind() == Some("selection_translation")
+                        && raw["generation"].as_u64() == Some(win.overlay_history().0)
+                        && active.is_some_and(|tab| data["tab"].as_u64() == Some(tab.id))
+                });
+                let Some(text) = data.and_then(|data| data["text"].as_str()) else {
+                    return Some(Err(CmdError::invalid(
+                        "the original selection is no longer active",
+                    )));
+                };
+                text.to_owned()
+            } else {
+                match args::<Text>(raw).and_then(clean) {
+                    Ok(text) => text,
+                    Err(err) => return Some(Err(err)),
                 }
-                text.truncate(end);
-            }
+            };
+            let (prefix, truncated) = crate::translate::selection_prefix(&text);
             let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
             let Some(address) =
-                crate::translate::translate_batch_url(std::slice::from_ref(&text), None, &target)
+                crate::translate::translate_batch_url(&[prefix.to_owned()], None, &target)
             else {
                 return Some(Err(CmdError::invalid("nothing to translate")));
             };
             // Out by the route of the tab the text is in: a tab bound to a
             // proxy sends it through that proxy.
-            let context = win
-                .strip
-                .active()
-                .map_or_else(|| DEFAULT_CONTEXT.to_string(), |tab| tab.context.clone());
+            let Some(tab) = active else {
+                return Some(Err(CmdError::invalid(
+                    "the original selection is no longer active",
+                )));
+            };
+            let mut context = tab.context.clone();
+            if tab.proxy_id().is_none() {
+                use crate::proxy::router::{Scope, Via};
+                let host = crate::proxy::rules::normalize_destination(&crate::navigation::host_of(
+                    &tab.url,
+                ));
+                if !host.is_empty() {
+                    match core.proxy.router().peek(Scope::Default, &host).via() {
+                        Some(Via::Proxy(id)) => context = format!("proxy:{id}"),
+                        Some(Via::Direct) => {}
+                        None => {
+                            return Some(Err(CmdError::new(
+                                "unreachable",
+                                "the page route is blocked",
+                            )))
+                        }
+                    }
+                }
+            }
             core.proxy.download_in(
                 &context,
                 address,
@@ -114,15 +140,16 @@ pub fn handle(
                     let reply = match result {
                         Ok(bytes) => match crate::translate::split_translated_batch(&bytes, 1) {
                             Some(mut texts) if !texts.is_empty() => {
-                                Ok(json!({ "text": texts.remove(0), "language": target }))
+                                Ok(json!({ "text": texts.remove(0), "language": target, "truncated": truncated }))
                             }
                             _ => Err(CmdError::new(
                                 "translate_failed",
                                 "the translator's answer could not be read",
                             )),
                         },
-                        Err(err) => {
-                            tracing::warn!(error = %err, "the translator could not be reached");
+                        Err(_) => {
+                            // The request URL contains the selected text.
+                            tracing::warn!("the translator could not be reached");
                             Err(CmdError::new(
                                 "unreachable",
                                 "the translator could not be reached",

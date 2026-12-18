@@ -29,6 +29,8 @@ pub enum ContextAction {
     CopyText(String),
     /// Search the web for this text with the configured engine.
     Search(String),
+    /// Translate the selected text after an explicit menu action.
+    TranslateSelection(String),
     /// A screenshot of the page as it is shown (Ctrl+Shift+S).
     CapturePage,
     /// The page's article in the reader view (F9).
@@ -47,6 +49,7 @@ pub struct ContextTarget {
     pub source_url: Option<String>,
     pub is_image: bool,
     pub selection: Option<String>,
+    pub editable: bool,
 }
 
 /// What the menu depends on besides the target.
@@ -136,6 +139,7 @@ mod label_key {
     pub const COPY_LINK_TEXT: &str = "page_menu.copy_link_text";
     pub const IMAGE_NEW_TAB: &str = "page_menu.image_new_tab";
     pub const SEARCH: &str = "page_menu.search";
+    pub const TRANSLATE_SELECTION: &str = "page_menu.translate_selection";
     pub const CAPTURE_PAGE: &str = "page_menu.capture_page";
     pub const READER_VIEW: &str = "page_menu.reader_view";
     pub const SAVE_PDF: &str = "page_menu.save_pdf";
@@ -231,6 +235,14 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
                 text: excerpt(&query, LABEL_EXCERPT_CHARS),
             });
             out.push(search);
+            if !target.editable {
+                out.push(entry(
+                    label_key::TRANSLATE_SELECTION,
+                    ContextAction::TranslateSelection(
+                        selection.trim().chars().take(10_001).collect(),
+                    ),
+                ));
+            }
         }
     }
     out
@@ -367,6 +379,7 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::OpenThroughProxy { .. } => "proxy",
         ContextAction::CopyText(_) => "copy",
         ContextAction::Search(_) => "search",
+        ContextAction::TranslateSelection(_) => "globe",
         ContextAction::CapturePage => "monitor",
         ContextAction::ReaderView => "book",
         ContextAction::SavePdf => "file",
@@ -925,7 +938,10 @@ mod tests {
             ..ContextTarget::default()
         };
         let menu = entries(&target, &config());
-        assert_eq!(labels_of(&menu), [label_key::SEARCH]);
+        assert_eq!(
+            labels_of(&menu),
+            [label_key::SEARCH, label_key::TRANSLATE_SELECTION]
+        );
         assert_eq!(
             menu[0].label_params,
             Some(LabelParams {
@@ -936,6 +952,22 @@ mod tests {
         assert_eq!(
             menu[0].action,
             Some(ContextAction::Search("rust borrow checker".into()))
+        );
+        assert_eq!(
+            menu[1].action,
+            Some(ContextAction::TranslateSelection(
+                "rust   borrow\nchecker".into()
+            ))
+        );
+        assert_eq!(
+            labels_of(&entries(
+                &ContextTarget {
+                    editable: true,
+                    ..target
+                },
+                &config()
+            )),
+            [label_key::SEARCH]
         );
         // Blank selections add nothing.
         let blank = ContextTarget {
