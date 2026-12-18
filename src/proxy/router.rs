@@ -1245,6 +1245,11 @@ impl Router {
         };
         match now {
             Some(current) if current == via => {}
+            // Once a proxy is required, a direct connection may not linger.
+            Some(_) if via == Via::Direct => {
+                tunnel.stale.store(true, Ordering::Relaxed);
+                tunnel.close.notify_one();
+            }
             Some(_) => tunnel.stale.store(true, Ordering::Relaxed),
             None => {
                 tunnel.stale.store(true, Ordering::Relaxed);
@@ -1271,7 +1276,8 @@ impl Router {
 
     /// Marks open connections whose route differs from the one a new
     /// connection to the same host would take. Connections whose host is now
-    /// refused are closed at once; the others when they fall idle.
+    /// refused or now need a proxy rather than a direct route close at once;
+    /// other changed routes retire when they fall idle.
     pub fn retire_stale_tunnels(&self) {
         let snapshot: Vec<Arc<Tunnel>> = self
             .tunnels
@@ -1285,6 +1291,10 @@ impl Router {
         for tunnel in snapshot {
             match Self::decide_with(&compiled, &dynamic, tunnel.scope, &tunnel.host).via() {
                 Some(via) if via == tunnel.via => tunnel.stale.store(false, Ordering::Relaxed),
+                Some(_) if tunnel.via == Via::Direct => {
+                    tunnel.stale.store(true, Ordering::Relaxed);
+                    tunnel.close.notify_one();
+                }
                 Some(_) => tunnel.stale.store(true, Ordering::Relaxed),
                 None => {
                     tunnel.stale.store(true, Ordering::Relaxed);
@@ -2370,6 +2380,31 @@ mod tests {
         let traffic = router.traffic();
         assert_eq!(traffic[&Via::Proxy(1)].connections, 3);
         assert_eq!(traffic[&Via::Proxy(1)].bytes_down, 900);
+    }
+
+    #[tokio::test]
+    async fn a_new_proxy_rule_closes_only_its_matching_direct_tunnels_immediately() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Direct, &[1]);
+        router.configure(cfg.clone());
+        let work = router.open_tunnel(Scope::Default, "work.example", Via::Direct);
+        let other = router.open_tunnel(Scope::Default, "other.example", Via::Direct);
+        work.touch();
+        other.touch();
+        cfg.rules = compile(&[rule(1, "work.example", RuleAction::Proxy, Some(1))]);
+        router.configure(cfg);
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+        assert!(!other.is_stale());
+        tokio::time::timeout(Duration::from_millis(200), work.closed())
+            .await
+            .unwrap();
+        let late = router.open_tunnel(Scope::Default, "work.example", Via::Direct);
+        tokio::time::timeout(Duration::from_millis(200), late.closed())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::ZERO, other.closed())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
