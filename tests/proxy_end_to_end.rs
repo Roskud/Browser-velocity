@@ -376,6 +376,93 @@ fn site_rules_decide_by_destination_host() {
     setup.service.shutdown();
 }
 
+#[test]
+fn an_unlisted_destination_uses_the_default_even_with_a_proxied_referrer() {
+    let mut setup = Setup::new();
+    let (proxy, origin) = setup.block_on(async {
+        let origin = HttpOrigin::start(OriginBehavior::text("origin")).await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            credentials: Some((USER.into(), PASSWORD.into())),
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        (proxy, origin)
+    });
+    let id = setup.add_proxy(ProxyKind::Http, proxy.port());
+    setup
+        .db
+        .call(move |conn| {
+            store::insert_rule(
+                conn,
+                &RuleInput {
+                    pattern: "page.invalid\napi.vendor.invalid".into(),
+                    action: RuleAction::Proxy,
+                    proxy_id: Some(id),
+                    enabled: true,
+                    note: String::new(),
+                },
+            )?
+            .expect("valid rule");
+            Ok(())
+        })
+        .unwrap();
+
+    // A connection's destination (not its Referer) is what the gateway
+    // routes. Check both regular HTTP and HTTPS's initial CONNECT.
+    let origin_port = origin.port();
+    setup.settings.proxy_mode = ProxyMode::Direct;
+    let gateway = setup.start();
+    let check = |setup: &mut Setup| {
+        setup.block_on(async {
+            let resource = format!("http://127.0.0.1:{origin_port}/resource");
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", gateway)).await.unwrap();
+            stream.write_all(format!(
+                "GET {resource} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nReferer: http://page.invalid/\r\nConnection: close\r\n\r\n",
+            ).as_bytes()).await.unwrap();
+            let (response, _) = read_head(&mut stream, MAX_HEAD_BYTES).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&response));
+            for target in [
+                "page.invalid:443".to_string(),
+                "api.vendor.invalid:443".to_string(),
+                format!("127.0.0.1:{origin_port}"),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", gateway)).await.unwrap();
+                stream.write_all(format!(
+                    "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n",
+                ).as_bytes()).await.unwrap();
+                let (response, _) = read_head(&mut stream, MAX_HEAD_BYTES).await.unwrap();
+                assert!(response.starts_with(b"HTTP/1.1 200 "), "{target}: {response:?}");
+            }
+        });
+    };
+    let targets = || {
+        proxy
+            .requests()
+            .into_iter()
+            .map(|request| request.target)
+            .collect::<Vec<_>>()
+    };
+    check(&mut setup);
+    assert_eq!(targets(), ["page.invalid:443", "api.vendor.invalid:443"]);
+
+    setup.settings.proxy_mode = ProxyMode::Fixed;
+    setup.settings.proxy_active_id = Some(id);
+    setup.service.apply_settings(&setup.settings);
+    check(&mut setup);
+    let loopback = format!("127.0.0.1:{origin_port}");
+    assert_eq!(
+        &targets()[2..],
+        [
+            loopback.as_str(),
+            "page.invalid:443",
+            "api.vendor.invalid:443",
+            loopback.as_str()
+        ]
+    );
+    setup.service.shutdown();
+}
+
 fn service_rules(setup: &Setup) -> usize {
     setup.service.rules().len()
 }
