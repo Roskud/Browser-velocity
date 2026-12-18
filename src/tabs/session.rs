@@ -284,6 +284,7 @@ pub fn begin_supervised_run(
 }
 
 /// Saves the recent history in the newest-first order returned by `TabStrip::closed`.
+#[cfg(any(shell, test))]
 pub(crate) fn save_closed_tabs(
     conn: &mut Connection,
     newest_first: &[ClosedTab],
