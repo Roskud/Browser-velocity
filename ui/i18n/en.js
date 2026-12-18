@@ -809,6 +809,7 @@ export default {
   "pm.export.password_warning": "The file will contain the passwords in readable form. Anyone who gets it can use your proxies. Velocity writes the file itself after you confirm in the bar at the top of the window.",
   "pm.export.save": "Save to file",
   "pm.rule.intro": "Choose which sites open through a proxy or directly, and which are blocked. Rules are checked top to bottom; the first match applies.",
+  "pm.rule.whole_tab_hint": "To proxy a whole tab, right-click its title and choose Proxy for this tab. The tab reloads in a separate container, so you may need to sign in again.",
   "pm.rule.scope": "A rule applies to every connection to the sites it lists. Files a page loads from other domains (CDNs, analytics) follow the rules for those domains.",
   "pm.rule.native_mode": "Site rules do not apply while the system proxy or a PAC script is in use.",
   "pm.rule.add": "Add rule",

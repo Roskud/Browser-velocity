@@ -2688,6 +2688,7 @@ function rulesView() {
       ? notice("warn", t("pm.notice.restart"), restartButton())
       : null,
     notice("", t("pm.rule.scope")),
+    h("p.section-note", { text: t("pm.rule.whole_tab_hint") }),
     state.rules.length
       ? [
           h("div.bulk-bar",
