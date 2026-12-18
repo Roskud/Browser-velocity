@@ -21,12 +21,14 @@
 //! The address carries the access token: it is stored only as the OS vault
 //! returned it, like a proxy password, and never goes to the UI.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::{keys::ServerKey, store, vless::subscription::SubscriptionMeta};
+use super::{
+    keys::ServerKey, store, subformat::ObservedXrayPool, vless::subscription::SubscriptionMeta,
+};
 use crate::{
     security::{Secret, SecretVault},
     storage::{Error, Result},
@@ -437,6 +439,23 @@ pub fn apply(
     group: &str,
     now: i64,
 ) -> Result<std::result::Result<Applied, &'static str>> {
+    apply_with_pools(conn, vault, id, keys, rejected, meta, group, now, None)
+}
+
+/// Refreshes profile rows and resolves provider groups to this subscription's
+/// actual saved IDs; an unavailable group response preserves existing groups.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_with_pools(
+    conn: &mut Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+    keys: &[ServerKey],
+    rejected: usize,
+    meta: &SubscriptionMeta,
+    group: &str,
+    now: i64,
+    pools: Option<&[ObservedXrayPool]>,
+) -> Result<std::result::Result<Applied, &'static str>> {
     if keys.is_empty() {
         record_failure(conn, id, "no_keys", now)?;
         return Ok(Err("no_keys"));
@@ -469,7 +488,15 @@ pub fn apply(
                 ))
         })
         .collect();
-    let outcome = store::save_keys_in(&tx, vault, &wanted, group, Some(id))?;
+    let mut pool_routes = HashMap::new();
+    let outcome = store::save_keys_in(
+        &tx,
+        vault,
+        &wanted,
+        group,
+        Some(id),
+        pools.map(|_| &mut pool_routes),
+    )?;
     let list = outcome
         .all_ids
         .iter()
@@ -492,6 +519,9 @@ pub fn apply(
         ),
         [id],
     )? as u32;
+    if let Some(pools) = pools {
+        replace_pools(&tx, id, pools, &pool_routes)?;
+    }
     record_success(&tx, id, meta, now)?;
     tx.commit()?;
     Ok(Ok(Applied {
@@ -503,6 +533,102 @@ pub fn apply(
         dropped: keys.len() - wanted.len(),
         ids: outcome.ids,
     }))
+}
+
+fn replace_pools(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    pools: &[ObservedXrayPool],
+    routes: &HashMap<[u8; 32], i64>,
+) -> Result<()> {
+    // A flat or partial refresh must not erase the groups the user relies on.
+    if pools.is_empty()
+        || pools
+            .iter()
+            .any(|pool| !pool.routes.iter().any(|route| routes.contains_key(route)))
+    {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM proxy_subscription_pools WHERE subscription_id=?1",
+        [id],
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO proxy_subscription_pools(subscription_id,pool_key,label) VALUES (?1,?2,?3)",
+    )?;
+    let mut member = tx.prepare_cached("INSERT OR IGNORE INTO proxy_subscription_pool_members(subscription_id,pool_key,proxy_id) VALUES (?1,?2,?3)")?;
+    for pool in pools {
+        let identity = format!("{}:{}{}", pool.remarks.len(), pool.remarks, pool.tag);
+        let digest = ring::digest::digest(&ring::digest::SHA256, identity.as_bytes());
+        let key = format!(
+            "pool:{}",
+            digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let label = if pool.remarks.is_empty() {
+            pool.tag.clone()
+        } else if pools
+            .iter()
+            .filter(|other| other.remarks == pool.remarks)
+            .take(2)
+            .count()
+            > 1
+        {
+            format!("{} · {}", pool.remarks, pool.tag)
+        } else {
+            pool.remarks.clone()
+        };
+        let label: String = label
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
+        insert.execute(params![id, key, label])?;
+        for proxy in pool.routes.iter().filter_map(|route| routes.get(route)) {
+            member.execute(params![id, key, proxy])?;
+        }
+    }
+    Ok(())
+}
+
+pub struct SavedPool {
+    pub subscription: i64,
+    pub key: String,
+    pub label: String,
+    pub members: Vec<i64>,
+}
+
+/// Saved labels and IDs only: no links or route fingerprints reach the UI.
+pub fn list_pools(conn: &Connection) -> Result<Vec<SavedPool>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT pool.subscription_id,pool.pool_key,pool.label,proxies.id
+         FROM proxy_subscription_pools pool
+         LEFT JOIN proxy_subscription_pool_members members USING (subscription_id,pool_key)
+         LEFT JOIN proxies ON proxies.id=members.proxy_id AND proxies.subscription_id=pool.subscription_id
+         ORDER BY pool.subscription_id,pool.pool_key,proxies.id",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut result = BTreeMap::<(i64, String), SavedPool>::new();
+    while let Some(row) = rows.next()? {
+        let subscription = row.get(0)?;
+        let key: String = row.get(1)?;
+        let pool = match result.entry((subscription, key.clone())) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(SavedPool {
+                subscription,
+                key,
+                label: row.get(2)?,
+                members: Vec::new(),
+            }),
+        };
+        if let Some(id) = row.get::<_, Option<i64>>(3)? {
+            pool.members.push(id);
+        }
+    }
+    Ok(result.into_values().collect())
 }
 
 #[cfg(test)]
@@ -927,6 +1053,82 @@ mod tests {
         // Due again only once its own interval has passed.
         assert!(due(&conn, 5 + 2 * 3_600_000, false).unwrap().is_empty());
         assert_eq!(due(&conn, 5 + 3 * 3_600_000, false).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn provider_pools_keep_aliases_and_survive_a_flat_refresh() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let batch = read(
+            &[
+                vless("shared.example", 443, UUID_A, "Legacy saved"),
+                vless("shared.example", 443, UUID_A, "Second alias"),
+                vless("shared.example", 443, UUID_B, "Different credentials"),
+                vless("ai.example", 443, UUID_A, "AI"),
+                vless("eu.example", 443, UUID_A, "EU"),
+            ]
+            .join("\n"),
+        );
+        apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        let proxy_id = |conn: &Connection, label: &str| -> i64 {
+            conn.query_row("SELECT id FROM proxies WHERE name=?1", [label], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let member_ids = |conn: &Connection, label: &str| -> Vec<i64> {
+            conn.prepare("SELECT m.proxy_id FROM proxy_subscription_pools p JOIN proxy_subscription_pool_members m USING (subscription_id,pool_key) WHERE p.subscription_id=?1 AND p.label=?2 ORDER BY m.proxy_id")
+                .unwrap().query_map(params![id, label], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let fingerprint = |i: usize| super::super::subformat::route_fingerprint(&batch[i].link());
+        let pools = [
+            ObservedXrayPool {
+                remarks: "Server for AI".into(),
+                tag: "pool-ai".into(),
+                routes: vec![fingerprint(0), fingerprint(3)],
+            },
+            ObservedXrayPool {
+                remarks: "EU Auto".into(),
+                tag: "pool-eu".into(),
+                routes: vec![fingerprint(1), fingerprint(4)],
+            },
+        ];
+        let shared = proxy_id(&conn, "Legacy saved");
+        let other_uuid = proxy_id(&conn, "Different credentials");
+        let applied = apply_with_pools(
+            &mut conn,
+            &vault,
+            id,
+            &batch,
+            0,
+            &meta(100),
+            "VPN",
+            15,
+            Some(&pools),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((applied.added, applied.updated, applied.missing), (0, 0, 0));
+        assert_eq!(
+            member_ids(&conn, "Server for AI"),
+            [shared, proxy_id(&conn, "AI")]
+        );
+        assert_eq!(
+            member_ids(&conn, "EU Auto"),
+            [shared, proxy_id(&conn, "EU")]
+        );
+        assert!(!member_ids(&conn, "EU Auto").contains(&other_uuid));
+        apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            member_ids(&conn, "Server for AI"),
+            [shared, proxy_id(&conn, "AI")]
+        );
+        assert_eq!(proxy_id(&conn, "Legacy saved"), shared);
     }
 
     #[test]

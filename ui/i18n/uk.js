@@ -584,6 +584,7 @@ export default {
   "permission.kind.other": "Інше",
 
   // ---- Сторінка менеджера проксі ----
+  "pm.countries_and_profiles": "Країни й автопрофілі",
   "pm.countries": "Країни",
   "pm.countries.hint": "Виберіть країну. Velocity перевірить сервери й підключить доступний із найменшою затримкою.",
   "pm.countries.manual": "Вибрати сервер вручну",

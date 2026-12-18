@@ -164,6 +164,7 @@ fn parse_update_hours(raw: &str) -> Option<u32> {
 pub struct FetchedSubscription {
     pub text: String,
     pub meta: SubscriptionMeta,
+    pub(crate) pools: Option<Vec<crate::proxy::subformat::ObservedXrayPool>>,
 }
 
 fn decode_profile_title(raw: &str) -> Option<String> {
@@ -303,6 +304,9 @@ fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
     if links.len() > MAX_TEXT_BYTES || pool.len() > MAX_TEXT_BYTES {
         return;
     }
+    if let Some(groups) = subformat::observed_xray_pools(extra) {
+        base.pools = Some(groups);
+    }
     let primary = keys::read_limited(&links, false);
     if primary.truncated || primary.keys.len() >= keys::MAX_KEYS {
         return;
@@ -421,6 +425,9 @@ fn worth_another_agent(first: &Result<FetchedSubscription, FetchError>, device: 
 /// Adds what the body says about the subscription (Happ's `#profile-title:`
 /// lines) where the headers did not say it.
 fn with_body_meta(mut res: FetchedSubscription) -> FetchedSubscription {
+    if res.pools.is_none() {
+        res.pools = crate::proxy::subformat::observed_xray_pools(&res.text);
+    }
     let body = crate::proxy::keys::body_metadata(&res.text);
     let meta = &mut res.meta;
     if meta.title.is_none() {
@@ -505,6 +512,7 @@ async fn fetch_with_agent(
                 return Ok(FetchedSubscription {
                     text: String::from_utf8_lossy(&fetched.body).into_owned(),
                     meta: parse_meta(&fetched.head),
+                    pools: None,
                 })
             }
             301 | 302 | 303 | 307 | 308 => {

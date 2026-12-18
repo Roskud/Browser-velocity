@@ -46,7 +46,7 @@ export function countryRows(groups = []) {
   const names = new Intl.DisplayNames([document.documentElement.lang || "en"], { type: "region" });
   return groups.map(group => {
     const [, code] = group.country;
-    const label = names.of(code) || code;
-    return { ...group, code, name: group.suffix ? label + " · " + group.suffix : label };
+    const label = group.provider_pool ? group.pool_name : names.of(code) || code;
+    return { ...group, code: group.provider_pool ? "" : code, name: group.suffix ? label + " · " + group.suffix : label };
   }).sort((a, b) => a.name.localeCompare(b.name, document.documentElement.lang || "en"));
 }

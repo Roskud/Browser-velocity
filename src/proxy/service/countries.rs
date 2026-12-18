@@ -142,6 +142,21 @@ impl ProxyService {
         p.enabled && !p.subscription_missing && !self.unusable.contains(&p.id)
     }
 
+    fn belongs_to_auto_group(&self, key: &CountryKey, p: &ProxyProfile) -> bool {
+        if p.subscription_id != Some(key.0) {
+            return false;
+        }
+        if key.1.starts_with("pool:") {
+            self.subscription_pools.iter().any(|pool| {
+                pool.subscription == key.0
+                    && pool.key == key.1
+                    && pool.members.binary_search(&p.id).is_ok()
+            })
+        } else {
+            region(&p.name).as_ref() == Some(&key.1)
+        }
+    }
+
     /// Applying one route needs neither labels nor rankings from other subscriptions.
     pub fn country_ids(&self, key: &CountryKey) -> Vec<i64> {
         let created = self
@@ -157,11 +172,7 @@ impl ProxyService {
         let mut members: Vec<_> = self
             .profiles
             .iter()
-            .filter(|p| {
-                p.subscription_id == Some(key.0)
-                    && self.country_candidate(p)
-                    && region(&p.name).as_ref() == Some(&key.1)
-            })
+            .filter(|p| self.country_candidate(p) && self.belongs_to_auto_group(key, p))
             .map(|p| (rank(p, &down), p.id))
             .collect();
         members.sort_by_key(|item| item.0);
@@ -260,6 +271,49 @@ impl ProxyService {
             }
             rows.push(row);
         }
+        for pool in &self.subscription_pools {
+            let Some(&(created, title)) = subs.get(&pool.subscription) else {
+                continue;
+            };
+            let key = (pool.subscription, pool.key.clone(), created);
+            let mut members: Vec<_> = pool
+                .members
+                .iter()
+                .filter_map(|&id| self.profile(id))
+                .filter(|p| self.country_candidate(p))
+                .collect();
+            members.sort_by_key(|p| rank(p, &status.down));
+            let selected = settings.proxy_mode == ProxyMode::Fixed
+                && settings.proxy_auto_country.as_ref() == Some(&key);
+            let best = members.first().copied();
+            let display = if selected {
+                members
+                    .iter()
+                    .copied()
+                    .find(|p| Some(p.id) == status.current)
+            } else {
+                best
+            };
+            let ms = display
+                .filter(|p| status.down.binary_search(&p.id).is_err())
+                .and_then(|p| p.last_check.as_ref())
+                .filter(|c| c.ok)
+                .and_then(|c| c.latency_ms);
+            let name = if pool.label.is_empty() || pool.label.contains("://") {
+                "Automatic proxy"
+            } else {
+                &pool.label
+            };
+            let mut row = json!({"country":key,"provider_pool":true,"pool_name":name,
+                "id":best.map(|p|p.id),"title":title,"suffix":title,"count":members.len(),"selected":selected,
+                "checking":members.iter().any(|p|self.checking.contains(&p.id)),"ms":ms});
+            if quick {
+                grouped.extend(members.iter().map(|p| p.id));
+            } else {
+                row["ids"] = members.iter().map(|p| Value::from(p.id)).collect();
+            }
+            rows.push(row);
+        }
         (rows, grouped)
     }
 
@@ -272,9 +326,7 @@ impl ProxyService {
         let Some(key) = &settings.proxy_auto_country else {
             return;
         };
-        let belongs = |p: &ProxyProfile| {
-            p.subscription_id == Some(key.0) && region(&p.name).as_ref() == Some(&key.1)
-        };
+        let belongs = |p: &ProxyProfile| self.belongs_to_auto_group(key, p);
         if self.profile(id).is_some_and(belongs)
             && !self
                 .profiles

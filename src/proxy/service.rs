@@ -129,6 +129,7 @@ pub struct ProxyData {
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
     subscriptions: Vec<super::subscriptions::Subscription>,
+    subscription_pools: Vec<super::subscriptions::SavedPool>,
 }
 
 /// Reads proxies and rules. Runs on the database thread.
@@ -142,6 +143,7 @@ pub fn load(
         unusable: HashSet::new(),
         rules: store::list_rules(conn)?,
         subscriptions: super::subscriptions::list(conn)?,
+        subscription_pools: super::subscriptions::list_pools(conn)?,
     };
     for (profile, usable) in store::upstreams(conn, vault)? {
         match usable {
@@ -333,6 +335,7 @@ pub struct ProxyService {
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
     subscriptions: Vec<super::subscriptions::Subscription>,
+    subscription_pools: Vec<super::subscriptions::SavedPool>,
     /// Subscriptions being fetched right now.
     refreshing: HashSet<i64>,
     /// Makes gateway ports stable per profile.
@@ -446,6 +449,7 @@ impl ProxyService {
             unusable: HashSet::new(),
             rules: Vec::new(),
             subscriptions: Vec::new(),
+            subscription_pools: Vec::new(),
             refreshing: HashSet::new(),
             seed: String::new(),
             // Where the owner of a connection can be determined, the
@@ -517,6 +521,7 @@ impl ProxyService {
         self.unusable = data.unusable;
         self.rules = data.rules;
         self.subscriptions = data.subscriptions;
+        self.subscription_pools = data.subscription_pools;
         let known: HashSet<i64> = self.subscriptions.iter().map(|s| s.id).collect();
         self.refreshing.retain(|id| known.contains(id));
         if let Ok(mut names) = self.shared.names.write() {
@@ -1271,7 +1276,23 @@ impl ProxyService {
                 }
                 let sticky = settings.proxy_mode == ProxyMode::Rotation
                     && settings.proxy_rotation.sticky_per_site;
-                let label = if sticky {
+                let pool_label =
+                    settings
+                        .proxy_auto_country
+                        .as_ref()
+                        .and_then(|(subscription, key, _)| {
+                            self.subscription_pools
+                                .iter()
+                                .find(|pool| pool.subscription == *subscription && pool.key == *key)
+                                .map(|pool| pool.label.as_str())
+                                .filter(|label| !label.is_empty() && !label.contains("://"))
+                        });
+                let label = if let Some(name) = pool_label {
+                    DefaultLabel {
+                        name: name.to_owned(),
+                        ..DefaultLabel::of("proxy")
+                    }
+                } else if sticky {
                     DefaultLabel {
                         pool: status.pool.len(),
                         ..DefaultLabel::of("pool")
@@ -2003,6 +2024,46 @@ mod tests {
         fx.settings.proxy_auto_country = Some((1, "DE".into(), 123));
         fx.service.apply_settings(&fx.settings);
         assert!(fx.service.shared.router.status().blocked);
+    }
+
+    #[test]
+    fn provider_auto_profiles_fail_over_only_inside_the_selected_group() {
+        use crate::proxy::subscriptions::SavedPool;
+        let mut fx = fixture();
+        let ids: Vec<_> = (8810..8813)
+            .map(|p| fx.add_proxy(ProxyKind::Http, p, None))
+            .collect();
+        fx.reload();
+        for profile in &mut fx.service.profiles {
+            profile.subscription_id = Some(1);
+        }
+        fx.service.subscription_pools = vec![
+            SavedPool {
+                subscription: 1,
+                key: "pool:ai".into(),
+                label: "Server for AI".into(),
+                members: vec![ids[0], ids[1]],
+            },
+            SavedPool {
+                subscription: 1,
+                key: "pool:eu".into(),
+                label: "EU Auto".into(),
+                members: vec![ids[2]],
+            },
+        ];
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_kill_switch = false;
+        fx.settings.proxy_auto_country = Some((1, "pool:ai".into(), 0));
+        fx.settings.proxy_failover.backups = vec![ids[2]];
+        fx.service.apply_settings(&fx.settings);
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
+        fx.service.shared.router.mark_checked(ids[0], false, "down");
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[1]));
+        fx.service.shared.router.mark_checked(ids[1], false, "down");
+        assert!(fx.service.shared.router.status().blocked);
+        fx.settings.proxy_auto_country = Some((1, "pool:eu".into(), 0));
+        fx.service.apply_settings(&fx.settings);
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[2]));
     }
 
     #[test]

@@ -138,7 +138,7 @@ impl App {
                                 .into_iter()
                                 .filter_map(|key| key.outcome.ok())
                                 .collect();
-                            subscriptions::apply(
+                            subscriptions::apply_with_pools(
                                 conn,
                                 vault,
                                 id,
@@ -147,6 +147,11 @@ impl App {
                                 &fetched.meta,
                                 &source.group,
                                 now,
+                                if read.truncated {
+                                    None
+                                } else {
+                                    fetched.pools.as_deref()
+                                },
                             )?
                         }
                     }

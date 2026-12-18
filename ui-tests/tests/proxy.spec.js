@@ -1473,6 +1473,22 @@ test("country picker displays local flag images and leaves unknown codes readabl
   }
 });
 
+test("provider auto profiles choose their own keys while manual members remain available", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.countries = [
+    { id: 8, country: [1, "pool:ai", 100], ids: [8, 7], provider_pool: true, pool_name: "Server for AI", count: 2, selected: true },
+    { id: 9, country: [1, "pool:eu", 100], ids: [9], provider_pool: true, pool_name: "EU Auto", count: 1, selected: false },
+  ];
+  await open(page, { "proxy.state": state, "proxy.activate": { restart: false } });
+  const rows = page.locator(".country-row[data-provider-pool]");
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByRole("button", { name: /Server for AI/ })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: /EU Auto/ }).click();
+  await expect.poll(() => last(page, "proxy.activate")).toEqual({ id: 9, country: [1, "pool:eu", 100] });
+  await page.locator('[data-action="countries-toggle"]').click();
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+});
+
 test("country picker collapses subscription servers and retains manual selection", async ({page}) => {
   const state = structuredClone(defaults["proxy.state"]);
   state.countries = [{id:8, country:[1,"DE",100], ids:[8,7], count:2, ms:26, selected:true}];

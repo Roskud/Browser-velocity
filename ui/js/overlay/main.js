@@ -1394,13 +1394,15 @@ const views = {
     };
     const countries = countryRows(state.countries);
     if (countries.length) {
-      rows.push(h("div.menu-title", { text: t("pm.countries") }));
+      rows.push(h("div.menu-title", { text: t(countries.some(country => country.provider_pool) ? "pm.countries_and_profiles" : "pm.countries") }));
       for (const group of countries) {
         const meta = group.checking ? t("pm.checking") : group.ms == null ? "" : formatMs(group.ms);
         const button = option(group.name, group.selected, meta,
           () => apply("proxy.activate", { id: group.id, country: group.country }), group.selected ? "ok" : "");
+        button.disabled = group.id == null;
         button.dataset.country = group.code;
-        button.querySelector(".dot").replaceWith(h("span.country-emblem", { text: group.code, dataset: { code: group.code } }));
+        if (group.provider_pool) button.setAttribute("data-provider-pool", "");
+        button.querySelector(".dot").replaceWith(h("span.country-emblem", group.provider_pool ? icon("proxy") : { text: group.code, dataset: { code: group.code } }));
         if (group.selected) button.append(icon("check"));
         rows.push(button);
       }

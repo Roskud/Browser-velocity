@@ -504,6 +504,26 @@ ALTER TABLE proxy_rules_v17 RENAME TO proxy_rules;
 CREATE INDEX proxy_rules_position ON proxy_rules(position);
 "#,
     },
+    Migration {
+        version: 18,
+        name: "provider-declared subscription pools and their local proxy IDs",
+        sql: r#"
+CREATE TABLE proxy_subscription_pools (
+    subscription_id INTEGER NOT NULL REFERENCES proxy_subscriptions(id) ON DELETE CASCADE,
+    pool_key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (subscription_id, pool_key)
+);
+CREATE TABLE proxy_subscription_pool_members (
+    subscription_id INTEGER NOT NULL,
+    pool_key TEXT NOT NULL,
+    proxy_id INTEGER NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+    PRIMARY KEY (subscription_id, pool_key, proxy_id),
+    FOREIGN KEY (subscription_id, pool_key) REFERENCES proxy_subscription_pools(subscription_id, pool_key) ON DELETE CASCADE
+);
+CREATE INDEX proxy_subscription_pool_members_proxy ON proxy_subscription_pool_members(proxy_id);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

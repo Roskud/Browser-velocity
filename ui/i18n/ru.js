@@ -588,6 +588,7 @@ export default {
   "permission.kind.other": "Другое",
 
   // ---- Proxy Manager page ----
+  "pm.countries_and_profiles": "Страны и автопрофили",
   "pm.countries": "Страны",
   "pm.countries.hint": "Выберите страну. Velocity проверит серверы и подключит самый быстрый из доступных.",
   "pm.countries.manual": "Выбрать сервер вручную",

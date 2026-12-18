@@ -417,18 +417,19 @@ function countryPicker() {
   if (!regions.length) return null;
   return h("section.country-picker",
     h("div.mode-head",
-      h("div", h("div.mode-title", { text: t("pm.countries") }), h("div.mode-desc", { text: t("pm.countries.hint") })),
+      h("div", h("div.mode-title", { text: t(regions.some(region => region.provider_pool) ? "pm.countries_and_profiles" : "pm.countries") }), h("div.mode-desc", { text: t("pm.countries.hint") })),
       h("button.btn.small", {
         attrs: { "data-action": "countries-toggle", "aria-pressed": String(showServers) },
         onclick: () => { showServers = !showServers; render(); },
       }, icon(showServers ? "globe" : "proxy"), t(showServers ? "pm.countries" : "pm.countries.manual"))
     ),
     showServers ? null : h("div.country-grid", regions.map(region => h("button.country-row", {
-      attrs: { "aria-pressed": String(region.selected), "data-country": region.code },
+      attrs: { "aria-pressed": String(region.selected), "data-country": region.code, "data-provider-pool": region.provider_pool ? "" : null },
       title: region.title || region.name,
+      disabled: region.id == null,
       onclick: () => activate(region),
     },
-      h("span.country-emblem", { text: region.code, dataset: { code: region.code } }),
+      h("span.country-emblem", region.provider_pool ? icon("proxy") : { text: region.code, dataset: { code: region.code } }),
       h("span.country-name", { text: region.name }),
       h("span.country-count", { text: String(region.count), title: tn("proxy.pool", region.count) }),
       region.selected ? icon("check") : null,

@@ -47,6 +47,155 @@ pub fn links(text: &str) -> Option<String> {
     yaml_links(inner)
 }
 
+/// A provider-declared Xray group. Member links may contain credentials;
+/// use them only to resolve members during import, not as UI data or logs.
+pub struct XrayPool {
+    pub remarks: String,
+    pub tag: String,
+    pub members: Vec<String>,
+}
+
+/// A provider group in transit inside Rust. Do not send the fingerprints
+/// to the page or store them on disk; resolve them to the subscription's IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedXrayPool {
+    pub remarks: String,
+    pub tag: String,
+    pub routes: Vec<[u8; 32]>,
+}
+
+pub fn route_fingerprint(canonical: &str) -> [u8; 32] {
+    // Display aliases are outside VLESS canonical links and in the fragment
+    // for Hysteria2. Neither identifies the actual transport.
+    let route = canonical
+        .split_once('#')
+        .map_or(canonical, |(route, _)| route);
+    let digest = ring::digest::digest(&ring::digest::SHA256, route.as_bytes());
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(digest.as_ref());
+    bytes
+}
+
+pub fn observed_xray_pools(text: &str) -> Option<Vec<ObservedXrayPool>> {
+    let pools = xray_pools(text);
+    if pools.is_empty() {
+        return None;
+    }
+    let mut identities = std::collections::HashSet::new();
+    let mut observed = Vec::new();
+    for XrayPool {
+        remarks,
+        tag,
+        members,
+    } in pools
+    {
+        if !identities.insert((remarks.clone(), tag.clone())) {
+            // Ambiguous labels are not enough to replace the saved memberships.
+            return None;
+        }
+        let mut routes = Vec::new();
+        for member in members {
+            for entry in super::keys::read(&member, true) {
+                if let Ok(key) = entry.outcome {
+                    routes.push(route_fingerprint(&key.link()));
+                }
+            }
+        }
+        routes.sort_unstable();
+        routes.dedup();
+        if !routes.is_empty() {
+            observed.push(ObservedXrayPool {
+                remarks,
+                tag,
+                routes,
+            });
+        }
+    }
+    (!observed.is_empty()).then_some(observed)
+}
+
+/// Reads the groups separately from the legacy flat list, preserving a
+/// server's membership in two pools even when its endpoint is deduplicated.
+pub fn xray_pools(text: &str) -> Vec<XrayPool> {
+    const MAX_POOLS: usize = 64;
+    const MAX_SELECTORS: usize = 128;
+    if text.len() > super::keys::MAX_TEXT_BYTES {
+        return Vec::new();
+    }
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let decoded;
+    let text = if text.starts_with(['{', '[']) {
+        text
+    } else if let Some(value) = decode_base64(text) {
+        decoded = value;
+        decoded.trim_start_matches('\u{feff}').trim()
+    } else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let configs = value
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(&value), Vec::as_slice);
+    let mut pools = Vec::new();
+    let mut total_members = 0;
+    for config in configs {
+        let Some(outbounds) = config.get("outbounds").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(balancers) = config
+            .pointer("/routing/balancers")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let remarks = s(config.get("remarks")).trim();
+        for balancer in balancers {
+            let tag = s(balancer.get("tag")).trim();
+            if tag.is_empty() || tag.len() > 160 || remarks.len() > 480 {
+                continue;
+            }
+            let Some(selectors) = balancer.get("selector").and_then(Value::as_array) else {
+                continue;
+            };
+            if selectors.len() > MAX_SELECTORS
+                || outbounds.len() > super::keys::MAX_KEYS
+                || pools.len() >= MAX_POOLS
+            {
+                return Vec::new();
+            }
+            let selects = |name: &str| {
+                selectors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| !s.is_empty() && name.starts_with(s))
+            };
+            let mut members = Vec::new();
+            for outbound in outbounds {
+                let protocol = s(outbound.get("protocol"));
+                if matches!(protocol, "vless" | "hysteria" | "hysteria2")
+                    && selects(s(outbound.get("tag")))
+                {
+                    outbound_link(outbound, "", &mut members);
+                }
+            }
+            if !members.is_empty() {
+                total_members += members.len();
+                if total_members > super::keys::MAX_KEYS {
+                    return Vec::new();
+                }
+                pools.push(XrayPool {
+                    remarks: remarks.to_owned(),
+                    tag: tag.to_owned(),
+                    members,
+                });
+            }
+        }
+    }
+    pools
+}
+
 /// What the body itself says about the subscription: Happ's comment lines
 /// `#profile-title: ..` and `#subscription-userinfo: ..`, in the list or in
 /// its base64.
@@ -864,6 +1013,36 @@ mod tests {
         ] {
             assert_eq!(links(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn declared_xray_pools_keep_their_own_memberships() {
+        let outbound = |tag: &str, host: &str| serde_json::json!({"tag":tag, "protocol":"vless", "settings":{"id":"00000000-0000-4000-8000-000000000001", "address":host, "port":443}});
+        let config = serde_json::json!({"remarks":"Provider settings", "outbounds":[
+            outbound("ai-1", "ai.example"), outbound("eu-1", "eu.example"),
+            outbound("shared", "shared.example"), outbound("unused", "unused.example"),
+            {"tag":"ai-direct", "protocol":"freedom"}
+        ], "routing":{"balancers":[
+            {"tag":"AI", "selector":["ai-", "shared"]},
+            {"tag":"EU", "selector":["eu-", "shared"]}
+        ]}})
+        .to_string();
+        let pools = xray_pools(&config);
+        assert_eq!(
+            pools
+                .iter()
+                .map(|pool| pool.tag.as_str())
+                .collect::<Vec<_>>(),
+            ["AI", "EU"]
+        );
+        assert_eq!(pools[0].remarks, "Provider settings");
+        assert_eq!(pools[0].members.len(), 2);
+        assert_eq!(pools[1].members.len(), 2);
+        assert!(pools[0].members[0].contains("@ai.example:"));
+        assert!(pools[1].members[0].contains("@eu.example:"));
+        assert_eq!(pools[0].members[1], pools[1].members[1]);
+        assert!(xray_pools("only share links here").is_empty());
+        assert_eq!(links(&config).unwrap().lines().count(), 4);
     }
 
     #[test]

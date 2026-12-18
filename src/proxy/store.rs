@@ -500,7 +500,14 @@ pub fn save_keys(
     group: &str,
 ) -> Result<KeysOutcome> {
     let tx = conn.transaction()?;
-    let outcome = save_keys_in(&tx, vault, &keys.iter().collect::<Vec<_>>(), group, None)?;
+    let outcome = save_keys_in(
+        &tx,
+        vault,
+        &keys.iter().collect::<Vec<_>>(),
+        group,
+        None,
+        None,
+    )?;
     tx.commit()?;
     Ok(outcome)
 }
@@ -522,6 +529,7 @@ pub(super) fn save_keys_in(
     keys: &[&super::keys::ServerKey],
     group: &str,
     subscription: Option<i64>,
+    mut pool_routes: Option<&mut std::collections::HashMap<[u8; 32], i64>>,
 ) -> Result<KeysOutcome> {
     use std::collections::{HashMap, HashSet};
     struct Candidate {
@@ -618,11 +626,14 @@ pub(super) fn save_keys_in(
         }
     }
     for ((key, secret, name), matched) in links.into_iter().zip(matches) {
+        let unchanged = matches!(matched, Some((_, true)));
+        let route = pool_routes
+            .as_ref()
+            .map(|_| super::subformat::route_fingerprint(secret.expose()));
         let id = match matched {
             Some((id, true)) => {
                 outcome.existing += 1;
-                outcome.all_ids.push(id);
-                continue;
+                id
             }
             Some((id, false)) => {
                 let blob = vault.protect(&secret).map_err(vault_error)?;
@@ -650,8 +661,16 @@ pub(super) fn save_keys_in(
                 insert(tx, vault, &draft)?
             }
         };
-        outcome.ids.push(id);
+        if !unchanged {
+            outcome.ids.push(id);
+        }
         outcome.all_ids.push(id);
+        if let (Some(routes), Some(route)) = (pool_routes.as_deref_mut(), route) {
+            routes
+                .entry(route)
+                .and_modify(|previous| *previous = (*previous).min(id))
+                .or_insert(id);
+        }
     }
     Ok(outcome)
 }
