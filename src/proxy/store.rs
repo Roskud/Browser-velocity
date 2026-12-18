@@ -1026,30 +1026,57 @@ pub fn delete_rule(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.execute("DELETE FROM proxy_rules WHERE id = ?1", [id])? > 0)
 }
 
+/// Deletes only the confirmed snapshot of IDs, never rules added since then.
+pub fn delete_rules(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let mut deleted = 0;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM proxy_rules WHERE id = ?1")?;
+        for id in ids {
+            deleted += stmt.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
 /// Moves a rule to `index` in the evaluation order.
 pub fn move_rule(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
     let tx = conn.transaction()?;
-    let mut ids: Vec<i64> = tx
-        .prepare("SELECT id FROM proxy_rules ORDER BY position, id")?
-        .query_map([], |row| row.get(0))?
+    let mut rows: Vec<(i64, i64)> = tx
+        .prepare("SELECT id, position FROM proxy_rules ORDER BY position, id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+    let Some(from) = rows.iter().position(|(candidate, _)| *candidate == id) else {
         return Ok(());
     };
-    let to = index.min(ids.len() - 1);
+    let to = index.min(rows.len() - 1);
     if to == from {
         return Ok(());
     }
-    ids.remove(from);
-    ids.insert(to, id);
+    let dense = rows
+        .iter()
+        .enumerate()
+        .all(|(i, (_, position))| *position == i as i64 + 1);
+    let moved = rows.remove(from);
+    rows.insert(to, moved);
     // Splicing one id into a new slot only changes the position of the
     // rows strictly between where it was and where it landed, not the
     // whole table - which matters once there are many thousands of rows.
-    let (lo, hi) = (from.min(to), from.max(to));
+    // Older and deleted rules can leave gaps. Renumber once before relying on
+    // the dense shortcut so moving one row does not reorder its neighbors.
+    let (lo, hi) = if dense {
+        (from.min(to), from.max(to))
+    } else {
+        (0, rows.len() - 1)
+    };
     {
         let mut stmt = tx.prepare("UPDATE proxy_rules SET position = ?2 WHERE id = ?1")?;
-        for (offset, moved_id) in ids[lo..=hi].iter().enumerate() {
-            stmt.execute(params![moved_id, (lo + offset) as i64 + 1])?;
+        for (offset, (moved_id, position)) in rows[lo..=hi].iter().enumerate() {
+            let target = (lo + offset) as i64 + 1;
+            if *position != target {
+                stmt.execute(params![moved_id, target])?;
+            }
         }
     }
     tx.commit()?;
@@ -1511,6 +1538,50 @@ mod tests {
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn bulk_rule_delete_keeps_the_snapshot_ids_and_rule_priority_safe() {
+        let mut conn = db();
+        let ids: Vec<_> = (0..6)
+            .map(|n| {
+                insert_rule(
+                    &conn,
+                    &rule(&format!("site{n}.example"), RuleAction::Direct, None),
+                )
+                .unwrap()
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            delete_rules(&mut conn, &[ids[0], ids[1], ids[1], i64::MAX]).unwrap(),
+            2
+        );
+        move_rule(&mut conn, ids[5], 2).unwrap();
+        let remaining: Vec<_> = list_rules(&conn).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(remaining, [ids[2], ids[3], ids[5], ids[4]]);
+
+        assert_eq!(delete_rules(&mut conn, &remaining).unwrap(), 4);
+        let new_id = insert_rule(&conn, &rule("new.example", RuleAction::Block, None))
+            .unwrap()
+            .unwrap();
+        assert!(new_id > ids[5]);
+        assert_eq!(delete_rules(&mut conn, &remaining).unwrap(), 0);
+        assert_eq!(list_rules(&conn).unwrap()[0].id, new_id);
+    }
+
+    #[test]
+    fn bulk_rule_delete_rolls_back_if_one_row_fails() {
+        let mut conn = db();
+        let first = insert_rule(&conn, &rule("first.example", RuleAction::Direct, None))
+            .unwrap()
+            .unwrap();
+        let second = insert_rule(&conn, &rule("second.example", RuleAction::Block, None))
+            .unwrap()
+            .unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER fail_second BEFORE DELETE ON proxy_rules WHEN OLD.pattern = 'second.example' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        assert!(delete_rules(&mut conn, &[first, second]).is_err());
+        assert_eq!(list_rules(&conn).unwrap().len(), 2);
     }
 
     #[test]

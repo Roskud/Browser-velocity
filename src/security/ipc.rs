@@ -836,6 +836,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_proxy_manager_can_bulk_delete_site_rules() {
+        let command = "proxy.rules_delete";
+        for principal in [Principal::Web, Principal::Chrome, Principal::Overlay] {
+            assert!(!is_allowed(principal, command));
+        }
+        for page in InternalPage::ALL {
+            assert_eq!(is_allowed(Principal::Page(page), command), page == P::Proxy);
+        }
+    }
+
+    #[test]
     fn exact_entries_override_prefixes() {
         // `tabs.` is UI-only, but `tabs.open` is available to pages.
         assert!(is_allowed(Principal::Page(P::History), "tabs.open"));

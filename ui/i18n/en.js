@@ -2076,6 +2076,10 @@ export default {
   "pm.rule.click_to_change": "Click to pick another proxy or VPN",
   "pm.rule.reassign": "Choose proxy",
   "pm.rule.reassign_hint": "The proxy of this rule was deleted. The rule was kept and switched off — pick a new proxy to switch it on again.",
+  "pm.rule.bulk.selected": "Delete selected rules",
+  "pm.rule.bulk.all": "Delete all rules",
+  "pm.rule.bulk.select": "Select rule for “{pattern}”",
+  "pm.rule.bulk.confirm": "Rules to delete: {count}. Proxies and subscriptions will stay. Sites without matching rules use the default route.",
   "pm.rule.delete.title": "Delete site rule?",
   "pm.rule.delete.text": "Only the routing rule for “{pattern}” will be removed. Its assigned proxy and other rules will stay intact.",
 

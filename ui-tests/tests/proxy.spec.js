@@ -388,6 +388,50 @@ test("deleting a rule asks confirmation and leaves proxy intact, and rule rows d
   expect(await count(page, "proxy.delete")).toBe(0);
 });
 
+test("selected site rules can be deleted together, only after confirmation", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.rules = [1, 2, 3].map(id => ({ ...state.rules[0], id, pattern: `site${id}.example`, position: id }));
+  await open(page, { "proxy.state": state, "proxy.rules_delete": { deleted: 2 } });
+  await page.getByText("Site rules", { exact: true }).click();
+  await page.locator('[data-rule-select="1"]').press("Space");
+  await page.locator('[data-rule-select="3"]').check();
+  await expect(page.locator("[data-rule-count]")).toHaveText("2 selected");
+  const selected = page.getByRole("button", { name: "Delete selected rules" });
+  await selected.click();
+  let dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Rules to delete: 2");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('[data-rule-select="1"]')).toBeChecked();
+  expect(await count(page, "proxy.rules_delete")).toBe(0);
+  await selected.click();
+  await page.evaluate(() => { window.__mock.fixtures["proxy.state"].rules = window.__mock.fixtures["proxy.state"].rules.filter(rule => rule.id === 2); });
+  await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  expect(await last(page, "proxy.rules_delete")).toEqual({ ids: [1, 3] });
+  expect(await count(page, "proxy.delete")).toBe(0);
+  await expect(page.locator(".list-item.rule")).toHaveCount(1);
+  await expect(page.locator('[data-action="add-rule"]')).toBeFocused();
+});
+
+test("delete all site rules confirms a fixed list and leaves concurrently added rules alone", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.rules = [1, 2].map(id => ({ ...state.rules[0], id, pattern: `site${id}.example`, position: id }));
+  await open(page, { "proxy.state": state, "proxy.rules_delete": { deleted: 2 } });
+  await page.getByText("Site rules", { exact: true }).click();
+  await page.getByRole("button", { name: "Delete all rules" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("Rules to delete: 2");
+  await page.evaluate(() => {
+    const state = window.__mock.fixtures["proxy.state"];
+    state.rules = [{ ...state.rules[0], id: 9, pattern: "new.example" }];
+    window.__mock.emit("proxy.changed", {});
+  });
+  await expect(page.locator('[data-rule-select="9"]')).toBeAttached();
+  await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+  expect(await last(page, "proxy.rules_delete")).toEqual({ ids: [1, 2] });
+  await expect(page.locator('[data-rule-select="9"]')).toBeAttached();
+});
+
 test("bulk actions work on the selection", async ({ page }) => {
   await open(page, { "proxy.test": { started: [7, 8] } });
   await expect(page.locator(".bulk-bar")).toBeHidden();

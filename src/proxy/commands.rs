@@ -1213,6 +1213,40 @@ pub fn handle(
                 Ok(json!({ "deleted": store::delete_rule(conn, delete.id)? }))
             })
         }
+        "proxy.rules_delete" => {
+            let ids = parse!(Ids).ids;
+            if ids.is_empty()
+                || ids.len() > store::MAX_RULES as usize
+                || ids.iter().any(|id| *id <= 0)
+            {
+                return Some(Err(CmdError::invalid(
+                    "expected a bounded list of site rule IDs",
+                )));
+            }
+            let vault = core.vault.clone();
+            core.db_then(
+                move |conn| {
+                    let deleted = store::delete_rules(conn, &ids)?;
+                    let data = if deleted > 0 {
+                        Some(service::load(conn, vault.as_ref())?)
+                    } else {
+                        None
+                    };
+                    Ok((deleted, data))
+                },
+                move |app, result| match result {
+                    Ok((deleted, data)) => {
+                        if let Some(data) = data {
+                            app.core.proxy.set_data(data, &app.core.settings);
+                            app.proxy_configuration_changed();
+                        }
+                        responder.send(Ok(json!({ "deleted": deleted })));
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
         "proxy.rule_move" => {
             #[derive(Deserialize)]
             struct Move {

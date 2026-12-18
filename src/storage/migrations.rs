@@ -484,6 +484,26 @@ CREATE INDEX downloads_state ON downloads(state);
 CREATE INDEX saved_passwords_site ON saved_passwords(site, username COLLATE NOCASE, id);
 "#,
     },
+    Migration {
+        version: 17,
+        name: "never reuse site rule IDs after a confirmed deletion",
+        sql: r#"
+CREATE TABLE proxy_rules_v17 (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    position INTEGER NOT NULL DEFAULT 0,
+    pattern  TEXT NOT NULL,
+    action   TEXT NOT NULL,
+    proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
+    enabled  INTEGER NOT NULL DEFAULT 1,
+    note     TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO proxy_rules_v17 (id, position, pattern, action, proxy_id, enabled, note)
+SELECT id, position, pattern, action, proxy_id, enabled, note FROM proxy_rules;
+DROP TABLE proxy_rules;
+ALTER TABLE proxy_rules_v17 RENAME TO proxy_rules;
+CREATE INDEX proxy_rules_position ON proxy_rules(position);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).

@@ -391,6 +391,12 @@
 .list-item.rule {
   gap: 12px;
 }
+.rule-order {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+}
 .list-item.rule.disabled .title,
 .list-item.rule.disabled .rule-target {
   opacity: 0.45;

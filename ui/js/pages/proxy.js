@@ -47,6 +47,8 @@ let current = ["proxies", "rules", "rotation", "safety", "tools"].includes(info.
   : "proxies";
 const filter = { text: "", group: "", favorites: false };
 const selected = new Set();
+const selectedRuleIds = new Set();
+let deletingRules = false;
 /** Result of the last route inspection, kept across re-renders. */
 let explained = null;
 
@@ -2133,6 +2135,38 @@ async function removeRule(rule) {
   if (ok) await mutate("proxy.rule_delete", { id: rule.id });
 }
 
+function updateRuleBulkControls() {
+  const count = main.querySelector("[data-rule-count]");
+  if (!count) return;
+  count.textContent = tn("pm.selected", selectedRuleIds.size);
+  main.querySelector('[data-action="delete-selected-rules"]').disabled = deletingRules || !selectedRuleIds.size;
+  main.querySelector('[data-action="delete-all-rules"]').disabled = deletingRules || !state.rules.length;
+}
+
+async function removeRules(all) {
+  if (deletingRules) return;
+  const ids = state.rules.filter(rule => all || selectedRuleIds.has(rule.id)).map(rule => rule.id);
+  if (!ids.length) return;
+  deletingRules = true;
+  let removed = false;
+  try {
+    const ok = await confirmDialog({
+      title: t(all ? "pm.rule.bulk.all" : "pm.rule.bulk.selected"),
+      text: t("pm.rule.bulk.confirm", { count: ids.length }),
+      confirmLabel: t("common.delete"),
+      danger: true,
+    });
+    if (ok) {
+      const result = await mutate("proxy.rules_delete", { ids });
+      removed = !!result?.deleted;
+    }
+  } finally {
+    deletingRules = false;
+    updateRuleBulkControls();
+    if (removed && current === "rules") main.querySelector('[data-action="add-rule"]')?.focus();
+  }
+}
+
 /** Saves a rule with some of its fields changed. */
 function updateRule(rule, changes) {
   return mutate("proxy.rule_update", {
@@ -2218,6 +2252,15 @@ function ruleRow(rule, index, count) {
   // A rule may list many domains. Only the first few are shown; the rest
   // open on demand, so a long rule does not take over the list.
   const patterns = rule.pattern.split("\n").filter((p) => p);
+  const checkbox = h("input.check", {
+    type: "checkbox", checked: selectedRuleIds.has(rule.id),
+    attrs: { "aria-label": t("pm.rule.bulk.select", { pattern: patterns[0] || `#${rule.id}` }), "data-rule-select": String(rule.id) },
+  });
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) selectedRuleIds.add(rule.id);
+    else selectedRuleIds.delete(rule.id);
+    updateRuleBulkControls();
+  });
   const SHOWN = 3;
   const patternsBox = h("div.title.mono.rule-patterns");
   let expanded = false;
@@ -2240,7 +2283,7 @@ function ruleRow(rule, index, count) {
   const item = h(
     "div.list-item.rule",
     { class: rule.enabled ? "" : "disabled", tabIndex: -1 },
-    h("span.rule-index", { text: String(index + 1) }),
+    h("div.rule-order", checkbox, h("span.rule-index", { text: String(index + 1) })),
     // The note names the rule (a preset's rules are told apart by it, even
     // with their list of sites folded).
     h("div.grow", rule.note ? h("div.rule-note", { title: rule.note }, icon("bookmark"), h("span", { text: rule.note })) : null, patternsBox),
@@ -2636,7 +2679,7 @@ function rulesView() {
       h(
         "div.actions",
         h("button.btn", { attrs: { "data-action": "presets" }, onclick: () => presetsDialog() }, icon("star"), t("pm.preset.button")),
-        h("button.btn.primary", { onclick: () => editRule(null) }, icon("plus"), t("pm.rule.add"))
+        h("button.btn.primary", { attrs: { "data-action": "add-rule" }, onclick: () => editRule(null) }, icon("plus"), t("pm.rule.add"))
       )
     ),
     h("p.page-sub", { text: t("pm.rule.intro") }),
@@ -2646,7 +2689,14 @@ function rulesView() {
       : null,
     notice("", t("pm.rule.scope")),
     state.rules.length
-      ? h("div.list", state.rules.map((rule, index) => ruleRow(rule, index, state.rules.length)))
+      ? [
+          h("div.bulk-bar",
+            h("span", { text: tn("pm.selected", selectedRuleIds.size), attrs: { "data-rule-count": "", "aria-live": "polite" } }),
+            h("button.btn.small.danger", { text: t("pm.rule.bulk.selected"), disabled: deletingRules || !selectedRuleIds.size, attrs: { "data-action": "delete-selected-rules" }, onclick: () => removeRules(false) }),
+            h("button.btn.small.danger", { text: t("pm.rule.bulk.all"), disabled: deletingRules, attrs: { "data-action": "delete-all-rules" }, onclick: () => removeRules(true) })
+          ),
+          h("div.list", state.rules.map((rule, index) => ruleRow(rule, index, state.rules.length))),
+        ]
       : emptyState("filter", t("pm.rule.empty.title"), t("pm.rule.empty.text")),
     section(
       t("pm.explain.title"),
@@ -3090,6 +3140,7 @@ function render() {
   const views = { proxies: proxiesView, rules: rulesView, rotation: rotationView, safety: safetyView, tools: toolsView };
   const scroll = document.querySelector(".main");
   const top = scroll ? scroll.scrollTop : 0;
+  const ruleFocus = document.activeElement?.dataset.ruleSelect;
   // The host pushes updates at any time (a check finishing, a failover).
   // Re-rendering must not eat what the user is typing: fields marked
   // `data-keep` get their text, focus and caret back.
@@ -3103,6 +3154,10 @@ function render() {
     });
   }
   mount(main, views[current]());
+  if (ruleFocus) {
+    const replacement = [...main.querySelectorAll("[data-rule-select]")].find(node => node.dataset.ruleSelect === ruleFocus);
+    replacement?.focus();
+  }
   for (const node of main.querySelectorAll("[data-keep]")) {
     const before = kept.get(node.dataset.keep);
     if (!before) continue;
@@ -3138,6 +3193,8 @@ function reload() {
           profilesById = new Map(next.proxies.map(p => [p.id, p]));
           subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
           state = next;
+          const ruleIds = new Set(next.rules.map(rule => rule.id));
+          for (const id of selectedRuleIds) if (!ruleIds.has(id)) selectedRuleIds.delete(id);
           render();
         }
       } catch (error) {
