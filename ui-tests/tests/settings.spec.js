@@ -874,3 +874,22 @@ test("denied update launch explains the failure and lets the user retry", async 
   await button.click();
   await expect.poll(() => count(page, "update.install")).toBe(2);
 });
+
+for (const [code, reason] of [
+  ["update_busy", "В другом окне уже идёт обновление"],
+  ["update_interrupted", "Обновление прервано"],
+  ["update_timeout", "Время обновления истекло"],
+]) {
+  test(`update failure ${code} keeps Settings open for another attempt`, async ({ page }) => {
+    await open(page, {
+      "update.state": { current: "0.1.10", latest: "0.1.11", newer: true, installable: true },
+      "update.install": { __error: { code, message: "mock failure" } },
+    }, { section: "about" });
+    const button = page.locator('[data-action="install-update"]');
+    await button.click();
+    await expect(page.locator(".about-problem")).toContainText(reason);
+    await expect(button).not.toHaveAttribute("aria-disabled", "true");
+    await button.click();
+    await expect.poll(() => count(page, "update.install")).toBe(2);
+  });
+}

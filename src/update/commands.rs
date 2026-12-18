@@ -1,10 +1,13 @@
 //! IPC commands for checking and installing updates (see the module docs).
 
-use std::time::Instant;
+use std::{sync::atomic::AtomicBool, time::Instant};
 
 use serde_json::{json, Value};
 
-use super::{UpdateError, UpdateStatus};
+use super::{
+    install::{launch_error, Request},
+    UpdateError, UpdateStatus,
+};
 use crate::{
     app::shell::{state::Responder, App, Core, UserEvent},
     browser::{handlers::Handled, window::BrowserWindow},
@@ -16,16 +19,8 @@ fn error(code: &str, message: impl std::fmt::Display) -> CmdError {
     CmdError::new(code, message.to_string())
 }
 
-fn launch_error(err: std::io::Error) -> CmdError {
-    let code = if err.kind() == std::io::ErrorKind::TimedOut {
-        UpdateError::Timeout.code()
-    } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-        "update_permission_denied"
-    } else {
-        "update_launch_failed"
-    };
-    error(code, err)
-}
+// Shared by every settings page in this process, independent of profile or window.
+static INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Starts a check for a newer version. `then` runs on the UI thread with the
 /// result, after it has been stored on the core.
@@ -87,10 +82,14 @@ pub fn handle(
                     UpdateError::NotWindows,
                 )));
             }
-            let deadline = Instant::now() + super::INSTALL_TIMEOUT;
+            let request = match Request::begin(&INSTALL_BUSY, move |result| responder.send(result))
+            {
+                Ok(request) => request,
+                Err(err) => return Some(Err(err)),
+            };
             match install_dir() {
-                Some(dir) => install_by_delta(core, dir, deadline, responder),
-                None => install_with_installer(core, deadline, responder),
+                Some(dir) => install_by_delta(core, dir, request),
+                None => install_with_installer(core, request),
             }
             None
         }
@@ -112,12 +111,8 @@ fn install_dir() -> Option<std::path::PathBuf> {
 /// Fetches the changed files, stages them in the browser's folder and
 /// relaunches to put them in place; falls back to the installer if any of
 /// it fails.
-fn install_by_delta(
-    core: &mut Core,
-    dir: std::path::PathBuf,
-    deadline: Instant,
-    responder: Responder,
-) {
+fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Request) {
+    let deadline = responder.deadline;
     let events = core.events.clone();
     core.proxy
         .fetch_update_delta(deadline, dir.clone(), move |result| {
@@ -128,7 +123,7 @@ fn install_by_delta(
                     responder.send(Err(error(err.code(), err)));
                     return;
                 }
-                Err(err) => return fallback(&events, deadline, responder, err.to_string()),
+                Err(err) => return fallback(&events, responder, err.to_string()),
             };
             let stage = move || {
                 if Instant::now() >= deadline {
@@ -152,31 +147,16 @@ fn install_by_delta(
                                 )));
                                 return;
                             }
-                            let launched = super::install::launch(
-                                deadline,
+                            if responder.launch(
                                 || app.spawn_restart(&["--apply-update"]),
-                                |result| {
-                                    responder.send(
-                                        result
-                                            .map(|()| {
-                                                json!({
-                                                    "launched": true,
-                                                    "delta": true,
-                                                    "files": files,
-                                                    "bytes": bytes,
-                                                })
-                                            })
-                                            .map_err(launch_error),
-                                    )
-                                },
-                            );
-                            if launched {
+                                json!({"launched": true, "delta": true, "files": files, "bytes": bytes}),
+                            ) {
                                 app.core
                                     .queue(crate::app::shell::state::AppAction::ForceQuit);
                             }
                         })));
                     }
-                    Err(err) => fallback(&events, deadline, responder, err.to_string()),
+                    Err(err) => fallback(&events, responder, err.to_string()),
                 }
             };
             if std::thread::Builder::new()
@@ -190,21 +170,17 @@ fn install_by_delta(
 }
 
 /// Goes on with the installer, on the UI thread.
-fn fallback(
-    events: &tao::event_loop::EventLoopProxy<UserEvent>,
-    deadline: Instant,
-    responder: Responder,
-    why: String,
-) {
+fn fallback(events: &tao::event_loop::EventLoopProxy<UserEvent>, responder: Request, why: String) {
     tracing::info!(%why, "updating with the installer instead of the changed files");
     let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-        install_with_installer(&mut app.core, deadline, responder);
+        install_with_installer(&mut app.core, responder);
     })));
 }
 
 /// Fetches the installer of the latest release, checks it against the
 /// published checksum, runs it, and quits so it can replace the files.
-fn install_with_installer(core: &mut Core, deadline: Instant, responder: Responder) {
+fn install_with_installer(core: &mut Core, responder: Request) {
+    let deadline = responder.deadline;
     if Instant::now() >= deadline {
         return responder.send(Err(error(
             UpdateError::Timeout.code(),
@@ -241,16 +217,9 @@ fn install_with_installer(core: &mut Core, deadline: Instant, responder: Respond
                             )));
                             return;
                         }
-                        if super::install::launch(
-                            deadline,
+                        if responder.launch(
                             || launch_staged_installer(staged),
-                            |result| {
-                                responder.send(
-                                    result
-                                        .map(|()| json!({"launched": true}))
-                                        .map_err(launch_error),
-                                )
-                            },
+                            json!({"launched": true}),
                         ) {
                             app.core.queue(crate::app::shell::state::AppAction::Quit);
                         }

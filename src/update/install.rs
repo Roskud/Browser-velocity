@@ -26,6 +26,76 @@ pub(super) fn launch(
     launched
 }
 
+#[cfg(any(shell, test))]
+use crate::ui::ipc::{CmdError, CmdResult};
+#[cfg(any(shell, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(any(shell, test))]
+/// One owner travels with the work, including fallback and the final UI task.
+/// Dropping a cancelled task (or a worker that failed to start) releases it.
+pub(super) struct Request {
+    busy: &'static AtomicBool,
+    pub(super) deadline: Instant,
+    reply: Option<Box<dyn FnOnce(CmdResult) + Send>>,
+}
+
+#[cfg(any(shell, test))]
+impl Request {
+    pub(super) fn begin(
+        busy: &'static AtomicBool,
+        reply: impl FnOnce(CmdResult) + Send + 'static,
+    ) -> Result<Self, CmdError> {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| CmdError::new("update_busy", "another update is in progress"))?;
+        Ok(Self {
+            busy,
+            deadline: Instant::now() + super::INSTALL_TIMEOUT,
+            reply: Some(Box::new(reply)),
+        })
+    }
+
+    pub(super) fn send(mut self, result: CmdResult) {
+        if let Some(reply) = self.reply.take() {
+            drop(self); // release before a retry triggered by the reply
+            reply(result);
+        }
+    }
+
+    pub(super) fn launch(
+        self,
+        spawn: impl FnOnce() -> io::Result<()>,
+        success: serde_json::Value,
+    ) -> bool {
+        launch(self.deadline, spawn, |result| {
+            self.send(result.map(|()| success).map_err(launch_error))
+        })
+    }
+}
+
+#[cfg(any(shell, test))]
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+        if let Some(reply) = self.reply.take() {
+            reply(Err(CmdError::new(
+                "update_interrupted",
+                "update worker stopped before replying",
+            )));
+        }
+    }
+}
+
+#[cfg(any(shell, test))]
+pub(super) fn launch_error(err: io::Error) -> CmdError {
+    let code = match err.kind() {
+        io::ErrorKind::TimedOut => super::UpdateError::Timeout.code(),
+        io::ErrorKind::PermissionDenied => "update_permission_denied",
+        _ => "update_launch_failed",
+    };
+    CmdError::new(code, err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +187,96 @@ mod tests {
         assert_eq!(launches, 0);
         assert!(!quit);
         assert_eq!(replies, [Err(io::ErrorKind::TimedOut)]);
+    }
+
+    #[test]
+    fn concurrent_windows_share_one_download_and_one_launch() {
+        use std::sync::{atomic::AtomicUsize, Barrier};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let profile = tempfile::tempdir().unwrap();
+        let start = Barrier::new(2);
+        let admitted = Barrier::new(2);
+        let downloads = AtomicUsize::new(0);
+        let launches = AtomicUsize::new(0);
+        let busy_errors = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    let result = Request::begin(&BUSY, |response| assert!(response.is_ok()));
+                    // Keep the accepted operation alive until both have tried.
+                    admitted.wait();
+                    match result {
+                        Err(err) => {
+                            assert_eq!(err.code, "update_busy");
+                            busy_errors.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(request) => {
+                            let download = || {
+                                downloads.fetch_add(1, Ordering::SeqCst);
+                                profile.path().join("mock-update.exe")
+                            };
+                            let path = download();
+                            assert!(launch(
+                                request.deadline,
+                                || {
+                                    assert!(path.starts_with(profile.path()));
+                                    launches.fetch_add(1, Ordering::SeqCst);
+                                    Ok(())
+                                },
+                                |r| {
+                                    r.unwrap();
+                                    request.send(Ok(serde_json::json!({"launched": true})));
+                                }
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            [downloads, launches, busy_errors].map(|n| n.into_inner()),
+            [1, 1, 1]
+        );
+        assert!(!BUSY.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn concurrent_request_guard_releases_on_error_and_dropped_worker() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = tx.clone();
+        let first = Request::begin(&BUSY, move |r| reply.send(r).unwrap()).unwrap();
+        first.send(Err(CmdError::new("update_network", "offline")));
+        assert_eq!(rx.try_recv().unwrap().unwrap_err().code, "update_network");
+        let worker = Request::begin(&BUSY, move |r| tx.send(r).unwrap()).unwrap();
+        drop(worker);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap_err().code,
+            "update_interrupted"
+        );
+        let retry = Request::begin(&BUSY, |r| assert!(r.is_ok())).unwrap();
+        retry.send(Ok(serde_json::Value::Null));
+    }
+
+    #[test]
+    fn concurrent_retry_after_denied_or_expired_launch() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        for code in ["update_permission_denied", "update_timeout"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut request = Request::begin(&BUSY, move |r| tx.send(r).unwrap()).unwrap();
+            if code == "update_timeout" {
+                request.deadline = Instant::now();
+            }
+            assert!(!request.launch(
+                || {
+                    assert_eq!(code, "update_permission_denied");
+                    Err(io::ErrorKind::PermissionDenied.into())
+                },
+                serde_json::json!({"launched": true}),
+            ));
+            assert_eq!(rx.recv().unwrap().unwrap_err().code, code);
+            assert!(!BUSY.load(Ordering::Acquire));
+        }
     }
 }
