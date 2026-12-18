@@ -123,57 +123,49 @@ fn region(name: &str) -> Option<String> {
     Some(code.to_owned())
 }
 
+fn rank(p: &ProxyProfile, down: &[i64]) -> (u8, u32) {
+    let check = p.last_check.as_ref();
+    let health = if down.binary_search(&p.id).is_ok() {
+        3
+    } else {
+        match check {
+            Some(c) if c.ok => 0,
+            None => 1,
+            Some(_) => 2,
+        }
+    };
+    (health, check.and_then(|c| c.latency_ms).unwrap_or(u32::MAX))
+}
+
 impl ProxyService {
-    fn country_groups(
-        &self,
-        down: &[i64],
-    ) -> std::collections::BTreeMap<CountryKey, Vec<&ProxyProfile>> {
-        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-        let created: HashMap<_, _> = self
-            .subscriptions
-            .iter()
-            .map(|sub| (sub.id, sub.created_at))
-            .collect();
-        for p in &self.profiles {
-            let Some(sub) = p.subscription_id else {
-                continue;
-            };
-            if !p.enabled || p.subscription_missing || self.unusable.contains(&p.id) {
-                continue;
-            }
-            let Some(code) = region(&p.name) else {
-                continue;
-            };
-            groups
-                .entry((sub, code, created.get(&sub).copied().unwrap_or_default()))
-                .or_default()
-                .push(p);
-        }
-        for members in groups.values_mut() {
-            members.sort_by_key(|p| {
-                let check = p.last_check.as_ref();
-                let rank = if down.binary_search(&p.id).is_ok() {
-                    3
-                } else {
-                    match check {
-                        Some(c) if c.ok => 0,
-                        None => 1,
-                        Some(_) => 2,
-                    }
-                };
-                (rank, check.and_then(|c| c.latency_ms).unwrap_or(u32::MAX))
-            });
-        }
-        groups
+    fn country_candidate(&self, p: &ProxyProfile) -> bool {
+        p.enabled && !p.subscription_missing && !self.unusable.contains(&p.id)
     }
 
+    /// Applying one route needs neither labels nor rankings from other subscriptions.
     pub fn country_ids(&self, key: &CountryKey) -> Vec<i64> {
-        self.country_groups(&self.shared.router.status().down)
-            .remove(key)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.id)
-            .collect()
+        let created = self
+            .subscriptions
+            .iter()
+            .find(|sub| sub.id == key.0)
+            .map(|sub| sub.created_at)
+            .unwrap_or_default();
+        if key.2 != created {
+            return Vec::new();
+        }
+        let down = self.shared.router.status().down;
+        let mut members: Vec<_> = self
+            .profiles
+            .iter()
+            .filter(|p| {
+                p.subscription_id == Some(key.0)
+                    && self.country_candidate(p)
+                    && region(&p.name).as_ref() == Some(&key.1)
+            })
+            .map(|p| (rank(p, &down), p.id))
+            .collect();
+        members.sort_by_key(|item| item.0);
+        members.into_iter().map(|(_, id)| id).collect()
     }
 
     pub(super) fn country_state(
@@ -182,12 +174,64 @@ impl ProxyService {
         status: &router::Status,
         quick: bool,
     ) -> (Vec<Value>, HashSet<i64>) {
+        let subs: HashMap<_, _> = self
+            .subscriptions
+            .iter()
+            .map(|s| {
+                let title = if s.title.is_empty() {
+                    &s.host
+                } else {
+                    &s.title
+                };
+                (s.id, (s.created_at, title.as_str()))
+            })
+            .collect();
+        let mut groups = std::collections::BTreeMap::<CountryKey, Vec<_>>::new();
+        for p in &self.profiles {
+            let Some(sub) = p.subscription_id else {
+                continue;
+            };
+            if !self.country_candidate(p) {
+                continue;
+            }
+            let Some(code) = region(&p.name) else {
+                continue;
+            };
+            groups
+                .entry((sub, code, subs.get(&sub).map_or(0, |s| s.0)))
+                .or_default()
+                .push(p);
+        }
+
+        if !quick {
+            for members in groups.values_mut() {
+                members.sort_by_key(|p| rank(p, &status.down));
+            }
+        }
+
+        // Two indexes replace a scan through all rows for every label in both UIs.
+        let title = |sub: i64| subs.get(&sub).map(|s| s.1).filter(|s| !s.is_empty());
+        let mut by_code = HashMap::new();
+        let mut by_title = HashMap::new();
+        for (sub, code, _) in groups.keys() {
+            *by_code.entry(code).or_insert(0) += 1;
+            *by_title.entry((code, title(*sub))).or_insert(0) += 1;
+        }
         let mut grouped = HashSet::new();
-        let mut rows = Vec::new();
-        for (key, members) in self.country_groups(&status.down) {
+        let mut rows = Vec::with_capacity(groups.len());
+        for (key, members) in &groups {
             let selected = settings.proxy_mode == ProxyMode::Fixed
-                && settings.proxy_auto_country.as_ref() == Some(&key);
-            let best = members[0];
+                && settings.proxy_auto_country.as_ref() == Some(key);
+            // The popup only needs the winner. Keep stable ties in both views.
+            let best = if quick {
+                members
+                    .iter()
+                    .copied()
+                    .min_by_key(|p| rank(p, &status.down))
+                    .unwrap()
+            } else {
+                members[0]
+            };
             let display = if selected {
                 members
                     .iter()
@@ -201,19 +245,18 @@ impl ProxyService {
                 .and_then(|p| p.last_check.as_ref())
                 .filter(|c| c.ok)
                 .and_then(|c| c.latency_ms);
-            let ids: Vec<_> = members.iter().map(|p| p.id).collect();
-            grouped.extend(&ids);
-            let title = self.subscriptions.iter().find(|s| s.id == key.0).map(|s| {
-                if s.title.is_empty() {
-                    &s.host
-                } else {
-                    &s.title
-                }
+            let title = title(key.0);
+            let suffix = (by_code[&key.1] > 1).then(|| match title {
+                Some(name) if by_title[&(&key.1, title)] == 1 => name.to_owned(),
+                _ => format!("#{}", key.0),
             });
-            let mut row = json!({"country":key,"id":best.id,"title":title,"count":ids.len(),"selected":selected,
-                "checking":ids.iter().any(|id|self.checking.contains(id)),"ms":ms});
-            if !quick {
-                row["ids"] = json!(ids);
+            let mut row = json!({"country":key,"id":best.id,"title":title,"suffix":suffix,
+                "count":members.len(),"selected":selected,
+                "checking":members.iter().any(|p|self.checking.contains(&p.id)),"ms":ms});
+            if quick {
+                grouped.extend(members.iter().map(|p| p.id));
+            } else {
+                row["ids"] = members.iter().map(|p| Value::from(p.id)).collect();
             }
             rows.push(row);
         }

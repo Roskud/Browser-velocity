@@ -45,11 +45,8 @@ export function countryRows(groups = []) {
   if (!groups.length) return [];
   const names = new Intl.DisplayNames([document.documentElement.lang || "en"], { type: "region" });
   return groups.map(group => {
-    const [sub, code] = group.country;
+    const [, code] = group.country;
     const label = names.of(code) || code;
-    const twins = groups.filter(other => other.country[1] === code);
-    const duplicate = twins.some(other => other !== group && other.title === group.title);
-    const suffix = duplicate || !group.title ? "#" + sub : group.title;
-    return { ...group, code, name: twins.length > 1 ? label + " · " + suffix : label };
+    return { ...group, code, name: group.suffix ? label + " · " + group.suffix : label };
   }).sort((a, b) => a.name.localeCompare(b.name, document.documentElement.lang || "en"));
 }

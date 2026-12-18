@@ -1979,6 +1979,10 @@ mod tests {
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert!(popup["countries"][0]["ids"].is_null());
         assert_eq!(popup["countries"][0]["selected"], true);
+        assert_eq!(popup["countries"][0]["id"], ids[1]);
+        assert_eq!(popup["countries"][0]["suffix"], "#1");
+        assert!(popup["countries"][1]["suffix"].is_null());
+        assert_eq!(state["countries"][2]["suffix"], "#2");
         fx.service.shared.router.mark_checked(ids[1], false, "down");
         assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
         fx.service.shared.router.mark_checked(ids[0], false, "down");
@@ -2084,6 +2088,17 @@ mod tests {
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert_eq!(quick["others"][0]["expire"], 12345);
         assert!(quick["others"][1]["expire"].is_null());
+        for p in &mut fx.service.profiles {
+            p.name = "DE-01".into();
+            p.subscription_missing = false;
+        }
+        let groups = &fx.service.state(&fx.settings)["countries"];
+        assert_eq!(groups[0]["suffix"], "Group 1");
+        assert_eq!(groups[1]["suffix"], "Group 2");
+        fx.service.subscriptions[1].title = "Group 1".into();
+        let groups = &fx.service.state(&fx.settings)["countries"];
+        assert_eq!(groups[0]["suffix"], "#1");
+        assert_eq!(groups[1]["suffix"], "#2");
     }
 
     #[test]

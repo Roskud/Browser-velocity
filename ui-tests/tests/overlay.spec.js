@@ -2638,7 +2638,7 @@ test("tab search uses the same ranking cases for local tabs and Rust history", a
 
 test("country routes from different subscriptions have separate quick actions", async ({page})=>{
   const state=structuredClone(defaults["proxy.state"]);
-  state.countries=[{id:7,country:[1,"DE",100],title:"First",ms:26,selected:true},{id:8,country:[2,"DE",101],title:"Second",ms:40}];
+  state.countries=[{id:7,country:[1,"DE",100],title:"First",suffix:"First",ms:26,selected:true},{id:8,country:[2,"DE",101],title:"Second",suffix:"Second",ms:40}];
   const errors=await openPopup(page,"proxy",{},{"proxy.state":state,"proxy.activate":{restart:false}});
   const rows=page.locator('.proxy-option[data-country="DE"]');
   await expect(rows).toHaveCount(2);
