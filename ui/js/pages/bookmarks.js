@@ -370,8 +370,8 @@ async function edit(item, isFolder) {
 }
 
 async function remove(item) {
-  const count = item.child_count;
-  if (item.is_folder && count > 0) {
+  // Another window may add bookmarks after this page counted the children.
+  if (item.is_folder) {
     const ok = await confirmDialog({
       title: t("bm.delete_folder.title"),
       text: t("bm.delete_folder.text", { name: rootName(item) }),

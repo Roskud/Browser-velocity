@@ -788,6 +788,26 @@ test("bookmarks: folders, editing and a guarded folder delete", async ({ page })
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: a folder shown empty still needs confirmation before deletion", async ({ page }) => {
+  const tree = structuredClone(defaults["bookmarks.tree"]);
+  const work = tree[0].children.find(item => item.title === "Work");
+  work.children = [];
+  const errors = await open(page, "bookmarks", { "bookmarks.tree": tree });
+  const row = page.locator(".list-item", { hasText: "Work" });
+  await row.hover();
+  await row.getByTitle("Delete").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog).toContainText('The folder "Work" and everything in it will be deleted.');
+  expect(await count(page, "bookmarks.remove")).toBe(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await count(page, "bookmarks.remove")).toBe(0);
+  await row.getByTitle("Delete").click();
+  await dialog.getByRole("button", { name: "Delete" }).click();
+  expect(await count(page, "bookmarks.remove")).toBe(1);
+  expect(await last(page, "bookmarks.remove")).toEqual({ id: work.id });
+  expect(errors).toEqual([]);
+});
+
 test("profiles: deleting needs the profile's name typed", async ({ page }) => {
   const errors = await open(page, "profiles", { "profiles.delete": null });
   await expect(page.locator(".profile-card")).toHaveCount(2);
