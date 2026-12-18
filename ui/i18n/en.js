@@ -1612,6 +1612,7 @@ export default {
   "error.update_not_newer": "There is no newer version - you have the latest.",
   "error.update_checksum": "The downloaded installer did not match its published checksum. The update was cancelled.",
   "error.update_not_windows": "Automatic updates work only on Windows.",
+  "error.update_timeout": "The update timed out. Check your connection and try again.",
   "error.update_permission_denied": "Windows denied permission to start the update. Check your permissions and try again.",
   "error.update_launch_failed": "Could not start the update. Please try again.",
   "error.extension_held": "While extensions are paused, none can be added. Restart the browser.",

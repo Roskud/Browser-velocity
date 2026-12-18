@@ -12,14 +12,13 @@
 //! fetching through the browser's own network path and launching the
 //! installer - is in [`commands`] (Windows only).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 #[cfg(shell)]
 pub mod commands;
 pub mod delta;
-#[cfg(any(shell, test))]
 mod install;
 
 /// The repository releases are published to.
@@ -43,6 +42,8 @@ pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
 pub enum UpdateError {
     #[error("GitHub could not be reached")]
     Network,
+    #[error("the update timed out")]
+    Timeout,
     #[error("the answer from GitHub could not be read")]
     BadAnswer,
     #[error("this release has no installer to download")]
@@ -63,6 +64,7 @@ impl UpdateError {
     pub fn code(&self) -> &'static str {
         match self {
             UpdateError::Network => "update_network",
+            UpdateError::Timeout => "update_timeout",
             UpdateError::BadAnswer => "update_bad_answer",
             UpdateError::NoInstaller => "update_no_installer",
             UpdateError::NotNewer => "update_not_newer",
@@ -73,7 +75,7 @@ impl UpdateError {
     }
 }
 
-/// How long the whole install download may take: the installer of the
+/// Budget for both downloads, staging and launch together: the installer of the
 /// browser on its own engine (CEF) is over 100 MB.
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How long a check for a newer version may take.
@@ -88,14 +90,24 @@ pub const MAX_INSTALLER_BYTES: usize = 400 * 1024 * 1024;
 pub async fn fetch_and_verify_installer(
     route_for: crate::proxy::download::RouteFor<'_>,
     tls: &crate::proxy::upstream::TlsSettings,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, Vec<u8>), UpdateError> {
     use crate::proxy::download::download;
     const AGENT: &str = "Velocity-Browser";
     let fetch = |address: url::Url, limit: usize| async move {
-        download(&address, route_for, tls, AGENT, limit, timeout)
-            .await
-            .map_err(|_| UpdateError::Network)
+        download(
+            &address,
+            route_for,
+            tls,
+            AGENT,
+            limit,
+            install::remaining(deadline, Instant::now())?,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+            _ => UpdateError::Network,
+        })
     };
     let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
     let release = parse_latest(&json)?;
@@ -130,17 +142,25 @@ const DELTA_WORTH_PERCENT: u64 = 80;
 pub async fn fetch_delta(
     route_for: crate::proxy::download::RouteFor<'_>,
     tls: &crate::proxy::upstream::TlsSettings,
-    timeout: Duration,
+    deadline: Instant,
     dir: std::path::PathBuf,
 ) -> Result<DeltaFiles, UpdateError> {
     use crate::proxy::download::{download, download_range};
     const AGENT: &str = "Velocity-Browser";
-    let started = std::time::Instant::now();
-    let left = || timeout.saturating_sub(started.elapsed());
     let fetch = |address: url::Url, limit: usize| async move {
-        download(&address, route_for, tls, AGENT, limit, left())
-            .await
-            .map_err(|_| UpdateError::Network)
+        download(
+            &address,
+            route_for,
+            tls,
+            AGENT,
+            limit,
+            install::remaining(deadline, Instant::now())?,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+            _ => UpdateError::Network,
+        })
     };
     let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
     let release = parse_latest(&json)?;
@@ -192,9 +212,20 @@ pub async fn fetch_delta(
         let archive_url = archive_url.clone();
         async move {
             let len = usize::try_from(len).map_err(|_| UpdateError::BadAnswer)?;
-            download_range(&archive_url, route_for, tls, AGENT, start, len, left())
-                .await
-                .map_err(|_| UpdateError::NoDelta)
+            download_range(
+                &archive_url,
+                route_for,
+                tls,
+                AGENT,
+                start,
+                len,
+                install::remaining(deadline, Instant::now())?,
+            )
+            .await
+            .map_err(|err| match err {
+                crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+                _ => UpdateError::NoDelta,
+            })
         }
     };
     let tail_len = archive.size.min(delta::TAIL_BYTES);

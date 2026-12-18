@@ -1196,7 +1196,7 @@ impl ProxyService {
     /// the installer's name and bytes, or why it could not be had.
     pub fn fetch_update(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
         done: impl FnOnce(Result<(String, Vec<u8>), crate::update::UpdateError>) + Send + 'static,
     ) {
         let Some(handle) = self.runtime_handle() else {
@@ -1212,7 +1212,13 @@ impl ProxyService {
                     Decision::Block { why } => Err(why.message().to_string()),
                 }
             };
-            done(crate::update::fetch_and_verify_installer(&route_for, &shared.tls, timeout).await);
+            let fetch =
+                crate::update::fetch_and_verify_installer(&route_for, &shared.tls, deadline);
+            done(
+                tokio::time::timeout_at(deadline.into(), fetch)
+                    .await
+                    .unwrap_or(Err(crate::update::UpdateError::Timeout)),
+            );
         });
     }
 
@@ -1221,7 +1227,7 @@ impl ProxyService {
     /// goes; `done` runs on the network runtime.
     pub fn fetch_update_delta(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
         dir: std::path::PathBuf,
         done: impl FnOnce(Result<crate::update::DeltaFiles, crate::update::UpdateError>)
             + Send
@@ -1240,7 +1246,12 @@ impl ProxyService {
                     Decision::Block { why } => Err(why.message().to_string()),
                 }
             };
-            done(crate::update::fetch_delta(&route_for, &shared.tls, timeout, dir).await);
+            let fetch = crate::update::fetch_delta(&route_for, &shared.tls, deadline, dir);
+            done(
+                tokio::time::timeout_at(deadline.into(), fetch)
+                    .await
+                    .unwrap_or(Err(crate::update::UpdateError::Timeout)),
+            );
         });
     }
 
