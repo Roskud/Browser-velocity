@@ -125,6 +125,8 @@
     "faq.title": "Questions",
     "faq.q1": "Is it free?",
     "faq.a1": "Yes. Velocity is free and its source code is on GitHub. Proxies and VPN keys are your own — the browser sells no subscriptions.",
+    "faq.country": "Can I choose a country instead of a server?",
+    "faq.countryAnswer": "Yes. If your subscription labels servers by country, pick a country in the proxy menu. Velocity checks its servers and selects the available one with the lowest latency. If it fails, Velocity tries another server in the same country and subscription. You can still pick a server manually in Proxy Manager.",
     "faq.q2": "Which VPNs and proxies are supported?",
     "faq.a2":
       "HTTP, HTTPS and SOCKS5 with user name and password; VLESS with REALITY, TLS, gRPC and XHTTP; Hysteria 2. Subscriptions in Base64 or plain text, Xray JSON and Clash YAML, with their title and traffic left.",
