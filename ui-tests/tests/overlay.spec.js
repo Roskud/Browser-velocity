@@ -1101,6 +1101,43 @@ test("downloads popup asks before opening a file that can run programs", async (
   expect(errors).toEqual([]);
 });
 
+test("downloads keyboard confirmation focuses Cancel and restores Open", async ({ page }) => {
+  await openPopup(page, "downloads", {}, {
+    "downloads.list": DOWNLOADS,
+    "downloads.open": { __error: { code: "confirm_required", message: "confirm before opening" } },
+  });
+  const open = page.locator('.dl-item[data-id="5"]').getByRole("button", { name: "Open", exact: true });
+  await open.press("Enter");
+  const confirm = page.locator(".dl-confirm");
+  await expect(confirm.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(confirm).toHaveCount(0);
+  await expect(open).toBeFocused();
+  expect(await page.evaluate(() => window.__mock.count("downloads.open"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.last("downloads.open"))).toEqual({ id: 5 });
+});
+
+test("downloads confirmation does not move focus from another action", async ({ page }) => {
+  await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd !== "downloads.open") return post(text);
+      window.finishDownloadOpen = () => window["__vb_" + message.t]({
+        id: message.id, ok: false, error: { code: "confirm_required", message: "confirm before opening" },
+      });
+    };
+  });
+  const row = page.locator('.dl-item[data-id="5"]');
+  await row.getByRole("button", { name: "Open", exact: true }).press("Enter");
+  const show = row.getByRole("button", { name: "Show in folder", exact: true });
+  await show.focus();
+  await page.evaluate(() => window.finishDownloadOpen());
+  await expect(page.locator(".dl-confirm")).toBeVisible();
+  await expect(show).toBeFocused();
+});
+
 test("a late download open does not close its replacement popup", async ({ page }) => {
   const errors = await openPopup(page, "downloads", {}, { "downloads.list": DOWNLOADS });
   await page.evaluate(() => {

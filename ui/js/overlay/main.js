@@ -1511,6 +1511,8 @@ const views = {
     // An answer that comes once this popup is gone changes nothing.
     const mine = current;
     const list = h("div.dl-list");
+    const rowControl = (id, action) =>
+      list.querySelector(`.dl-item[data-id="${CSS.escape(String(id))}"] [data-action="${action}"]`);
     let items = [];
     // The question for a file that can run programs, and what a row says
     // when its file cannot be opened: kept while progress redraws the list.
@@ -1540,8 +1542,15 @@ const views = {
       } catch (error) {
         if (current !== mine) return;
         if (error && error.code === "confirm_required") {
+          // Redrawing this row removes its buttons. Keep the current action
+          // when focus moved while we waited; otherwise offer the safer Cancel.
+          const focused = document.activeElement;
+          const focusCancel = !confirmed && focused === rowControl(item.id, "open");
+          const restoreShow = focused === rowControl(item.id, "show");
           asking = item.id;
           redraw();
+          if (focusCancel) list.querySelector('.dl-confirm [data-action="cancel-open"]')?.focus();
+          else if (restoreShow) rowControl(item.id, "show")?.focus({ preventScroll: true });
         } else {
           failed(item)(error);
         }
@@ -1642,8 +1651,8 @@ const views = {
         running && !finalizing(item) ? button("pause", t("dl.pause"), () => send("downloads.pause", { id: item.id })) : null,
         paused ? button("play", t("dl.resume"), () => send("downloads.resume", { id: item.id })) : null,
         running || paused ? button("close", t("downloads.cancel"), () => send("downloads.cancel", { id: item.id })) : null,
-        done ? button("external", t("downloads.open"), () => open(item, false)) : null,
-        done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item))) : null,
+        done ? button("external", t("downloads.open"), () => open(item, false), "open") : null,
+        done ? button("folder", t("downloads.show"), () => call("downloads.show", { id: item.id }).catch(failed(item)), "show") : null,
         ended && retryable(item) ? button("reload", t("dl.retry"), retryHandler(item.id, () => retry(item)), "retry") : null,
         ended ? button("close", t("dl.remove"), () => remove(item), "remove") : null
       );
@@ -1657,10 +1666,13 @@ const views = {
           h(
             "div.bubble-actions",
             h("button.btn.small", {
+              attrs: { "data-action": "cancel-open" },
               text: t("common.cancel"),
               onclick: () => {
+                if (current !== mine) return;
                 asking = null;
                 redraw();
+                rowControl(item.id, "open")?.focus();
               },
             }),
             h("button.btn.small.danger", {
