@@ -2518,9 +2518,10 @@ async function presetsDialog() {
       return false;
     }
     const rules = rulesForPresets(presets, mode, t);
-    for (const rule of rules) {
-      await call("proxy.rule_add", { id: null, rule: { ...rule, ...route.route(), enabled: true } });
-    }
+    const target = route.route();
+    await call("proxy.rules_add", {
+      rules: rules.map((rule) => ({ ...rule, ...target, enabled: true })),
+    });
     toast(tn("pm.preset.added", rules.length));
   };
   await dialog({

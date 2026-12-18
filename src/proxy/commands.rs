@@ -1107,6 +1107,22 @@ pub fn handle(
         }
 
         // ---- rules --------------------------------------------------------
+        "proxy.rules_add" => {
+            #[derive(Deserialize)]
+            struct Batch {
+                rules: Vec<store::RuleInput>,
+            }
+            let batch = parse!(Batch);
+            if batch.rules.is_empty() {
+                return Some(Err(CmdError::invalid("missing rules")));
+            }
+            mutate(core, responder, move |conn, _| {
+                match store::insert_rules(conn, &batch.rules)? {
+                    Ok(()) => Ok(json!({ "added": batch.rules.len() })),
+                    Err(err) => Err(invalid(err.code(), err)),
+                }
+            })
+        }
         "proxy.rule_add" | "proxy.rule_update" => {
             #[derive(Deserialize)]
             struct Save {

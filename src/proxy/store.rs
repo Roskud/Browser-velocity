@@ -940,15 +940,47 @@ pub fn insert_rule(
     if total >= MAX_RULES {
         return Ok(Err(RuleError::TooMany));
     }
-    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
-        Ok(valid) => valid,
-        Err(err) => return Ok(Err(err)),
-    };
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position), 0) + 1 FROM proxy_rules",
         [],
         |row| row.get(0),
     )?;
+    insert_rule_at(conn, input, position)
+}
+
+/// A preset selection is one edit. Roll back earlier rows on either a
+/// validation failure or a database error, even at the rule limit.
+pub fn insert_rules(
+    conn: &mut Connection,
+    inputs: &[RuleInput],
+) -> Result<std::result::Result<(), RuleError>> {
+    let tx = conn.transaction()?;
+    let (total, last): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(position), 0) FROM proxy_rules",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if inputs.len() as i64 > MAX_RULES - total {
+        return Ok(Err(RuleError::TooMany));
+    }
+    for (offset, input) in inputs.iter().enumerate() {
+        if let Err(err) = insert_rule_at(&tx, input, last + offset as i64 + 1)? {
+            return Ok(Err(err));
+        }
+    }
+    tx.commit()?;
+    Ok(Ok(()))
+}
+
+fn insert_rule_at(
+    conn: &Connection,
+    input: &RuleInput,
+    position: i64,
+) -> Result<std::result::Result<i64, RuleError>> {
+    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
+        Ok(valid) => valid,
+        Err(err) => return Ok(Err(err)),
+    };
     conn.prepare_cached(
         "INSERT INTO proxy_rules (position, pattern, action, proxy_id, enabled, note)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1479,6 +1511,34 @@ mod tests {
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn preset_batch_preserves_order_and_rolls_back_invalid_tail() {
+        let mut conn = db();
+        let direct = |name| rule(name, RuleAction::Direct, None);
+        insert_rule(&conn, &direct("existing.org"))
+            .unwrap()
+            .unwrap();
+        let invalid = rule("second.org", RuleAction::Proxy, Some(99));
+        assert_eq!(
+            insert_rules(&mut conn, &[direct("first.org"), invalid]).unwrap(),
+            Err(RuleError::UnknownProxy)
+        );
+        assert_eq!(list_rules(&conn).unwrap().len(), 1);
+        let full: Vec<_> = (0..MAX_RULES).map(|_| direct("full.org")).collect();
+        assert_eq!(
+            insert_rules(&mut conn, &full).unwrap(),
+            Err(RuleError::TooMany)
+        );
+        insert_rules(&mut conn, &[direct("FIRST.org"), direct("second.org")])
+            .unwrap()
+            .unwrap();
+        let rows = list_rules(&conn).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.pattern.as_str()).collect::<Vec<_>>(),
+            ["existing.org", "first.org", "second.org"]
+        );
     }
 
     #[test]

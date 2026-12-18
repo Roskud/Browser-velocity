@@ -115,7 +115,7 @@ test.describe("preset lists", () => {
 
 async function openRules(page) {
   const errors = collectErrors(page);
-  await installMockHost(page, { "proxy.rule_add": { id: 9 } });
+  await installMockHost(page, { "proxy.rule_add": { id: 9 }, "proxy.rules_add": {} });
   await page.goto("/pages/proxy.html?theme=dark&lang=en");
   await expect(page.locator(".page-header h1")).toBeVisible();
   await page.locator(".nav-item", { hasText: "Site rules" }).click();
@@ -151,10 +151,13 @@ test("presets are added as a rule of each, noted with their names, through the p
   await dialog.locator('[data-value="8"]').click();
   await dialog.locator('[data-action="preset-separate"]').click();
   await expect(dialog).toHaveCount(0);
-  const added = await calls(page, "proxy.rule_add");
-  expect(added.map((args) => args.rule.note)).toEqual(["YouTube", "Telegram"]);
-  expect(added[0].rule).toMatchObject({ action: "proxy", proxy_id: 8, enabled: true });
-  expect(added[0].rule.pattern.split("\n")).toHaveLength(8);
+  const batches = await calls(page, "proxy.rules_add");
+  expect(batches).toHaveLength(1);
+  expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  const added = batches[0].rules;
+  expect(added.map((args) => args.note)).toEqual(["YouTube", "Telegram"]);
+  expect(added[0]).toMatchObject({ action: "proxy", proxy_id: 8, enabled: true });
+  expect(added[0].pattern.split("\n")).toHaveLength(8);
   expect(errors).toEqual([]);
 });
 
@@ -167,12 +170,15 @@ test("presets merged into one rule list each site once", async ({ page }) => {
   await dialog.locator(".segmented button", { hasText: "Directly" }).click();
   await dialog.locator('[data-action="preset-merge"]').click();
   await expect(dialog).toHaveCount(0);
-  const added = await calls(page, "proxy.rule_add");
+  const batches = await calls(page, "proxy.rules_add");
+  expect(batches).toHaveLength(1);
+  expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  const added = batches[0].rules;
   expect(added).toHaveLength(1);
-  const sites = added[0].rule.pattern.split("\n");
+  const sites = added[0].pattern.split("\n");
   expect(new Set(sites).size).toBe(sites.length);
   expect(sites).toContain("chatgpt.com");
-  expect(added[0].rule).toMatchObject({ action: "direct", proxy_id: null, note: "ChatGPT, All AI" });
+  expect(added[0]).toMatchObject({ action: "direct", proxy_id: null, note: "ChatGPT, All AI" });
 });
 
 test("nothing chosen adds nothing and says so", async ({ page }) => {
@@ -181,6 +187,7 @@ test("nothing chosen adds nothing and says so", async ({ page }) => {
   const dialog = page.locator(".dialog");
   await dialog.locator('[data-action="preset-separate"]').click();
   await expect(dialog.locator(".preset-summary.warn")).toBeVisible();
+  expect(await calls(page, "proxy.rules_add")).toEqual([]);
   expect(await calls(page, "proxy.rule_add")).toEqual([]);
 });
 
