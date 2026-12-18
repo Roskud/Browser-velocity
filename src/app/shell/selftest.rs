@@ -1676,6 +1676,11 @@ impl SelfTest {
                     run: step_session,
                 },
                 Step {
+                    name: "saved_tabs_restore_into_the_open_window",
+                    timeout: second(10),
+                    run: step_append_saved_session,
+                },
+                Step {
                     name: "tray_hides_views_until_restore",
                     timeout: second(15),
                     run: step_tray_views,
@@ -13313,6 +13318,62 @@ fn step_session(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             }
         }
         None => Poll::Pending,
+    }
+}
+
+fn step_append_saved_session(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
+    use crate::tabs::session::{SessionTab, SessionWindow};
+
+    let Some(id) = main_window_id(&app.windows, test.first_tab) else {
+        return Poll::Fail("no browser window".into());
+    };
+    let Some(win) = app.windows.get_mut(&id) else {
+        return Poll::Fail("browser window disappeared".into());
+    };
+    let Some(original) = win.strip.active_id() else {
+        return Poll::Fail("no original tab".into());
+    };
+    let original_ids = win.strip.ids();
+    let saved = |path, title: &str, pinned| SessionTab {
+        url: test.server.url(path),
+        title: title.into(),
+        pinned,
+        context: DEFAULT_CONTEXT.into(),
+        zoom: 1.25,
+        last_active_ms: 0,
+    };
+    let window = SessionWindow {
+        tabs: vec![
+            saved("/page2", "Restored foreground", false),
+            saved("/page3", "Restored background", true),
+        ],
+        ..Default::default()
+    };
+    win.append_saved_session(&mut app.core, &window);
+    let active = win.strip.active_id();
+    let added: Vec<_> = win
+        .strip
+        .tabs()
+        .iter()
+        .filter(|tab| !original_ids.contains(&tab.id))
+        .map(|tab| tab.id)
+        .collect();
+    let ok = original_ids.iter().all(|id| win.strip.get(*id).is_some())
+        && added.len() == 2
+        && active == Some(added[1])
+        && win.view(added[1]).is_some()
+        && win.view(added[0]).is_none()
+        && win.strip.get(added[0]).is_some_and(|tab| {
+            tab.pinned && tab.title == "Restored background" && tab.zoom == 1.25
+        });
+    win.activate_tab(&mut app.core, original);
+    win.close_tabs(&mut app.core, &added);
+    if ok {
+        Poll::Pass(
+            "original tabs kept; restored selection loaded and pinned tab stayed lazy".into(),
+        )
+    } else {
+        Poll::Fail("restored tabs did not keep their selection, metadata or lazy state".into())
     }
 }
 

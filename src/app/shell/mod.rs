@@ -1081,27 +1081,7 @@ impl App {
         // folded in alongside them.
         if let Some(first) = saved.next() {
             if let Some(win) = self.windows.get_mut(&id) {
-                for (index, tab) in first.tabs.iter().enumerate() {
-                    // Restored tabs load when they are first shown: no
-                    // WebView is made for them now - making and dropping
-                    // one per tab held the window still for seconds.
-                    let tab_id = if index == first.active {
-                        win.open_tab(
-                            &mut self.core,
-                            &tab.url,
-                            InsertAt::End,
-                            true,
-                            None,
-                            &tab.context,
-                        )
-                    } else {
-                        win.add_unloaded_tab(&self.core, &tab.url, &tab.title, &tab.context)
-                    };
-                    if tab.pinned {
-                        win.strip.set_pinned(tab_id, true);
-                    }
-                }
-                win.mark_dirty();
+                win.append_saved_session(&mut self.core, first);
             }
         }
         // Every other saved window gets a window of its own, the same way

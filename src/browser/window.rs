@@ -1276,6 +1276,27 @@ impl BrowserWindow {
         tab
     }
 
+    /// Restore saved tabs into an already open window; only the selected
+    /// restored tab needs a view now.
+    pub(crate) fn append_saved_session(
+        &mut self,
+        core: &mut Core,
+        saved: &crate::tabs::session::SessionWindow,
+    ) {
+        let count = self.strip.len();
+        let selected = crate::tabs::session::append_saved_tabs(
+            &mut self.strip,
+            saved,
+            &core.site_volume,
+            |url| core.favicon_for_url(url).cloned(),
+        );
+        if let Some(id) = selected {
+            self.activate_tab(core, id);
+        } else if self.strip.len() != count {
+            self.tab_changed();
+        }
+    }
+
     /// Adds a tab that loads only when it is first shown: no WebView is made
     /// for it now (a restored session can hold dozens).
     pub fn add_unloaded_tab(

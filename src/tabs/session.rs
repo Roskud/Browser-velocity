@@ -160,17 +160,35 @@ pub fn restore_window_with_volumes(
     volumes: &std::collections::HashMap<String, u16>,
 ) -> TabStrip {
     let mut strip = TabStrip::new();
+    if let Some(id) = append_saved_tabs(&mut strip, window, volumes, |_| None) {
+        strip.activate(id);
+    }
+    strip
+}
+
+/// Append saved tabs without creating any views or replacing existing tabs.
+/// The caller may activate the saved selection if it survived validation.
+pub(crate) fn append_saved_tabs(
+    strip: &mut TabStrip,
+    window: &SessionWindow,
+    volumes: &std::collections::HashMap<String, u16>,
+    mut favicon_for_url: impl FnMut(&str) -> Option<String>,
+) -> Option<super::TabId> {
     let mut active_id = None;
     // Pinned tabs first, preserving relative order (older files or manual
     // edits might not have them in front).
-    let mut ordered: Vec<(usize, &SessionTab)> = window.tabs.iter().enumerate().collect();
-    ordered.sort_by_key(|(index, tab)| (!tab.pinned, *index));
+    let saved = window.tabs.iter().enumerate();
+    let ordered = saved
+        .clone()
+        .filter(|(_, tab)| tab.pinned)
+        .chain(saved.filter(|(_, tab)| !tab.pinned));
     for (index, saved) in ordered {
         if !safe_session_url(&saved.url) {
             continue;
         }
         let id = strip.allocate_id();
         let mut tab = Tab::new(id, saved.url.clone());
+        tab.favicon = favicon_for_url(&saved.url);
         if !saved.title.is_empty() {
             tab.title = saved.title.clone();
         }
@@ -195,10 +213,7 @@ pub fn restore_window_with_volumes(
             active_id = Some(id);
         }
     }
-    if let Some(id) = active_id {
-        strip.activate(id);
-    }
-    strip
+    active_id
 }
 
 pub fn save(conn: &Connection, kind: &str, session: &Session) -> storage::Result<()> {
@@ -470,6 +485,58 @@ mod tests {
         assert_eq!(strip.tabs()[0].context, DEFAULT_CONTEXT);
         // Out-of-range active index falls back to the first tab.
         assert_eq!(strip.active_id(), Some(strip.tabs()[0].id));
+    }
+
+    #[test]
+    fn manual_restore_appends_lazy_tabs_and_keeps_saved_metadata() {
+        let mut strip = sample_strip();
+        let original = strip.active_id().unwrap();
+        strip.set_pinned(original, true);
+        let saved: SessionWindow = serde_json::from_str(
+            r#"{"tabs":[{"url":"https://restored.example/","title":"Saved title","zoom":1.5,
+                        "context":"proxy:7","last_active_ms":500},
+                        {"url":"chrome-extension://example/settings.html","pinned":true}],
+                "active":0}"#,
+        )
+        .unwrap();
+        let volumes = std::collections::HashMap::from([("restored.example".to_string(), 175)]);
+        let selected = append_saved_tabs(&mut strip, &saved, &volumes, |url| {
+            (url == "https://restored.example/").then(|| "cached icon".to_string())
+        })
+        .unwrap();
+        assert_eq!(strip.active_id(), Some(original));
+        assert_eq!(strip.tabs()[0].id, original);
+        assert!(strip.tabs()[1].pinned);
+        assert_eq!(
+            strip.tabs()[1].url,
+            "chrome-extension://example/settings.html"
+        );
+        let restored = strip.get(selected).unwrap();
+        assert_eq!(restored.title, "Saved title");
+        assert_eq!(restored.zoom, 1.5);
+        assert_eq!(restored.context, "proxy:7");
+        assert_eq!(restored.volume, 175);
+        assert_eq!(restored.last_active_ms, 500);
+        assert_eq!(restored.favicon.as_deref(), Some("cached icon"));
+        assert_eq!(restored.state, crate::tabs::TabState::Unloaded);
+        assert_eq!(strip.tabs()[1].state, crate::tabs::TabState::Unloaded);
+    }
+
+    #[test]
+    fn manual_restore_does_not_replace_the_active_tab_when_saved_selection_is_invalid() {
+        let mut strip = sample_strip();
+        let original = strip.active_id();
+        let saved: SessionWindow = serde_json::from_str(
+            r#"{"tabs":[{"url":"data:text/plain,unexpected"},{"url":"https://saved.example/"}]}"#,
+        )
+        .unwrap();
+        let count = strip.len();
+        assert_eq!(
+            append_saved_tabs(&mut strip, &saved, &Default::default(), |_| None),
+            None
+        );
+        assert_eq!(strip.len(), count + 1);
+        assert_eq!(strip.active_id(), original);
     }
 
     #[test]
