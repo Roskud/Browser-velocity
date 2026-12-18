@@ -19,7 +19,7 @@ body.page {
   flex: none;
   padding: 24px 12px;
   border-right: 1px solid var(--line);
-  background: var(--bg-1);
+  background: linear-gradient(155deg, var(--menu-glint), transparent 185px), var(--bg-1);
   overflow-y: auto;
 }
 .sidebar-title {
@@ -59,8 +59,12 @@ body.page {
   text-align: left;
 }
 .nav-item:hover {
-  background: var(--bg-3);
+  background: var(--menu-hover);
   color: var(--text-1);
+}
+.nav-item:focus-visible {
+  outline: 1px solid var(--menu-focus);
+  outline-offset: -1px;
 }
 .nav-item.active::before {
   content: "";
@@ -79,9 +83,12 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
   animation: nav-slide var(--medium) var(--ease-out);
 }
 .nav-item.active {
-  background: var(--bg-3);
+  background: var(--menu-choice);
   color: var(--text-1);
   font-weight: 600;
+}
+.nav-item.active > .icon {
+  color: var(--menu-focus);
 }
 .nav-item .count {
   position: static;
@@ -92,7 +99,7 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
 .nav-sep {
   height: 1px;
   margin: 10px 8px;
-  background: var(--line);
+  background: linear-gradient(90deg, transparent, var(--line-strong) 18% 82%, transparent);
 }
 
 /* ---- Main column -------------------------------------------------------- */
@@ -122,7 +129,7 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
 .page-header h1 {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: calc(22px + var(--font-delta));
+  font-size: calc(24px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.015em;
   white-space: nowrap;
@@ -182,11 +189,10 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
 }
 .section > h2 {
   margin: 0 0 10px 2px;
-  color: var(--text-2);
-  font-size: var(--font-size-s);
+  color: var(--text-1);
+  font-size: var(--font-size);
   font-weight: 650;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
 }
 .section-note {
   margin: -4px 2px 12px;
@@ -196,7 +202,7 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
 .group {
   box-shadow: var(--shadow-1);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: linear-gradient(160deg, var(--menu-glint), transparent 92px), var(--bg-1);
   overflow: hidden;
 }
 .row {
@@ -208,6 +214,9 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
 }
 .row + .row {
   border-top: 1px solid var(--line);
+}
+.group > .row:has(:focus-visible) {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 /* A label never gets squeezed under its control: when both do not fit on
  * a line (a narrow window, a long translation), the control goes under
@@ -959,6 +968,9 @@ html[data-animations="off"] .bar.indeterminate > span {
   }
   .content {
     padding: 20px 16px 48px;
+  }
+  .page-header h1 {
+    font-size: calc(22px + var(--font-delta));
   }
 }
 
