@@ -306,7 +306,7 @@ pub fn handle(
                     // first: whenever traffic is meant to leave through a
                     // proxy and the kill switch is on - also with a PAC
                     // script, where the switch cannot be enforced.
-                    "kill_switch": core.settings.proxy_kill_switch
+                    "kill_switch": core.settings.effective_kill_switch()
                         && core.settings.proxy_mode.is_proxied(),
                     "dns": dns_path(
                         core.settings.proxy_mode,

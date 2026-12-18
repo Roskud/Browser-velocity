@@ -195,7 +195,7 @@ pub fn default_context_config(
     BrowserArgsConfig {
         network,
         webrtc: settings.webrtc_policy,
-        kill_switch: settings.proxy_kill_switch && settings.proxy_mode.is_proxied(),
+        kill_switch: settings.effective_kill_switch() && settings.proxy_mode.is_proxied(),
         hardware_acceleration: settings.hardware_acceleration,
     }
 }

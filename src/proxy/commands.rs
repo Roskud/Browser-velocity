@@ -605,6 +605,7 @@ pub fn handle(
             // chosen first.
             if !body.enabled
                 && core.settings.proxy_mode == super::config::ProxyMode::Fixed
+                && core.settings.proxy_auto_country.is_none()
                 && core
                     .settings
                     .proxy_active_id
@@ -954,8 +955,17 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Activate {
                 id: i64,
+                country: Option<crate::proxy::config::CountryKey>,
             }
-            let activate = parse!(Activate);
+            let mut activate = parse!(Activate);
+            let mut probes = Vec::new();
+            if let Some(key) = &activate.country {
+                probes = core.proxy.country_ids(key);
+                if !probes.contains(&activate.id) {
+                    return Some(Err(CmdError::not_found("the subscription group changed")));
+                }
+                activate.id = probes[0];
+            }
             if !core.proxy.exists(activate.id) {
                 return Some(Err(CmdError::not_found("the proxy no longer exists")));
             }
@@ -975,6 +985,7 @@ pub fn handle(
             }
             let mut restart = false;
             for (key, value) in [
+                ("proxy_auto_country", json!(activate.country)),
                 ("proxy_active_id", json!(activate.id)),
                 ("proxy_mode", json!("fixed")),
             ] {
@@ -982,6 +993,9 @@ pub fn handle(
                     Ok(needs) => restart |= needs,
                     Err(err) => return Some(Err(err)),
                 }
+            }
+            if !probes.is_empty() {
+                core.proxy.check(&probes);
             }
             Some(Ok(json!({ "restart": restart, "enabled": enabled_now })))
         }

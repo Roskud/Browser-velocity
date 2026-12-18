@@ -301,6 +301,9 @@ pub struct Settings {
     // ---- Proxy -----------------------------------------------------------
     pub proxy_mode: ProxyMode,
     pub proxy_active_id: Option<i64>,
+    /// Subscription and region for automatic selection in fixed mode.
+    #[serde(default)]
+    pub proxy_auto_country: Option<crate::proxy::config::CountryKey>,
     pub proxy_pac_url: String,
     /// Mandatory proxy ("kill switch"): never fall back to a direct
     /// connection when the proxy is unavailable.
@@ -435,6 +438,7 @@ impl Default for Settings {
 
             proxy_mode: ProxyMode::Direct,
             proxy_active_id: None,
+            proxy_auto_country: None,
             proxy_pac_url: String::new(),
             // On by default: someone who picks a proxy expects their traffic
             // to stop, not to continue without it, when the proxy fails.
@@ -724,6 +728,13 @@ impl Settings {
         Ok(())
     }
 
+    /// Country selection only permits failover inside that subscription.
+    /// Preserve the user's general preference for other modes.
+    pub fn effective_kill_switch(&self) -> bool {
+        self.proxy_kill_switch
+            || (self.proxy_mode == ProxyMode::Fixed && self.proxy_auto_country.is_some())
+    }
+
     /// True when the proxy configuration promises that traffic never leaves
     /// directly: the kill switch is on and the route is one Velocity itself
     /// enforces (a fixed proxy or rotation, through the gateway).
@@ -733,7 +744,8 @@ impl Settings {
     /// cannot be fetched. The kill switch does not apply in those modes, and
     /// nothing may present them as protected.
     pub fn proxy_is_mandatory(&self) -> bool {
-        self.proxy_kill_switch && matches!(self.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
+        self.effective_kill_switch()
+            && matches!(self.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
     }
 }
 

@@ -470,7 +470,13 @@ impl Router {
 
     /// Applies a new configuration.
     pub fn configure(&self, config: Config) {
-        self.configure_with(config, || {});
+        self.configure_with(config, false, || {});
+    }
+
+    /// Re-ranking a pool must not revive a failed server. Only a manual
+    /// selection can explicitly retry a server before a successful probe.
+    pub(super) fn configure_country(&self, config: Config) {
+        self.configure_with(config, true, || {});
     }
 
     /// `configure`'s own work, with a hook run right after `compiled` is
@@ -482,7 +488,7 @@ impl Router {
     /// dynamic, or the reverse, for the one decision made right at that
     /// moment - which, for a kill switch or a selected proxy just changed,
     /// is exactly the one connection that must not be misrouted.
-    fn configure_with(&self, config: Config, after_swap: impl FnOnce()) {
+    fn configure_with(&self, config: Config, automatic: bool, after_swap: impl FnOnce()) {
         let compiled = Arc::new(Compiled {
             pool: config.pool(),
             backups: config.backups(),
@@ -515,7 +521,11 @@ impl Router {
                     let selected = config.selected.filter(|id| config.proxies.contains_key(id));
                     match selected {
                         Some(selected) => {
-                            if selection_changed {
+                            if automatic {
+                                std::iter::once(selected)
+                                    .chain(compiled.backups.iter().copied())
+                                    .find(|id| !Self::is_down(&dynamic, *id))
+                            } else if selection_changed {
                                 // An explicit choice gets a fresh start.
                                 dynamic.health.remove(&selected);
                                 Some(selected)
@@ -1983,7 +1993,7 @@ mod tests {
         let configuring = {
             let router = router.clone();
             thread::spawn(move || {
-                router.configure_with(config(ProxyMode::Fixed, &[2]), move || {
+                router.configure_with(config(ProxyMode::Fixed, &[2]), false, move || {
                     // `compiled` now names proxy 2; `dynamic.current` is
                     // still proxy 1, from before this reconfigure - the
                     // one window a decision must never see as a pair.

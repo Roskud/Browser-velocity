@@ -1469,6 +1469,9 @@ impl App {
         use crate::proxy::service::ProxyEvent;
         if let ProxyEvent::Checked { proxy_id, result } = &event {
             self.core.proxy.on_checked(*proxy_id, result);
+            self.core
+                .proxy
+                .finish_country_check(&self.core.settings, *proxy_id);
         }
         let current = self.current_window_id();
         for (id, win) in self.windows.iter_mut() {

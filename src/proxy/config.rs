@@ -139,6 +139,10 @@ impl Default for FailoverSettings {
     }
 }
 
+/// Subscription row id, ISO region, creation time. SQLite may reuse a
+/// deleted subscription id, so never identify a subscription by id alone.
+pub type CountryKey = (i64, String, i64);
+
 /// Parses a "HH:MM" schedule entry into minutes after local midnight.
 pub fn parse_schedule_time(value: &str) -> Option<u32> {
     let (h, m) = value.trim().split_once(':')?;

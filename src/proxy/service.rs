@@ -6,6 +6,8 @@
 //! feature is in use: in direct mode no thread is started and the engine
 //! talks to the network itself.
 
+mod countries;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, RwLock, Weak},
@@ -558,10 +560,10 @@ impl ProxyService {
                     .collect()
             })
             .unwrap_or_default();
-        let config = router::Config {
+        let mut config = router::Config {
             mode: settings.proxy_mode,
             selected: settings.proxy_active_id,
-            kill_switch: settings.proxy_kill_switch,
+            kill_switch: settings.effective_kill_switch(),
             bypass_local: settings.proxy_bypass_lan,
             rules: rules::compile(&self.rules),
             order: self.profiles.iter().map(|p| p.id).collect(),
@@ -588,6 +590,18 @@ impl ProxyService {
             rotation: settings.proxy_rotation.clone(),
             failover: settings.proxy_failover.clone(),
         };
+        if settings.proxy_mode == ProxyMode::Fixed {
+            if let Some(key) = &settings.proxy_auto_country {
+                let ids = self.country_ids(key);
+                config.selected = ids.first().copied();
+                config.failover.enabled = true;
+                config.failover.use_group = false;
+                config.failover.backups = ids;
+                // An empty country must not route via another provider or directly.
+                self.shared.router.configure_country(config);
+                return;
+            }
+        }
         self.shared.router.configure(config);
     }
 
@@ -636,7 +650,7 @@ impl ProxyService {
         self.restart_needed(settings)
             || (self.engine_webrtc_guarded
                 && settings.webrtc_policy == WebRtcPolicy::Auto
-                && !(settings.proxy_kill_switch && settings.proxy_mode.is_proxied()))
+                && !(settings.effective_kill_switch() && settings.proxy_mode.is_proxied()))
     }
 
     /// With the automatic WebRTC policy, a mandatory proxy also keeps WebRTC
@@ -678,7 +692,7 @@ impl ProxyService {
     /// without the WebRTC guard a mandatory proxy comes with: pages could
     /// send UDP from the computer's own address.
     pub fn route_paused(&self, settings: &Settings) -> bool {
-        (settings.proxy_kill_switch
+        (settings.effective_kill_switch()
             && self.needs_gateway(settings)
             && !matches!(self.engine_network, NetworkMode::Gateway { .. }))
             || self.webrtc_gap(settings)
@@ -1697,6 +1711,8 @@ impl ProxyService {
         groups.sort_unstable();
         groups.dedup();
         json!({
+            "auto_country": settings.proxy_auto_country,
+            "countries": self.country_state(settings, &status, false).0,
             "replacements": self.replacement_order(&status.down),
             "mode": settings.proxy_mode,
             "active_id": settings.proxy_active_id,
@@ -1754,9 +1770,10 @@ impl ProxyService {
     pub fn quick_state(&self, settings: &Settings, site: Value, page: Value) -> Value {
         let status = self.shared.router.status();
         let (label, state) = self.default_label(settings, &status);
-        let selected = settings
-            .proxy_active_id
-            .filter(|_| settings.proxy_mode == ProxyMode::Fixed);
+        let (countries, grouped) = self.country_state(settings, &status, true);
+        let selected = settings.proxy_active_id.filter(|_| {
+            settings.proxy_mode == ProxyMode::Fixed && settings.proxy_auto_country.is_none()
+        });
         let current = status.current.and_then(|id| self.profile(id));
         let expires: HashMap<_, _> = self
             .subscriptions
@@ -1791,6 +1808,9 @@ impl ProxyService {
                 if need_choices {
                     choices.push(json!({"id": profile.id, "name": profile.name}));
                 }
+                if grouped.contains(&profile.id) && Some(profile.id) != selected {
+                    continue;
+                }
                 if favorite || favorites.len() + others.len() < 12 {
                     selected_visible |= Some(profile.id) == selected;
                     if favorite {
@@ -1818,12 +1838,12 @@ impl ProxyService {
             "mode": settings.proxy_mode, "status": state,
             "paused": self.route_paused(settings),
             "label": label.name, "label_kind": label.kind, "pool_size": label.pool,
-            "protected": settings.proxy_kill_switch && matches!(settings.proxy_mode, ProxyMode::Fixed | ProxyMode::Rotation)
+            "protected": settings.proxy_is_mandatory()
                 && !matches!(state, "restart" | "fallback"),
             "current": current.map(|p| json!({"id":p.id, "host":p.host, "port":p.port, "kind":p.kind})),
             "can_rotate": self.profiles.len() > 1, "pool_count": status.pool.len(),
             "remaining": self.profiles.len().saturating_sub(favorites.len() + others.len()),
-            "favorites": favorites, "others": others, "choices": choices,
+            "countries": countries, "favorites": favorites, "others": others, "choices": choices,
             "site": site, "page": page, "rule_name": rule_name,
         })
     }
@@ -1909,6 +1929,75 @@ mod tests {
             settings,
             events,
         }
+    }
+
+    #[test]
+    fn auto_country_ranks_after_probes_and_never_uses_an_unrelated_backup() {
+        let mut fx = fixture();
+        let ids: Vec<_> = (8800..8806)
+            .map(|p| fx.add_proxy(ProxyKind::Http, p, None))
+            .collect();
+        fx.reload();
+        for p in &mut fx.service.profiles {
+            p.name = if p.id == ids[2] {
+                "🇫🇷 France"
+            } else {
+                "🇩🇪 Germany"
+            }
+            .into();
+            p.subscription_id = Some(if p.id == ids[3] { 2 } else { 1 });
+            p.subscription_missing = p.id == ids[4];
+            p.enabled = p.id != ids[5];
+        }
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_kill_switch = false;
+        fx.settings.proxy_active_id = Some(ids[0]);
+        fx.settings.proxy_auto_country = Some((1, "DE".into(), 0));
+        assert!(fx.settings.proxy_is_mandatory());
+        fx.settings.proxy_failover.backups = vec![ids[2], ids[3]];
+        fx.service.apply_settings(&fx.settings);
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
+        fx.service.checking.extend([ids[0], ids[1]]);
+        for (index, ms) in [(1, 25), (0, 95)] {
+            let mut check = CheckResult::failed(CheckStatus::Refused, "test", 0);
+            check.ok = true;
+            check.status = CheckStatus::Ok;
+            check.latency_ms = Some(ms);
+            fx.service.on_checked(ids[index], &check);
+            fx.service.finish_country_check(&fx.settings, ids[index]);
+            if index == 1 {
+                assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
+            }
+        }
+        let state = fx.service.state(&fx.settings);
+        assert_eq!(state["current_id"], ids[1]);
+        assert_eq!(state["countries"][0]["ids"], json!([ids[1], ids[0]]));
+        assert_eq!(state["countries"][0]["ms"], 25);
+        let popup = fx
+            .service
+            .quick_state(&fx.settings, Value::Null, Value::Null);
+        assert!(popup["countries"][0]["ids"].is_null());
+        assert_eq!(popup["countries"][0]["selected"], true);
+        fx.service.shared.router.mark_checked(ids[1], false, "down");
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
+        fx.service.shared.router.mark_checked(ids[0], false, "down");
+        assert!(fx.service.shared.router.status().blocked);
+        fx.service
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == ids[1])
+            .unwrap()
+            .enabled = false;
+        fx.service.apply_settings(&fx.settings);
+        assert!(fx.service.shared.router.status().blocked);
+        fx.settings.proxy_auto_country = None;
+        fx.settings.proxy_active_id = Some(ids[2]);
+        fx.service.apply_settings(&fx.settings);
+        fx.service.finish_country_check(&fx.settings, ids[0]);
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[2]));
+        fx.settings.proxy_auto_country = Some((1, "DE".into(), 123));
+        fx.service.apply_settings(&fx.settings);
+        assert!(fx.service.shared.router.status().blocked);
     }
 
     #[test]

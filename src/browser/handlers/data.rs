@@ -715,6 +715,7 @@ pub fn handle(
                 pairs.push(("theme", theme));
             }
             if let Some(active) = body.proxy_active_id {
+                pairs.push(("proxy_auto_country", Value::Null));
                 pairs.push(("proxy_active_id", active));
             }
             if let Some(mode) = body.proxy_mode {
