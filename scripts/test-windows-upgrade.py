@@ -183,6 +183,40 @@ def cookie_probe():
             thread.join()
 
 
+def end_test_session(proc):
+    """Match the CI session-end check. WM_CLOSE only hides Velocity in the tray."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    workers = subprocess.check_output([
+        "pwsh", "-NoProfile", "-Command",
+        f"""$ErrorActionPreference = 'Stop'
+        Get-CimInstance Win32_Process -Filter "ParentProcessId = {proc.pid} AND Name = 'velocity.exe'" |
+            Select-Object -ExpandProperty ProcessId"""
+    ], text=True, timeout=30)
+    owners = {proc.pid, *map(int, workers.split())}
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    find = user.FindWindowExW
+    find.argtypes = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR]
+    find.restype = w.HWND
+    owner = user.GetWindowThreadProcessId
+    owner.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+    owner.restype = w.DWORD
+    send = user.SendMessageTimeoutW
+    send.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = ctypes.c_ssize_t
+    hwnd = None
+    while hwnd := find(None, hwnd, "Tao Thread Event Target", None):
+        pid = w.DWORD()
+        owner(hwnd, ctypes.byref(pid))
+        if pid.value in owners and proc.poll() is None:
+            result = ctypes.c_size_t()
+            send(hwnd, 0x0011, 0, 0, 2, 10000, ctypes.byref(result))  # WM_QUERYENDSESSION
+            send(hwnd, 0x0016, 1, 0, 2, 30000, ctypes.byref(result))  # WM_ENDSESSION
+            return
+    raise RuntimeError("no event window for the disposable browser")
+
+
 def check_cookie(exe, directory, probe, phase):
     server, results = probe
     server.phase = phase
@@ -191,16 +225,7 @@ def check_cookie(exe, directory, probe, phase):
         try:
             if results.get(timeout=60) != (phase, True):
                 raise RuntimeError(f"first-party cookie missing at {phase}")
-            # Close only this supervisor's browser worker, through normal WM_CLOSE.
-            subprocess.run(["pwsh", "-NoProfile", "-Command", f"""
-                $ErrorActionPreference = 'Stop'
-                $workers = Get-CimInstance Win32_Process -Filter "ParentProcessId = {proc.pid} AND Name = 'velocity.exe'"
-                foreach ($worker in $workers) {{
-                    $browser = Get-Process -Id $worker.ProcessId
-                    if ($browser.CloseMainWindow()) {{ exit 0 }}
-                }}
-                exit 1
-            """], check=True, timeout=30)
+            end_test_session(proc)
             if proc.wait(timeout=60) != 0:
                 raise RuntimeError(f"browser failed to close at {phase}")
         finally:
