@@ -979,6 +979,7 @@ pub struct SelfTest {
     /// The tab of the stand-in script step.
     surrogate_tab: Option<TabId>,
     compat_tab: Option<TabId>,
+    compat_canvas: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
     /// Progress of the language step, and the language the toolbar was in
     /// when it began.
     language_phase: u8,
@@ -1785,6 +1786,7 @@ impl SelfTest {
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             surrogate_tab: None,
             compat_tab: None,
+            compat_canvas: None,
             find_phase: 0,
             dialog_tab: None,
             dialog_left: None,
@@ -2132,9 +2134,40 @@ fn step_web_compat(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("compatibility tab disappeared".into());
     };
     test.progress = Some(tab.title.clone());
+    if tab.title == "compat canvas" {
+        use base64::Engine;
+        let url = test.server.url("/compat/index.html");
+        if tab.url != url {
+            return Poll::Fail("unexpected canvas fixture URL".into());
+        }
+        let Some(view) = win.view(id) else {
+            return Poll::Fail("no canvas fixture view".into());
+        };
+        // Only the isolated loopback fixture in --self-test. Decode its own
+        // rendered pixels locally, without writing or uploading a screenshot.
+        if let Some(receiver) = &test.compat_canvas {
+            match receiver.try_recv() {
+                Ok(Ok(bytes)) => {
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    view.eval(&format!(
+                        "if (location.href === {url:?}) void verifyCanvasProbe('{data}')"
+                    ));
+                }
+                Ok(Err(err)) => return Poll::Fail(format!("canvas capture: {err}")),
+                Err(_) => {}
+            }
+        } else {
+            let (send, receive) = std::sync::mpsc::channel();
+            test.compat_canvas = Some(receive);
+            view.capture_png(move |result| {
+                let _ = send.send(result);
+            });
+        }
+        return Poll::Pending;
+    }
     let result = if tab.title == "compat ok" {
         Poll::Pass(
-            "UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, WebRTC offer, WebSocket echo, localStorage, IndexedDB, WebGL 1/2 readback, WASM, service worker reply"
+            "page canvas pixels, UA and Client Hints, MP3, Opus, VP9 via MSE, AV1, WebRTC offer, WebSocket echo, localStorage, IndexedDB, WebGL 1/2 readback, WASM, service worker reply"
                 .into(),
         )
     } else if tab.title.starts_with("compat failed:") {

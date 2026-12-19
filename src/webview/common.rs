@@ -278,6 +278,11 @@ pub struct ExtensionPopupSpec {
     pub windows: bool,
 }
 
+/// Ordinary documents may leave both html and body transparent. CEF keeps
+/// this canvas behind them after first paint, independent of the UI theme.
+#[cfg(windows)]
+pub const WEB_BACKGROUND: (u8, u8, u8, u8) = (255, 255, 255, 255);
+
 /// What an extension's window shows behind a page that paints no background
 /// of its own: white in either theme, as in Chrome's extension windows -
 /// such pages are made for that, and their text is black. (The browser's

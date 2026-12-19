@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Checking web platform</title>
-<script>
+<body><script>
 async function fixture(name) {
   const response = await fetch(name);
   if (!response.ok) throw new Error(name + " HTTP " + response.status);
@@ -309,8 +309,42 @@ async function checkPlatform() {
     await registration.unregister();
   }
 }
-checkPlatform().then(
-  () => { document.title = "compat ok"; },
+// A transparent page with an opaque white card and a site-styled dark panel.
+// The two gutters should match the card regardless of the toolbar theme.
+async function prepareCanvasProbe() {
+  document.body.style.margin = "0";
+  const card = document.createElement("main");
+  card.style.cssText = "width:60vw;height:100vh;margin:auto;background:white";
+  const panel = document.createElement("aside");
+  panel.style.cssText = "width:10vw;height:100%;background:#121212";
+  card.append(panel);
+  document.body.replaceChildren(card);
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  document.title = "compat canvas";
+}
+
+async function verifyCanvasProbe(data) {
+  try {
+    const image = new Image();
+    image.src = "data:image/png;base64," + data;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    for (const [x, expected] of [[0.08, 255], [0.25, 18], [0.5, 255], [0.92, 255]]) {
+      const pixel = ctx.getImageData(Math.floor(x * canvas.width), Math.floor(canvas.height / 2), 1, 1).data;
+      if (pixel[3] !== 255 || pixel.slice(0, 3).some(c => Math.abs(c - expected) > 3)) {
+        throw new Error("unexpected pixel at " + x + ": " + pixel);
+      }
+    }
+    document.title = "compat ok";
+  } catch (error) {
+    document.title = "compat failed: canvas " + error;
+  }
+}
+checkPlatform().then(prepareCanvasProbe).catch(
   error => { document.title = "compat failed: " + document.title + " " + String(error); }
 );
 </script>

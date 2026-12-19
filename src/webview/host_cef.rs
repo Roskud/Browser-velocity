@@ -1278,7 +1278,7 @@ fn create_page_view(
         background: if extension.is_some() {
             EXTENSION_BACKGROUND
         } else {
-            spec.settings.appearance.background()
+            super::common::WEB_BACKGROUND
         },
         player_exceptions: if extension.is_none() {
             spec.settings.filter.player_exceptions()
