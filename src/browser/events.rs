@@ -2854,6 +2854,11 @@ fn fetch_fallback_tab_icon(
             crate::webview::icons::MAX_ICON_BYTES,
             Duration::from_secs(6),
             move |answer| {
+                if matches!(&answer, Err(crate::proxy::download::DownloadError::Status(code))
+                    if crate::webview::icons::pause_icon_requests(i32::from(*code)))
+                {
+                    return;
+                }
                 let data_url = answer
                     .ok()
                     .and_then(|bytes| crate::webview::icons::icon_data_url_from_bytes(&bytes));

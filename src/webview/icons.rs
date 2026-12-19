@@ -11,17 +11,36 @@ pub const MAX_SVG_ICON_BYTES: usize = 64 * 1024;
 /// The most icons tried for one page, the site's `/favicon.ico` included.
 pub const MAX_CANDIDATES: usize = 8;
 
+/// Do not issue speculative icon requests while access is denied, the
+/// server is overloaded, or a login or rate limit is in effect.
+pub fn pause_icon_requests(status: i32) -> bool {
+    matches!(status, 401 | 403 | 407 | 429 | 503)
+}
+
+/// A successful transfer may contain SVG under a raster filename.
+/// A missing resource or failed connection is not a decoder failure.
+pub fn retry_icon_decode(status: i32) -> bool {
+    (200..300).contains(&status) && !matches!(status, 204 | 205)
+}
+
+fn starts_ascii(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+}
+
+fn svg_path(path: &str) -> bool {
+    path.get(path.len().saturating_sub(4)..)
+        .is_some_and(|s| s.eq_ignore_ascii_case(".svg"))
+}
+
 /// Whether `url` is visibly an SVG icon (`data:image/svg+xml…` or a path
 /// ending in `.svg`), which CEF's `DownloadImage` bitmap decoder cannot draw.
 pub fn is_svg_url(url: &str) -> bool {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:image/svg+xml") {
-        return true;
+    if starts_ascii(trimmed, "data:") {
+        return starts_ascii(trimmed, "data:image/svg+xml");
     }
-    url::Url::parse(trimmed)
-        .ok()
-        .is_some_and(|parsed| parsed.path().to_ascii_lowercase().ends_with(".svg"))
+    url::Url::parse(trimmed).is_ok_and(|parsed| svg_path(parsed.path()))
 }
 
 /// The site's own `/favicon.ico` URL for an `http`/`https` page.
@@ -54,13 +73,17 @@ pub fn icon_candidates(page_url: &str, urls: &[String]) -> Vec<String> {
     let secure = page.as_ref().is_some_and(|page| page.scheme() == "https");
     let mut raster: Vec<String> = Vec::new();
     let mut svg: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for url in urls {
+        if raster.len() == MAX_CANDIDATES {
+            break;
+        }
         let trimmed = url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let normalized = if lower.starts_with("data:image/") {
-            trimmed.to_string()
+        let (normalized, is_svg) = if starts_ascii(trimmed, "data:image/") {
+            (
+                trimmed.to_string(),
+                starts_ascii(trimmed, "data:image/svg+xml"),
+            )
         } else {
             let Ok(mut parsed) = url::Url::parse(trimmed) else {
                 continue;
@@ -82,15 +105,15 @@ pub fn icon_candidates(page_url: &str, urls: &[String]) -> Vec<String> {
             if parsed.host_str().is_none() {
                 continue;
             }
-            parsed.to_string()
+            // Fragments never reach the HTTP server. Keep the query, which
+            // can distinguish different sizes or versions of an icon.
+            parsed.set_fragment(None);
+            let is_svg = svg_path(parsed.path());
+            (String::from(parsed), is_svg)
         };
-        if !seen.insert(normalized.clone()) {
-            continue;
-        }
-        if is_svg_url(&normalized) {
-            svg.push(normalized);
-        } else {
-            raster.push(normalized);
+        let bucket = if is_svg { &mut svg } else { &mut raster };
+        if bucket.len() < MAX_CANDIDATES && !bucket.contains(&normalized) {
+            bucket.push(normalized);
         }
     }
 
@@ -395,6 +418,53 @@ mod tests {
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|url| url.to_string()).collect()
+    }
+
+    #[test]
+    fn fragments_do_not_trigger_duplicate_network_requests_for_an_icon() {
+        let icons = icon_candidates(
+            "https://a.example/",
+            &strings(&[
+                "https://a.example/favicon.ico#small",
+                "https://a.example/favicon.ico#large",
+                "https://a.example/favicon.ico?v=2",
+            ]),
+        );
+        assert_eq!(
+            icons,
+            strings(&[
+                "https://a.example/favicon.ico",
+                "https://a.example/favicon.ico?v=2"
+            ])
+        );
+    }
+
+    #[test]
+    fn denied_and_missing_icons_are_not_downloaded_again() {
+        for code in [401, 403, 407, 429, 503] {
+            assert!(pause_icon_requests(code));
+            assert!(!retry_icon_decode(code));
+        }
+        for code in [0, 204, 205, 302, 404, 410, 500] {
+            assert!(!pause_icon_requests(code));
+            assert!(!retry_icon_decode(code));
+        }
+        assert!(!pause_icon_requests(200));
+        assert!(retry_icon_decode(200));
+    }
+
+    #[test]
+    fn bounded_svg_candidates_still_allow_a_late_raster_icon() {
+        let mut urls: Vec<_> = (0..100)
+            .map(|i| format!("https://a.example/{i}.SvG?q=1"))
+            .collect();
+        urls.push("DATA:IMAGE/PNG;base64,AAAA".into());
+        let list = icon_candidates("https://a.example", &urls);
+        assert_eq!(list.len(), MAX_CANDIDATES);
+        assert_eq!(list[0], urls[100]);
+        assert!(is_svg_url(&list[1]));
+        assert!(!is_svg_url("https://a.example/ああ"));
+        assert!(is_svg_url("DATA:IMAGE/SVG+XML,<svg/>"));
     }
 
     #[test]

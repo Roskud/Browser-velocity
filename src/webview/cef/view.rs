@@ -752,7 +752,7 @@ wrap_display_handler! {
 }
 
 /// What becomes of an icon fetched for the page (PNG bytes, or nothing).
-type IconDone = Rc<RefCell<Option<Box<dyn FnOnce(Option<Vec<u8>>)>>>>;
+type IconDone = Rc<RefCell<Option<Box<dyn FnOnce(i32, Option<Vec<u8>>)>>>>;
 
 wrap_download_image_callback! {
     struct IconFetched {
@@ -763,7 +763,7 @@ wrap_download_image_callback! {
         fn on_download_image_finished(
             &self,
             _image_url: Option<&CefString>,
-            _http_status_code: ::std::os::raw::c_int,
+            http_status_code: ::std::os::raw::c_int,
             image: Option<&mut Image>,
         ) {
             let png = image.and_then(|image| {
@@ -775,7 +775,7 @@ wrap_download_image_callback! {
                 (!buffer.is_empty()).then_some(buffer)
             });
             if let Some(done) = self.done.borrow_mut().take() {
-                done(png);
+                done(http_status_code, png);
             }
         }
     }
@@ -2288,12 +2288,17 @@ impl ContentView {
     }
 
     /// Fetches an icon of the page through the page's own network (its
-    /// proxy and filter), at most `size` pixels on a side; `done` gets it as
-    /// PNG, or nothing.
-    pub fn fetch_icon(&self, url: &str, size: u32, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    /// proxy and filter), at most `size` pixels on a side. `done` receives
+    /// the HTTP status (zero if unavailable) and optional PNG.
+    pub fn fetch_icon(
+        &self,
+        url: &str,
+        size: u32,
+        done: impl FnOnce(i32, Option<Vec<u8>>) + 'static,
+    ) {
         let browser = self.shared.browser.borrow().clone();
         let Some(host) = browser.and_then(|browser| browser.host()) else {
-            done(None);
+            done(0, None);
             return;
         };
         let mut callback = IconFetched::new(Rc::new(RefCell::new(Some(Box::new(done)))));

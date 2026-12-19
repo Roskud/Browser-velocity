@@ -2794,6 +2794,10 @@ fn fetch_first_icon(
     };
     const MAX_FALLBACK_URLS: usize = 4;
 
+    if super::icons::pause_icon_requests(page.main_status()) {
+        return;
+    }
+
     loop {
         let current_url = page.url();
         if site_of(&current_url) != asked_for {
@@ -2813,7 +2817,10 @@ fn fetch_first_icon(
         let url = candidates.remove(0);
         // Inline `data:image/…` (especially `data:image/svg+xml`): decode and
         // validate immediately instead of sending to CEF's raster decoder.
-        if url.len() >= 11 && url[..11].eq_ignore_ascii_case("data:image/") {
+        if url
+            .get(..11)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
+        {
             if let Some(data_url) = inline_icon_data_url(&url) {
                 sink.send(ViewEvent::Favicon {
                     data_url: Some(data_url),
@@ -2846,8 +2853,11 @@ fn fetch_first_icon(
         }
         let still = page.clone();
         let failed_url = url.clone();
-        page.fetch_icon(&url, ICON_PIXELS, move |png| {
-            if site_of(&still.url()) != asked_for {
+        page.fetch_icon(&url, ICON_PIXELS, move |status, png| {
+            if super::icons::pause_icon_requests(status)
+                || super::icons::pause_icon_requests(still.main_status())
+                || site_of(&still.url()) != asked_for
+            {
                 return;
             }
             match png.and_then(|png| icon_data_url(&png)) {
@@ -2855,7 +2865,8 @@ fn fetch_first_icon(
                     data_url: Some(data_url),
                 }),
                 None => {
-                    if (failed_url.starts_with("https://") || failed_url.starts_with("http://"))
+                    if super::icons::retry_icon_decode(status)
+                        && (failed_url.starts_with("https://") || failed_url.starts_with("http://"))
                         && fallback_urls.len() < MAX_FALLBACK_URLS
                         && !fallback_urls.contains(&failed_url)
                     {
