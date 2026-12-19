@@ -911,8 +911,6 @@ struct TabState {
     /// told about.
     denied_seen: std::cell::Cell<u64>,
     loading: std::cell::Cell<bool>,
-    /// The last address CEF announced for the main frame.
-    announced: RefCell<String>,
     /// Frame URLs currently reporting active audio playback (bounded).
     audible_sources: RefCell<std::collections::HashSet<String>>,
     /// Whether a favicon fetch was already triggered for the current site.
@@ -1565,7 +1563,6 @@ fn tab_event(
             sink.send(ViewEvent::UrlChanged { url });
         }
         Cef::Address(url) => {
-            *state.announced.borrow_mut() = url.clone();
             if !state.loading.get() && *shared.current_url.borrow() != url {
                 *shared.current_url.borrow_mut() = url.clone();
                 sink.send(ViewEvent::UrlChanged { url });
@@ -1625,20 +1622,13 @@ fn tab_event(
                 https = url.starts_with("https://"),
                 "a tab's page loaded"
             );
-            // An HTTP error with no document: the site's answer, as WebView2
-            // tells it - a failure with the site's status.
-            let page = state.page();
-            let empty_error = page
-                .as_ref()
-                .is_some_and(cef_view::ContentView::main_empty_error);
-            // The engine shows a blank page of its own for it, at an address
-            // of its own: the site's is the one that was asked for.
-            let url = if empty_error {
-                let asked = page
-                    .as_ref()
-                    .map(cef_view::ContentView::main_url)
-                    .filter(|url| !url.is_empty())
-                    .unwrap_or_else(|| state.announced.borrow().clone());
+            // Only a matching empty HTTP response calls for an error page.
+            // Keep the site's own document when it supplied one.
+            let empty_url = state
+                .page()
+                .and_then(|page| page.main_response().empty_error_url(status));
+            let empty_error = empty_url.is_some();
+            let url = if let Some(asked) = empty_url {
                 *shared.current_url.borrow_mut() = asked.clone();
                 sink.send(ViewEvent::UrlChanged { url: asked.clone() });
                 asked
@@ -1659,7 +1649,7 @@ fn tab_event(
             let http_status = state
                 .page()
                 .as_ref()
-                .map_or(0, cef_view::ContentView::main_status);
+                .map_or(0, |page| page.main_response().failure_status(&url));
             // Treat a policy refusal as a cancellation so an error page
             // does not replace the current document.
             let denied = shared.denied_navigations.get();
@@ -2794,7 +2784,7 @@ fn fetch_first_icon(
     };
     const MAX_FALLBACK_URLS: usize = 4;
 
-    if super::icons::pause_icon_requests(page.main_status()) {
+    if super::icons::pause_icon_requests(page.main_response().status()) {
         return;
     }
 
@@ -2855,7 +2845,7 @@ fn fetch_first_icon(
         let failed_url = url.clone();
         page.fetch_icon(&url, ICON_PIXELS, move |status, png| {
             if super::icons::pause_icon_requests(status)
-                || super::icons::pause_icon_requests(still.main_status())
+                || super::icons::pause_icon_requests(still.main_response().status())
                 || site_of(&still.url()) != asked_for
             {
                 return;

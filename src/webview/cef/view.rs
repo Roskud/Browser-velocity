@@ -344,14 +344,8 @@ pub struct NetPolicy {
     /// The content filter (ads and trackers), if blocking applies here.
     pub filter: Option<Arc<crate::privacy::FilterShared>>,
     pub blocked: Option<BlockedReport>,
-    /// The HTTP status of the page's last main-frame answer (CEF tells a
-    /// failed load without it).
-    pub main_status: std::sync::atomic::AtomicI32,
-    /// The page's last main-frame answer was an HTTP error with no body:
-    /// what is shown is the engine's own blank page, not the site's.
-    pub main_empty_error: std::sync::atomic::AtomicBool,
-    /// The address of the page's last main-frame request.
-    pub main_url: std::sync::Mutex<String>,
+    /// One coherent snapshot belonging to the active main-frame request.
+    pub main: crate::webview::main_response::MainResponse,
     /// The credentials the page answers the browser's proxy with (the
     /// gateway's front door: its context and this run's secret).
     pub proxy_login: Option<(String, String)>,
@@ -439,18 +433,13 @@ impl NetPolicy {
 
     /// The effective top-level page URL for content filtering: uses the
     /// request's `first_party_for_cookies` when present, falling back to the
-    /// tab's recorded `main_url` for sandboxed/opaque frames so per-site shield
+    /// tab's recorded main URL for sandboxed/opaque frames so per-site shield
     /// exceptions still apply to them.
     fn effective_page_url<'a>(&self, first_party: &'a str) -> std::borrow::Cow<'a, str> {
         if !first_party.is_empty() {
             return std::borrow::Cow::Borrowed(first_party);
         }
-        std::borrow::Cow::Owned(
-            self.main_url
-                .lock()
-                .map(|url| url.clone())
-                .unwrap_or_default(),
-        )
+        std::borrow::Cow::Owned(self.main.url())
     }
 
     /// Whether a request is stopped. The page a tab opens never is: the user
@@ -1456,6 +1445,7 @@ wrap_dialog_handler! {
 wrap_resource_request_handler! {
     struct Resources {
         net: Arc<NetPolicy>,
+        document: Option<crate::webview::main_response::RequestId>,
         surrogate: Arc<std::sync::Mutex<Option<&'static str>>>,
     }
 
@@ -1481,11 +1471,6 @@ wrap_resource_request_handler! {
                 .any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
             if self.net.refuse_network && networked {
                 return ReturnValue::CANCEL;
-            }
-            if main_frame {
-                if let Ok(mut main_url) = self.net.main_url.lock() {
-                    *main_url = url.clone();
-                }
             }
             if main_frame || !networked || !self.net.filter_enabled() {
                 return ReturnValue::CONTINUE;
@@ -1536,14 +1521,9 @@ wrap_resource_request_handler! {
             let (Some(request), Some(response)) = (request, response) else {
                 return;
             };
-            if request.resource_type() == ResourceType::MAIN_FRAME {
-                if let Ok(mut url) = self.net.main_url.lock() {
-                    *url = CefString::from(&request.url()).to_string();
-                }
-                let empty_error = response.status() >= 400 && received_content_length == 0;
-                self.net
-                    .main_empty_error
-                    .store(empty_error, std::sync::atomic::Ordering::SeqCst);
+            if let Some(id) = &self.document {
+                self.net.main.complete(id, CefString::from(&request.url()).to_string(),
+                    response.status(), received_content_length);
             }
         }
 
@@ -1551,15 +1531,11 @@ wrap_resource_request_handler! {
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            request: Option<&mut Request>,
+            _request: Option<&mut Request>,
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
-            if let (Some(request), Some(response)) = (request, response) {
-                if request.resource_type() == ResourceType::MAIN_FRAME {
-                    self.net
-                        .main_status
-                        .store(response.status(), std::sync::atomic::Ordering::SeqCst);
-                }
+            if let (Some(id), Some(response)) = (&self.document, response) {
+                self.net.main.received(id, response.status());
             }
             0
         }
@@ -1585,13 +1561,15 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
         ) -> Option<ResourceRequestHandler> {
-            let main_frame = is_navigation != 0
-                || request.is_some_and(|req| req.resource_type() == ResourceType::MAIN_FRAME);
-            if !main_frame && !self.net.refuse_network && !self.net.filter_enabled() {
+            let document = request
+                .filter(|req| req.resource_type() == ResourceType::MAIN_FRAME)
+                .map(|req| self.net.main.begin(CefString::from(&req.url()).to_string()));
+            if is_navigation == 0 && document.is_none() && !self.net.refuse_network && !self.net.filter_enabled() {
                 return None;
             }
             Some(Resources::new(
                 self.net.clone(),
+                document,
                 Arc::new(std::sync::Mutex::new(None)),
             ))
         }
@@ -2653,33 +2631,8 @@ impl ContentView {
         });
     }
 
-    /// Was the page's last main-frame answer an HTTP error with no body?
-    pub fn main_empty_error(&self) -> bool {
-        self.shared
-            .owner
-            .net
-            .main_empty_error
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The address of the page's last main-frame request.
-    pub fn main_url(&self) -> String {
-        self.shared
-            .owner
-            .net
-            .main_url
-            .lock()
-            .map(|url| url.clone())
-            .unwrap_or_default()
-    }
-
-    /// The HTTP status of the page's last main-frame answer.
-    pub fn main_status(&self) -> i32 {
-        self.shared
-            .owner
-            .net
-            .main_status
-            .load(std::sync::atomic::Ordering::SeqCst)
+    pub fn main_response(&self) -> &crate::webview::main_response::MainResponse {
+        &self.shared.owner.net.main
     }
 
     /// Searches the page; the result comes as [`ViewEvent::FindResult`].
@@ -3034,9 +2987,9 @@ mod tests {
         filter.set_site_protection("www.ivi.ru", false);
         let net = NetPolicy {
             filter: Some(filter),
-            main_url: std::sync::Mutex::new("https://www.ivi.ru/watch/123".into()),
             ..Default::default()
         };
+        net.main.begin("https://www.ivi.ru/watch/123".into());
         let page = net.effective_page_url("");
         assert_eq!(page, "https://www.ivi.ru/watch/123");
         assert!(!net.would_block("https://doubleclick.net/pixel.js", &page, Kind::Script));

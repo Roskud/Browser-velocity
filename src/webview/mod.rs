@@ -25,6 +25,7 @@ pub mod host;
 #[path = "host_cef.rs"]
 pub mod host;
 pub mod icons;
+pub mod main_response;
 
 pub mod net_log;
 #[cfg(windows)]
