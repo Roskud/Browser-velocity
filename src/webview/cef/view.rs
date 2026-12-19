@@ -2632,11 +2632,15 @@ impl ContentView {
     }
 
     /// The color scheme offered to the page (`prefers-color-scheme`).
-    pub fn set_color_scheme(&self, dark: bool) {
-        let params = serde_json::json!({
-            "features": [{"name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" }}]
-        })
-        .to_string();
+    pub fn set_color_scheme(&self, dark: Option<bool>) {
+        // An empty feature list clears a previous override in this target.
+        let features = match dark {
+            Some(dark) => {
+                serde_json::json!([{"name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" }}])
+            }
+            None => serde_json::json!([]),
+        };
+        let params = serde_json::json!({ "features": features }).to_string();
         self.devtools_call("Emulation.setEmulatedMedia", &params, |result| {
             if let Err(err) = result {
                 tracing::debug!(%err, "the color scheme could not be offered to a page");

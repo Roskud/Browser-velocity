@@ -41,10 +41,10 @@ pub fn physical_radius_px(radius_dip: f64, dpi: u32) -> i32 {
 /// How windows and views are to look around what they show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
-    /// What the user chose. It is also the color scheme asked of the engine,
-    /// which pages see as `prefers-color-scheme`; "system" leaves that to
-    /// the operating system.
+    /// The browser's own interface.
     pub theme: crate::settings::Theme,
+    /// Independent preference for web content.
+    pub website_theme: crate::settings::WebsiteTheme,
     /// Whether that comes out dark at the moment: for "system", what the
     /// operating system says.
     pub dark: bool,

@@ -2533,6 +2533,18 @@ const views = {
             (theme) => set("theme", theme)
           )
         ),
+        info.platform === "windows"
+          ? row(
+              t("set.website_theme"),
+              t("set.website_theme.desc"),
+              choice("website_theme", [
+                ["native", t("set.website_theme.native")],
+                ["light", t("set.website_theme.light")],
+                ["dark", t("set.website_theme.dark")],
+                ["browser", t("set.website_theme.browser")],
+              ])
+            )
+          : null,
         row(
           t("set.accent"),
           "",

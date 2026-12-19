@@ -129,9 +129,17 @@ const POPUP_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><ti
 /// keeps saying it when that changes.
 const SCHEME_PAGE_TITLE: &str = "Velocity Scheme Page: ";
 const SCHEME_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Scheme Page</title></head>
-<body><p>color scheme</p><script>
+<style>
+body { background: white; }
+@media (prefers-color-scheme: dark) { body { background: #242424; color: white; } }
+main { margin: auto; width: 60%; background: white; color: black; }
+</style><body><main>color scheme</main><script>
 var dark = matchMedia("(prefers-color-scheme: dark)");
-function say() { document.title = "Velocity Scheme Page: " + (dark.matches ? "dark" : "light"); }
+function say() {
+  const bg = getComputedStyle(document.body).backgroundColor;
+  const expected = dark.matches ? "rgb(36, 36, 36)" : "rgb(255, 255, 255)";
+  document.title = "Velocity Scheme Page: " + (bg !== expected ? "mismatch" : dark.matches ? "dark" : "light");
+}
 dark.addEventListener("change", say);
 say();
 </script></body></html>"#;
@@ -962,6 +970,7 @@ pub struct SelfTest {
     popup_clicks: u32,
     /// Progress of the theme step.
     theme_phase: u8,
+    native_scheme: Option<String>,
     /// Progress of the translation step, and the engine's last answer to
     /// one of its scripts.
     translate_phase: u8,
@@ -1782,6 +1791,7 @@ impl SelfTest {
             popup_clicked: None,
             popup_clicks: 0,
             theme_phase: 0,
+            native_scheme: None,
             translate_phase: 0,
             translate_answer: Arc::new(std::sync::Mutex::new(None)),
             surrogate_tab: None,
@@ -10454,8 +10464,7 @@ fn step_translate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
 }
 
-/// Changing the theme takes effect while the browser runs: the toolbar
-/// repaints, and (on WebView2) pages are offered the matching color scheme.
+/// Exercise live toolbar changes, independent site preference and native reset.
 fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let url = test.server.url("/scheme-page");
     let Some(id) = test.first_tab else {
@@ -10468,7 +10477,7 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         return Poll::Fail("no window".into());
     };
     if first {
-        test.theme_phase = 1;
+        test.theme_phase = if cfg!(windows) { 0 } else { 1 };
         win.navigate_display(core, id, &url, true, false);
         return Poll::Pending;
     }
@@ -10492,11 +10501,40 @@ fn step_theme(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     };
     let system_theme = if core.system_dark { "dark" } else { "light" };
     let flipped_theme = if core.system_dark { "light" } else { "dark" };
+    let site = |win: &mut BrowserWindow, core: &mut super::Core, theme: &str| {
+        crate::browser::handlers::set_setting(win, core, "website_theme", json!(theme))
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    };
     let next = match test.theme_phase {
-        // A new profile starts in the system theme.
+        0 if matches!(scheme.as_deref(), Some("light" | "dark")) => {
+            test.native_scheme = scheme.clone();
+            site(win, core, "browser")
+        }
         1 if scheme.is_some() && follows(system_theme) => set(win, core, flipped_theme),
         2 if follows(flipped_theme) => set(win, core, system_theme),
         3 if follows(system_theme) => set(win, core, "system"),
+        4 if follows(system_theme) && cfg!(windows) => site(win, core, flipped_theme),
+        5 if toolbar == system_theme && scheme.as_deref() == Some(flipped_theme) => site(
+            win,
+            core,
+            if test.native_scheme.as_deref() == Some("dark") {
+                "light"
+            } else {
+                "dark"
+            },
+        ),
+        6 if toolbar == system_theme
+            && matches!(scheme.as_deref(), Some("light" | "dark"))
+            && scheme != test.native_scheme =>
+        {
+            site(win, core, "native")
+        }
+        7 if toolbar == system_theme && scheme == test.native_scheme => {
+            return Poll::Pass(
+                "site CSS followed browser and independent themes, then returned to native".into(),
+            )
+        }
         4 if follows(system_theme) => {
             return Poll::Pass(
                 "the toolbar and the color scheme offered to pages followed the theme across system, light and dark, with no restart".into(),

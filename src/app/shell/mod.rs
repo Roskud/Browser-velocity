@@ -1174,7 +1174,7 @@ impl App {
         let dir = self.core.download_dir();
         for win in self.windows.values_mut() {
             win.mark_dirty();
-            if theme {
+            if theme || keys.iter().any(|k| k == "website_theme") {
                 win.apply_appearance(look);
             }
             if tracking {

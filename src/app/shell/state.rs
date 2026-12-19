@@ -553,6 +553,7 @@ impl Core {
     pub fn appearance(&self) -> crate::webview::host::Appearance {
         crate::webview::host::Appearance {
             theme: self.settings.theme,
+            website_theme: self.settings.website_theme,
             dark: match self.settings.theme {
                 Theme::Dark => true,
                 Theme::Light => false,

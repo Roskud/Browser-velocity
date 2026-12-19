@@ -43,6 +43,28 @@ pub enum Theme {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum WebsiteTheme {
+    /// Use Chromium's platform preference without attaching a media override.
+    #[default]
+    Native,
+    Light,
+    Dark,
+    Browser,
+}
+
+impl WebsiteTheme {
+    pub fn override_dark(self, browser_dark: bool) -> Option<bool> {
+        match self {
+            Self::Native => None,
+            Self::Light => Some(false),
+            Self::Dark => Some(true),
+            Self::Browser => Some(browser_dark),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum Density {
     #[default]
     Comfortable,
@@ -176,6 +198,7 @@ pub struct Settings {
 
     // ---- Appearance ------------------------------------------------------
     pub theme: Theme,
+    pub website_theme: WebsiteTheme,
     pub accent: String,
     /// The row of bookmarks under the address bar. Shown unless the user
     /// hides it: a bookmark added with the star lands there.
@@ -382,6 +405,7 @@ impl Default for Settings {
             language: "auto".into(),
 
             theme: Theme::System,
+            website_theme: WebsiteTheme::Native,
             accent: "violet".into(),
             show_bookmarks_bar: true,
             native_window_frame: false,
@@ -837,6 +861,28 @@ mod tests {
     #[test]
     fn load_from_empty_database_gives_defaults() {
         assert_eq!(Settings::load(&conn()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn website_scheme_is_independent_and_old_profiles_use_native_media() {
+        let conn = conn();
+        let old = Settings::default().with("theme", json!("dark")).unwrap();
+        old.save_key(&conn, "theme").unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        assert_eq!(loaded.theme, Theme::Dark);
+        assert_eq!(loaded.website_theme, WebsiteTheme::Native);
+        for dark in [true, false] {
+            assert_eq!(loaded.website_theme.override_dark(dark), None);
+            assert_eq!(WebsiteTheme::Browser.override_dark(dark), Some(dark));
+            assert_eq!(WebsiteTheme::Light.override_dark(dark), Some(false));
+            assert_eq!(WebsiteTheme::Dark.override_dark(dark), Some(true));
+        }
+        assert!(loaded.with("website_theme", json!("bad")).is_err());
+        let next = loaded.with("website_theme", json!("light")).unwrap();
+        next.save_key(&conn, "website_theme").unwrap();
+        let restored = Settings::load(&conn).unwrap();
+        assert_eq!(restored.website_theme, WebsiteTheme::Light);
+        assert_eq!(restored.theme, Theme::Dark);
     }
 
     #[test]

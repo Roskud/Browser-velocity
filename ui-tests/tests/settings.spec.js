@@ -952,3 +952,14 @@ test("a delayed startup update status cannot erase a newer manual check", async 
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await expect(install).toBeVisible();
 });
+
+test("website color preference is independent of the window theme", async ({ page }) => {
+  const errors = await open(page, {}, { section: "appearance" });
+  const control = page.getByRole("combobox", { name: "Оформление сайтов" });
+  await expect(control).toBeVisible();
+  await control.click();
+  await page.getByRole("option", { name: "Светлое" }).click();
+  await expect.poll(() => last(page, "settings.set")).toEqual({ key: "website_theme", value: "light" });
+  await expect(page.getByRole("radio", { name: "Тёмная" })).toBeChecked();
+  expect(errors).toEqual([]);
+});

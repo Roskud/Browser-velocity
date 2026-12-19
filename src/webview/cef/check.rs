@@ -321,6 +321,7 @@ pub fn run(report: &Path) -> i32 {
                     bounds: layout,
                     appearance: host::Appearance {
                         theme: crate::settings::Theme::Light,
+                        website_theme: Default::default(),
                         dark: false,
                     },
                     devtools: false,

@@ -903,8 +903,10 @@ struct TabState {
     /// The view owns the event handler that holds this state. Creation
     /// failures have no on_before_close callback to break an ownership cycle.
     page: RefCell<cef_view::WeakContentView>,
-    /// The color scheme pages are offered.
-    dark: std::cell::Cell<bool>,
+    /// Only external web documents may receive a user-selected media override.
+    web_document: std::cell::Cell<bool>,
+    scheme: std::cell::Cell<Option<bool>>,
+    applied_scheme: std::cell::Cell<Option<bool>>,
     /// Navigations the policy refused, as many as a failed load has been
     /// told about.
     denied_seen: std::cell::Cell<u64>,
@@ -920,6 +922,30 @@ struct TabState {
 }
 
 impl TabState {
+    fn set_document(&self, url: &str) {
+        self.web_document.set(crate::navigation::is_web_url(url));
+        self.apply_scheme();
+    }
+
+    fn set_appearance(&self, appearance: Appearance) {
+        self.scheme
+            .set(appearance.website_theme.override_dark(appearance.dark));
+        self.apply_scheme();
+    }
+
+    fn apply_scheme(&self) {
+        let desired = self.scheme.get().filter(|_| self.web_document.get());
+        // Native is the default. Do not send DevTools commands on normal
+        // navigation or when a change to the toolbar leaves this setting alone.
+        if self.applied_scheme.get() == desired {
+            return;
+        }
+        if let Some(page) = self.page().filter(|p| p.is_created()) {
+            self.applied_scheme.set(desired);
+            page.set_color_scheme(desired);
+        }
+    }
+
     /// Release the borrow before a CEF call can re-enter the event handler.
     fn page(&self) -> Option<cef_view::ContentView> {
         self.page.borrow().upgrade()
@@ -1060,7 +1086,10 @@ fn page_owner(
     shared.attribution.set_kind_reported();
     let state = Rc::new(TabState::default());
     state.parent_hwnd.set(parent_hwnd);
-    state.dark.set(settings.appearance.dark);
+    state.set_appearance(settings.appearance);
+    if let Some(url) = initial_url {
+        state.set_document(url);
+    }
 
     let owner = {
         let events_shared = shared.clone();
@@ -1106,6 +1135,9 @@ fn page_owner(
                         None,
                         Some(bp.clone()),
                     );
+                    // The popup blueprint predates live changes in settings.
+                    child_state.scheme.set(popup_state.scheme.get());
+                    child_state.set_document(url);
                     let child_view = cef_view::ContentView::prepare(child_owner, false);
                     *child_state.page.borrow_mut() = child_view.downgrade();
                     let host_view = ContentView {
@@ -1475,11 +1507,7 @@ fn tab_event(
         sink.send(ViewEvent::Blocked { url });
     }
     match event {
-        Cef::Created => {
-            if let Some(page) = state.page() {
-                page.set_color_scheme(state.dark.get());
-            }
-        }
+        Cef::Created => state.apply_scheme(),
         Cef::CreateFailed(err) => {
             tracing::error!(%err, "a tab's page could not be made");
             sink.send(ViewEvent::ProcessFailed {
@@ -1524,6 +1552,7 @@ fn tab_event(
         // it before, for a navigation that may yet be refused): at a
         // commit, and within a page while nothing loads (its history API).
         Cef::Committed(url) => {
+            state.set_document(&url);
             if state.clear_audible() {
                 sink.send(ViewEvent::Audio { audible: false });
             }
@@ -1934,6 +1963,7 @@ impl ContentView {
 
     /// Navigates as the browser (address bar, bookmark, restore...).
     pub fn navigate(&self, platform_url: &str) {
+        self.state.set_document(platform_url);
         self.shared.attribution.expect(platform_url);
         self.view.load_url(platform_url);
     }
@@ -1941,6 +1971,7 @@ impl ContentView {
     /// Navigates by replacing the current history entry.
     pub fn navigate_replacing(&self, platform_url: &str) {
         self.view.cancel_navigation_questions();
+        self.state.set_document(platform_url);
         self.shared.attribution.expect(platform_url);
         match serde_json::to_string(platform_url) {
             Ok(literal) => self.eval(&format!("location.replace({literal})")),
@@ -2010,8 +2041,7 @@ impl ContentView {
 
     /// Follows the theme: the color scheme offered to the page.
     pub fn set_appearance(&self, appearance: Appearance) {
-        self.state.dark.set(appearance.dark);
-        self.view.set_color_scheme(appearance.dark);
+        self.state.set_appearance(appearance);
     }
 
     pub fn set_bounds(&self, bounds: Rect) {
