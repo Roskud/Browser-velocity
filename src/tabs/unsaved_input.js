@@ -15,6 +15,8 @@
 //   `:user-invalid` (the user changed the value, not a script). Where the
 //   engine has no such selector, a value that differs from the one the page
 //   was loaded with stands in for it;
+// * a changed checkbox, radio button or selection, and intentional
+//   deletion of an existing value, before the form is reset;
 // * the element that has the focus - the user left the tab while typing -
 //   if it is a text field or an editable element with text in it (rich text
 //   editors are editable elements, not fields);
@@ -45,10 +47,31 @@
     isTextField(field) &&
     !field.disabled &&
     !field.readOnly &&
-    holdsText(field) &&
+    (holdsText(field) || field.defaultValue !== "") &&
     (tracked
       ? field.matches(":user-valid, :user-invalid")
       : field.value !== field.defaultValue);
+  const changedChoice = (field) => {
+    const toggle = field.type === "checkbox" || field.type === "radio";
+    if ((!toggle && field.localName !== "select") || field.disabled) return false;
+    if (tracked && !field.matches(":user-valid, :user-invalid")) return false;
+    if (toggle) {
+      return field.checked !== field.defaultChecked;
+    }
+    // A single dropdown with no explicit default selects its first
+    // enabled option. A multiple select or a list box can start empty.
+    let first = -1;
+    let selected = -1;
+    for (const option of field.options) {
+      if (field.multiple) {
+        if (option.selected !== option.defaultSelected) return true;
+      } else {
+        if (option.defaultSelected) selected = option.index;
+        if (first < 0 && field.size <= 1 && !option.matches(":disabled")) first = option.index;
+      }
+    }
+    return !field.multiple && field.selectedIndex !== (selected < 0 ? first : selected);
+  };
   const typingInto = (element) =>
     !!element &&
     ((element.isContentEditable && (element.textContent || "").trim() !== "") ||
@@ -57,9 +80,9 @@
     if (typeof root.defaultView?.onbeforeunload === "function") return true;
     if (root.designMode === "on" && root.body && (root.body.textContent || "").trim() !== "") return true;
     if (typingInto(root.activeElement)) return true;
-    for (const field of root.querySelectorAll("input, textarea")) {
+    for (const field of root.querySelectorAll("input, textarea, select")) {
       if (field.type === "file" && field.files.length > 0) return true;
-      if (edited(field)) return true;
+      if (changedChoice(field) || edited(field)) return true;
     }
     return false;
   };

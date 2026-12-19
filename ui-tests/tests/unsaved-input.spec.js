@@ -203,3 +203,42 @@ test("the answer is a plain true or false, whatever the page did to itself", asy
   await page.setContent(`<input id="a"><script>Document.prototype.querySelectorAll = () => { throw new Error("no"); };</script>`);
   expect(await check(page)).toBe(true);
 });
+
+test("changed choices protect a draft until reset, including an implicit first option", async ({ page }) => {
+  for (const markup of [
+    '<input type="checkbox" checked>',
+    '<input type="radio" name="size" checked><input type="radio" name="size">',
+    '<select><option>First</option><option>Second</option></select>',
+    '<select multiple><option selected>First</option><option>Second</option></select>',
+  ]) {
+    await page.setContent('<form>' + markup + '<button type="reset">Reset</button></form>');
+    expect(await check(page), markup).toBe(false);
+    if (markup.includes("select")) {
+      await page.locator("select").focus();
+      await page.keyboard.press("End");
+      await page.keyboard.press("Enter");
+    } else await page.locator("input").last().click();
+    await page.locator("button").focus();
+    expect(await check(page), markup).toBe(true);
+    await page.locator("button").click();
+    expect(await check(page), markup).toBe(false);
+  }
+});
+
+test("clearing a prefilled field is an edit even after leaving the field", async ({ page }) => {
+  await page.setContent('<textarea>Saved address</textarea><button>Other</button>');
+  await page.locator("textarea").focus();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await page.locator("button").focus();
+  expect(await check(page)).toBe(true);
+});
+
+test("site preferences applied by script do not look like a changed form", async ({ page }) => {
+  await page.setContent('<input type="checkbox"><select><option>First</option><option>Second</option></select>');
+  await page.evaluate(() => {
+    document.querySelector("input").checked = true;
+    document.querySelector("select").selectedIndex = 1;
+  });
+  expect(await check(page)).toBe(false);
+});
