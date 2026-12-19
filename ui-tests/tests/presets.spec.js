@@ -101,21 +101,24 @@ test.describe("preset lists", () => {
     expect(result.merged).toEqual([{ pattern: "grok.com\nx.ai\nx.com\ntwitter.com\ntwimg.com\nt.co", note: "Grok, X (Twitter)" }]);
   });
 
-  test("a merged list longer than a rule may hold is split over several rules", async ({ page }) => {
-    const rules = await withPresets(page, (lib) => lib.rulesForPresets(lib.allPresets(), "merge"));
-    expect(rules.length).toBeGreaterThan(1);
-    const sites = rules.flatMap((rule) => rule.pattern.split("\n"));
-    expect(new Set(sites).size).toBe(sites.length);
-    for (const rule of rules) {
-      expect(rule.pattern.split("\n").length).toBeLessThanOrEqual(64);
-      expect(rule.note.length).toBeLessThanOrEqual(200);
-    }
+  test("large merged presets reach Rust with every name and site intact", async ({ page }) => {
+    const { rules, names, sites } = await withPresets(page, (lib) => {
+      const presets = lib.allPresets();
+      return {
+        rules: lib.rulesForPresets(presets, "merge"),
+        names: presets.map((item) => lib.presetName(item)).join(", "),
+        sites: [...new Set(presets.flatMap((item) => item.domains))],
+      };
+    });
+    expect(sites.length).toBeGreaterThan(64);
+    expect(names.length).toBeGreaterThan(200);
+    expect(rules).toEqual([{ note: names, pattern: sites.join("\n") }]);
   });
 });
 
 async function openRules(page) {
   const errors = collectErrors(page);
-  await installMockHost(page, { "proxy.rule_add": { id: 9 }, "proxy.rules_add": {} });
+  await installMockHost(page, { "proxy.rule_add": { id: 9 }, "proxy.rules_add": { added: 2 } });
   await page.goto("/pages/proxy.html?theme=dark&lang=en");
   await expect(page.locator(".page-header h1")).toBeVisible();
   await page.locator(".nav-item", { hasText: "Site rules" }).click();
@@ -154,6 +157,7 @@ test("presets are added as a rule of each, noted with their names, through the p
   const batches = await calls(page, "proxy.rules_add");
   expect(batches).toHaveLength(1);
   expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  expect(batches[0].split).toBe(false);
   const added = batches[0].rules;
   expect(added.map((args) => args.note)).toEqual(["YouTube", "Telegram"]);
   expect(added[0]).toMatchObject({ action: "proxy", proxy_id: 8, enabled: true });
@@ -173,6 +177,7 @@ test("presets merged into one rule list each site once", async ({ page }) => {
   const batches = await calls(page, "proxy.rules_add");
   expect(batches).toHaveLength(1);
   expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  expect(batches[0].split).toBe(true);
   const added = batches[0].rules;
   expect(added).toHaveLength(1);
   const sites = added[0].pattern.split("\n");

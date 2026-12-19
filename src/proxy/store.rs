@@ -894,6 +894,73 @@ pub struct RuleInput {
     pub note: String,
 }
 
+const MAX_RULE_NOTE: usize = 200;
+
+/// Built-in presets supply one domain per line. Keep the first occurrence
+/// across chunk boundaries, and leave the normal rule editor's limit intact.
+pub fn split_preset(input: &RuleInput) -> std::result::Result<Vec<RuleInput>, RuleError> {
+    use super::rules::{Pattern, PatternError, MAX_PATTERNS_PER_RULE};
+    let mut seen = std::collections::HashSet::new();
+    let mut sites = Vec::new();
+    for line in input
+        .pattern
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let site = Pattern::parse(line)?.canonical();
+        if seen.insert(site.clone()) {
+            if sites.len() >= MAX_RULES as usize * MAX_PATTERNS_PER_RULE {
+                return Err(RuleError::TooMany);
+            }
+            sites.push(site);
+        }
+    }
+    if sites.is_empty() {
+        return Err(PatternError::Empty.into());
+    }
+    let parts = sites.chunks(MAX_PATTERNS_PER_RULE);
+    let total = parts.len();
+    let name: String = input
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_RULE_NOTE + 1)
+        .collect();
+    Ok(parts
+        .enumerate()
+        .map(|(index, part)| {
+            let suffix = if total > 1 {
+                format!(" ({}/{total})", index + 1)
+            } else {
+                String::new()
+            };
+            // The suffix is ASCII. The label may contain Cyrillic or emoji.
+            let limit = MAX_RULE_NOTE - suffix.len();
+            let note = if let Some((end, _)) = name
+                .char_indices()
+                .nth(limit - 1)
+                .filter(|_| name.chars().count() > limit)
+            {
+                let prefix = &name[..end];
+                let label = prefix.rsplit_once(", ").map_or(prefix, |(whole, _)| whole);
+                format!("{}…{suffix}", label.trim_end())
+            } else {
+                format!("{name}{suffix}")
+            };
+            RuleInput {
+                pattern: part.join("\n"),
+                action: input.action,
+                proxy_id: input.proxy_id,
+                proxy_pool: input.proxy_pool.clone(),
+                enabled: input.enabled,
+                note,
+            }
+        })
+        .collect())
+}
+
 fn enabled_by_default() -> bool {
     true
 }
@@ -980,7 +1047,7 @@ fn validate_rule(
         .trim()
         .chars()
         .filter(|c| !c.is_control())
-        .take(200)
+        .take(MAX_RULE_NOTE)
         .collect();
     Ok(Ok((pattern, proxy_id, proxy_pool, note)))
 }
@@ -1600,6 +1667,31 @@ mod tests {
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn merged_preset_numbers_long_labels_and_keeps_each_site_once() {
+        let mut conn = db();
+        let mut input = rule("", RuleAction::Block, None);
+        input.pattern = (0..98)
+            .map(|i| format!("s{i}.example"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        input.pattern.push_str("\nS0.EXAMPLE");
+        input.note = "Сайт🌐, ".repeat(45);
+        let parts = split_preset(&input).unwrap();
+        insert_rules(&mut conn, &parts).unwrap().unwrap();
+        let rows = list_rules(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.pattern.lines().count(), [64, 34][i]);
+            assert_eq!(row.action, RuleAction::Block);
+            assert!(row.note.chars().count() <= MAX_RULE_NOTE);
+            assert!(row.note.ends_with(&format!("… ({}/2)", i + 1)));
+        }
+        assert_eq!(rows[1].pattern.lines().next(), Some("s64.example"));
+        input.pattern.push_str("\nnot a host");
+        assert!(split_preset(&input).is_err());
     }
 
     #[test]

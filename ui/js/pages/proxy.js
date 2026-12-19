@@ -2670,10 +2670,11 @@ async function presetsDialog() {
     }
     const rules = rulesForPresets(presets, mode, t);
     const target = route.route();
-    await call("proxy.rules_add", {
+    const result = await call("proxy.rules_add", {
+      split: mode === "merge",
       rules: rules.map((rule) => ({ ...rule, ...target, enabled: true })),
     });
-    toast(tn("pm.preset.added", rules.length));
+    toast(tn("pm.preset.added", result.added));
   };
   await dialog({
     title: t("pm.preset.title"),

@@ -1116,6 +1116,8 @@ pub fn handle(
         "proxy.rules_add" => {
             #[derive(Deserialize)]
             struct Batch {
+                #[serde(default)]
+                split: bool,
                 rules: Vec<store::RuleInput>,
             }
             let batch = parse!(Batch);
@@ -1123,8 +1125,16 @@ pub fn handle(
                 return Some(Err(CmdError::invalid("missing rules")));
             }
             mutate(core, responder, move |conn, _| {
-                match store::insert_rules(conn, &batch.rules)? {
-                    Ok(()) => Ok(json!({ "added": batch.rules.len() })),
+                let rules = if batch.split {
+                    let [input] = batch.rules.as_slice() else {
+                        return Err(CmdError::invalid("expected one merged preset"));
+                    };
+                    store::split_preset(input).map_err(|err| invalid(err.code(), err))?
+                } else {
+                    batch.rules
+                };
+                match store::insert_rules(conn, &rules)? {
+                    Ok(()) => Ok(json!({ "added": rules.len() })),
                     Err(err) => Err(invalid(err.code(), err)),
                 }
             })

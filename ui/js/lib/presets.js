@@ -7,11 +7,6 @@
 // Pure data and functions only: the page builds its dialogs from them, and
 // the interface tests check them without a page around.
 
-/** The largest number of sites one rule may list (MAX_PATTERNS_PER_RULE in src/proxy/rules.rs). */
-export const MAX_SITES_PER_RULE = 64;
-/** The longest note of a rule the host keeps. */
-export const MAX_NOTE = 200;
-
 const AI = [
   { id: "chatgpt", name: "ChatGPT", detail: "OpenAI", domains: ["chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "livekit.cloud"] },
   {
@@ -177,36 +172,11 @@ export function mergePresets(presets) {
   return uniqueDomains(presets.flatMap((preset) => preset.domains));
 }
 
-/** Sites split into lists a rule can hold. */
-export function chunkSites(sites, size = MAX_SITES_PER_RULE) {
-  const out = [];
-  for (let at = 0; at < sites.length; at += size) out.push(sites.slice(at, at + size));
-  return out;
-}
-
-/** A note of names, cut to what the host keeps. */
-export function noteOf(names) {
-  const text = names.join(", ");
-  if (text.length <= MAX_NOTE) return text;
-  return text.slice(0, MAX_NOTE - 1).replace(/,?\s*[^,]*$/, "") + "…";
-}
-
-/**
- * The rules to add for the chosen presets.
- *  - "separate": one rule for each preset, noted with its name;
- *  - "merge": one rule with the sites of all of them, without repeats.
- * A list longer than a rule may hold is split over as many rules as needed.
- */
+/** Pass whole groups to Rust, which applies storage limits and numbers parts. */
 export function rulesForPresets(presets, mode, translate) {
   const named = presets.map((preset) => ({ name: presetName(preset, translate), domains: uniqueDomains(preset.domains) }));
-  const groups = mode === "merge" ? (named.length ? [{ name: noteOf(named.map((item) => item.name)), domains: mergePresets(named) }] : []) : named;
-  const rules = [];
-  for (const group of groups) {
-    const parts = chunkSites(group.domains);
-    parts.forEach((part, index) => {
-      const note = parts.length > 1 ? noteOf([`${group.name} (${index + 1}/${parts.length})`]) : group.name;
-      rules.push({ pattern: part.join("\n"), note });
-    });
+  if (mode === "merge" && named.length) {
+    return [{ note: named.map((item) => item.name).join(", "), pattern: mergePresets(named).join("\n") }];
   }
-  return rules;
+  return named.map(({ name, domains }) => ({ note: name, pattern: domains.join("\n") }));
 }
