@@ -526,6 +526,14 @@ html[data-surfaces="on"] .popup {
 .proxy-current .name {
   font-weight: 600;
 }
+/* Imported route names and host names can be a single long word. Keep
+   diagnostics and site-rule help within the switcher's fixed-width bubble. */
+.proxy-current .name,
+.proxy-current .bubble-note,
+.proxy-page,
+.proxy-site .bubble-note {
+  overflow-wrap: anywhere;
+}
 .proxy-list {
   display: flex;
   flex-direction: column;

@@ -731,6 +731,24 @@ test("dragging a tab reorders it", async ({ page }) => {
   expect(move).toEqual({ id: 2, index: 3 });
 });
 
+test("cancelling a tab drag restores its position without changing order", async ({ page }) => {
+  const errors = await open(page);
+  const second = page.locator(".tab").nth(1);
+  const fourth = page.locator(".tab").nth(3);
+  const from = await second.boundingBox();
+  const to = await fourth.boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 8 });
+  await expect(second).toHaveClass(/dragging/);
+  await second.dispatchEvent("pointercancel");
+  await page.mouse.up();
+  await expect(second).not.toHaveClass(/dragging/);
+  await expect(second).not.toHaveAttribute("style", /translate/);
+  expect(await page.evaluate(() => window.__mock.count("tabs.move"))).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("a tab dragged from another window shows where it will be inserted", async ({ page }) => {
   await open(page);
   const second = await page.locator(".tab").nth(1).boundingBox();
@@ -2451,6 +2469,71 @@ test("the toolbar applies incremental tab updates, selection and order without r
   await expect(page.locator(".tab")).toHaveCount(3);
   await expect(page.locator(".tab").last()).toHaveAttribute("aria-label", "New title");
   expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("metadata-only deltas do not read 128 tab bounds, but pin changes still do", async ({ page }) => {
+  const errors = collectErrors(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const tabs = Array.from({ length: 128 }, (_, i) => ({
+    ...snapshot.tabs[0],
+    id: i + 1,
+    title: "Tab " + (i + 1),
+    pinned: false,
+  }));
+  const { tabs: _old, ...base } = snapshot;
+  await installMockHost(page, { "chrome.ready": { ...base, tabs, active: 1, rev: 1 } });
+  await page.goto("/chrome.html");
+  await expect(page.locator(".tab")).toHaveCount(tabs.length);
+  await expect.poll(() => page.evaluate(() => window.__mock.count("tabs.bounds"))).toBeGreaterThan(0);
+
+  const readings = await page.evaluate(async ({ base, tab }) => {
+    const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    await nextFrame();
+    await nextFrame();
+    const readRect = Element.prototype.getBoundingClientRect;
+    let reads = 0;
+    Element.prototype.getBoundingClientRect = function () {
+      if (this.matches("#tabs > .tab")) reads++;
+      return readRect.call(this);
+    };
+    try {
+      const notify = (rev, change) => window.__mock.emit("state", {
+        ...base, active: 1, rev, tab_changes: [{ ...tab, ...change }],
+      });
+      notify(2, { title: "Заголовок изменён", loading: true });
+      await nextFrame();
+      await nextFrame();
+      const metadata = reads;
+      const label = document.querySelector(".tab").getAttribute("aria-label");
+      const spinner = !!document.querySelector(".tab:first-child .spinner");
+      const first = document.querySelector(".tab");
+      first.querySelector(".tab-icon").dispatchEvent(new TransitionEvent("transitionend", {
+        bubbles: true, propertyName: "transform",
+      }));
+      first.dispatchEvent(new AnimationEvent("animationend", {
+        bubbles: true, animationName: "tab-accent-in", pseudoElement: "::after",
+      }));
+      await nextFrame();
+      await nextFrame();
+      const cosmetic = reads - metadata;
+      notify(3, { title: "Заголовок изменён", loading: true, pinned: true });
+      await nextFrame();
+      await nextFrame();
+      return { metadata, cosmetic, label, spinner, pin: reads - metadata - cosmetic };
+    } finally {
+      Element.prototype.getBoundingClientRect = readRect;
+    }
+  }, { base, tab: tabs[0] });
+  expect(readings.metadata).toBe(0);
+  expect(readings.cosmetic).toBe(0);
+  expect(readings.label).toBe("Заголовок изменён");
+  expect(readings.spinner).toBe(true);
+  expect(readings.pin).toBeGreaterThanOrEqual(tabs.length);
+  const first = page.locator(".tab").first();
+  await expect(first).toHaveAttribute("aria-label", "Заголовок изменён");
+  await expect(first).toHaveClass(/pinned/);
+  await expect(first.locator(".spinner")).toBeVisible();
   expect(errors).toEqual([]);
 });
 

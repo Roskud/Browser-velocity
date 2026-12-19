@@ -166,10 +166,10 @@ function itemRow(item) {
     h(
       "div.row-actions.always",
       item.state === "in_progress" && !finalizing(item)
-        ? h("button.icon-btn", { title: t("dl.pause"), onclick: () => act("downloads.pause", item.id) }, icon("pause"))
+        ? h("button.icon-btn", { title: t("dl.pause"), attrs: { "data-action": "pause-resume" }, onclick: () => act("downloads.pause", item.id) }, icon("pause"))
         : null,
       item.state === "paused"
-        ? h("button.icon-btn", { title: t("dl.resume"), onclick: () => act("downloads.resume", item.id) }, icon("play"))
+        ? h("button.icon-btn", { title: t("dl.resume"), attrs: { "data-action": "pause-resume" }, onclick: () => act("downloads.resume", item.id) }, icon("play"))
         : null,
       active ? h("button.icon-btn", { title: t("common.cancel"), onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
       done ? h("button.icon-btn", { title: t("dl.show"), onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
@@ -209,7 +209,7 @@ function shapeOf(item) {
   return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item), finalizing(item)].join("|");
 }
 
-function rowFor(item) {
+function rowFor(item, focus) {
   const shape = shapeOf(item);
   const known = rows.get(item.id);
   if (known && known.shape === shape) {
@@ -221,6 +221,9 @@ function rowFor(item) {
     return known.node;
   }
   const node = itemRow(item);
+  if (focus.before && known?.node.contains(focus.before)) {
+    focus.after = node.querySelector('[data-action="pause-resume"]');
+  }
   rows.set(item.id, {
     shape, node,
     bar: node.querySelector(".bar"),
@@ -237,11 +240,14 @@ function render() {
       query ? emptySearch(t("dl.no_match"), search, applySearch) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
-    const nodes = items.map(rowFor);
+    const active = document.activeElement;
+    const focus = { before: active?.matches('[data-action="pause-resume"]') ? active : null, after: null };
+    const nodes = items.map(item => rowFor(item, focus));
     // Compare node identities directly. Progress updates need no second
     // serialization of the entire list of paths and URLs.
     if (nodes.length !== list.childElementCount || nodes.some((node, i) => node !== list.children[i])) {
       reconcileDownloads(list, nodes);
+      focus.after?.focus({ preventScroll: true });
       const present = new Set(items.map((item) => item.id));
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
     }

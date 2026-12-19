@@ -233,7 +233,7 @@ function focusedControl(container) {
  * row that has the focus (reached with Tab, or given it after a question
  * or a removal), which takes Enter as a button does.
  */
-function enableRowKeys(container, selector) {
+function enableRowKeys(container, selector, { focusRows = false } = {}) {
   const unselect = () => {
     for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
   };
@@ -247,7 +247,7 @@ function enableRowKeys(container, selector) {
     const lit = list.findIndex((row) => row.classList.contains("selected"));
     const control = focusedControl(container);
     if (event.key === "Enter") {
-      if (lit < 0 || (control && control !== list[lit])) return;
+      if (focusRows || lit < 0 || (control && control !== list[lit])) return;
       event.preventDefault();
       list[lit].click();
       return;
@@ -264,11 +264,13 @@ function enableRowKeys(container, selector) {
             : index <= 0
               ? list.length - 1
               : index - 1;
-    // A button keeps no focus the arrows have moved away from; a field
-    // keeps it, for what is typed next.
-    if (control && control.matches("button, a[href]")) control.blur();
+    // Dynamic menus can keep focus on a field while rows change. The
+    // static page menu has only actions: focus the selected button so
+    // assistive technology announces it and Tab continues from it.
+    if (!focusRows && control && control.matches("button, a[href]")) control.blur();
     unselect();
     list[next].classList.add("selected");
+    if (focusRows) list[next].focus({ preventScroll: true });
     list[next].scrollIntoView({ block: "nearest" });
   };
   const moved = (event) => {
@@ -668,9 +670,12 @@ const views = {
   selection(data) {
     const text = String(data.text || "").trim();
     if (!text) return null;
+    const mine = current;
+    let translating = false;
     const locale = lang;
     const answer = h("div.sel-answer");
     const say = (content, kind) => {
+      if (current !== mine) return;
       mount(answer, content);
       answer.className = "sel-answer" + (kind ? " " + kind : "");
       reportSize();
@@ -749,24 +754,36 @@ const views = {
       chips.length ? h("span.sel-sep") : null,
       action("sel-copy", "copy", t("sel.copy"), () => {
         call("selection.copy", { text })
-          .then(() => close("done"))
+          .then(() => {
+            if (current === mine) close("done");
+          })
           .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
       }),
       action("sel-search", "search", t("sel.search", { engine: data.engine || "" }), () => send("selection.search", { text })),
-      action("sel-translate", "globe", t("sel.translate"), () => {
-        say(h("span.sel-wait", h("span.spinner"), h("span", { text: t("sel.translating") })));
-        call("selection.translate", { text })
-          .then((result) =>
-            say(
-              h(
-                "div.sel-translation",
-                h("div.sel-translation-text", { text: result.text }),
-                result.truncated ? h("div.hint", { text: t("sel.translation_partial") }) : null,
-                h("button.btn.ghost.sel-small", { attrs: { "data-action": "sel-copy-translation" }, onclick: () => copyValue(result.text) }, icon("copy"), h("span", { text: t("sel.copy") }))
-              )
+      action("sel-translate", "globe", t("sel.translate"), async (event) => {
+        if (current !== mine || translating) return;
+        const button = event.currentTarget;
+        translating = true;
+        // Keep keyboard focus while suppressing repeated activations.
+        button.setAttribute("aria-disabled", "true");
+        try {
+          say(h("span.sel-wait", h("span.spinner"), h("span", { text: t("sel.translating") })));
+          const result = await call("selection.translate", { text });
+          if (current !== mine) return;
+          say(
+            h(
+              "div.sel-translation",
+              h("div.sel-translation-text", { text: result.text }),
+              result.truncated ? h("div.hint", { text: t("sel.translation_partial") }) : null,
+              h("button.btn.ghost.sel-small", { attrs: { "data-action": "sel-copy-translation" }, onclick: () => copyValue(result.text) }, icon("copy"), h("span", { text: t("sel.copy") }))
             )
-          )
-          .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
+          );
+        } catch (error) {
+          if (current === mine) say(h("span", { text: errorWords(error) }), "bad");
+        } finally {
+          translating = false;
+          button.removeAttribute("aria-disabled");
+        }
       }),
       action("sel-note", "bookmark", t("sel.note"), () => {
         call("selection.note", { text })
@@ -1174,6 +1191,7 @@ const views = {
         selectOption(event.key === "Home" ? 0 : found.length - 1);
       } else if (event.key === "Enter") {
         event.preventDefault();
+        if (event.repeat) return;
         pick(found[selected], event);
       } else if (
         event.key === "Delete" &&
@@ -1203,9 +1221,11 @@ const views = {
   // row that leads back; `skip` leaves out the first bookmarks (those that
   // fit on the bookmarks bar).
   async bookmark_folder(data) {
+    const mine = current;
     const box = h("div.menu.bm-menu", { attrs: { role: "menu" } });
-    const trail = []; // the folders entered from the first one
+    let trail = []; // the folders in the currently shown path
     let shown = false;
+    let loading = false;
     const row = (item) => {
       const button = h(
         "button.menu-item",
@@ -1215,20 +1235,41 @@ const views = {
         item.is_folder ? icon("chevron-right", "into") : null
       );
       button.addEventListener("click", (event) => {
+        if (loading) return;
         if (item.is_folder) {
-          trail.push({ id: item.id, title: item.title });
-          show(item.id, 0);
+          show(item.id, 0, [...trail, { id: item.id, title: item.title }]);
         } else {
           openPage(item.url, event.ctrlKey ? "background" : "current");
         }
       });
       button.addEventListener("auxclick", (event) => {
-        if (event.button === 1 && !item.is_folder) openPage(item.url, "background");
+        if (!loading && event.button === 1 && !item.is_folder) openPage(item.url, "background");
       });
       return button;
     };
-    const show = async (id, skip) => {
-      const children = (await call("bookmarks.children", { id })).slice(skip);
+    const show = async (id, skip, nextTrail) => {
+      if (loading || current !== mine) return;
+      loading = true;
+      box.setAttribute("aria-busy", "true");
+      try {
+        const children = (await call("bookmarks.children", { id })).slice(skip);
+        if (current !== mine) return;
+        // A rapid second Enter still addresses the old rows. Commit the
+        // new path only when its folder and rows are ready together.
+        trail = nextTrail;
+        draw(children);
+      } catch (error) {
+        if (current !== mine) return;
+        if (!shown) throw error;
+        box.querySelector(".bm-navigation-error")?.remove();
+        box.append(h("div.empty.bm-navigation-error", { attrs: { role: "status" }, text: errorWords(error) }));
+        reportSize();
+      } finally {
+        loading = false;
+        box.removeAttribute("aria-busy");
+      }
+    };
+    const draw = (children) => {
       const rows = [];
       if (trail.length) {
         const back = h(
@@ -1238,9 +1279,9 @@ const views = {
           h("span.label", { text: trail[trail.length - 1].title || t("bookmark.folder") })
         );
         back.addEventListener("click", () => {
-          trail.pop();
-          const parent = trail[trail.length - 1];
-          show(parent ? parent.id : data.id, parent ? 0 : data.skip || 0);
+          const nextTrail = trail.slice(0, -1);
+          const parent = nextTrail[nextTrail.length - 1];
+          show(parent ? parent.id : data.id, parent ? 0 : data.skip || 0, nextTrail);
         });
         rows.push(back, h("div.menu-sep"));
       }
@@ -1249,13 +1290,14 @@ const views = {
       mount(box, rows);
       if (shown) reportSize();
     };
-    await show(data.id, data.skip || 0);
+    await show(data.id, data.skip || 0, []);
     shown = true;
     return box;
   },
 
   // The menu of one bookmark of the bookmarks bar.
   async bookmark_menu(data) {
+    const mine = current;
     const item = await call("bookmarks.item", { id: data.id }).catch(() => null);
     if (!item) return null;
     const manage = { icon: "bookmark", label: t("bookmarks.manage"), action: () => openPage("velocity://bookmarks") };
@@ -1273,6 +1315,9 @@ const views = {
         label: t("bookmarks.edit"),
         action: async () => {
           const folders = await call("bookmarks.folders");
+          // The shared popup may have been dismissed or opened for another
+          // menu while this editor was waiting for its folder list.
+          if (current !== mine) return;
           mount(popup, bookmarkEditor(item, folders, false));
           reportSize();
         },
@@ -2337,6 +2382,9 @@ const views = {
         navigator.clipboard
           ?.readText()
           .then((clip) => {
+            // A delayed clipboard response must not navigate or close a
+            // different popup that has since replaced this address bar.
+            if (current !== owner) return;
             const pasted = (clip || "").trim();
             if (!pasted) return;
             send("nav.go", { input: pasted, disposition: "current", typed: true });
@@ -2454,7 +2502,9 @@ on("overlay.show", async (payload) => {
   Promise.allSettled(entrance.map((animation) => animation.finished)).then(() => {
     if (mine === generation) popup.classList.remove("entering");
   });
-  if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) enableRowKeys(popup, ".menu-item");
+  if (!current.fill && ROW_KEY_KINDS.has(payload.kind)) {
+    enableRowKeys(popup, ".menu-item", { focusRows: payload.kind === "page_menu" });
+  }
   reportSize();
 });
 

@@ -246,6 +246,42 @@ test("plain text gets the actions only: copy closes the bar, search, translate a
   expect(errors).toEqual([]);
 });
 
+test("a delayed copy cannot close a newer selection", async ({ page }) => {
+  const errors = await openPopup(page, "selection", { text: "First" }, { "selection.copy": null });
+  await page.evaluate(async () => {
+    document.querySelector('[data-action="sel-copy"]').click();
+    window.__mock.emit("overlay.show", {
+      kind: "selection", generation: 8, data: { text: "Second" },
+      max_width: 900, max_height: 600, anchor_width: 640,
+    });
+    // The mock's reply is already queued before this timer is registered.
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  expect(await page.evaluate(() => window.__mock.count("selection.copy"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("the selection translate button makes one pending request without losing focus", async ({ page }) => {
+  await openPopup(page, "selection", { text: "Bonjour" }, {
+    "selection.translate": { __delay: 200, __data: { text: "Hello" } },
+  });
+  const button = page.locator('[data-action="sel-translate"]');
+  const pending = await button.evaluate((element) => {
+    element.focus();
+    element.click();
+    element.click();
+    return {
+      calls: window.__mock.count("selection.translate"),
+      keepsFocus: document.activeElement === element,
+      unavailable: element.getAttribute("aria-disabled"),
+    };
+  });
+  expect(pending).toEqual({ calls: 1, keepsFocus: true, unavailable: "true" });
+  await expect(page.locator(".sel-translation-text")).toHaveText("Hello");
+  await expect(button).toBeEnabled();
+});
+
 test("a translation that failed is said in words", async ({ page }) => {
   await openPopup(page, "selection", { text: "Hallo" }, { "selection.translate": { __error: { code: "unreachable", message: "x" } } });
   await page.locator('[data-action="sel-translate"]').click();

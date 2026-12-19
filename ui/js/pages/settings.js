@@ -105,10 +105,9 @@ placeSearch();
 function showSection(id, fromAddress) {
   current = id;
   nav.select(id);
-  if (query) {
-    searchInput.value = "";
-    query = "";
-  }
+  // Clear the field even if the debounced input has not set query yet.
+  searchInput.value = "";
+  query = "";
   if (!fromAddress) {
     const hash = id === "general" ? "" : `#${id}`;
     if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname + location.search);

@@ -733,6 +733,20 @@ test("downloads: moving the system clock back does not freeze progress", async (
   expect(errors).toEqual([]);
 });
 
+test("downloads: focus follows Pause and Resume on the same transfer", async ({ page }) => {
+  const errors = await open(page, "downloads");
+  const transfer = page.locator(".list-item.download").first();
+  await transfer.getByTitle("Pause").focus();
+  for (const [state, title] of [["paused", "Resume"], ["in_progress", "Pause"]]) {
+    await page.evaluate((next) => {
+      window.__mock.fixtures["downloads.list"][0].state = next;
+      window.__mock.emit("downloads.changed", {});
+    }, state);
+    await expect(transfer.getByTitle(title)).toBeFocused();
+  }
+  expect(errors).toEqual([]);
+});
+
 test("downloads: finalizing a file preserves focus on the other file", async ({ page }) => {
   const errors = await open(page, "downloads");
   const transfer = page.locator(".list-item.download.in_progress");

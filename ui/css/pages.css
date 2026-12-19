@@ -22,6 +22,10 @@ body.page {
   background: linear-gradient(155deg, var(--menu-glint), transparent 185px), var(--bg-1);
   overflow-y: auto;
 }
+/* Scroll the sidebar in a short window instead of compressing its controls. */
+.sidebar > * {
+  flex-shrink: 0;
+}
 .sidebar-title {
   display: flex;
   align-items: flex-start;
@@ -714,6 +718,8 @@ html[data-animations="off"] .bar.indeterminate > span {
   width: min(680px, 100%);
 }
 .dialog-head {
+  /* Imported proxy and extension names can be a single long word. */
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 10px;

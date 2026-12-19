@@ -219,6 +219,36 @@ function internalIcon(url) {
   );
 }
 
+function renderTabContents(node, tab) {
+  const active = tab.id === state.active;
+  const cls = tabClasses(tab, active) + (tabTransitions.has(node) ? " settling" : "");
+  if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
+  const selected = String(active);
+  if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
+  // Roving tabindex: only the active tab is in the Tab order, like
+  // segmented() in lib/page.js - arrow keys move within the strip.
+  const index = active ? "0" : "-1";
+  if (node.getAttribute("tabindex") !== index) node.setAttribute("tabindex", index);
+  const title = tab.title || tab.url || t("chrome.new_tab");
+  if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
+  // The card says what the tab is (see tabCardWanted); no system tooltip
+  // under it. Screen readers have the title.
+  if (node.getAttribute("aria-label") !== title) node.setAttribute("aria-label", title);
+  renderTabIcon(node, tab);
+
+  const audio = node.parts.audio;
+  const showAudio = tab.audible || tab.muted;
+  audio.classList.toggle("hidden", !showAudio);
+  if (showAudio) {
+    const muted = tab.muted ? "1" : "0";
+    if (audio.dataset.muted !== muted) {
+      audio.dataset.muted = muted;
+      audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
+      mount(audio, icon(tab.muted ? "volume-off" : "volume"));
+    }
+  }
+}
+
 function renderTabs() {
   let flip = settling;
   settling = null;
@@ -256,38 +286,13 @@ function renderTabs() {
           node.removeEventListener("animationcancel", opened);
           fitTabScroll();
           if (state && state.active === tab.id) revealActiveTab();
+          reportTabBounds();
         };
         node.addEventListener("animationend", opened);
         node.addEventListener("animationcancel", opened);
       }
     }
-    const active = tab.id === state.active;
-    const cls = tabClasses(tab, active) + (tabTransitions.has(node) ? " settling" : "");
-    if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
-    const selected = String(active);
-    if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
-    // Roving tabindex: only the active tab is in the Tab order, like
-    // segmented() in lib/page.js - arrow keys move within the strip.
-    const index = active ? "0" : "-1";
-    if (node.getAttribute("tabindex") !== index) node.setAttribute("tabindex", index);
-    const title = tab.title || tab.url || t("chrome.new_tab");
-    if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
-    // The card says what the tab is (see tabCardWanted); no system tooltip
-    // under it. Screen readers have the title.
-    if (node.getAttribute("aria-label") !== title) node.setAttribute("aria-label", title);
-    renderTabIcon(node, tab);
-
-    const audio = node.parts.audio;
-    const showAudio = tab.audible || tab.muted;
-    audio.classList.toggle("hidden", !showAudio);
-    if (showAudio) {
-      const muted = tab.muted ? "1" : "0";
-      if (audio.dataset.muted !== muted) {
-        audio.dataset.muted = muted;
-        audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
-        mount(audio, icon(tab.muted ? "volume-off" : "volume"));
-      }
-    }
+    renderTabContents(node, tab);
 
     // Keep DOM order equal to the model order with minimal moves; a tab
     // closing out stays where it was until it is gone.
@@ -345,6 +350,7 @@ function animateCloseLayout({ rects }) {
       if (!closeMoves.size) {
         els.tabs.classList.remove("close-glide");
         fitTabScroll();
+        reportTabBounds();
       }
     };
     animation.finished.then(finish, finish);
@@ -382,6 +388,7 @@ function closeOut(node, before) {
   const gone = () => {
     node.remove();
     fitTabScroll();
+    reportTabBounds();
   };
   const exit = node.getAnimations().find((animation) => animation.animationName === "tab-close");
   if (exit) exit.finished.then(gone, gone);
@@ -645,6 +652,7 @@ function holdTabsForSettling(nodes) {
     if (settling !== held) return;
     settling = null;
     for (const node of held.keys()) node.style.transform = "";
+    reportTabBounds();
   }, 500);
 }
 
@@ -681,6 +689,7 @@ function settleTabs(from) {
       if (tabTransitions.get(node) !== move) return;
       tabTransitions.delete(node);
       node.classList.remove("settling");
+      if (move) reportTabBounds();
     };
     if (move) move.finished.then(done, done);
     else done();
@@ -718,7 +727,8 @@ function endTabPointer(event) {
   const away = detached && event && event.type === "pointerup";
   // Dropped at another place: the tabs stay where they are shown until the
   // host's new order comes, then glide into it (settleTabs).
-  const reordering = !detached && moved && from !== to && tabMotionOn();
+  const reorder = event?.type === "pointerup" && !detached && moved && from !== to;
+  const reordering = reorder && tabMotionOn();
   if (reordering) holdTabsForSettling(siblings);
   for (const other of siblings) {
     if (away && other === node) continue;
@@ -726,6 +736,7 @@ function endTabPointer(event) {
     if (!reordering) other.style.transform = "";
   }
   drag = null;
+  if (moved && !reordering) reportTabBounds();
   if (detached) send("tabs.drag_card", { id: null });
   if (ghost) {
     // The copy melts away where it was let go while the tab's window opens.
@@ -739,13 +750,14 @@ function endTabPointer(event) {
       if (!node.isConnected || node.classList.contains("leaving")) return;
       node.classList.remove("torn-off", "dragging");
       node.style.transform = "";
+      reportTabBounds();
     }, 1500);
     // Dropped off the strip: the host puts it where it was dropped - onto
     // another window's tabs, or into a new window there.
     send("tabs.detach", { id, x: event.screenX, y: event.screenY });
     return;
   }
-  if (moved && from !== to && state) {
+  if (reorder && state) {
     const pinnedCount = state.tabs.filter((tab) => tab.pinned).length;
     const base = node.classList.contains("pinned") ? 0 : pinnedCount;
     send("tabs.move", { id, index: base + to });
@@ -1579,7 +1591,7 @@ function renderPopupState(kind) {
   expandedButton = next;
 }
 
-function render(updateStrip) {
+function render(updateStrip, changedTabs) {
   if (!state) return;
   root.dataset.maximized = state.window.maximized ? "1" : "0";
   root.dataset.fullscreen = state.window.fullscreen ? "1" : "0";
@@ -1593,9 +1605,11 @@ function render(updateStrip) {
   }
   setIcon($("#wc-max"), state.window.maximized ? "win-restore" : "win-maximize");
   $("#wc-max").title = t(state.window.maximized ? "window.restore" : "window.maximize");
-  if (updateStrip || settling || drag) {
+  if (updateStrip || settling || drag || (changedTabs && closeMoves.size)) {
     renderTabs();
     reportTabBounds();
+  } else if (changedTabs) {
+    for (const [node, tab] of changedTabs) renderTabContents(node, tab);
   }
   renderToolbar();
   renderPopupState(state.overlay);
@@ -1788,10 +1802,17 @@ function wire() {
     reportLayout();
     reportTabBounds();
   }).observe(els.chrome);
-  // The tabs scrolled, or one opened out or closed: they stand elsewhere.
+  // Scroll and direct tab transforms can move drop targets. An icon or
+  // accent animation cannot; opening and closing report on completion.
   els.tabs.addEventListener("scroll", reportTabBounds, { passive: true });
-  els.tabs.addEventListener("transitionend", reportTabBounds);
-  els.tabs.addEventListener("animationend", reportTabBounds);
+  els.tabs.addEventListener("transitionend", (event) => {
+    if (
+      event.propertyName === "transform" &&
+      !event.pseudoElement &&
+      event.target.parentElement === els.tabs &&
+      event.target.classList.contains("tab")
+    ) reportTabBounds();
+  });
   // A wider or narrower window fits a different number of bookmarks.
   new ResizeObserver(() => {
     fitBookmarks();
@@ -1816,12 +1837,16 @@ function receiveState(snapshot, baseline = false) {
   // Even a full array may omit bookmarks from an earlier revision.
   if (!baseline && state && snapshot.rev > state.rev + 1) return requestSnapshot();
   let updateStrip = true;
+  let changedTabs;
   if (!full) {
     if (!state || snapshot.rev !== state.rev + 1 || !Array.isArray(snapshot.tab_changes)) {
       requestSnapshot();
       return;
     }
     const { tab_changes: changes, tab_order: order } = snapshot;
+    const shellChanged = snapshot.active !== state.active ||
+      snapshot.window.fullscreen !== state.window.fullscreen ||
+      snapshot.window.maximized !== state.window.maximized;
     if (order) {
       const byId = new Map(state.tabs.map(tab => [tab.id, tab]));
       for (const tab of changes) byId.set(tab.id, tab);
@@ -1829,22 +1854,31 @@ function receiveState(snapshot, baseline = false) {
       if (snapshot.tabs.some(tab => !tab)) return requestSnapshot();
     } else if (changes.length) {
       const edits = new Map(changes.map(tab => [tab.id, tab]));
+      // Tab contents are inline-size-contained; changing a title, icon or
+      // audio button cannot move siblings. Pin changes can, as can an
+      // activation (scroll) or a window mode change.
+      updateStrip = shellChanged || !tabsShown;
+      changedTabs = [];
       snapshot.tabs = state.tabs.map(tab => {
         const edit = edits.get(tab.id);
+        if (!edit) return tab;
         edits.delete(tab.id);
-        return edit || tab;
+        if (!updateStrip) {
+          const node = tabNodes.get(tab.id);
+          if (node?.isConnected && tab.pinned === edit.pinned) changedTabs.push([node, edit]);
+          else updateStrip = true;
+        }
+        return edit;
       });
       if (edits.size) return requestSnapshot();
     } else {
       snapshot.tabs = state.tabs;
-      updateStrip = snapshot.active !== state.active ||
-        snapshot.window.fullscreen !== state.window.fullscreen ||
-        snapshot.window.maximized !== state.window.maximized;
+      updateStrip = shellChanged;
     }
   }
   takeBookmarks(snapshot);
   state = snapshot;
-  render(updateStrip);
+  render(updateStrip, changedTabs);
 }
 
 async function requestSnapshot() {

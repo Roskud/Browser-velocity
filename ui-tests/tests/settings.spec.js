@@ -54,6 +54,23 @@ const nav = (page, id) => page.locator(".nav-item", { hasText: NAV[id] });
 const found = (page) => page.locator(".content .row").evaluateAll((rows) => rows.map((row) => (row.querySelector(".label, .about-name") || row).textContent.trim()));
 
 test.describe("search", () => {
+  test("switching sections discards input before the search debounce", async ({ page }) => {
+    const errors = await open(page);
+    const search = page.locator('[data-action="search"]');
+    // Keep input and section activation in one task, before the timer.
+    await nav(page, "downloads").evaluate((button) => {
+      const field = document.querySelector('[data-action="search"]');
+      field.value = "тема";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      button.focus();
+      button.click();
+    });
+    await expect(search).toHaveValue("");
+    await expect(page.locator(".page-header h1")).toHaveText("Загрузки");
+    await expect(nav(page, "downloads")).toBeFocused();
+    expect(errors).toEqual([]);
+  });
+
   test("finds the words people type, in any form, and the sections by their names", async ({ page }) => {
     const errors = await open(page);
     const search = page.locator('[data-action="search"]');

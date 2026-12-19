@@ -873,6 +873,42 @@ test("a folder of bookmarks can be driven with the keyboard, also once a folder 
   expect(errors).toEqual([]);
 });
 
+test("repeated Enter while loading a bookmark folder still leaves one step back", async ({ page }) => {
+  const parentRows = [{ id: 30, title: "Projects", url: null, is_folder: true }];
+  const folderRows = [{ id: 20, title: "Tracker", url: "https://tracker.example/", is_folder: false }];
+  const errors = await openPopup(page, "bookmark_folder", { id: 11 }, { "bookmarks.children": parentRows });
+  await page.evaluate((folderRows) => {
+    const post = window.ipc.postMessage;
+    window.__folderReplies = [];
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd !== "bookmarks.children" || message.args.id !== 30) return post(text);
+      window.__folderReplies.push(() => window["__vb_" + message.t]({
+        id: message.id, ok: true, data: folderRows,
+      }));
+    };
+  }, folderRows);
+
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  const requests = await page.evaluate(() => {
+    const replies = window.__folderReplies.splice(0);
+    replies.forEach((reply) => reply());
+    return replies.length;
+  });
+  expect(requests).toBe(1);
+
+  await expect(page.locator(".bm-back")).toHaveText("Projects");
+  await expect(page.getByText("Tracker", { exact: true })).toBeVisible();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".bm-back")).toHaveCount(0);
+  await expect(page.getByText("Projects", { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 11 });
+  expect(errors).toEqual([]);
+});
+
 test("the arrows are left to the fields once a bookmark's menu turns into its editor", async ({ page }) => {
   await openPopup(page, "bookmark_menu", { id: 20 });
   await page.keyboard.press("ArrowDown");
@@ -926,6 +962,32 @@ test("the menu of a bookmark opens, edits and removes it", async ({ page }) => {
   await page.locator(".bubble select.select").selectOption("2");
   await page.getByText("Done").click();
   expect(await last("bookmarks.update")).toEqual({ id: 20, title: "Bug tracker", parent_id: 2 });
+  expect(errors).toEqual([]);
+});
+
+test("a delayed bookmark editor cannot replace a newer menu", async ({ page }) => {
+  const errors = await openPopup(page, "bookmark_menu", { id: 20 });
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      const message = JSON.parse(text);
+      if (message.cmd !== "bookmarks.folders") return post(text);
+      window.__replyToBookmarkEditor = () => window["__vb_" + message.t]({
+        id: message.id, ok: true, data: window.__mock.fixtures["bookmarks.folders"],
+      });
+    };
+  });
+  await page.getByText("Edit…").click();
+  await expect.poll(() => page.evaluate(() => typeof window.__replyToBookmarkEditor)).toBe("function");
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "main_menu", data: {}, generation: 18, max_width: 360, max_height: 180, anchor_width: 0,
+  }));
+  const mainMenu = page.locator(".main-menu");
+  await expect(mainMenu).toBeVisible();
+
+  await page.evaluate(() => window.__replyToBookmarkEditor());
+  await expect(mainMenu).toBeVisible();
+  await expect(page.locator(".bubble input.input")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -1319,6 +1381,37 @@ test("the shield's switch shows what the host did, not what was asked", async ({
   expect(await drawnIcon(title)).toEqual(checked);
   // The host's English stays in the console.
   await expect(page.locator(".bubble")).not.toContainText("no site to change");
+  expect(errors).toEqual([]);
+});
+
+test("page menu: arrows focus and reveal commands in a short popup", async ({ page }) => {
+  const requestId = 76;
+  const items = Array.from({ length: 10 }, (_, index) => ({
+    kind: "item", id: 33000 + index, label: `Command ${index + 1}`, enabled: index !== 1,
+  }));
+  const data = { request_id: requestId, items };
+  const errors = await openPopup(page, "page_menu", data, {}, "ru");
+  await page.evaluate((data) => window.__mock.emit("overlay.show", {
+    kind: "page_menu", data, generation: 18, max_width: 250, max_height: 140, anchor_width: 0,
+  }), data);
+  const size = () => page.evaluate(() => window.__mock.last("overlay.resize"));
+  await expect.poll(async () => (await size())?.generation).toBe(18);
+  const { width, height } = await size();
+  await page.setViewportSize({ width, height });
+
+  const row = (index) => page.getByRole("menuitem", { name: `Command ${index}`, exact: true });
+  await page.keyboard.press("Home");
+  await expect(row(1)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(row(3)).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(row(10)).toBeFocused();
+  await expect(row(10)).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Shift+Tab");
+  await expect(row(9)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("contextmenu.select")))
+    .toEqual({ request_id: requestId, id: 33008 });
   expect(errors).toEqual([]);
 });
 
@@ -2750,6 +2843,23 @@ test("tab search keeps readable rows and reuses buttons across filtering and his
   expect(errors).toEqual([]);
 });
 
+test("holding Enter in tab search opens a history result only once", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { tabs: [], closed: [] },
+    "history.query": [{ title: "Notes", url: "https://notes.example/" }],
+  });
+  const input = page.getByRole("combobox");
+  await input.fill("notes");
+  await expect(page.getByRole("option")).toContainText("Notes");
+  await expect(input).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  expect(await page.evaluate(() => window.__mock.count("tabs.open"))).toBe(1);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
 test("holding Delete in tab search closes only one tab per press", async ({ page }) => {
   await openPopup(page, "tab_search");
   await expect(page.getByRole("combobox")).toBeFocused();
@@ -2786,6 +2896,28 @@ test("editing a selected suggestion makes Enter use the new text immediately", a
   await input.press("Enter");
   expect(await page.evaluate(() => window.__mock.last("nav.go").input)).toBe("fresh query");
   await expect(input).toHaveAttribute("aria-expanded", "false");
+  expect(errors).toEqual([]);
+});
+
+test("a delayed Paste and Go cannot navigate from a replaced address bar", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "" });
+  await page.evaluate(() => {
+    navigator.clipboard.readText = () => new Promise(resolve => {
+      window.__finishClipboardRead = resolve;
+    });
+  });
+  const input = page.locator(".palette-input");
+  await input.press("Control+Shift+KeyL");
+  await page.evaluate(async () => {
+    window.__mock.emit("overlay.show", {
+      kind: "omnibox", data: { text: "replacement" }, generation: 8,
+    });
+    window.__finishClipboardRead("https://old-address.invalid/");
+    await Promise.resolve();
+  });
+  await expect(input).toHaveValue("replacement");
+  expect(await page.evaluate(() => window.__mock.count("nav.go"))).toBe(0);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
   expect(errors).toEqual([]);
 });
 
