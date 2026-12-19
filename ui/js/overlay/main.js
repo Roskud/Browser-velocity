@@ -1024,12 +1024,28 @@ const views = {
     const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": label } });
     let openEntries = tabs.map((tab) => ({ kind: "open", tab }));
     const closedEntries = closed.map((tab, nth) => ({ kind: "closed", tab, nth }));
-    let historyEntries = [];
+    let savedEntries = [];
     let found = [];
     let options = [];
     let selected = 0;
     let shown = false;
     let querying = false;
+    let scope = "all";
+    const scopes = h("div.search-scopes", { attrs: { role: "group", "aria-label": t("tab_search.scope") } });
+    if (!isPrivate) {
+      for (const [value, key] of [["all", "tab_search.all"], ["tabs", "set.tabs"], ["bookmarks", "menu.bookmarks"], ["history", "menu.history"]]) {
+        scopes.append(h("button.search-scope", {
+          text: t(key), dataset: { scope: value }, attrs: { "aria-pressed": String(value === scope) },
+          onclick: () => {
+            input.focus();
+            if (value === scope) return;
+            scope = value;
+            for (const button of scopes.children) button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
+            resetResults();
+          },
+        }));
+      }
+    }
     const pick = (entry, event) => {
       if (!entry) return;
       if (entry.kind === "open") {
@@ -1057,7 +1073,7 @@ const views = {
     };
     const row = (entry) => {
       if (buttons.has(entry)) return buttons.get(entry);
-      const data = entry.kind === "history" ? entry.item : entry.tab;
+      const data = entry.item || entry.tab;
       const isCurrent = entry.kind === "open" && data.id !== undefined && data.id === active;
       const hintText = isCurrent ? t("tab_search.current") : data.host || (data.title && data.url ? domain(data.url) : "");
       const lead =
@@ -1065,7 +1081,7 @@ const views = {
           ? favicon(null, data.title || data.url)
           : entry.kind === "closed"
             ? icon("history")
-            : favicon(data.favicon, data.title || data.url);
+            : entry.kind === "bookmark" ? icon("bookmark") : favicon(data.favicon, data.title || data.url);
       const button = h(
         "button.menu-item",
         {
@@ -1077,7 +1093,7 @@ const views = {
         hintText ? h("span.hint", { text: hintText }) : null
       );
       button.addEventListener("click", (event) => pick(entry, event));
-      if (entry.kind === "history") {
+      if (entry.item) {
         button.addEventListener("auxclick", (event) => {
           if (event.button === 1) openPage(entry.item.url, "background");
         });
@@ -1097,19 +1113,20 @@ const views = {
       input.setAttribute("aria-activedescendant", next.id);
       next.scrollIntoView({ block: "nearest" });
     };
-    const draw = (appendHistory = false) => {
+    const draw = (appendSaved = false) => {
       const words = searchWords(input.value);
       // The host ranks and limits history before attaching icons.
       // A late history reply only extends the local results. Keep their DOM
       // and the user's scroll position, even when selection is off screen.
-      const start = appendHistory ? found.length : 0;
+      const start = appendSaved ? found.length : 0;
       if (start) {
-        if (!historyEntries.length) return;
-        found.push(...historyEntries);
+        if (!savedEntries.length) return;
+        found.push(...savedEntries);
       } else {
-        const openMatches = rankEntries(openEntries, words, fields);
-        const closedMatches = rankEntries(closedEntries, words, fields);
-        found = [...openMatches, ...closedMatches, ...historyEntries];
+        const local = scope === "all" || scope === "tabs";
+        const openMatches = local ? rankEntries(openEntries, words, fields) : [];
+        const closedMatches = local ? rankEntries(closedEntries, words, fields) : [];
+        found = [...openMatches, ...closedMatches, ...savedEntries];
       }
       selected = Math.min(selected, Math.max(0, found.length - 1));
       const next = found.slice(start).map(row);
@@ -1136,6 +1153,8 @@ const views = {
           const prev = index > 0 ? found[index - 1] : null;
           if (entry.kind === "closed" && (!prev || prev.kind !== "closed")) {
             rows.push(h("div.menu-title", { text: t("tab_search.closed"), attrs: { role: "presentation" } }));
+          } else if (entry.kind === "bookmark" && prev?.kind !== "bookmark") {
+            rows.push(h("div.menu-title", { text: t("menu.bookmarks"), attrs: { role: "presentation" } }));
           } else if (entry.kind === "history" && (!prev || prev.kind !== "history")) {
             rows.push(h("div.menu-title", { text: t("menu.history"), attrs: { role: "presentation" } }));
           }
@@ -1153,14 +1172,15 @@ const views = {
         if (`${Math.ceil(rect.width)}x${Math.ceil(rect.height)}` !== current.measured) reportSize();
       }
     };
-    const refreshHistory = async () => {
-      if (isPrivate || querying || current !== mine) return;
+    const refreshSaved = async () => {
+      if (isPrivate || scope === "tabs" || querying || current !== mine) return;
       const q = input.value.trim();
-      if (!q) return;
+      const source = scope;
+      if (!q && source === "all") return;
       querying = true;
       let visits = [];
       try {
-        visits = (await call("history.query", { text: q, limit: 30 })) || [];
+        visits = (await call("history.query", { text: q, limit: 30, scope: source })) || [];
       } catch (error) {
         console.warn("History search failed", error?.code);
       } finally {
@@ -1168,17 +1188,18 @@ const views = {
       }
       if (current !== mine) return;
       // Only the latest text needs another database query after a burst.
-      if (q !== input.value.trim()) return refreshHistory();
+      if (source !== scope || q !== input.value.trim()) return refreshSaved();
       if (!visits.length) return;
-      historyEntries = visits.map(item => ({ kind: "history", item }));
+      savedEntries = visits.map(item => ({ kind: item.bookmark ? "bookmark" : "history", item }));
       draw(true);
     };
-    input.addEventListener("input", () => {
+    function resetResults() {
       selected = 0;
-      historyEntries = [];
+      savedEntries = [];
       draw();
-      refreshHistory();
-    });
+      refreshSaved();
+    }
+    input.addEventListener("input", resetResults);
     input.addEventListener("keydown", (event) => {
       if (event.isComposing) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1208,7 +1229,7 @@ const views = {
         }
       }
     });
-    mount(box, [input, list]);
+    mount(box, [input, isPrivate ? null : scopes, list]);
     draw();
     shown = true;
     requestAnimationFrame(() => {
@@ -2543,6 +2564,7 @@ window.addEventListener("blur", () => {
   if (current && hadFocus && !current.keepOnBlur) close("blur");
 });
 window.addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
   if (event.key === "Escape") {
     event.preventDefault();
     close("escape");

@@ -121,11 +121,42 @@ async function shootPage(browser, target) {
   console.log(`wrote ${outFile}`);
 }
 
+async function shootSearch(browser) {
+  const page = await browser.newPage({ viewport, colorScheme: "dark", reducedMotion: "reduce" });
+  await installMockHost(page, {
+    "tabs.list": {
+      active: 3,
+      tabs: [
+        { id: 1, title: "Rust — документация", url: "https://doc.rust-lang.org/" },
+        { id: 2, title: "Rust для Windows", url: "https://learn.microsoft.com/ru-ru/windows/dev-environment/rust/" },
+        { id: 3, title: "Rust и веб-технологии", url: "https://developer.mozilla.org/ru/docs/WebAssembly/Rust_to_Wasm" },
+      ],
+      closed: [{ closed_id: 1, title: "Знакомство с Rust", url: "https://www.rust-lang.org/learn" }],
+    },
+    "history.query": [
+      { bookmark: true, title: "Rust на примерах", url: "https://doc.rust-lang.org/rust-by-example/" },
+      { title: "Rust Playground", url: "https://play.rust-lang.org/" },
+      { title: "Новости Rust", url: "https://blog.rust-lang.org/" },
+    ],
+  });
+  await page.goto(`http://127.0.0.1:${port}/overlay.html?theme=dark&accent=violet&lang=ru`);
+  await page.waitForFunction(() => window.__mock.count("overlay.ready"));
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "tab_search", generation: 1, max_width: 640, max_height: 620, data: {},
+  }));
+  await page.getByRole("combobox").fill("rust");
+  await page.getByText("Rust Playground").waitFor();
+  await page.locator(".popup").screenshot({ animations: "disabled", path: path.join(outDir, "screenshot-search.png") });
+  await page.close();
+}
+
 async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   const srv = await server.start(port);
   const browser = await chromium.launch();
   try {
+    await shootSearch(browser);
+    if (process.argv.includes("--search-only")) return;
     await shootChrome(browser);
     await shootChrome(browser, "light");
     for (const target of PAGES) await shootPage(browser, target);

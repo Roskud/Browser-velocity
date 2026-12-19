@@ -762,6 +762,7 @@ pub fn handle(
             #[derive(Deserialize, Default)]
             #[serde(default)]
             struct Query {
+                scope: history::Scope,
                 text: String,
                 /// The time and the id of the last visit the page shows:
                 /// the next page begins after it, even among visits of the
@@ -780,25 +781,39 @@ pub fn handle(
             let before = query
                 .before
                 .map(|time| (time, query.before_id.unwrap_or(i64::MIN)));
-            let window = win.id();
-            core.db_then(
-                move |conn| {
-                    if picker {
-                        history::tab_search(conn, &query.text, limit)
-                    } else {
-                        history::query_visits(conn, &query.text, before, limit)
-                    }
-                },
-                move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|mut visits| {
-                        if picker {
-                            let Some(win) = app.windows.get(&window) else {
+            if picker {
+                let window = win.id();
+                let scope = query.scope;
+                core.db_then(
+                    move |conn| history::saved_matches(conn, &query.text, scope),
+                    move |app, result| {
+                        responder.send(result.map_err(CmdError::from).map(|items| {
+                            let Some(win) = app.windows.get(&window).filter(|win| !win.private)
+                            else {
                                 return json!([]);
                             };
                             let open = win.strip.tabs().iter().map(|tab| tab.url.as_str());
                             let closed = win.strip.closed().take(10).map(|tab| tab.url.as_str());
-                            history::picker_rows(&mut visits, open.chain(closed));
-                        }
+                            let rows = history::visible_matches(items, scope, open.chain(closed));
+                            Value::Array(
+                                rows.into_iter()
+                                    .map(|item| {
+                                        let mut value = json!(item);
+                                        value["favicon"] =
+                                            json!(app.core.favicon_for_host(&item.host));
+                                        value
+                                    })
+                                    .collect(),
+                            )
+                        }))
+                    },
+                );
+                return None;
+            }
+            core.db_then(
+                move |conn| history::query_visits(conn, &query.text, before, limit),
+                move |app, result| {
+                    responder.send(result.map_err(CmdError::from).map(|visits| {
                         Value::Array(
                             visits
                                 .into_iter()

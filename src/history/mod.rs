@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::storage::Result;
 
 mod picker;
-pub use picker::{picker_rows, tab_search};
+pub use picker::{saved_matches, tab_search, visible_matches, Scope};
 
 /// How a visit came about. Typed visits weigh more in suggestions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1034,6 +1034,69 @@ mod tests {
     }
 
     #[test]
+    fn picker_filters_sources_and_prioritizes_unique_bookmarks() {
+        let conn = conn();
+        use crate::bookmarks::{add, BAR_ID};
+        for id in 0..15 {
+            let url = format!("https://example.org/{id}");
+            add(&conn, BAR_ID, "Ёлка 100%", Some(&url), None).unwrap();
+            record_visit(&conn, &url, "Ёлка 100%", id, Transition::Link).unwrap();
+        }
+        let url = "https://example.org/14";
+        add(&conn, BAR_ID, "Ёлка 100%", Some(url), None).unwrap();
+        add(&conn, BAR_ID, "Ёлка 100%", None, None).unwrap();
+        assert!(saved_matches(&conn, "", Scope::All).unwrap().is_empty());
+        for scope in [Scope::All, Scope::Bookmarks, Scope::History] {
+            let rows = visible_matches(
+                saved_matches(&conn, "example елка %", scope).unwrap(),
+                scope,
+                [url].into_iter(),
+            );
+            assert_eq!(rows.len(), if scope == Scope::All { 14 } else { 15 });
+            assert_eq!(
+                rows.iter().filter(|r| r.bookmark).count(),
+                match scope {
+                    Scope::All => 5,
+                    Scope::Bookmarks => 15,
+                    Scope::History => 0,
+                }
+            );
+            assert_eq!(rows.iter().any(|r| r.url == url), scope != Scope::All);
+            assert!(rows.iter().all(|r| r.host == "example.org"));
+        }
+        assert!(saved_matches(&conn, "_", Scope::Bookmarks)
+            .unwrap()
+            .is_empty());
+        assert_eq!(saved_matches(&conn, "", Scope::History).unwrap().len(), 15);
+        assert_eq!(
+            saved_matches(&conn, "", Scope::Bookmarks).unwrap().len(),
+            16
+        );
+    }
+
+    #[test]
+    fn frequent_repeats_do_not_hide_other_picker_matches() {
+        let conn = conn();
+        for i in 0..15 {
+            record_visit(
+                &conn,
+                &format!("https://example.org/{i}"),
+                "Docs",
+                i,
+                Transition::Link,
+            )
+            .unwrap();
+        }
+        for i in 15..175 {
+            record_visit(&conn, "https://example.org/1", "Docs", i, Transition::Link).unwrap();
+        }
+        let hits = tab_search(&conn, "docs", 30).unwrap();
+        assert_eq!(hits.len(), 15);
+        assert_eq!(hits[0].visit_time, 174);
+        assert_eq!(hits[1].visit_time, 14);
+    }
+
+    #[test]
     fn picker_fills_all_ten_rows_after_excluding_other_sections() {
         let conn = conn();
         for i in 0..15 {
@@ -1046,9 +1109,9 @@ mod tests {
             )
             .unwrap();
         }
-        let mut hits = tab_search(&conn, "елка example", 30).unwrap();
-        picker_rows(
-            &mut hits,
+        let hits = visible_matches(
+            saved_matches(&conn, "елка example", Scope::All).unwrap(),
+            Scope::All,
             ["https://s14.example/", "https://s12.example/"].into_iter(),
         );
         assert_eq!(hits.len(), 10);

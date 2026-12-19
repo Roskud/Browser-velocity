@@ -3015,3 +3015,44 @@ test("bookmark menu loads the next batch without rebuilding visible rows", async
   expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 1, offset: 133 });
   expect(errors).toEqual([]);
 });
+
+test("combined search groups bookmarks before history and opens the stored URL", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "history.query": [
+      { title: "Work notes", url: "https://example.net/saved", bookmark: true },
+      { title: "Travel notes", url: "https://example.net/travel", bookmark: false },
+    ],
+  });
+  const input = page.getByRole("combobox");
+  await input.fill("notes");
+  await expect(page.locator(".tab-search-list .menu-title")).toHaveText(["Bookmarks", "History"]);
+  await input.press("Enter");
+  expect(await page.evaluate(() => window.__mock.last("tabs.open"))).toEqual({ url: "https://example.net/saved", disposition: "foreground" });
+  expect(errors).toEqual([]);
+});
+
+test("saved sources reject late replies even when the query stays the same", async ({ page }) => {
+  await openPopup(page, "tab_search", {}, {
+    "history.query": { __delay: 350, __data: [{ title: "Old", url: "https://example.net/" }] },
+  });
+  await page.locator('[data-scope="history"]').click();
+  await expect.poll(() => page.evaluate(() => window.__mock.count("history.query"))).toBe(1);
+  await page.evaluate(() => {
+    window.__mock.fixtures["history.query"] = [{ title: "Project", url: "https://example.org/", bookmark: true }];
+  });
+  await page.locator('[data-scope="bookmarks"]').click();
+  await expect(page.getByRole("option")).toHaveText("Projectexample.org");
+  await expect(page.getByRole("combobox")).toBeFocused();
+  expect(await page.evaluate(() => window.__mock.last("history.query"))).toMatchObject({ scope: "bookmarks", text: "" });
+  await page.locator('[data-scope="tabs"]').click();
+  await page.getByRole("combobox").fill("rust");
+  await expect(page.getByRole("option")).toHaveCount(1);
+  expect(await page.evaluate(() => window.__mock.count("history.query"))).toBe(2);
+});
+
+test("private search never offers saved sources", async ({ page }) => {
+  await openPopup(page, "tab_search", {}, { "tabs.list": { private: true, tabs: [] } });
+  await expect(page.locator(".search-scopes")).toHaveCount(0);
+  await page.getByRole("combobox").fill("notes");
+  expect(await page.evaluate(() => window.__mock.count("history.query"))).toBe(0);
+});

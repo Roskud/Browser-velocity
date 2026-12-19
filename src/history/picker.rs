@@ -46,9 +46,9 @@ impl<'a> Word<'a> {
     }
 }
 
-fn score(visit: &Visit, words: &[Word<'_>]) -> Option<(bool, usize)> {
-    let title = fold(&visit.title);
-    let url = fold(&visit.url);
+fn score(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
+    let title = fold(title);
+    let url = fold(url);
     let mut fuzzy = false;
     let mut total = 0;
     for word in words {
@@ -69,7 +69,7 @@ fn score(visit: &Visit, words: &[Word<'_>]) -> Option<(bool, usize)> {
 pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
     let query = fold(text);
     let words: Vec<_> = query.split_whitespace().map(Word::new).collect();
-    let mut visits = query_visits(conn, text, None, limit)?;
+    let mut visits = addresses(conn, text, limit)?;
     if words.iter().any(|word| word.abbreviation.is_some()) {
         visits.extend(query_visits(conn, "", None, 100)?);
     }
@@ -77,21 +77,159 @@ pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit
     let mut ranked: Vec<_> = visits
         .into_iter()
         .filter(|v| seen.insert(v.url_id))
-        .filter_map(|visit| score(&visit, &words).map(|key| (key, visit)))
+        .filter_map(|visit| score(&visit.title, &visit.url, &words).map(|key| (key, visit)))
         .collect();
     ranked.sort_by_key(|(key, _)| *key);
     Ok(ranked.into_iter().map(|(_, visit)| visit).collect())
 }
 
-/// Only attach icons for visible rows. Exclude open and recently closed tabs
-/// before applying the ten-row limit so repeated URLs don't consume slots.
-pub fn picker_rows<'a>(visits: &mut Vec<Visit>, displayed: impl Iterator<Item = &'a str>) {
-    if visits.is_empty() {
-        return;
+/// Limit distinct addresses, not visits. A site visited a hundred times
+/// must not crowd every other literal result out of the candidate set.
+fn addresses(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
+    let (filter, args) = search_filter(text, limit);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT v.id, u.id, u.url, u.title, u.host, v.visit_time
+         FROM (SELECT id, url, title, host FROM history_urls
+               WHERE visit_count > 0 {filter}
+               ORDER BY last_visit DESC, id DESC LIMIT ?1) u
+         JOIN history_visits v ON v.id = (
+            SELECT id FROM history_visits WHERE url_id = u.id
+            ORDER BY visit_time DESC, id DESC LIMIT 1)
+         ORDER BY v.visit_time DESC, v.id DESC"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        Ok(Visit {
+            visit_id: r.get(0)?,
+            url_id: r.get(1)?,
+            url: r.get(2)?,
+            title: r.get(3)?,
+            host: r.get(4)?,
+            visit_time: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn search_filter(text: &str, limit: u32) -> (String, Vec<rusqlite::types::Value>) {
+    let mut filter = String::new();
+    let mut args = vec![i64::from(limit.min(1000)).into()];
+    for pattern in super::visit_search_patterns(text) {
+        filter.push_str(&format!(
+            " AND search_text LIKE ?{} ESCAPE '\\'",
+            args.len() + 1
+        ));
+        args.push(pattern.into());
     }
-    let displayed: HashSet<_> = displayed.collect();
-    visits.retain(|v| !displayed.contains(v.url.as_str()));
-    visits.truncate(10);
+    (filter, args)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    #[default]
+    All,
+    Bookmarks,
+    History,
+}
+
+#[derive(serde::Serialize, Debug)]
+pub struct Match {
+    pub title: String,
+    pub url: String,
+    pub host: String,
+    pub bookmark: bool,
+}
+
+fn bookmarks(conn: &Connection, text: &str) -> Result<Vec<Match>> {
+    let (filter, args) = search_filter(text, 60);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT title, url FROM bookmarks WHERE is_folder = 0 AND url IS NOT NULL {filter}
+         ORDER BY created_at DESC, id DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let query = fold(text);
+    let words: Vec<_> = query.split_whitespace().map(Word::new).collect();
+    let mut ranked = Vec::new();
+    for row in rows {
+        let (title, url) = row?;
+        if !crate::bookmarks::is_allowed_url(&url) {
+            continue;
+        }
+        if let Some(key) = score(&title, &url, &words) {
+            ranked.push((
+                key,
+                Match {
+                    title,
+                    host: crate::navigation::host_of(&url),
+                    url,
+                    bookmark: true,
+                },
+            ));
+        }
+    }
+    ranked.sort_by_key(|(key, _)| *key);
+    Ok(ranked.into_iter().map(|(_, m)| m).collect())
+}
+
+/// One database job for the popup. Source-specific requests skip the other
+/// table and also allow browsing recent entries without typing a query.
+pub fn saved_matches(conn: &Connection, text: &str, scope: Scope) -> Result<Vec<Match>> {
+    if scope == Scope::All && text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = if scope == Scope::History {
+        Vec::new()
+    } else {
+        bookmarks(conn, text)?
+    };
+    if scope != Scope::Bookmarks {
+        items.extend(tab_search(conn, text, 30)?.into_iter().map(|v| Match {
+            url: v.url,
+            host: v.host,
+            title: v.title,
+            bookmark: false,
+        }));
+    }
+    Ok(items)
+}
+
+/// In the combined list prefer a saved bookmark to a duplicate history
+/// entry. Explicit scopes remain useful even if the page is already open.
+pub fn visible_matches<'a>(
+    items: Vec<Match>,
+    scope: Scope,
+    displayed: impl Iterator<Item = &'a str>,
+) -> Vec<Match> {
+    let occupied: HashSet<_> = if scope == Scope::All {
+        displayed.collect()
+    } else {
+        HashSet::new()
+    };
+    let mut bookmarks = 0;
+    let mut visits = 0;
+    let mut visible = Vec::<Match>::new();
+    for item in items {
+        let count = if item.bookmark {
+            &mut bookmarks
+        } else {
+            &mut visits
+        };
+        let limit = match scope {
+            Scope::All if item.bookmark => 5,
+            Scope::All => 10,
+            _ => 20,
+        };
+        if *count < limit
+            && !occupied.contains(item.url.as_str())
+            && !visible.iter().any(|m| m.url == item.url)
+        {
+            *count += 1;
+            visible.push(item);
+        }
+    }
+    visible
 }
 
 #[cfg(test)]

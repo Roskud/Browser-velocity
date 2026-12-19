@@ -139,7 +139,7 @@ html[data-surfaces="on"] .popup {
 }
 /* The search over the window's tabs. */
 .tab-search {
-  width: min(420px, var(--max-w, 800px));
+  width: min(480px, var(--max-w, 800px));
   gap: 6px;
   overflow: hidden;
 }
@@ -1356,4 +1356,32 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
 }
 .notes-head .notes-copy-all {
   margin-left: auto;
+}
+
+/* Search scopes stay visible while the results scroll. */
+.search-scopes {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: var(--radius-m);
+  background: color-mix(in srgb, var(--bg-1) 76%, transparent);
+}
+.search-scope {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  border: none;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.search-scope:hover { background: var(--menu-hover); }
+.search-scope[aria-pressed="true"] {
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-3));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
 }
