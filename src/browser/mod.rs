@@ -9,6 +9,7 @@ pub mod layout;
 pub mod page_tools;
 pub mod pip;
 pub mod reader;
+pub mod selection;
 pub mod shortcuts;
 pub mod volume;
 

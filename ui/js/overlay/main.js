@@ -14,7 +14,7 @@ import { routeName, routeText, countryRows } from "../lib/route.js";
 import { fileBadge, finalizing, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial } from "../lib/profile.js";
-import { evaluate, convert, formatNumber, linkOf, parseMoney } from "../lib/smart.js";
+import { evaluate, convert, formatNumber } from "../lib/smart.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
 function shorten(text, limit) {
@@ -700,7 +700,7 @@ const views = {
     }
     // A sum of money: converted into the user's currency when asked (the
     // rates are fetched then, not for every selection).
-    const money = parseMoney(text);
+    const money = data.money;
     if (money && data.currency && money.currency !== data.currency) {
       const chip = h(
         "button.sel-chip",
@@ -724,7 +724,7 @@ const views = {
       });
       chips.push(chip);
     }
-    const link = linkOf(text);
+    const link = data.link;
     if (link) {
       chips.push(
         h(

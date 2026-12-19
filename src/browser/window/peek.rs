@@ -145,6 +145,8 @@ impl BrowserWindow {
                 let engine = core.search_engine();
                 let data = json!({
                     "text": text,
+                    "link": crate::browser::selection::link(&text),
+                    "money": crate::browser::selection::money(&text),
                     "engine": engine.name_in(&core.language),
                     // The language a translation is made into.
                     "language": crate::app::shell::state::translate_target(&core.settings, &core.language),

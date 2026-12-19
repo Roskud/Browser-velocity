@@ -333,13 +333,13 @@ test("no notes yet says how to make one", async ({ page }) => {
 });
 
 test("a selected web address is offered to open in a tab", async ({ page }) => {
-  await openPopup(page, "selection", { text: "github.com/user/repo", engine: "Google" });
+  await openPopup(page, "selection", { text: "github.com/user/repo", link: "https://github.com/user/repo", engine: "Google" });
   await page.locator('[data-action="sel-open-link"]').click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "https://github.com/user/repo" });
 });
 
 test("a sum of money is converted into the user's currency when asked, then copied", async ({ page }) => {
-  const errors = await openPopup(page, "selection", { text: "$100", engine: "Google", currency: "RUB" }, { "selection.currency": { value: 9250.4, currency: "RUB", rate: 92.504 }, "selection.copy": null });
+  const errors = await openPopup(page, "selection", { text: "$100", money: { amount: 100, currency: "USD" }, engine: "Google", currency: "RUB" }, { "selection.currency": { value: 9250.4, currency: "RUB", rate: 92.504 }, "selection.copy": null });
   const chip = page.locator('[data-action="sel-money"]');
   await expect(chip).toHaveText("→RUB");
   // Nothing is asked before the click.
@@ -353,7 +353,7 @@ test("a sum of money is converted into the user's currency when asked, then copi
 });
 
 test("a sum already in the user's currency offers no conversion", async ({ page }) => {
-  await openPopup(page, "selection", { text: "100 ₽", currency: "RUB" });
+  await openPopup(page, "selection", { text: "100 ₽", money: { amount: 100, currency: "RUB" }, currency: "RUB" });
   await expect(page.locator('[data-action="sel-money"]')).toHaveCount(0);
 });
 
@@ -382,4 +382,27 @@ test("the preview is made larger from its header, and back", async ({ page }) =>
   expect(await count(page, "peek.toggle_size")).toBe(1);
   await page.evaluate(() => window.__mock.emit("peek.state", { url: "https://a.example/", title: "A", loading: false, expanded: true, width: 1200 }));
   await expect(size).toHaveAttribute("title", "Back to the preview's size");
+});
+
+// The full input cases for URLs and currencies now run in browser::selection.
+test("a selection without a host-approved action offers no URL or money conversion", async ({ page }) => {
+  await openPopup(page, "selection", { text: "name@example.com", link: null, money: null, currency: "RUB" });
+  await expect(page.locator('[data-action="sel-open-link"], [data-action="sel-money"]')).toHaveCount(0);
+});
+
+test("opening a selected address uses the host's whole normalized URL", async ({ page }) => {
+  const link = "https://example.com/wiki/C_(language)";
+  await openPopup(page, "selection", { text: link + ".", link });
+  await page.locator('[data-action="sel-open-link"]').click();
+  expect(await last(page, "tabs.open")).toMatchObject({ url: link });
+});
+
+test("a localized selected price uses the host's amount and waits for a click", async ({ page }) => {
+  const money = { amount: 1234.56, currency: "EUR" };
+  await openPopup(page, "selection", { text: "1.234,56 €", money, currency: "RUB" }, {
+    "selection.currency": { value: 123456, currency: "RUB", rate: 100 },
+  });
+  expect(await count(page, "selection.currency")).toBe(0);
+  await page.locator('[data-action="sel-money"]').click();
+  expect(await last(page, "selection.currency")).toEqual(money);
 });
