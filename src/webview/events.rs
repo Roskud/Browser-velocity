@@ -160,13 +160,14 @@ pub enum ViewEvent {
         mode: OpenMode,
     },
     Favicon {
-        data_url: Option<String>,
+        request: super::icons::IconRequest,
+        data_url: String,
     },
     /// Raster decoding via the engine's `DownloadImage` failed (e.g. an SVG
     /// favicon like Gemini or DeepSeek). The browser tries these URLs through
     /// the tab's own proxy context and validates the image bytes.
     FaviconFallback {
-        page_url: String,
+        request: super::icons::IconRequest,
         urls: Vec<String>,
     },
     Audio {

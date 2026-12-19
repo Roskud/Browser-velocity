@@ -389,8 +389,9 @@ impl BrowserWindow {
             // The page's own icon, fetched as a tab's is (not kept: the
             // preview is only a look).
             ViewEvent::Favicon {
-                data_url: Some(data),
-            } => {
+                request,
+                data_url: data,
+            } if request.applies_to(&peek.url) => {
                 peek.favicon = Some(data);
                 self.peek_changed();
             }

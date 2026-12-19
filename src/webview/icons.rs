@@ -1,6 +1,82 @@
 //! A page's icon as the browser fetches and keeps it (CEF tells which icons
 //! a page names; the browser fetches one through the page's own network).
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
+
+/// Only the most recent list of icons in a document may update the tab.
+/// Queued UI events and the fallback worker never keep the document alive.
+#[derive(Clone, Debug)]
+pub struct IconRequest {
+    origin: IconSite,
+    paused: Weak<AtomicBool>,
+}
+
+impl PartialEq for IconRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.paused.ptr_eq(&other.paused)
+    }
+}
+
+impl IconRequest {
+    pub fn applies_to(&self, url: &str) -> bool {
+        self.paused
+            .upgrade()
+            .is_some_and(|paused| !paused.load(Ordering::Acquire))
+            && site_of(url).as_ref() == Some(&self.origin)
+    }
+
+    /// A refusal stops the chain, including repeated notifications from CEF.
+    pub fn accept_status(&self, status: i32) -> bool {
+        let Some(paused) = self.paused.upgrade() else {
+            return false;
+        };
+        if pause_icon_requests(status) {
+            paused.store(true, Ordering::Release);
+        }
+        !paused.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+pub struct IconRequests {
+    active: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl IconRequests {
+    pub fn reset(&mut self) {
+        self.active = None;
+    }
+
+    pub fn begin(&mut self, url: &str, candidates: &[String]) -> Option<IconRequest> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let origin = site_of(url)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        // Keep a fixed-size fingerprint instead of retaining large data URLs.
+        let mut hasher = DefaultHasher::new();
+        candidates.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(last, paused)| *last == fingerprint || paused.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let paused = Arc::new(AtomicBool::new(false));
+        let request = IconRequest {
+            origin,
+            paused: Arc::downgrade(&paused),
+        };
+        self.active = Some((fingerprint, paused));
+        Some(request)
+    }
+}
+
 /// The size an icon of a page is fetched at: twice a tab's 16 pixels.
 pub const ICON_PIXELS: u32 = 32;
 /// The largest raster icon kept (as PNG or downloaded image bytes).
@@ -145,10 +221,16 @@ pub fn icon_after_fetch(current: Option<&str>, fetched: Option<String>) -> Optio
     fetched.filter(|data| current != Some(data.as_str()))
 }
 
-/// The site (scheme and host) of an address, to tell a page that moved on.
-pub fn site_of(url: &str) -> Option<(String, String)> {
+pub type IconSite = (String, String, Option<u16>);
+
+/// Include the effective port so a late icon cannot cross origins.
+pub fn site_of(url: &str) -> Option<IconSite> {
     let url = url::Url::parse(url).ok()?;
-    Some((url.scheme().to_string(), url.host_str()?.to_string()))
+    Some((
+        url.scheme().to_string(),
+        url.host_str()?.to_string(),
+        url.port_or_known_default(),
+    ))
 }
 
 /// A page's icon as the browser keeps it, if it is not too large.
@@ -415,6 +497,44 @@ fn has_external_css_url(lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_notifications_and_late_results_follow_the_current_document() {
+        let url = "https://a.example:8080/a";
+        let icons = icon_candidates(url, &[]);
+        let mut state = IconRequests::default();
+        let first = state.begin(url, &icons).unwrap();
+        for _ in 0..100 {
+            assert!(state.begin(url, &icons).is_none());
+        }
+        assert!(first.applies_to("https://a.example:8080/b"));
+        assert!(!first.applies_to("https://a.example:8443/b"));
+        let changed = icon_candidates(url, &strings(&["https://a.example/unread.png"]));
+        let second = state.begin(url, &changed).unwrap();
+        assert!(!first.applies_to(url));
+        assert!(second.applies_to(url));
+        state.reset();
+        assert!(!second.applies_to(url));
+        let reload = state.begin(url, &changed).unwrap();
+        drop(state);
+        assert!(!reload.applies_to(url));
+    }
+
+    #[test]
+    fn retry_after_refusal_waits_for_a_new_document() {
+        let url = "https://a.example/login";
+        let mut state = IconRequests::default();
+        let icons = icon_candidates(url, &[]);
+        let first = state.begin(url, &icons).unwrap();
+        assert!(first.accept_status(404));
+        assert!(!first.accept_status(429));
+        let other = icon_candidates(url, &strings(&["https://a.example/icon.svg"]));
+        assert!(state.begin(url, &other).is_none());
+        state.reset();
+        let next = state.begin(url, &other).unwrap();
+        assert!(!first.accept_status(403));
+        assert!(next.accept_status(200));
+    }
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|url| url.to_string()).collect()

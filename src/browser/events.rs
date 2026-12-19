@@ -544,19 +544,24 @@ impl BrowserWindow {
                     }
                 }
             }
-            ViewEvent::Favicon { data_url } => {
-                self.apply_tab_favicon(core, id, data_url);
+            ViewEvent::Favicon { request, data_url } => {
+                if self
+                    .strip
+                    .get(id)
+                    .is_some_and(|tab| request.applies_to(&tab.url))
+                {
+                    self.apply_tab_favicon(core, id, Some(data_url));
+                }
             }
-            ViewEvent::FaviconFallback { page_url, urls } => {
+            ViewEvent::FaviconFallback { request, urls } => {
                 let Some(tab) = self.strip.get(id) else {
                     return;
                 };
-                let asked_site = crate::webview::icons::site_of(&page_url);
-                if asked_site.is_none() || crate::webview::icons::site_of(&tab.url) != asked_site {
+                if !request.applies_to(&tab.url) {
                     return;
                 }
                 let context = tab.context.clone();
-                fetch_fallback_tab_icon(core, self.id(), id, context, asked_site, urls);
+                fetch_fallback_tab_icon(core, self.id(), id, context, request, urls);
             }
             ViewEvent::Audio { audible } => {
                 if let Some(tab) = self.strip.get_mut(id) {
@@ -2834,7 +2839,7 @@ fn fetch_fallback_tab_icon(
     window_id: tao::window::WindowId,
     tab_id: TabId,
     context: String,
-    asked_site: Option<(String, String)>,
+    request: crate::webview::icons::IconRequest,
     mut urls: Vec<String>,
 ) {
     while !urls.is_empty() {
@@ -2855,7 +2860,7 @@ fn fetch_fallback_tab_icon(
             Duration::from_secs(6),
             move |answer| {
                 if matches!(&answer, Err(crate::proxy::download::DownloadError::Status(code))
-                    if crate::webview::icons::pause_icon_requests(i32::from(*code)))
+                    if !request.accept_status(i32::from(*code)))
                 {
                     return;
                 }
@@ -2869,7 +2874,7 @@ fn fetch_fallback_tab_icon(
                             .get(&window_id)
                             .and_then(|win| win.strip.get(tab_id))
                             .is_some_and(|tab| {
-                                crate::webview::icons::site_of(&tab.url) == asked_site
+                                tab.context == next_context && request.applies_to(&tab.url)
                             });
                         if !still_same_site {
                             return;
@@ -2884,7 +2889,7 @@ fn fetch_fallback_tab_icon(
                                 window_id,
                                 tab_id,
                                 next_context,
-                                asked_site,
+                                request,
                                 urls,
                             );
                         }

@@ -915,11 +915,26 @@ struct TabState {
     audible_sources: RefCell<std::collections::HashSet<String>>,
     /// Whether a favicon fetch was already triggered for the current site.
     favicon_requested: std::cell::Cell<bool>,
-    /// Site `(scheme, host)` for which `favicon_requested` applies.
-    favicon_site: RefCell<Option<(String, String)>>,
+    favicon_site: RefCell<Option<super::icons::IconSite>>,
+    icon_requests: RefCell<super::icons::IconRequests>,
 }
 
 impl TabState {
+    fn request_icons(&self, urls: &[String], sink: &ViewSink) {
+        let Some(page) = self.page() else { return };
+        if super::icons::pause_icon_requests(page.main_response().status()) {
+            return;
+        }
+        let url = page.url();
+        let candidates = super::icons::icon_candidates(&url, urls);
+        let request = self.icon_requests.borrow_mut().begin(&url, &candidates);
+        if let Some(request) = request {
+            *self.favicon_site.borrow_mut() = super::icons::site_of(&url);
+            self.favicon_requested.set(true);
+            fetch_first_icon(page, candidates, Vec::new(), request, sink.clone());
+        }
+    }
+
     fn set_document(&self, url: &str) {
         self.web_document.set(crate::navigation::is_web_url(url));
         self.apply_scheme();
@@ -1554,6 +1569,7 @@ fn tab_event(
             if state.clear_audible() {
                 sink.send(ViewEvent::Audio { audible: false });
             }
+            state.icon_requests.borrow_mut().reset();
             let new_site = super::icons::site_of(&url);
             if *state.favicon_site.borrow() != new_site {
                 *state.favicon_site.borrow_mut() = new_site;
@@ -1569,14 +1585,8 @@ fn tab_event(
             }
         }
         Cef::FaviconUrls(urls) => {
-            let page = state.page();
-            if let Some(page) = page {
-                let page_url = page.url();
-                let asked_for = super::icons::site_of(&page_url);
-                *state.favicon_site.borrow_mut() = asked_for.clone();
-                state.favicon_requested.set(true);
-                let candidates = super::icons::icon_candidates(&page_url, &urls);
-                fetch_first_icon(page, candidates, Vec::new(), asked_for, sink.clone());
+            if !urls.is_empty() || !state.favicon_requested.get() {
+                state.request_icons(&urls, sink);
             }
         }
         Cef::Title(title) => sink.send(ViewEvent::TitleChanged(title)),
@@ -1599,16 +1609,7 @@ fn tab_event(
                 // Pages without `<link rel="icon">` (or redirects where CEF
                 // does not emit `on_favicon_urlchange`) still need `/favicon.ico`.
                 if !state.favicon_requested.get() {
-                    if let Some(page) = state.page() {
-                        let page_url = page.url();
-                        let candidates = super::icons::icon_candidates(&page_url, &[]);
-                        if !candidates.is_empty() {
-                            let asked_for = super::icons::site_of(&page_url);
-                            *state.favicon_site.borrow_mut() = asked_for.clone();
-                            state.favicon_requested.set(true);
-                            fetch_first_icon(page, candidates, Vec::new(), asked_for, sink.clone());
-                        }
-                    }
+                    state.request_icons(&[], sink);
                 }
                 sink.send(ViewEvent::LoadFinished { url });
             }
@@ -2513,6 +2514,7 @@ impl ContentView {
 impl Drop for ContentView {
     /// Dropping the native view need not close its logical tab.
     fn drop(&mut self) {
+        self.state.icon_requests.borrow_mut().reset();
         self.view.close();
     }
 }
@@ -2776,11 +2778,11 @@ fn fetch_first_icon(
     page: cef_view::ContentView,
     mut candidates: Vec<String>,
     mut fallback_urls: Vec<String>,
-    asked_for: Option<(String, String)>,
+    request: super::icons::IconRequest,
     sink: ViewSink,
 ) {
     use super::icons::{
-        icon_data_url, inline_icon_data_url, is_svg_url, site_favicon_url, site_of, ICON_PIXELS,
+        icon_data_url, inline_icon_data_url, is_svg_url, site_favicon_url, ICON_PIXELS,
     };
     const MAX_FALLBACK_URLS: usize = 4;
 
@@ -2790,17 +2792,15 @@ fn fetch_first_icon(
 
     loop {
         let current_url = page.url();
-        if site_of(&current_url) != asked_for {
+        if !request.applies_to(&current_url) {
             return;
         }
         if candidates.is_empty() {
             if !fallback_urls.is_empty() {
                 sink.send(ViewEvent::FaviconFallback {
-                    page_url: current_url,
+                    request,
                     urls: fallback_urls,
                 });
-            } else {
-                sink.send(ViewEvent::Favicon { data_url: None });
             }
             return;
         }
@@ -2812,9 +2812,7 @@ fn fetch_first_icon(
             .is_some_and(|s| s.eq_ignore_ascii_case("data:image/"))
         {
             if let Some(data_url) = inline_icon_data_url(&url) {
-                sink.send(ViewEvent::Favicon {
-                    data_url: Some(data_url),
-                });
+                sink.send(ViewEvent::Favicon { request, data_url });
                 return;
             }
             continue;
@@ -2844,16 +2842,14 @@ fn fetch_first_icon(
         let still = page.clone();
         let failed_url = url.clone();
         page.fetch_icon(&url, ICON_PIXELS, move |status, png| {
-            if super::icons::pause_icon_requests(status)
+            if !request.accept_status(status)
                 || super::icons::pause_icon_requests(still.main_response().status())
-                || site_of(&still.url()) != asked_for
+                || !request.applies_to(&still.url())
             {
                 return;
             }
             match png.and_then(|png| icon_data_url(&png)) {
-                Some(data_url) => sink.send(ViewEvent::Favicon {
-                    data_url: Some(data_url),
-                }),
+                Some(data_url) => sink.send(ViewEvent::Favicon { request, data_url }),
                 None => {
                     if super::icons::retry_icon_decode(status)
                         && (failed_url.starts_with("https://") || failed_url.starts_with("http://"))
@@ -2862,7 +2858,7 @@ fn fetch_first_icon(
                     {
                         fallback_urls.push(failed_url);
                     }
-                    fetch_first_icon(still, candidates, fallback_urls, asked_for, sink);
+                    fetch_first_icon(still, candidates, fallback_urls, request, sink);
                 }
             }
         });
