@@ -242,3 +242,27 @@ test("site preferences applied by script do not look like a changed form", async
   });
   expect(await check(page)).toBe(false);
 });
+
+test("chat drafts in rich textboxes survive blur until the site clears them", async ({ page }) => {
+  for (const attrs of ['role="textbox" contenteditable', 'contenteditable="plaintext-only"']) {
+    await page.setContent(`<div id="chat" ${attrs}></div><button>Emoji</button>`);
+    const chat = page.locator("#chat");
+    await chat.pressSequentially("Unsent reply");
+    await page.locator("button").click();
+    expect(await check(page), attrs).toBe(true);
+    await chat.evaluate(el => el.replaceChildren(document.createElement("br")));
+    expect(await check(page)).toBe(false);
+  }
+});
+
+test("nested editors count in open shadow trees but read-only article text does not", async ({ page }) => {
+  await page.setContent('<section></section><button>Other</button>');
+  await page.evaluate(() => {
+    document.querySelector("section").attachShadow({ mode: "open" }).innerHTML =
+      '<div role="textbox" contenteditable="false">Published</div><div role="textbox" contenteditable aria-readonly="true">Archive</div><div id="write" role="textbox" contenteditable></div>';
+  });
+  expect(await check(page)).toBe(false);
+  await page.locator("#write").pressSequentially("draft");
+  await page.locator("button").click();
+  expect(await check(page)).toBe(true);
+});

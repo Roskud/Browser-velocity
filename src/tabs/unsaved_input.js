@@ -20,6 +20,8 @@
 // * the element that has the focus - the user left the tab while typing -
 //   if it is a text field or an editable element with text in it (rich text
 //   editors are editable elements, not fields);
+// * rich chat textboxes and plaintext-only editors even after focus moves
+//   to the toolbar, a mention menu or a different part of the site;
 // * a page that says it would ask before it is left (`onbeforeunload`);
 // * the same, in frames of the page's own site (others cannot be read).
 //
@@ -83,6 +85,13 @@
     for (const field of root.querySelectorAll("input, textarea, select")) {
       if (field.type === "file" && field.files.length > 0) return true;
       if (changedChoice(field) || edited(field)) return true;
+    }
+    // A blurred contenteditable article can be an entire published page.
+    // Only keep controls with explicit editing semantics. Read no HTML,
+    // transmit no content, and let an empty editor containing <br> go.
+    for (const box of root.querySelectorAll('[role~="textbox" i], [contenteditable="plaintext-only" i]')) {
+      if (box.isContentEditable && !box.matches('[aria-readonly="true" i], [aria-disabled="true" i]') &&
+          (box.textContent || "").trim()) return true;
     }
     return false;
   };
