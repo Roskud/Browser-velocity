@@ -1611,3 +1611,23 @@ test("performance waits for slow samples and resumes immediately when shown", as
   expect(await count(page, "perf.snapshot")).toBe(3);
   expect(errors).toEqual([]);
 });
+
+test("performance: unchanged timeline keeps rows until history is cleared", async ({ page }) => {
+  const errors = await open(page, "performance");
+  const latest = page.getByText("broken.example", { exact: true });
+  await expect(latest).toBeVisible();
+  expect(await last(page, "perf.snapshot")).toEqual({ timeline: null });
+  const row = await latest.elementHandle();
+  await page.evaluate(() => {
+    window.__mock.fixtures["perf.snapshot"].timeline = { revision: [5, 2] };
+  });
+  await expect.poll(() => last(page, "perf.snapshot"), { timeout: 6000 }).toEqual({ timeline: [5, 2] });
+  await expect(page.locator(".mark")).toHaveCount(5);
+  expect(await row.evaluate(node => node.isConnected)).toBe(true);
+  await page.evaluate(() => {
+    window.__mock.fixtures["perf.snapshot"].timeline = { revision: [5, 3], navigations: [] };
+  });
+  await expect(latest).toHaveCount(0, { timeout: 6000 });
+  await expect(page.locator(".mark")).toHaveCount(5);
+  expect(errors).toEqual([]);
+});

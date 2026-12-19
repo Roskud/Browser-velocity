@@ -45,12 +45,27 @@ pub struct NavTiming {
 /// Number of recent navigations kept for the dashboard (in memory only: this
 /// is not a second browsing history).
 const NAV_HISTORY: usize = 50;
+const PAGE_NAVIGATIONS: usize = 15;
+
+/// Independent cursors let two open dashboards poll without consuming
+/// each other's updates. An omitted list is unchanged, an empty list clears it.
+#[derive(Serialize, Debug, Default)]
+pub struct Timeline {
+    revision: [u64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup: Option<Vec<Mark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    navigations: Option<Vec<NavTiming>>,
+}
 
 #[derive(Debug)]
 struct Inner {
     origin: Instant,
     marks: Vec<Mark>,
     navigations: VecDeque<NavTiming>,
+    navigation_revision: u64,
     tabs_created: u64,
     tabs_slept: u64,
     /// Requests to suspend a page that the engine refused.
@@ -88,6 +103,7 @@ impl Metrics {
                 origin: Instant::now(),
                 marks: Vec::new(),
                 navigations: VecDeque::new(),
+                navigation_revision: 0,
                 tabs_created: 0,
                 tabs_slept: 0,
                 tabs_sleep_refused: 0,
@@ -139,6 +155,7 @@ impl Metrics {
             if inner.navigations.len() >= NAV_HISTORY {
                 inner.navigations.pop_front();
             }
+            inner.navigation_revision += 1;
             inner.navigations.push_back(NavTiming {
                 host: host.to_string(),
                 duration_ms,
@@ -163,7 +180,36 @@ impl Metrics {
 
     /// Forgets recorded navigations (when history is cleared).
     pub fn clear_navigations(&self) {
-        self.with(|inner| inner.navigations.clear());
+        self.with(|inner| {
+            inner.navigations.clear();
+            inner.navigation_revision += 1;
+        });
+    }
+
+    /// Take both revisions and their data under one lock. Marks only append,
+    /// while the bounded navigation log can rotate or be explicitly cleared.
+    pub fn timeline(&self, since: Option<[u64; 2]>) -> Timeline {
+        self.with(|inner| {
+            let revision = [inner.marks.len() as u64, inner.navigation_revision];
+            let marks_changed = since.is_none_or(|old| old[0] != revision[0]);
+            let loads_changed = since.is_none_or(|old| old[1] != revision[1]);
+            Timeline {
+                revision,
+                startup: marks_changed.then(|| inner.marks.clone()),
+                scale_ms: marks_changed
+                    .then(|| inner.marks.last().map_or(1.0, |mark| mark.at_ms.max(1.0))),
+                navigations: loads_changed.then(|| {
+                    inner
+                        .navigations
+                        .iter()
+                        .rev()
+                        .take(PAGE_NAVIGATIONS)
+                        .cloned()
+                        .collect()
+                }),
+            }
+        })
+        .unwrap_or_default()
     }
 
     pub fn record_webview_creation(&self, elapsed_ms: f64) {
@@ -406,6 +452,42 @@ mod tests {
         assert_eq!(metrics.mark_ms("a"), Some(marks[0].at_ms));
         assert_eq!(metrics.mark_ms("missing"), None);
         assert!(metrics.uptime_ms() >= marks[1].at_ms);
+    }
+
+    #[test]
+    fn timeline_omits_unchanged_sections_and_invalidates_after_clear_or_rotation() {
+        let metrics = Metrics::new();
+        metrics.mark("first");
+        for i in 0..NAV_HISTORY {
+            metrics.record_navigation(&format!("host-{i}"), 42., true);
+        }
+        let first = metrics.timeline(None);
+        assert!(first.scale_ms.unwrap() >= 1.0);
+        let rows = first.navigations.unwrap();
+        assert_eq!(rows.len(), 15);
+        assert_eq!(rows[0].host, "host-49");
+        assert_eq!(rows[14].host, "host-35");
+        let same = metrics.timeline(Some(first.revision));
+        assert_eq!(
+            serde_json::to_value(same).unwrap(),
+            serde_json::json!({"revision":first.revision})
+        );
+        metrics.record_navigation("another", 20., true);
+        let new = metrics.timeline(Some(first.revision));
+        assert!(new.startup.is_none() && new.scale_ms.is_none());
+        assert_eq!(new.navigations.unwrap()[0].host, "another");
+        metrics.mark("late");
+        let late = metrics.timeline(Some(new.revision));
+        assert_eq!(late.startup.unwrap().len(), 2);
+        assert!(late.navigations.is_none());
+        metrics.clear_navigations();
+        for cursor in [first.revision, late.revision] {
+            assert!(metrics
+                .timeline(Some(cursor))
+                .navigations
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]

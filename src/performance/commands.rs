@@ -9,24 +9,19 @@ use crate::{
     ui::ipc::CmdError,
 };
 
-// Match the number of rows rendered on the Performance page.
-const NAVIGATION_ROWS: usize = 15;
-
 pub fn handle(
     win: &mut BrowserWindow,
     core: &mut Core,
     command: &str,
-    _raw: &Value,
+    raw: &Value,
     _responder: Responder,
 ) -> Handled {
     match command {
         "perf.snapshot" => {
             let engine = core.engine_processes();
             let summary = super::engine::EngineSummary::of(&engine);
-            Some(Ok(json!({
+            let mut snapshot = json!({
                 "uptime_ms": core.metrics.uptime_ms(),
-                "startup": core.metrics.marks(),
-                "navigations": core.metrics.recent_navigations(NAVIGATION_ROWS),
                 "counters": core.metrics.counters(),
                 "process": super::current_process_usage(),
                 "engine_processes": engine,
@@ -39,7 +34,17 @@ pub fn handle(
                 "views": win.views().count(),
                 "gpu": gpu_state(core),
                 "system_memory": system_memory(core),
-            })))
+            });
+            if let Some(cursor) = raw.get("timeline") {
+                let since = <[u64; 2] as serde::Deserialize>::deserialize(cursor).ok();
+                snapshot["timeline"] = json!(core.metrics.timeline(since));
+            } else {
+                // Older clients expect complete lists in chronological order.
+                snapshot["startup"] = json!(core.metrics.marks());
+                snapshot["navigations"] =
+                    json!(core.metrics.recent_navigations(super::PAGE_NAVIGATIONS));
+            }
+            Some(Ok(snapshot))
         }
         _ => Some(Err(CmdError::new(
             "unknown_command",

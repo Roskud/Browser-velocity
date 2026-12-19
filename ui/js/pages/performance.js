@@ -143,7 +143,7 @@ const navTable = h(
 const navNone = h("p.section-note", { text: t("perf.nav.none") });
 // The memory of the system, and whether the browser takes it for short.
 const memoryNote = h("p.section-note.perf-memory", { hidden: true, attrs: { role: "status" } });
-let navShown = "";
+let timelineRevision = null;
 
 function build() {
   mount(
@@ -276,24 +276,24 @@ function update(snapshot) {
   tiles.tabs.set(String(snapshot.tabs), t("perf.tabs.detail", { live, asleep, unloaded }));
   updateMemory(snapshot.system_memory);
 
-  // Start-up milestones, on one scale: the latest is the whole bar.
-  const startup = snapshot.startup || [];
-  const longest = Math.max(1, ...startup.map((mark) => mark.at_ms));
-  syncRows(
-    marks,
-    markRows,
-    startup,
-    (mark) => mark.name,
-    (mark) => {
-      const fill = h("span");
-      const value = h("span.mark-value");
-      return { node: h("div.mark", h("span.mark-name", { text: named("perf.mark", mark.name) }), h("div.bar", fill), value), fill, value };
-    },
-    (row, mark) => {
-      row.fill.style.width = `${(mark.at_ms / longest) * 100}%`;
-      setText(row.value, formatMs(mark.at_ms));
-    }
-  );
+  const { timeline } = snapshot;
+  if (timeline.startup) {
+    syncRows(
+      marks,
+      markRows,
+      timeline.startup,
+      (mark) => mark.name,
+      (mark) => {
+        const fill = h("span");
+        const value = h("span.mark-value");
+        return { node: h("div.mark", h("span.mark-name", { text: named("perf.mark", mark.name) }), h("div.bar", fill), value), fill, value };
+      },
+      (row, mark) => {
+        row.fill.style.width = `${(mark.at_ms / timeline.scale_ms) * 100}%`;
+        setText(row.value, formatMs(mark.at_ms));
+      }
+    );
+  }
 
   // The browser's own process first, then the engine's by role.
   const processes = [
@@ -347,15 +347,11 @@ function update(snapshot) {
     }
   );
 
-  // Nothing in these rows can be pressed: they are drawn again when they
-  // change.
-  const navigations = (snapshot.navigations || []).slice(-15).reverse();
-  const navText = JSON.stringify(navigations);
-  if (navText !== navShown) {
-    navShown = navText;
+  // Missing sections have not changed. An empty list clears visible history.
+  if (timeline.navigations) {
     mount(
       navBody,
-      navigations.map((nav) =>
+      timeline.navigations.map((nav) =>
         h(
           "tr",
           h("td", { text: nav.host || "–" }),
@@ -364,9 +360,9 @@ function update(snapshot) {
         )
       )
     );
+    navTable.hidden = timeline.navigations.length === 0;
+    navNone.hidden = timeline.navigations.length > 0;
   }
-  navTable.hidden = navigations.length === 0;
-  navNone.hidden = navigations.length > 0;
 
   const counted = snapshot.counters || {};
   counters.webviews.set(
@@ -395,12 +391,13 @@ function update(snapshot) {
 let built = false;
 const samples = pollWhileVisible(async () => {
   try {
-    const snapshot = await call("perf.snapshot");
+    const snapshot = await call("perf.snapshot", { timeline: timelineRevision });
     if (!built) {
       build();
       built = true;
     }
     update(snapshot);
+    timelineRevision = snapshot.timeline.revision;
   } catch (error) {
     showError(error);
   }
