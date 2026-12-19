@@ -360,18 +360,25 @@ enum Opened {
 /// failover as proxies fail. `forward` asks for a stream *to the proxy
 /// itself* where the route is an HTTP(S) proxy (plain-HTTP forwarding)
 /// instead of a tunnel to the target.
-async fn open_route(context: &Context, target: &Target, forward: bool, retry: bool) -> Opened {
+async fn open_route(
+    context: &Context,
+    target: &Target,
+    forward: bool,
+    retry: bool,
+    prior_failures: &[i64],
+) -> Opened {
     let router = &context.router;
     let scope = context.options.scope;
     let mut tried: HashMap<i64, u8> = HashMap::new();
     let mut last_error: Option<(Arc<Upstream>, ConnectError)> = None;
+    let mut failed = prior_failures.to_vec();
     for attempt in 0..MAX_ATTEMPTS {
         // Only the first decision of a request counts as a connection (for
         // rotation by connection count).
         let decision = if attempt == 0 && !retry {
             router.decide(scope, &target.host)
         } else {
-            router.peek(scope, &target.host)
+            router.peek_retry(scope, &target.host, &failed)
         };
         match decision {
             Decision::Block { why } => {
@@ -484,6 +491,7 @@ async fn open_route(context: &Context, target: &Target, forward: bool, retry: bo
                                 code: error.code().to_string(),
                             };
                         }
+                        failed.push(upstream.id);
                         last_error = Some((upstream, error));
                     }
                 }
@@ -574,7 +582,7 @@ async fn handle_connect(
     leftover: Vec<u8>,
     context: Arc<Context>,
 ) {
-    let (mut stream, via) = match open_route(&context, &target, false, false).await {
+    let (mut stream, via) = match open_route(&context, &target, false, false, &[]).await {
         Opened::Stream { stream, via, .. } => (stream, via),
         Opened::Refused { status, code, .. } => {
             respond(&mut client, status, &code, Audience::Engine).await;
@@ -849,9 +857,10 @@ async fn handle_plain(
         && header_value(&head, "transfer-encoding").is_none();
 
     let mut attempt = 0;
+    let mut failed_proxies = Vec::new();
     let (stream, via, via_http_proxy, first_head) = loop {
         let (mut stream, via, upstream) =
-            match open_route(&context, &target, true, attempt > 0).await {
+            match open_route(&context, &target, true, attempt > 0, &failed_proxies).await {
                 Opened::Stream {
                     stream,
                     via,
@@ -920,6 +929,7 @@ async fn handle_plain(
             context.router.report(upstream.id, Err(&error));
             context.router.count_failure(via);
             if replayable && attempt < FORWARD_ATTEMPTS {
+                failed_proxies.push(upstream.id);
                 continue;
             }
             let message = format!(
@@ -1810,6 +1820,7 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id,
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         };
@@ -1837,6 +1848,66 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         echo_ok(&mut stream, b"direct").await;
         assert_eq!(proxy.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_rule_tries_the_next_member_before_the_health_threshold() {
+        let echo = testkit::echo_server().await;
+        let (_reservation, dead) = testkit::closed_port();
+        let backup = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let separate = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Direct,
+            vec![
+                upstream(1, ProxyKind::Http, dead, None),
+                upstream(2, ProxyKind::Http, backup.port(), None),
+                upstream(3, ProxyKind::Http, separate.port(), None),
+            ],
+        );
+        cfg.failover.failure_threshold = 3;
+        cfg.rules = compile(&[SiteRule {
+            id: 1,
+            position: 1,
+            pattern: "127.0.0.1".into(),
+            action: RuleAction::Proxy,
+            proxy_id: None,
+            proxy_pool: Some(crate::proxy::rules::RulePool {
+                subscription_id: 1,
+                code: "pool:ai".into(),
+            }),
+            enabled: true,
+            note: String::new(),
+        }]);
+        cfg.rule_pools.insert(1, Arc::from([1, 2]));
+        router.configure(cfg.clone());
+        let gateway = start(&router, Scope::Default);
+
+        // A direct connection really would work, so we can detect a leak.
+        let destination = format!("127.0.0.1:{}", echo.port());
+        let (mut stream, head) = connect(&gateway, &destination).await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        echo_ok(&mut stream, b"backup member").await;
+        assert_eq!(backup.requests().len(), 1);
+        assert!(router.status().down.is_empty());
+        assert!(separate.requests().is_empty());
+
+        // The group loses the backup. No direct or other-group fallback.
+        cfg.rule_pools.insert(1, Arc::from([1]));
+        router.configure(cfg);
+        let (_s, head) = connect(&gateway, &destination).await;
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert!(head.contains("X-Velocity-Gateway: rule_proxy_unavailable"));
+        assert_eq!(backup.requests().len(), 1);
+        assert!(separate.requests().is_empty());
     }
 
     #[tokio::test]

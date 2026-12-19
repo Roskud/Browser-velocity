@@ -157,6 +157,20 @@ impl ProxyService {
         }
     }
 
+    pub(super) fn rule_pool_ids(&self, pool: &crate::proxy::rules::RulePool) -> Vec<i64> {
+        if pool.subscription_id <= 0 || !pool.code.starts_with("pool:") {
+            return Vec::new();
+        }
+        let Some(subscription) = self
+            .subscriptions
+            .iter()
+            .find(|subscription| subscription.id == pool.subscription_id)
+        else {
+            return Vec::new();
+        };
+        self.country_ids(&(subscription.id, pool.code.clone(), subscription.created_at))
+    }
+
     /// Applying one route needs neither labels nor rankings from other subscriptions.
     pub fn country_ids(&self, key: &CountryKey) -> Vec<i64> {
         let created = self

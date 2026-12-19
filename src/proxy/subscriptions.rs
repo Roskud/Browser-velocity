@@ -195,8 +195,9 @@ pub fn remember(
         .map_err(vault_error)?;
     conn.execute(
         "INSERT INTO proxy_subscriptions
-             (secret, host, group_name, device, trusted, allow_insecure, interval_hours, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, secret, host, group_name, device, trusted, allow_insecure, interval_hours, created_at)
+         VALUES ((SELECT highest + 1 FROM proxy_subscription_id_seq WHERE singleton = 1),
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             blob,
             host_of(new.url),
@@ -759,6 +760,7 @@ mod tests {
                 pattern: "video.example".into(),
                 action: crate::proxy::rules::RuleAction::Proxy,
                 proxy_id: Some(two),
+                proxy_pool: None,
                 enabled: true,
                 note: String::new(),
             },
@@ -787,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn deleted_subscription_cannot_refresh_another_source_with_a_reused_id() {
+    fn deleted_subscription_cannot_refresh_another_source_even_if_an_id_is_reused() {
         let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
         let vault = MemoryVault::new();
         let id = remember(&conn, &vault, &new(), 1).unwrap();
@@ -805,7 +807,12 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(next, id);
+        assert!(next > id, "normal insertion must not reuse ids");
+        conn.execute(
+            "UPDATE proxy_subscriptions SET id = ?1 WHERE id = ?2",
+            [id, next],
+        )
+        .unwrap();
         assert!(!source_is_current(&conn, &vault, &old).unwrap());
     }
 
@@ -857,6 +864,7 @@ mod tests {
                 pattern: "video.example".into(),
                 action: crate::proxy::rules::RuleAction::Proxy,
                 proxy_id: Some(germany),
+                proxy_pool: None,
                 enabled: true,
                 note: String::new(),
             },

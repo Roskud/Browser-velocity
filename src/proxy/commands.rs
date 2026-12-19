@@ -57,6 +57,7 @@ fn site_of_active_tab(win: &BrowserWindow, core: &Core) -> Value {
             "id": matched.id,
             "action": matched.action.as_str(),
             "proxy_id": matched.proxy_id,
+            "proxy_pool": matched.proxy_pool,
             "pattern": matched.pattern.canonical(),
             // The rule names this very site, so it can be taken out of it.
             "own": own,
@@ -933,6 +934,11 @@ pub fn handle(
             })))
         }
         "proxy.pac" => {
+            if !pac::pool_rules_exportable(core.proxy.rules()) {
+                return Some(Err(CmdError::unsupported(
+                    "A subscription pool rule has a pattern that PAC cannot express.",
+                )));
+            }
             let default = match core.settings.proxy_mode {
                 super::config::ProxyMode::Fixed => core
                     .settings

@@ -565,12 +565,26 @@ impl ProxyService {
                     .collect()
             })
             .unwrap_or_default();
+        let mut cached_pools = HashMap::<_, Arc<[i64]>>::new();
+        let rule_pools = self
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.action == rules::RuleAction::Proxy)
+            .filter_map(|rule| {
+                let pool = rule.proxy_pool.as_ref()?;
+                let members = cached_pools
+                    .entry(pool)
+                    .or_insert_with(|| self.rule_pool_ids(pool).into());
+                Some((rule.id, Arc::clone(members)))
+            })
+            .collect();
         let mut config = router::Config {
             mode: settings.proxy_mode,
             selected: settings.proxy_active_id,
             kill_switch: settings.effective_kill_switch(),
             bypass_local: settings.proxy_bypass_lan,
             rules: rules::compile(&self.rules),
+            rule_pools,
             order: self.profiles.iter().map(|p| p.id).collect(),
             groups: self
                 .profiles
@@ -1382,10 +1396,17 @@ impl ProxyService {
             } => {
                 // Switched off by the user is a state of its own: the proxy
                 // is still there, and switching it on lets the site out.
-                let proxy = self
-                    .rules
-                    .iter()
-                    .find(|candidate| candidate.id == rule)
+                let matched_rule = self.rules.iter().find(|candidate| candidate.id == rule);
+                if matched_rule.is_some_and(|rule| rule.proxy_pool.is_some()) {
+                    return Some(PageRoute {
+                        label: String::new(),
+                        status: "blocked",
+                        proxied: false,
+                        country: None,
+                        via: "rule_proxy_missing",
+                    });
+                }
+                let proxy = matched_rule
                     .and_then(|rule| rule.proxy_id)
                     .and_then(|id| self.profile(id));
                 let disabled = proxy.filter(|p| !p.enabled);
@@ -1575,6 +1596,13 @@ impl ProxyService {
         }
     }
 
+    fn rule_pool_label(&self, subscription_id: i64, code: &str) -> Option<&str> {
+        self.subscription_pools
+            .iter()
+            .find(|pool| pool.subscription == subscription_id && pool.key == code)
+            .map(|pool| pool.label.as_str())
+    }
+
     /// Explains the route of `host` for the route inspector of the Proxy
     /// Manager: the decision, and the rule that made it if one did.
     pub fn explain(&self, host: &str) -> Value {
@@ -1600,10 +1628,15 @@ impl ProxyService {
                 },
             ),
         };
+        let pool = rule
+            .and_then(|id| self.rules.iter().find(|rule| rule.id == id))
+            .and_then(|rule| rule.proxy_pool.as_ref())
+            .map(|pool| json!({ "label": self.rule_pool_label(pool.subscription_id, &pool.code) }));
         json!({
             "host": normalized,
             "route": kind,
             "proxy": proxy,
+            "proxy_pool": pool,
             "why": why,
             "rule_id": rule,
         })
@@ -1863,10 +1896,17 @@ impl ProxyService {
                 }
             }
         }
-        let rule_name = site["rule"]["proxy_id"]
+        let target = &site["rule"];
+        let rule_name = target["proxy_id"]
             .as_i64()
             .and_then(|id| self.profile(id))
-            .map(|p| p.name.as_str());
+            .map(|p| p.name.as_str())
+            .or_else(|| {
+                let pool = &target["proxy_pool"];
+                let source = pool["subscription_id"].as_i64()?;
+                let code = pool["code"].as_str()?;
+                self.rule_pool_label(source, code)
+            });
         json!({
             "mode": settings.proxy_mode, "status": state,
             "paused": self.route_paused(settings),
@@ -2075,6 +2115,103 @@ mod tests {
         fx.settings.proxy_auto_country = Some((1, "pool:eu".into(), 0));
         fx.service.apply_settings(&fx.settings);
         assert_eq!(fx.service.shared.router.status().current, Some(ids[2]));
+    }
+
+    #[test]
+    fn pool_rule_is_scoped_to_its_subscription_and_never_uses_missing_members() {
+        use crate::proxy::{
+            rules::RulePool,
+            subscriptions::{SavedPool, Subscription},
+        };
+        let mut fx = fixture();
+        let ids: Vec<_> = (8810..8815)
+            .map(|p| fx.add_proxy(ProxyKind::Http, p, None))
+            .collect();
+        fx.reload();
+        fx.service.subscriptions = [1, 2]
+            .into_iter()
+            .map(|id| Subscription {
+                id,
+                title: format!("Test subscription {id}"),
+                host: "source.invalid".into(),
+                group: String::new(),
+                auto_update: false,
+                interval_hours: 1,
+                upload: None,
+                download: None,
+                total: None,
+                expire: None,
+                updated_at: None,
+                attempted_at: None,
+                last_error: None,
+                created_at: 37 + id,
+                keys: 0,
+                missing: 0,
+            })
+            .collect();
+        for profile in &mut fx.service.profiles {
+            profile.subscription_id = Some(if profile.id == ids[4] { 2 } else { 1 });
+            profile.enabled = profile.id != ids[1];
+            profile.subscription_missing = profile.id == ids[2];
+        }
+        fx.service.subscription_pools = vec![
+            SavedPool {
+                subscription: 1,
+                key: "pool:ai".into(),
+                label: "Server for AI".into(),
+                members: ids[..3].to_vec(),
+            },
+            SavedPool {
+                subscription: 1,
+                key: "pool:eu".into(),
+                label: "EU Auto".into(),
+                members: vec![ids[3]],
+            },
+            SavedPool {
+                subscription: 2,
+                key: "pool:ai".into(),
+                label: "Another AI pool".into(),
+                members: vec![ids[4]],
+            },
+        ];
+        fx.service.rules = vec![SiteRule {
+            id: 5,
+            position: 1,
+            pattern: "work.invalid".into(),
+            action: RuleAction::Proxy,
+            proxy_id: None,
+            proxy_pool: Some(RulePool {
+                subscription_id: 1,
+                code: "pool:ai".into(),
+            }),
+            enabled: true,
+            note: String::new(),
+        }];
+        fx.service.apply_settings(&fx.settings);
+        let explain = |host| fx.service.explain(host);
+        assert_eq!(explain("work.invalid")["proxy"]["id"], ids[0]);
+        assert_eq!(explain("work.invalid")["rule_id"], 5);
+        assert_eq!(
+            explain("work.invalid")["proxy_pool"]["label"],
+            "Server for AI"
+        );
+        assert_eq!(explain("other.invalid")["route"], "direct");
+        assert!(explain("other.invalid")["proxy_pool"].is_null());
+        let site = json!({"rule": {"proxy_pool": {"subscription_id": 1, "code": "pool:ai"}}});
+        assert_eq!(
+            fx.service.quick_state(&fx.settings, site, Value::Null)["rule_name"],
+            "Server for AI"
+        );
+
+        fx.service.shared.router.mark_checked(ids[0], false, "down");
+        assert_eq!(explain("work.invalid")["route"], "block");
+        assert_eq!(explain("work.invalid")["rule_id"], 5);
+        assert_eq!(explain("work.invalid")["why"], "rule_proxy_unavailable");
+        assert_eq!(
+            explain("work.invalid")["proxy_pool"]["label"],
+            "Server for AI"
+        );
+        assert_eq!(explain("other.invalid")["route"], "direct");
     }
 
     #[test]
@@ -2783,6 +2920,7 @@ mod tests {
                         pattern: "work.example".into(),
                         action: RuleAction::Proxy,
                         proxy_id: Some(id),
+                        proxy_pool: None,
                         enabled: true,
                         note: String::new(),
                     },
@@ -2847,6 +2985,7 @@ mod tests {
                         pattern: "work.example".into(),
                         action: RuleAction::Proxy,
                         proxy_id: Some(id),
+                        proxy_pool: None,
                         enabled: true,
                         note: String::new(),
                     },
@@ -2882,6 +3021,7 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id,
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         };

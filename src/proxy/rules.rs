@@ -43,6 +43,14 @@ impl RuleAction {
     }
 }
 
+/// A named group of endpoints belonging to one subscription. Zero means
+/// the original subscription was deleted; retain the code to fail closed.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub struct RulePool {
+    pub subscription_id: i64,
+    pub code: String,
+}
+
 /// A stored rule.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SiteRule {
@@ -51,6 +59,8 @@ pub struct SiteRule {
     pub pattern: String,
     pub action: RuleAction,
     pub proxy_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_pool: Option<RulePool>,
     pub enabled: bool,
     pub note: String,
 }
@@ -391,6 +401,7 @@ pub struct CompiledRule {
     pub pattern: Pattern,
     pub action: RuleAction,
     pub proxy_id: Option<i64>,
+    pub proxy_pool: Option<RulePool>,
 }
 
 /// Compiles the enabled rules in order. Rules whose pattern no longer parses
@@ -409,6 +420,7 @@ pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
                     pattern: Pattern::parse(pattern).ok()?,
                     action: rule.action,
                     proxy_id: rule.proxy_id,
+                    proxy_pool: rule.proxy_pool.clone(),
                 })
             })
         })
@@ -646,6 +658,7 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id: (action == RuleAction::Proxy).then_some(7),
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         }

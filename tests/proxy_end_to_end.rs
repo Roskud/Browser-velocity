@@ -318,6 +318,7 @@ fn site_rules_decide_by_destination_host() {
                         pattern: pattern.into(),
                         action,
                         proxy_id,
+                        proxy_pool: None,
                         enabled: true,
                         note: String::new(),
                     },
@@ -399,6 +400,7 @@ fn an_unlisted_destination_uses_the_default_even_with_a_proxied_referrer() {
                     pattern: "page.invalid\napi.vendor.invalid".into(),
                     action: RuleAction::Proxy,
                     proxy_id: Some(id),
+                    proxy_pool: None,
                     enabled: true,
                     note: String::new(),
                 },
@@ -460,6 +462,83 @@ fn an_unlisted_destination_uses_the_default_even_with_a_proxied_referrer() {
             loopback.as_str()
         ]
     );
+    setup.service.shutdown();
+}
+
+#[test]
+fn stored_automatic_rule_uses_its_subscription_pool_and_only_its_destination() {
+    let mut setup = Setup::new();
+    let (own, other, pooled, direct) = setup.block_on(async {
+        let pooled = HttpOrigin::start(OriginBehavior::text("pooled route")).await;
+        let direct = HttpOrigin::start(OriginBehavior::text("default route")).await;
+        let proxy = |port| ProxyBehavior {
+            credentials: Some((USER.into(), PASSWORD.into())),
+            map_all_to: Some(port),
+            ..ProxyBehavior::default()
+        };
+        let own = MockProxy::http(proxy(pooled.port())).await;
+        let other = MockProxy::http(proxy(direct.port())).await;
+        (own, other, pooled, direct)
+    });
+    let own_id = setup.add_proxy(ProxyKind::Http, own.port());
+    let other_id = setup.add_proxy(ProxyKind::Http, other.port());
+    setup
+        .db
+        .call(move |conn| {
+            let code = format!("pool:{}", "a".repeat(64));
+            for (source, proxy_id) in [(7, own_id), (8, other_id)] {
+                conn.execute(
+                "INSERT INTO proxy_subscriptions (id, secret, created_at) VALUES (?1, x'00', 11)",
+                [source],
+            )?;
+                conn.execute(
+                    "UPDATE proxies SET subscription_id=?1 WHERE id=?2",
+                    [source, proxy_id],
+                )?;
+                conn.execute(
+                    "INSERT INTO proxy_subscription_pools VALUES (?1, ?2, 'AI')",
+                    rusqlite::params![source, code],
+                )?;
+                conn.execute(
+                    "INSERT INTO proxy_subscription_pool_members VALUES (?1, ?2, ?3)",
+                    rusqlite::params![source, code, proxy_id],
+                )?;
+            }
+            store::insert_rule(
+                conn,
+                &RuleInput {
+                    pattern: "service.invalid".into(),
+                    action: RuleAction::Proxy,
+                    proxy_id: None,
+                    proxy_pool: Some(velocity_browser::proxy::rules::RulePool {
+                        subscription_id: 7,
+                        code,
+                    }),
+                    enabled: true,
+                    note: String::new(),
+                },
+            )?
+            .expect("valid rule");
+            Ok(())
+        })
+        .unwrap();
+
+    setup.settings.proxy_mode = ProxyMode::Direct;
+    let gateway = setup.start();
+    assert_eq!(
+        setup
+            .block_on(get_through(gateway, "http://service.invalid/"))
+            .as_deref(),
+        Ok("pooled route")
+    );
+    let unmatched = format!("http://127.0.0.1:{}/default", direct.port());
+    assert_eq!(
+        setup.block_on(get_through(gateway, &unmatched)).as_deref(),
+        Ok("default route")
+    );
+    assert_eq!(own.requests().len(), 1);
+    assert_eq!(pooled.requests().len(), 1);
+    assert!(other.requests().is_empty());
     setup.service.shutdown();
 }
 

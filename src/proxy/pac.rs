@@ -84,6 +84,22 @@ fn condition(pattern: &Pattern) -> Option<String> {
     })
 }
 
+/// Refuse the export rather than silently omit a pool rule that the PAC
+/// format cannot express and let its traffic use the default route.
+pub fn pool_rules_exportable(rules: &[SiteRule]) -> bool {
+    rules
+        .iter()
+        .filter(|rule| rule.enabled && rule.proxy_pool.is_some())
+        .all(|rule| {
+            super::rules::rule_patterns(&rule.pattern).all(|text| {
+                Pattern::parse(text)
+                    .ok()
+                    .and_then(|pattern| condition(&pattern))
+                    .is_some()
+            })
+        })
+}
+
 /// Renders the enabled rules, in order, followed by the default route.
 /// `default_proxy` is the proxy used when no rule matches (`None`: direct).
 pub fn generate(
@@ -116,6 +132,9 @@ pub fn generate(
         let result = match rule.action {
             RuleAction::Direct => "DIRECT".to_string(),
             RuleAction::Block => REFUSE.to_string(),
+            // The exported script has neither provider pool membership nor
+            // Velocity's per-pool health checks and must not go direct.
+            RuleAction::Proxy if rule.proxy_pool.is_some() => REFUSE.to_string(),
             RuleAction::Proxy => match rule
                 .proxy_id
                 .and_then(|id| proxies.iter().find(|p| p.id == id && p.enabled))
@@ -192,6 +211,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pool_rules_refuse_in_pac_and_unexpressible_pool_rules_prevent_export() {
+        let mut rule = rule(1, "pool.example", RuleAction::Proxy, None);
+        rule.proxy_pool = Some(crate::proxy::rules::RulePool {
+            subscription_id: 1,
+            code: "pool:ai".into(),
+        });
+        assert!(pool_rules_exportable(std::slice::from_ref(&rule)));
+        let pac = generate(std::slice::from_ref(&rule), &[], None, false);
+        assert!(pac.contains(r#"return "PROXY 127.0.0.1:9";  // pool.example"#));
+        rule.pattern = "2001:db8::/32".into();
+        assert!(!pool_rules_exportable(std::slice::from_ref(&rule)));
+        rule.enabled = false;
+        assert!(pool_rules_exportable(&[rule]));
+    }
+
     fn rule(id: i64, pattern: &str, action: RuleAction, proxy_id: Option<i64>) -> SiteRule {
         SiteRule {
             id,
@@ -199,6 +234,7 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id,
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         }

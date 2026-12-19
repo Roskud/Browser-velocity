@@ -51,6 +51,11 @@ const selectedRuleIds = new Set();
 let deletingRules = false;
 /** Result of the last route inspection, kept across re-renders. */
 let explained = null;
+let explainRevision = 0;
+function invalidateExplanation() {
+  explainRevision++;
+  explained = null;
+}
 
 const main = h("div.content.wide");
 const nav = sidebar(
@@ -896,7 +901,7 @@ async function mutate(command, args) {
     // What was explained may no longer be true - the route, the rule
     // that decided it, or the proxy it named, could be exactly what this
     // edit just changed.
-    explained = null;
+    invalidateExplanation();
     await reload();
     return result;
   } catch (error) {
@@ -2168,11 +2173,29 @@ async function removeRules(all) {
   }
 }
 
+// A provider pool is not a particular proxy: its current server may change.
+function providerRulePools() {
+  return countryRows(state.countries).flatMap((pool) => {
+    const [subscription_id, code] = pool.country || [];
+    if (!pool.provider_pool || !Number.isSafeInteger(subscription_id) || typeof code !== "string" || !code.startsWith("pool:")) return [];
+    return [{ ...pool, target: { subscription_id, code } }];
+  });
+}
+
+function poolTargetKey(target) {
+  return target ? `${target.subscription_id}:${target.code}` : null;
+}
+
+function ruleNeedsProxy(rule) {
+  return rule.action === "proxy" && rule.proxy_id == null && !rule.proxy_pool;
+}
+
 /** Saves a rule with some of its fields changed. */
 function updateRule(rule, changes) {
   return mutate("proxy.rule_update", {
     id: rule.id,
-    rule: { pattern: rule.pattern, action: rule.action, proxy_id: rule.proxy_id, enabled: rule.enabled, note: rule.note, ...changes },
+    rule: { pattern: rule.pattern, action: rule.action, proxy_id: rule.proxy_id, enabled: rule.enabled, note: rule.note,
+      ...(rule.proxy_pool ? { proxy_pool: rule.proxy_pool } : {}), ...changes },
   });
 }
 
@@ -2184,9 +2207,23 @@ function updateRule(rule, changes) {
 function openRuleSwitch(anchor, rule) {
   const current = rule.action === "proxy" ? rule.proxy_id : null;
   const proxy = current === null ? null : proxyById(current);
+  const currentPool = poolTargetKey(rule.proxy_pool);
   const items = [];
   if (proxy && proxy.enabled === false) {
     items.push({ label: t("pm.rule.switch_on", { name: proxy.name }), icon: "power", action: "proxy-on", onclick: () => setEnabled([proxy.id], true) });
+  }
+  for (const pool of providerRulePools()) {
+    const selected = poolTargetKey(pool.target) === currentPool;
+    items.push({
+      label: pool.name,
+      icon: selected ? "check" : "shield-check",
+      action: selected ? "current" : "use-pool",
+      onclick: () => {
+        if (!selected) updateRule(rule, {
+          action: "proxy", proxy_id: null, proxy_pool: pool.target, enabled: ruleNeedsProxy(rule) || rule.enabled,
+        });
+      },
+    });
   }
   for (const candidate of replacements(null, 12).ranked) {
     items.push({
@@ -2195,12 +2232,13 @@ function openRuleSwitch(anchor, rule) {
       action: candidate.id === current ? "current" : "use-proxy",
       onclick: () => {
         if (candidate.id === current) return;
-        updateRule(rule, { action: "proxy", proxy_id: candidate.id, enabled: rule.proxy_id === null ? true : rule.enabled });
+        updateRule(rule, { action: "proxy", proxy_id: candidate.id, enabled: ruleNeedsProxy(rule) || rule.enabled,
+          ...(rule.proxy_pool ? { proxy_pool: null } : {}) });
       },
     });
   }
   if (rule.action !== "direct") {
-    items.push({ label: t("pm.rule.switch_direct"), icon: "globe", action: "use-direct", onclick: () => updateRule(rule, { action: "direct", proxy_id: null }) });
+    items.push({ label: t("pm.rule.switch_direct"), icon: "globe", action: "use-direct", onclick: () => updateRule(rule, { action: "direct", proxy_id: null, ...(rule.proxy_pool ? { proxy_pool: null } : {}) }) });
   }
   items.push({ label: t("pm.rule.edit_full"), icon: "edit", action: "edit-rule", onclick: () => editRule(rule) });
   popupMenu(anchor, items);
@@ -2210,6 +2248,26 @@ function openRuleSwitch(anchor, rule) {
 function ruleTarget(rule) {
   if (rule.action === "direct") return h("span.rule-target.direct", icon("globe"), h("span", { text: t("pm.rule.action.direct") }));
   if (rule.action === "block") return h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
+  if (rule.proxy_pool) {
+    const key = poolTargetKey(rule.proxy_pool);
+    const pool = providerRulePools().find((item) => poolTargetKey(item.target) === key);
+    const name = pool?.name || t("pm.rule.pool_missing");
+    const unavailable = !pool || pool.count === 0;
+    const message = unavailable ? t("pm.rule.pool_unavailable") : "";
+    const button = h(
+      unavailable ? "button.rule-target.warn.interactive" : "button.rule-target.proxy.interactive",
+      {
+        title: [name, message, t("pm.rule.click_to_change")].filter(Boolean).join("\n"),
+        attrs: { "aria-haspopup": "menu", "data-state": unavailable ? "unavailable" : "pool" },
+      },
+      icon(unavailable ? "alert" : "shield-check"),
+      h("span.rule-proxy-name", { text: name }),
+      message ? h("span.rule-latency", { text: message }) : null,
+      icon("chevron-down", "rule-caret")
+    );
+    button.addEventListener("click", () => openRuleSwitch(button, rule));
+    return button;
+  }
   const proxy = rule.proxy_id === null ? null : proxyById(rule.proxy_id);
   if (!proxy) {
     // Its proxy was deleted: the rule was kept (switched off), and asks
@@ -2290,7 +2348,7 @@ function ruleRow(rule, index, count) {
     h("div.grow", rule.note ? h("div.rule-note", { title: rule.note }, icon("bookmark"), h("span", { text: rule.note })) : null, patternsBox),
     target,
     toggle(rule.enabled, (enabled, input) => {
-      if (enabled && rule.action === "proxy" && rule.proxy_id === null) {
+      if (enabled && ruleNeedsProxy(rule)) {
         // Nothing to switch on without a proxy: one is chosen first.
         input.checked = false;
         editRule(rule, { enableOnSave: true });
@@ -2328,7 +2386,7 @@ function ruleRow(rule, index, count) {
           label: t("pm.rule.turn_on"),
           icon: "power",
           action: "rule-on",
-          onclick: () => (rule.action === "proxy" && rule.proxy_id === null ? editRule(rule, { enableOnSave: true }) : updateRule(rule, { enabled: true })),
+          onclick: () => (ruleNeedsProxy(rule) ? editRule(rule, { enableOnSave: true }) : updateRule(rule, { enabled: true })),
         },
     { label: t("pm.rule.up"), icon: "chevron-up", action: "rule-up", disabled: index === 0, onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index - 1 }) },
     {
@@ -2447,16 +2505,27 @@ function ruleChoice({ label, action, groups, value, onPick }) {
 
 /** The action and route chosen in the rule editor and preset dialog. */
 function routeFields(rule) {
-  let action = rule ? rule.action : state.proxies.length ? "proxy" : "direct";
+  const pools = providerRulePools();
+  let action = rule?.action ?? (state.proxies.length || pools.length ? "proxy" : "direct");
   const { ranked } = replacements();
-  let selected = proxyById(rule?.proxy_id)?.id ?? state.replacements.recommended ?? null;
+  const poolByKey = new Map(pools.map((pool) => [poolTargetKey(pool.target), pool.target]));
+  const storedPool = poolTargetKey(rule?.proxy_pool);
+  let selected = storedPool ?? proxyById(rule?.proxy_id)?.id ?? state.replacements.recommended ?? poolByKey.keys().next().value ?? null;
   const options = ranked.map((proxy) => ({ value: proxy.id, label: proxyOptionLabel(proxy), keywords: proxy.host }));
+  const poolOptions = pools.map((pool) => ({
+    value: poolTargetKey(pool.target), label: pool.name,
+    meta: pool.count ? tn("proxy.pool", pool.count) : t("pm.rule.pool_unavailable"),
+  }));
+  if (storedPool && !poolByKey.has(storedPool)) {
+    poolByKey.set(storedPool, rule.proxy_pool);
+    poolOptions.unshift({ value: storedPool, label: t("pm.rule.pool_missing"), meta: t("pm.rule.pool_unavailable") });
+  }
   if (selected === null) options.unshift({ value: null, label: t("pm.rule.reassign") });
   const label = t("pm.rule.proxy");
   const picker = ruleChoice({
     label,
     action: "rule-proxy",
-    groups: [{ options }],
+    groups: poolOptions.length ? [{ heading: t("pm.rule.pool_group"), options: poolOptions }, { options }] : [{ options }],
     value: selected,
     onPick: (value) => { selected = value; },
   });
@@ -2473,7 +2542,14 @@ function routeFields(rule) {
   );
   return {
     nodes: [actionField, proxyField],
-    route: () => ({ action, proxy_id: action === "proxy" ? selected : null }),
+    route: () => {
+      const pool = action === "proxy" ? poolByKey.get(selected) : null;
+      return {
+        action,
+        proxy_id: action === "proxy" && !pool ? selected : null,
+        ...(pool || rule?.proxy_pool ? { proxy_pool: pool || null } : {}),
+      };
+    },
   };
 }
 
@@ -2646,6 +2722,11 @@ function explainLine(result) {
       "div",
       h("div", h("b.mono", { text: result.host }), " → ", h("b", { text: route })),
       h("div.muted", { text: rule ? t("pm.explain.by_rule", { why, pattern }) : why }),
+      result.proxy_pool
+        ? h("div.muted", { text: result.proxy_pool.label
+          ? t("pm.explain.pool", { name: result.proxy_pool.label })
+          : t("pm.rule.pool_unavailable") })
+        : null,
       result.effective ? null : h("div.muted", { text: t("pm.explain.not_effective") })
     )
   );
@@ -2661,12 +2742,18 @@ function rulesView() {
   const output = h("div.explain-output");
   if (explained) mount(output, explainLine(explained));
   const inspect = async () => {
-    if (!hostInput.value.trim()) return;
+    const host = hostInput.value.trim();
+    if (!host) return;
+    const revision = ++explainRevision;
     try {
-      explained = await call("proxy.explain", { host: hostInput.value });
-      mount(output, explainLine(explained));
+      const result = await call("proxy.explain", { host });
+      if (revision !== explainRevision) return;
+      explained = result;
+      // The rules page may have been redrawn as check results arrived.
+      const currentOutput = main.querySelector(".explain-output");
+      if (currentOutput) mount(currentOutput, explainLine(result));
     } catch (error) {
-      showError(error);
+      if (revision === explainRevision) showError(error);
     }
   };
   hostInput.addEventListener("keydown", (event) => {
@@ -3210,7 +3297,7 @@ function reload() {
 on("proxy.changed", () => {
   // Proxies or rules changed, here or in another window - the same
   // reason mutate() clears it.
-  explained = null;
+  invalidateExplanation();
   reload();
 });
 on("proxy.checked", ({ id, result }) => {

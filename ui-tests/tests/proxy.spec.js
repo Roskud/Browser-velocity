@@ -1476,6 +1476,100 @@ test("country picker displays local flag images and leaves unknown codes readabl
   }
 });
 
+test("site rules select a provider pool without changing the browser-wide profile", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.countries = [
+    { id: 8, country: [1, "pool:ai", 100], provider_pool: true, pool_name: "Server for AI", count: 2, suffix: "First subscription" },
+    { id: 9, country: [3, "pool:f327e91b", 200], provider_pool: true, pool_name: "Server for AI", count: 1, suffix: "Second subscription" },
+  ];
+  await open(page, { "proxy.state": state, "proxy.rule_add": { id: 11 } });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("ai.example");
+  await dialog.locator('[data-action="rule-proxy"]').click();
+  await dialog.getByRole("button", { name: /Server for AI.*Second subscription/ }).click();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "proxy.rule_add")).toMatchObject({
+    rule: { pattern: "ai.example", action: "proxy", proxy_id: null, proxy_pool: { subscription_id: 3, code: "pool:f327e91b" }, enabled: true },
+  });
+  expect(await count(page, "proxy.activate")).toBe(0);
+});
+
+test("a late route inspection cannot overwrite the newest host", async ({ page }) => {
+  await open(page, {
+    "proxy.explain": { host: "new.invalid", route: "direct", why: "direct_mode", rule_id: null, effective: true },
+  });
+  await page.evaluate(() => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const request = JSON.parse(text);
+      if (request.cmd !== "proxy.explain" || request.args.host !== "old.invalid") return original(text);
+      window.__releaseOldInspection = () => window["__vb_" + request.t]({
+        id: request.id, ok: true, data: {
+          host: "old.invalid", route: "block", why: "rule", rule_id: null, effective: true,
+        },
+      });
+    };
+  });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  const host = page.locator('input[placeholder="www.example.com"]');
+  const show = page.getByRole("button", { name: "Show route" });
+  await host.fill("old.invalid");
+  await show.click();
+  await expect.poll(() => page.evaluate(() => typeof window.__releaseOldInspection)).toBe("function");
+  await host.fill("new.invalid");
+  await show.click();
+  await expect(page.locator(".explain-output")).toContainText("new.invalid");
+  await page.evaluate(() => window.__releaseOldInspection());
+  await expect(page.locator(".explain-output")).toContainText("new.invalid");
+  await expect(page.locator(".explain-output")).not.toContainText("old.invalid");
+});
+
+test("the route inspector separates the automatic profile from its selected server", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.rules = [
+    { id: 11, pattern: "service.invalid", action: "proxy", proxy_id: null,
+      proxy_pool: { subscription_id: 1, code: "pool:ai" }, enabled: true, note: "" },
+  ];
+  await open(page, {
+    "proxy.state": state,
+    "proxy.explain": {
+      host: "service.invalid", route: "proxy", proxy: { id: 8, name: "Server 8" },
+      proxy_pool: { label: "Server for AI" }, why: "rule", rule_id: 11, effective: true,
+    },
+  });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.locator('input[placeholder="www.example.com"]').fill("service.invalid");
+  await page.getByRole("button", { name: "Show route" }).click();
+  await expect(page.getByText('through "Server 8"', { exact: true })).toBeVisible();
+  await expect(page.getByText('Automatic profile: "Server for AI"', { exact: true })).toBeVisible();
+});
+
+test("site rules retain a missing pool unless the user changes its route", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  const target = { subscription_id: 1, code: "pool:ai" };
+  state.rules = [
+    { id: 1, pattern: "ai.example", action: "proxy", proxy_id: null, proxy_pool: target, enabled: true, note: "" },
+  ];
+  await open(page, { "proxy.state": state, "proxy.rule_update": { id: 1 } });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  const row = page.locator(".list-item.rule");
+  await expect(row.locator(".rule-target")).toContainText("Profile unavailable");
+  await row.locator(".switch").click();
+  expect(await last(page, "proxy.rule_update")).toMatchObject({ rule: { proxy_id: null, proxy_pool: target, enabled: false } });
+
+  await row.getByTitle("Edit").click();
+  const dialog = page.locator(".dialog");
+  await expect(dialog.locator('[data-action="rule-proxy"]')).toContainText("Automatic profile missing");
+  await dialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "proxy.rule_update")).toMatchObject({ rule: { proxy_id: null, proxy_pool: target } });
+
+  await row.locator(".rule-target").click();
+  await page.locator('.page-menu [data-action="use-direct"]').click();
+  expect(await last(page, "proxy.rule_update")).toMatchObject({ rule: { action: "direct", proxy_id: null, proxy_pool: null } });
+});
+
 test("provider auto profiles choose their own keys while manual members remain available", async ({ page }) => {
   const state = structuredClone(defaults["proxy.state"]);
   state.countries = [

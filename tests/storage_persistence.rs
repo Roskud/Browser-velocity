@@ -78,6 +78,7 @@ fn everything_survives_a_restart() {
                         pattern: "work.example".into(),
                         action: RuleAction::Proxy,
                         proxy_id: Some(id),
+                        proxy_pool: None,
                         enabled: true,
                         note: "office".into(),
                     },

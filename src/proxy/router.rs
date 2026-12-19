@@ -186,6 +186,8 @@ pub struct Config {
     /// Connect directly to destinations that are local by name or address.
     pub bypass_local: bool,
     pub rules: Vec<CompiledRule>,
+    /// Ranked members independently resolved for each automatic site rule.
+    pub rule_pools: HashMap<i64, Arc<[i64]>>,
     /// Usable proxies by id.
     pub proxies: HashMap<i64, Arc<Upstream>>,
     /// All proxy ids in display order.
@@ -657,6 +659,16 @@ impl Router {
     }
 
     fn decide_with(compiled: &Compiled, dynamic: &Dynamic, scope: Scope, host: &str) -> Decision {
+        Self::decide_excluding(compiled, dynamic, scope, host, &[])
+    }
+
+    fn decide_excluding(
+        compiled: &Compiled,
+        dynamic: &Dynamic,
+        scope: Scope,
+        host: &str,
+        excluded: &[i64],
+    ) -> Decision {
         let config = &compiled.config;
         if config.bypass_local && rules::is_loopback_destination(host) {
             return Decision::Direct { why: Why::Local };
@@ -680,6 +692,23 @@ impl Router {
                 RuleAction::Block => Decision::Block {
                     why: BlockWhy::Rule(rule.id),
                 },
+                RuleAction::Proxy if rule.proxy_pool.is_some() => {
+                    let upstream = config.rule_pools.get(&rule.id).and_then(|members| {
+                        members
+                            .iter()
+                            .filter(|&&id| !Self::is_down(dynamic, id) && !excluded.contains(&id))
+                            .find_map(|id| config.proxies.get(id))
+                    });
+                    match upstream {
+                        Some(upstream) => Decision::Proxy {
+                            upstream: upstream.clone(),
+                            why: Why::Rule(rule.id),
+                        },
+                        None => Decision::Block {
+                            why: BlockWhy::RuleProxyUnavailable(rule.id),
+                        },
+                    }
+                }
                 RuleAction::Proxy => match rule.proxy_id.and_then(|id| config.proxies.get(&id)) {
                     Some(upstream) => Decision::Proxy {
                         upstream: upstream.clone(),
@@ -733,6 +762,14 @@ impl Router {
         Self::decide_with(&compiled, &dynamic, scope, host)
     }
 
+    /// Re-evaluates an attempt without recounting it. Only a pool rule
+    /// skips a member that failed earlier in this same request. Shared
+    /// health still uses its usual failure threshold for later requests.
+    pub(super) fn peek_retry(&self, scope: Scope, host: &str, excluded: &[i64]) -> Decision {
+        let (compiled, dynamic) = self.snapshot();
+        Self::decide_excluding(&compiled, &dynamic, scope, host, excluded)
+    }
+
     /// Decides the route of a new connection to `host` (a normalized
     /// destination, see [`rules::normalize_destination`]).
     pub fn decide(&self, scope: Scope, host: &str) -> Decision {
@@ -747,9 +784,11 @@ impl Router {
                 && compiled.config.mode == ProxyMode::Rotation
                 && !rotation.sticky_per_site
                 && rotation.every_connections > 0
-                && decision
-                    .via()
-                    .is_some_and(|via| Some(via) == dynamic.current.map(Via::Proxy))
+                && matches!(
+                    &decision,
+                    Decision::Proxy { upstream, why: Why::Rotation }
+                        if Some(upstream.id) == dynamic.current
+                )
             {
                 dynamic.connections += 1;
                 if dynamic.connections > rotation.every_connections {
@@ -778,13 +817,20 @@ impl Router {
             self.retire_stale_tunnels();
             self.emit(events);
         }
-        if let Decision::Block {
-            why: BlockWhy::KillSwitch,
-        } = &decision
-        {
-            // Someone is waiting for a proxy that is down: do not make them
-            // wait for the scheduled re-check if it is already back.
-            let proxies = self.retest_on_demand();
+        if let Decision::Block { why } = &decision {
+            // Bring the next health check forward, for this pool only when
+            // a pool rule was waiting. A missing single-rule proxy has no
+            // candidates to recheck.
+            let proxies = match why {
+                BlockWhy::KillSwitch => self.retest_on_demand(None),
+                BlockWhy::RuleProxyUnavailable(id) => {
+                    let members = self.compiled().config.rule_pools.get(id).cloned();
+                    members
+                        .as_deref()
+                        .map_or_else(Vec::new, |members| self.retest_on_demand(Some(members)))
+                }
+                _ => Vec::new(),
+            };
             if !proxies.is_empty() {
                 self.emit(vec![RouterEvent::RetestWanted { proxies }]);
             }
@@ -796,12 +842,12 @@ impl Router {
     /// connection has just been refused for want of them. Demand brings the
     /// next check forward, but no proxy is checked more often than every
     /// [`Router::DEMAND_RETEST`].
-    fn retest_on_demand(&self) -> Vec<i64> {
+    fn retest_on_demand(&self, members: Option<&[i64]>) -> Vec<i64> {
         let mut dynamic = self.dynamic();
         let now = Instant::now();
         let mut due = Vec::new();
         for (id, health) in dynamic.health.iter_mut() {
-            if !health.down {
+            if !health.down || members.is_some_and(|members| !members.contains(id)) {
                 continue;
             }
             let last = health.last_retest.or(health.down_at);
@@ -1409,6 +1455,7 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id,
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         }
@@ -1555,6 +1602,68 @@ mod tests {
                 why: BlockWhy::RuleProxyUnavailable(5)
             }
         ));
+    }
+
+    fn pool_rule(id: i64, pattern: &str) -> SiteRule {
+        let mut rule = rule(id, pattern, RuleAction::Proxy, None);
+        rule.proxy_pool = Some(crate::proxy::rules::RulePool {
+            subscription_id: 1,
+            code: "pool:ai".into(),
+        });
+        rule
+    }
+
+    #[test]
+    fn a_pool_rule_retries_and_recovers_without_using_the_default_proxy() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2, 3]);
+        cfg.selected = Some(3);
+        cfg.kill_switch = false;
+        cfg.failover.failure_threshold = 1;
+        cfg.rules = compile(&[pool_rule(5, "work.example")]);
+        cfg.rule_pools.insert(5, Arc::from([1, 2]));
+        router.configure(cfg);
+
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+        assert_eq!(
+            router
+                .peek_retry(Scope::Default, "work.example", &[1])
+                .via(),
+            Some(Via::Proxy(2))
+        );
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+        assert_eq!(via(&router, "other.example"), Some(Via::Proxy(3)));
+
+        fail(&router, 1, 1);
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(2)));
+        fail(&router, 2, 1);
+        assert!(matches!(
+            router.decide(Scope::Default, "work.example"),
+            Decision::Block {
+                why: BlockWhy::RuleProxyUnavailable(5)
+            }
+        ));
+        assert_eq!(via(&router, "other.example"), Some(Via::Proxy(3)));
+
+        router.mark_checked(1, true, "");
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+    }
+
+    #[test]
+    fn a_pool_rule_does_not_count_towards_default_rotation() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Rotation, &[1, 2]);
+        cfg.rotation.every_connections = 1;
+        cfg.rules = compile(&[pool_rule(5, "work.example")]);
+        cfg.rule_pools.insert(5, Arc::from([1]));
+        router.configure(cfg);
+        assert_eq!(router.status().current, Some(1));
+        for _ in 0..3 {
+            assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+            assert_eq!(router.status().current, Some(1));
+        }
+        assert_eq!(via(&router, "other.example"), Some(Via::Proxy(1)));
+        assert_eq!(via(&router, "other.example"), Some(Via::Proxy(2)));
     }
 
     #[test]

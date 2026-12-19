@@ -13,7 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{
     model::{CheckResult, PasswordChange, ProxyDraft, ProxyKind, ProxyProfile, Reliability},
-    rules::{RuleAction, SiteRule},
+    rules::{RuleAction, RulePool, SiteRule},
     upstream::{Credentials, Upstream},
 };
 use crate::{
@@ -849,12 +849,18 @@ pub fn checks(conn: &Connection, id: i64, limit: i64) -> Result<Vec<CheckResult>
 
 fn rule_from(row: &Row<'_>) -> rusqlite::Result<SiteRule> {
     let action: String = row.get(3)?;
+    let source: Option<i64> = row.get(7)?;
+    let code: Option<String> = row.get(8)?;
     Ok(SiteRule {
         id: row.get(0)?,
         position: row.get(1)?,
         pattern: row.get(2)?,
         action: RuleAction::parse(&action).unwrap_or(RuleAction::Block),
         proxy_id: row.get(4)?,
+        proxy_pool: code.map(|code| RulePool {
+            subscription_id: source.unwrap_or(0),
+            code,
+        }),
         enabled: row.get(5)?,
         note: row.get(6)?,
     })
@@ -863,7 +869,8 @@ fn rule_from(row: &Row<'_>) -> rusqlite::Result<SiteRule> {
 /// Rules in evaluation order.
 pub fn list_rules(conn: &Connection) -> Result<Vec<SiteRule>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, position, pattern, action, proxy_id, enabled, note
+        "SELECT id, position, pattern, action, proxy_id, enabled, note,
+                proxy_pool_subscription_id, proxy_pool_code
          FROM proxy_rules ORDER BY position, id",
     )?;
     let rules = stmt
@@ -879,6 +886,8 @@ pub struct RuleInput {
     pub action: RuleAction,
     #[serde(default)]
     pub proxy_id: Option<i64>,
+    #[serde(default)]
+    pub proxy_pool: Option<RulePool>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
     #[serde(default)]
@@ -914,20 +923,45 @@ impl RuleError {
 
 /// A validated rule: canonical pattern text, a proxy only where the action
 /// uses one, and a cleaned note.
-type ValidRule = (String, Option<i64>, String);
+type ValidRule = (String, Option<i64>, Option<RulePool>, String);
 
 fn validate_rule(
     conn: &Connection,
     input: &RuleInput,
+    existing: Option<i64>,
 ) -> Result<std::result::Result<ValidRule, RuleError>> {
     let pattern = match super::rules::parse_patterns(&input.pattern) {
         Ok(patterns) => patterns.join("\n"),
         Err(err) => return Ok(Err(err.into())),
     };
-    let proxy_id = match input.action {
-        RuleAction::Proxy => match input.proxy_id {
-            None => return Ok(Err(RuleError::MissingProxy)),
-            Some(id) => {
+    let (proxy_id, proxy_pool) = match input.action {
+        RuleAction::Proxy => match (input.proxy_id, &input.proxy_pool) {
+            (Some(_), Some(_)) => return Ok(Err(RuleError::UnknownProxy)),
+            (None, Some(pool)) => {
+                let found: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proxy_subscription_pools
+                      WHERE subscription_id = ?1 AND pool_key = ?2)",
+                    params![pool.subscription_id, pool.code],
+                    |row| row.get(0),
+                )?;
+                // A disappeared/deleted pool never becomes a concrete proxy
+                // just because a note or the enabled flag was edited.
+                if !found {
+                    let retained: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM proxy_rules
+                         WHERE id = ?1 AND COALESCE(proxy_pool_subscription_id, 0) = ?2
+                         AND proxy_pool_code = ?3)",
+                        params![existing, pool.subscription_id, pool.code],
+                        |row| row.get(0),
+                    )?;
+                    if !retained {
+                        return Ok(Err(RuleError::UnknownProxy));
+                    }
+                }
+                (None, Some(pool.clone()))
+            }
+            (None, None) => return Ok(Err(RuleError::MissingProxy)),
+            (Some(id), None) => {
                 let exists: bool = conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?1)",
                     [id],
@@ -936,10 +970,10 @@ fn validate_rule(
                 if !exists {
                     return Ok(Err(RuleError::UnknownProxy));
                 }
-                Some(id)
+                (Some(id), None)
             }
         },
-        RuleAction::Direct | RuleAction::Block => None,
+        RuleAction::Direct | RuleAction::Block => (None, None),
     };
     let note: String = input
         .note
@@ -948,7 +982,7 @@ fn validate_rule(
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    Ok(Ok((pattern, proxy_id, note)))
+    Ok(Ok((pattern, proxy_id, proxy_pool, note)))
 }
 
 pub fn insert_rule(
@@ -996,13 +1030,14 @@ fn insert_rule_at(
     input: &RuleInput,
     position: i64,
 ) -> Result<std::result::Result<i64, RuleError>> {
-    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
+    let (pattern, proxy_id, pool, note) = match validate_rule(conn, input, None)? {
         Ok(valid) => valid,
         Err(err) => return Ok(Err(err)),
     };
     conn.prepare_cached(
-        "INSERT INTO proxy_rules (position, pattern, action, proxy_id, enabled, note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO proxy_rules (position, pattern, action, proxy_id, enabled, note,
+             proxy_pool_subscription_id, proxy_pool_code)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?
     .execute(params![
         position,
@@ -1010,7 +1045,9 @@ fn insert_rule_at(
         input.action.as_str(),
         proxy_id,
         input.enabled,
-        note
+        note,
+        pool.as_ref().map(|pool| pool.subscription_id),
+        pool.as_ref().map(|pool| pool.code.as_str())
     ])?;
     Ok(Ok(conn.last_insert_rowid()))
 }
@@ -1021,13 +1058,14 @@ pub fn update_rule(
     id: i64,
     input: &RuleInput,
 ) -> Result<std::result::Result<bool, RuleError>> {
-    let (pattern, proxy_id, note) = match validate_rule(conn, input)? {
+    let (pattern, proxy_id, pool, note) = match validate_rule(conn, input, Some(id))? {
         Ok(valid) => valid,
         Err(err) => return Ok(Err(err)),
     };
     let changed = conn
         .prepare_cached(
-            "UPDATE proxy_rules SET pattern = ?2, action = ?3, proxy_id = ?4, enabled = ?5, note = ?6
+            "UPDATE proxy_rules SET pattern = ?2, action = ?3, proxy_id = ?4, enabled = ?5, note = ?6,
+                proxy_pool_subscription_id = ?7, proxy_pool_code = ?8
              WHERE id = ?1",
         )?
         .execute(params![
@@ -1036,7 +1074,9 @@ pub fn update_rule(
             input.action.as_str(),
             proxy_id,
             input.enabled,
-            note
+            note,
+            pool.as_ref().map(|pool| pool.subscription_id).filter(|id| *id != 0),
+            pool.as_ref().map(|pool| pool.code.as_str())
         ])?;
     Ok(Ok(changed > 0))
 }
@@ -1127,6 +1167,7 @@ pub fn route_site(
                     pattern: rest.join("\n"),
                     action: rule.action,
                     proxy_id: rule.proxy_id,
+                    proxy_pool: rule.proxy_pool.clone(),
                     enabled: rule.enabled,
                     note: rule.note.clone(),
                 };
@@ -1142,6 +1183,7 @@ pub fn route_site(
         pattern: site.to_string(),
         action: RuleAction::Proxy,
         proxy_id: Some(proxy_id),
+        proxy_pool: None,
         enabled: true,
         note: String::new(),
     };
@@ -1554,9 +1596,71 @@ mod tests {
             pattern: pattern.into(),
             action,
             proxy_id,
+            proxy_pool: None,
             enabled: true,
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn a_pool_rule_keeps_its_identity_across_refresh_but_not_across_subscriptions() {
+        let mut conn = db();
+        let code = format!("pool:{}", "a".repeat(64));
+        conn.execute(
+            "INSERT INTO proxy_subscriptions (id, secret, created_at) VALUES (7, x'00', 1)",
+            [],
+        )
+        .unwrap();
+        let add_pool = |conn: &Connection| {
+            conn.execute(
+                "INSERT INTO proxy_subscription_pools VALUES (7, ?1, 'AI')",
+                [&code],
+            )
+            .unwrap();
+        };
+        add_pool(&conn);
+        let pool = RulePool {
+            subscription_id: 7,
+            code: code.clone(),
+        };
+        let mut input = rule("one.example two.example", RuleAction::Proxy, None);
+        input.proxy_pool = Some(pool.clone());
+        let id = insert_rule(&conn, &input).unwrap().unwrap();
+
+        // A refresh replaces the groups themselves. Even while this group
+        // is missing, editing the rule must not replace its target.
+        conn.execute("DELETE FROM proxy_subscription_pools", [])
+            .unwrap();
+        assert!(update_rule(&conn, id, &input).unwrap().unwrap());
+        assert_eq!(list_rules(&conn).unwrap()[0].proxy_pool, Some(pool.clone()));
+        add_pool(&conn);
+        assert_eq!(route_site(&mut conn, "one.example", None).unwrap(), Ok(1));
+        let stored = list_rules(&conn).unwrap().pop().unwrap();
+        assert_eq!(stored.pattern, "two.example");
+        assert_eq!(stored.proxy_pool, Some(pool));
+
+        conn.execute("DELETE FROM proxy_subscriptions WHERE id=7", [])
+            .unwrap();
+        let deleted = list_rules(&conn).unwrap().pop().unwrap();
+        assert!(deleted.enabled);
+        assert_eq!(deleted.action, RuleAction::Proxy);
+        assert_eq!(deleted.proxy_id, None);
+        assert_eq!(deleted.proxy_pool.as_ref().unwrap().subscription_id, 0);
+        // Even manual reuse cannot retarget the existing database row.
+        conn.execute(
+            "INSERT INTO proxy_subscriptions (id, secret, created_at) VALUES (7, x'01', 2)",
+            [],
+        )
+        .unwrap();
+        add_pool(&conn);
+        input.proxy_pool = deleted.proxy_pool.clone();
+        input.pattern = deleted.pattern;
+        assert!(update_rule(&conn, id, &input).unwrap().unwrap());
+        assert_eq!(list_rules(&conn).unwrap()[0].proxy_pool, deleted.proxy_pool);
+        assert_eq!(
+            insert_rule(&conn, &input).unwrap(),
+            Err(RuleError::UnknownProxy)
+        );
     }
 
     #[test]

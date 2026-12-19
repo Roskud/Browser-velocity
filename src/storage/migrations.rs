@@ -524,6 +524,31 @@ CREATE TABLE proxy_subscription_pool_members (
 CREATE INDEX proxy_subscription_pool_members_proxy ON proxy_subscription_pool_members(proxy_id);
 "#,
     },
+    Migration {
+        version: 19,
+        name: "site rules can target a subscription pool",
+        sql: r#"
+ALTER TABLE proxy_rules ADD COLUMN proxy_pool_subscription_id INTEGER
+    REFERENCES proxy_subscriptions(id) ON DELETE SET NULL;
+ALTER TABLE proxy_rules ADD COLUMN proxy_pool_code TEXT
+    CHECK(proxy_pool_code IS NULL OR (proxy_id IS NULL AND action = 'proxy'));
+CREATE INDEX proxy_rules_pool_source ON proxy_rules(proxy_pool_subscription_id)
+    WHERE proxy_pool_subscription_id IS NOT NULL;
+
+-- A stale picker must never select a newly created subscription that reused
+-- a deleted ID. Allocate above the high-water mark without rebuilding any FK.
+CREATE TABLE proxy_subscription_id_seq (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    highest INTEGER NOT NULL
+);
+INSERT INTO proxy_subscription_id_seq
+    SELECT 1, COALESCE(MAX(id), 0) FROM proxy_subscriptions;
+CREATE TRIGGER proxy_subscription_advances_id_seq AFTER INSERT ON proxy_subscriptions
+BEGIN
+    UPDATE proxy_subscription_id_seq SET highest = MAX(highest, NEW.id) WHERE singleton = 1;
+END;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -686,6 +711,39 @@ mod tests {
         // than silently run version 3's SQL against a database that never
         // had version 2 applied.
         let _ = migrate(&mut conn, &broken);
+    }
+
+    #[test]
+    fn upgrade_from_18_preserves_existing_rule_and_subscription_ids() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let old = Schema {
+            migrations: &PROFILE_MIGRATIONS[..18],
+            ..PROFILE_SCHEMA
+        };
+        migrate(&mut conn, &old).unwrap();
+        conn.execute_batch(
+            "INSERT INTO proxy_subscriptions(id, secret, created_at) VALUES(17, x'00', 1);
+             INSERT INTO proxy_rules(id, position, pattern, action, enabled, note)
+             VALUES(11, 12, 'safe.example', 'block', 1, 'keep');",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 1);
+        let rule = crate::proxy::store::list_rules(&conn)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            (rule.id, rule.position, rule.note.as_str()),
+            (11, 12, "keep")
+        );
+        assert_eq!(rule.proxy_pool, None);
+        let highest: i64 = conn
+            .query_row("SELECT highest FROM proxy_subscription_id_seq", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(highest, 17);
     }
 
     #[test]
