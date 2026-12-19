@@ -573,6 +573,52 @@ mod tests {
     }
 
     #[test]
+    fn builtins_allow_verification_widgets_but_respect_explicit_blocks() {
+        use crate::privacy::netrules::Kind::{Script, Subdocument, Xhr};
+        let mut filter = FilterSet::builtin();
+        let page = "https://shop.example/login";
+        let cases = [
+            (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                Script,
+            ),
+            (
+                "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/",
+                Subdocument,
+            ),
+            ("https://www.google.com/recaptcha/api.js", Script),
+            (
+                "https://www.gstatic.com/recaptcha/releases/example/recaptcha__en.js",
+                Script,
+            ),
+            ("https://www.google.com/recaptcha/api2/anchor", Subdocument),
+            ("https://www.recaptcha.net/recaptcha/api2/reload", Xhr),
+            ("https://js.hcaptcha.com/1/api.js", Script),
+            (
+                "https://newassets.hcaptcha.com/captcha/v1/example/static/hcaptcha.html",
+                Subdocument,
+            ),
+            ("https://api.hcaptcha.com/checksiteconfig", Xhr),
+        ];
+        for (url, kind) in cases {
+            let parsed = url::Url::parse(url).unwrap();
+            let host = parsed.host_str().unwrap();
+            assert!(
+                !filter.should_block_url(url, host, page, "shop.example", kind),
+                "{url}"
+            );
+        }
+        filter.add_list("||challenges.cloudflare.com^");
+        assert!(filter.should_block_url(
+            cases[0].0,
+            "challenges.cloudflare.com",
+            page,
+            "shop.example",
+            Script
+        ));
+    }
+
+    #[test]
     fn builtin_rules_take_youtubes_ads_and_leave_its_videos() {
         use crate::privacy::netrules::Kind;
         let filter = FilterSet::builtin();

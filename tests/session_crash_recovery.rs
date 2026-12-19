@@ -29,7 +29,7 @@ fn interrupted_session() -> Session {
         url: url.into(),
         title: url.into(),
         pinned,
-        context: "default".into(),
+        context: if url == ACTIVE { "proxy:7" } else { "default" }.into(),
         zoom,
         last_active_ms: 99,
     };
@@ -152,6 +152,8 @@ fn supervised_session_survives_two_terminations() {
         assert_eq!(strip.tabs()[0].url, PINNED);
         assert!(strip.tabs()[0].pinned);
         assert_eq!(strip.tabs()[1].url, ACTIVE);
+        assert_eq!(strip.tabs()[0].context, "default");
+        assert_eq!(strip.tabs()[1].context, "proxy:7");
         assert_eq!(strip.tabs()[1].zoom, 1.5);
         assert_eq!(strip.active_id(), Some(strip.tabs()[1].id));
         assert_eq!(
