@@ -78,9 +78,6 @@ pub enum AppAction {
     BookmarksChanged,
     /// Downloads changed: refresh download indicators.
     DownloadsChanged,
-    /// The whole history was cleared: what the running browser still
-    /// remembers of it goes too.
-    HistoryCleared,
     /// Hosts were added to the content filter: open views start watching
     /// requests to them.
     FilterDomainsAdded(Vec<String>),
@@ -300,6 +297,7 @@ pub struct Core {
     /// this run (from ordinary windows): asked for again, they go straight
     /// to HTTP. Kept in memory only, and forgotten with the history.
     pub http_only_hosts: std::collections::HashSet<String>,
+    pub history_epoch: crate::history::ClearEpoch,
     /// The installed extensions as the engines should have them.
     pub extensions_wanted: Vec<crate::extensions::store::Wanted>,
     /// The installed extensions as the extensions page lists them, by name:
@@ -468,6 +466,7 @@ impl Core {
             view_windows: HashMap::new(),
             window_list: Vec::new(),
             http_only_hosts: std::collections::HashSet::new(),
+            history_epoch: Default::default(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),
             extension_rev: 0,

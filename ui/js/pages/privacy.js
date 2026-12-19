@@ -258,6 +258,7 @@ function dataView() {
   const onExit = Object.keys(EXIT_KINDS)
     .filter((key) => exit[key])
     .map((key) => t(EXIT_KINDS[key]));
+  const available = state.private ? DATA_KINDS.filter(kind => kind !== "history") : DATA_KINDS;
   const unused = state.private ? 0 : state.stores.unused;
   return [
     h("div.page-header", h("h1", { text: t("pv.nav.data") })),
@@ -271,7 +272,7 @@ function dataView() {
           "div.row.stack",
           h(
             "div.checklist",
-            DATA_KINDS.map((kind) => checkRow(kind, t(`pv.data.${kind}`), DATA_HINTS.has(kind) ? t(`pv.data.${kind}.hint`) : "")),
+            available.map((kind) => checkRow(kind, t(`pv.data.${kind}`), DATA_HINTS.has(kind) ? t(`pv.data.${kind}.hint`) : "")),
             unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused), t("pv.data.unused_stores.hint")) : null
           )
         )
@@ -282,7 +283,7 @@ function dataView() {
         h("button.btn.danger", {
           text: t("pv.data.clear_now"),
           onclick: async () => {
-            const kinds = DATA_KINDS.filter((kind) => chosen.has(kind));
+            const kinds = available.filter((kind) => chosen.has(kind));
             const stores = unused > 0 && chosen.has(UNUSED_STORES);
             if (kinds.length === 0 && !stores) return;
             const names = kinds.map((kind) => t(`pv.data.kind.${kind}`));

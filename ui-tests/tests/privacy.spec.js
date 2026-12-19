@@ -343,3 +343,13 @@ test("the filter lists are shown with what is known of them and are switched", a
   expect(await count(page, "privacy.update_lists")).toBe(1);
   expect(errors).toEqual([]);
 });
+
+test("data: private cleanup does not offer normal history or unused proxy stores", async ({ page }) => {
+  await open(page, { ...state(s => { s.private = true; }), "privacy.clear_data": { cleared: true } }, "data");
+  await expect(page.getByText("Download list", { exact: true })).toBeVisible();
+  expect(await page.locator(".check-row", { hasText: "Browsing history" }).count()).toBe(0);
+  await page.getByText("Download list", { exact: true }).click();
+  await page.getByRole("button", { name: "Clear selected data" }).click();
+  await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
+  await expect.poll(() => last(page, "privacy.clear_data")).toEqual({ downloads: true, cookies: true, cache: true });
+});

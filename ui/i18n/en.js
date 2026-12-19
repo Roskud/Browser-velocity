@@ -1897,7 +1897,7 @@ export default {
   "pv.sites_off.on": "Turn on again",
   "pv.sites_off.none": "None. Blocking can be switched off for a site from the shield in the address bar.",
   "pv.data.intro": "Tabs with their own proxy keep cookies, cache and site data separately.",
-  "pv.data.private": "This is a private window: nothing it does is kept after it closes.",
+  "pv.data.private": "Clearing data here leaves the browsing history and download list of regular windows intact.",
   "pv.data.clear": "Clear now",
   "pv.data.history": "Browsing history",
   "pv.data.downloads": "Download list",

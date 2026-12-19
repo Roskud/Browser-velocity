@@ -1070,7 +1070,6 @@ impl App {
             AppAction::TearOffTab { from, tab, at } => self.tear_off_tab(target, from, tab, at),
             AppAction::MoveTab { from, tab, to } => self.move_tab(target, from, tab, to),
             AppAction::RestorePreviousSession(id) => self.restore_previous_session(target, id),
-            AppAction::HistoryCleared => self.on_history_cleared(),
         }
     }
 
@@ -1756,16 +1755,6 @@ impl App {
         self.core.site_zoom.clear();
         self.core.site_volume.clear();
         self.core.http_only_hosts.clear();
-        self.core.db.execute("forget the zoom of sites", |conn| {
-            conn.execute(
-                "DELETE FROM site_settings WHERE key = ?1 OR key = ?2",
-                [
-                    crate::browser::SITE_ZOOM_KEY,
-                    crate::browser::volume::SITE_VOLUME_KEY,
-                ],
-            )?;
-            Ok(())
-        });
         for win in self.windows.values_mut() {
             win.strip.clear_closed();
             win.remove_infobars_tagged("restore-session");
@@ -1831,8 +1820,13 @@ impl App {
             .find(|win| !win.private)
             .map(|win| win.strip.closed().cloned().collect())
             .unwrap_or_default();
+        let epoch = self.core.history_epoch.clone();
         let write = move |conn: &mut rusqlite::Connection| {
-            session::save_current_with_closed_tabs(conn, &snapshot, &closed)
+            if epoch.stale() {
+                session::save(conn, "current", &snapshot)
+            } else {
+                session::save_current_with_closed_tabs(conn, &snapshot, &closed)
+            }
         };
         if clean_exit {
             // The event loop is stopping. Drain the final write before close.

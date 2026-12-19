@@ -660,6 +660,17 @@ pub fn clear_finished(conn: &Connection) -> Result<usize> {
     )?)
 }
 
+/// Clears finished downloads strictly for the caller's window mode (`private`).
+pub fn clear_finished_for_mode(
+    conn: &rusqlite::Connection,
+    private: bool,
+) -> crate::storage::Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')",
+        [private],
+    )?)
+}
+
 /// Clears entries started in `from_ms..to_ms`, except running ones.
 pub fn clear_range(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<usize> {
     Ok(conn.execute(

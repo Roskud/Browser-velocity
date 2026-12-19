@@ -68,6 +68,33 @@ pub fn stores_to_sweep(
 }
 
 impl Core {
+    /// No notification or in-memory deletion until the worker has committed.
+    pub fn clear_records(
+        &self,
+        history: bool,
+        downloads: bool,
+        private: bool,
+        done: impl FnOnce(&mut App, Result<(), CmdError>) + Send + 'static,
+    ) {
+        let epoch = self.history_epoch.clone();
+        self.db_then(
+            move |conn| epoch.clear_records(conn, history, downloads, private),
+            move |app, result| {
+                let result = result.map_err(CmdError::from).map(|serial| {
+                    if let Some(serial) = serial {
+                        app.core.history_epoch.acknowledge(serial);
+                        app.core.metrics.clear_navigations();
+                        app.on_history_cleared();
+                    }
+                    if downloads {
+                        app.core.queue(super::state::AppAction::DownloadsChanged);
+                    }
+                });
+                done(app, result);
+            },
+        );
+    }
+
     /// Separate stores of proxy-bound tabs that no open tab uses right now.
     pub fn unused_proxy_stores(&self) -> Vec<(i64, PathBuf)> {
         self.profile_paths

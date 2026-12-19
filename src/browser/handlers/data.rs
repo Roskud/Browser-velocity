@@ -873,19 +873,22 @@ pub fn handle(
             let Some(from) = range_start(&clear.range) else {
                 return Some(Err(CmdError::invalid("unknown range")));
             };
-            core.metrics.clear_navigations();
             if from == 0 {
-                core.queue(AppAction::HistoryCleared);
+                core.clear_records(true, false, false, move |_, result| {
+                    responder.send(result.map(|()| json!({"removed": 0})))
+                });
+            } else {
+                core.db_then(
+                    move |conn| history::delete_range(conn, from, i64::MAX),
+                    move |app, result| {
+                        responder.send(result.map_err(CmdError::from).map(|removed| {
+                            app.core.metrics.clear_navigations();
+                            json!({ "removed": removed })
+                        }));
+                    },
+                );
             }
-            db(core, responder, move |conn| {
-                let removed = if from == 0 {
-                    history::clear(conn)?;
-                    0
-                } else {
-                    history::delete_range(conn, from, i64::MAX)?
-                };
-                Ok(json!({ "removed": removed }))
-            })
+            None
         }
         "history.stats" => db(core, responder, |conn| {
             let (urls, visits) = history::counts(conn)?;
@@ -1383,7 +1386,7 @@ pub fn handle(
         "downloads.clear" => {
             let private = win.private;
             core.db_then(
-                move |conn| clear_finished_for_mode(conn, private),
+                move |conn| downloads::clear_finished_for_mode(conn, private),
                 move |app, result| match result {
                     Ok(removed) => {
                         if removed > 0 {
@@ -1484,17 +1487,6 @@ fn remove_download(conn: &rusqlite::Connection, id: i64, private: bool) -> Resul
     Ok(())
 }
 
-/// Clears finished downloads strictly for the caller's window mode (`private`).
-fn clear_finished_for_mode(
-    conn: &rusqlite::Connection,
-    private: bool,
-) -> crate::storage::Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')",
-        [private],
-    )?)
-}
-
 // A window may control transfers from other windows of its own mode.
 // A foreign live row must be indistinguishable from a missing one.
 fn live_in_mode(transfer: Option<&LiveDownload>, private: bool) -> bool {
@@ -1516,10 +1508,7 @@ fn shell_reply(opened: std::io::Result<()>, missing: &str) -> CmdResult {
 
 #[cfg(test)]
 mod download_tests {
-    use super::{
-        clear_finished_for_mode, download_retry_target, download_to_open, remove_download,
-        shell_reply,
-    };
+    use super::{download_retry_target, download_to_open, remove_download, shell_reply};
     use crate::{
         downloads::{self, DownloadState},
         storage::{open_memory_connection, PROFILE_SCHEMA},
@@ -1687,7 +1676,7 @@ mod download_tests {
         );
 
         // Same-mode clear removes only finished rows of that mode.
-        assert_eq!(clear_finished_for_mode(&conn, true).unwrap(), 1);
+        assert_eq!(downloads::clear_finished_for_mode(&conn, true).unwrap(), 1);
         assert!(downloads::get(&conn, private_done).unwrap().is_none());
         assert!(downloads::get(&conn, private_running).unwrap().is_some());
         assert!(downloads::get(&conn, normal_done).unwrap().is_some());

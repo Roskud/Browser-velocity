@@ -703,6 +703,57 @@ pub fn delete_range(conn: &mut Connection, from_ms: i64, to_ms: i64) -> Result<u
     Ok(removed)
 }
 
+/// A snapshot may already be queued behind a manual clear, even during
+/// shutdown. Compare against the last clear acknowledged on the UI thread
+/// so that a late snapshot cannot bring back the old closed-tab list.
+#[derive(Clone, Default)]
+pub struct ClearEpoch {
+    committed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    acknowledged: u64,
+}
+
+impl ClearEpoch {
+    pub fn acknowledge(&mut self, serial: u64) {
+        self.acknowledged = serial;
+    }
+
+    pub fn stale(&self) -> bool {
+        self.committed.load(std::sync::atomic::Ordering::Acquire) != self.acknowledged
+    }
+
+    /// The two lists belong to the same SQLite transaction. Only the DB
+    /// worker advances the epoch, and only after a successful history clear.
+    pub fn clear_records(
+        &self,
+        conn: &mut Connection,
+        history: bool,
+        downloads: bool,
+        private: bool,
+    ) -> Result<Option<u64>> {
+        let tx = conn.transaction()?;
+        let history = history && !private;
+        if history {
+            clear_history(&tx)?;
+            tx.execute(
+                "DELETE FROM site_settings WHERE key IN (?1,?2)",
+                [
+                    crate::browser::SITE_ZOOM_KEY,
+                    crate::browser::volume::SITE_VOLUME_KEY,
+                ],
+            )?;
+        }
+        if downloads {
+            crate::downloads::clear_finished_for_mode(&tx, private)?;
+        }
+        tx.commit()?;
+        Ok(history.then(|| {
+            self.committed
+                .fetch_add(1, std::sync::atomic::Ordering::Release)
+                .wrapping_add(1)
+        }))
+    }
+}
+
 /// Deletes everything - the visits, and what else tells where the user has
 /// been: the list of closed tabs, the session of the previous run (kept for
 /// "restore previous tabs") and the icons of sites, except those of
@@ -710,12 +761,18 @@ pub fn delete_range(conn: &mut Connection, from_ms: i64, to_ms: i64) -> Result<u
 /// current run stays: those tabs are open.
 pub fn clear(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
+    clear_history(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn clear_history(tx: &Connection) -> Result<()> {
     tx.execute("DELETE FROM history_visits", [])?;
     tx.execute("DELETE FROM history_urls", [])?;
     tx.execute("DELETE FROM newtab_hidden_sites", [])?;
     tx.execute("DELETE FROM closed_tabs", [])?;
     tx.execute("DELETE FROM sessions WHERE kind = 'previous'", [])?;
-    let mut kept = bookmarked_hosts(&tx)?;
+    let mut kept = bookmarked_hosts(tx)?;
     {
         let mut stmt = tx.prepare("SELECT host FROM newtab_sites WHERE host != ''")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -734,7 +791,6 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
             delete_icon.execute([host])?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1567,6 +1623,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn privacy_clear_is_scoped_and_rolls_back_both_lists() {
+        use crate::downloads::{self, DownloadState};
+        let mut conn = conn();
+        record_visit(
+            &conn,
+            "https://example.org/",
+            "Normal",
+            123,
+            Transition::Link,
+        )
+        .unwrap();
+        let create = |private, state| {
+            let id =
+                downloads::insert(&conn, "https://example.org/f", "file", "", 1, private).unwrap();
+            if state == DownloadState::Completed {
+                downloads::finish(&conn, id, state, None, None).unwrap();
+            }
+            id
+        };
+        let normal = create(false, DownloadState::Completed);
+        let private = create(true, DownloadState::Completed);
+        let live = create(true, DownloadState::InProgress);
+        let mut epoch = ClearEpoch::default();
+        let queued_snapshot = epoch.clone();
+        assert_eq!(
+            epoch.clear_records(&mut conn, true, true, true).unwrap(),
+            None
+        );
+        assert!(
+            downloads::get(&conn, normal).unwrap().is_some(),
+            "private clear lost normal transfer"
+        );
+        assert!(downloads::get(&conn, private).unwrap().is_none());
+        assert!(downloads::get(&conn, live).unwrap().is_some());
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+        conn.execute_batch("CREATE TEMP TRIGGER fail_clear BEFORE DELETE ON downloads BEGIN SELECT RAISE(ABORT, 'fixture error'); END;").unwrap();
+        assert!(epoch.clear_records(&mut conn, true, true, false).is_err());
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+        assert!(downloads::get(&conn, normal).unwrap().is_some());
+        assert!(!queued_snapshot.stale());
+        conn.execute_batch("DROP TRIGGER fail_clear").unwrap();
+        let serial = epoch
+            .clear_records(&mut conn, true, true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+        assert!(downloads::get(&conn, normal).unwrap().is_none());
+        assert!(downloads::get(&conn, live).unwrap().is_some());
+        assert!(epoch.stale());
+        epoch.acknowledge(serial);
+        assert!(!epoch.stale());
+        assert!(queued_snapshot.stale());
+    }
     #[test]
     fn clear_removes_everything() {
         let mut conn = conn();

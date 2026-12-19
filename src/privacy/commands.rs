@@ -490,33 +490,24 @@ pub fn handle(
                 engine: DataKinds,
             }
             let clear = parse!(Clear);
-            if clear.history {
-                core.metrics.clear_navigations();
-                core.queue(crate::app::shell::state::AppAction::HistoryCleared);
-            }
-            let (history, downloads) = (clear.history, clear.downloads);
-            if downloads {
-                core.queue(crate::app::shell::state::AppAction::DownloadsChanged);
-            }
-            // The browser's own records first (off the UI thread), then the
-            // data the engine holds.
-            core.db.execute("clear browsing records", move |conn| {
-                if history {
-                    crate::history::clear(conn)?;
-                }
-                if downloads {
-                    crate::downloads::clear_finished(conn)?;
-                }
-                Ok(())
-            });
-            if !clear.engine.any() && !clear.proxy_stores {
-                return Some(Ok(json!({ "cleared": true })));
-            }
-            // The engine's data lives in several stores, possibly shown in
-            // other windows: the application clears them all.
+            let private = win.private;
+            let history = clear.history && !private;
+            let stores = clear.proxy_stores && !private;
             let window = win.id();
-            let (kinds, stores) = (clear.engine, clear.proxy_stores);
-            core.post(move |app| app.clear_engine_data(window, kinds, stores, responder));
+            let kinds = clear.engine;
+            if !history && !clear.downloads {
+                core.post(move |app| app.clear_engine_data(window, kinds, stores, responder));
+                return None;
+            }
+            core.clear_records(history, clear.downloads, private, move |app, result| {
+                if let Err(err) = result {
+                    responder.send(Err(err));
+                } else if kinds.any() || stores {
+                    app.clear_engine_data(window, kinds, stores, responder);
+                } else {
+                    responder.send(Ok(json!({"cleared": true})));
+                }
+            });
             None
         }
         "privacy.clear_site" => {
