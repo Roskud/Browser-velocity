@@ -36,6 +36,71 @@ impl Page {
     }
 }
 
+#[derive(Serialize)]
+struct SearchRow {
+    #[serde(flatten)]
+    bookmark: super::Bookmark,
+    host: String,
+}
+
+#[derive(Serialize)]
+pub struct SearchPage {
+    items: Vec<SearchRow>,
+    icons: HashMap<String, String>,
+    #[serde(skip)]
+    hosts: Vec<String>,
+}
+
+impl SearchPage {
+    /// Parse each address once on the database worker. Keep image bytes
+    /// separate from rows, including when many matches share one host.
+    pub fn load(conn: &Connection, text: &str) -> Result<Self> {
+        let items: Vec<_> = super::search(conn, text, 200)?
+            .into_iter()
+            .map(|bookmark| {
+                let host = bookmark
+                    .url
+                    .as_deref()
+                    .map(crate::navigation::host_of)
+                    .unwrap_or_default();
+                SearchRow { bookmark, host }
+            })
+            .collect();
+        let hosts = unique_hosts(items.iter().map(|row| row.host.as_str()));
+        let icons = crate::history::favicons_of(conn, &hosts)?;
+        Ok(Self {
+            items,
+            icons,
+            hosts,
+        })
+    }
+
+    pub fn prefer_live_icons<'a>(&mut self, lookup: impl Fn(&str) -> Option<&'a String>) {
+        for host in &self.hosts {
+            if let Some(icon) = lookup(host) {
+                self.icons.insert(host.clone(), icon.clone());
+            }
+        }
+    }
+
+    /// Keep the original IPC array shape for callers without grouped icons.
+    pub fn legacy(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            #[serde(flatten)]
+            bookmark: &'a super::Bookmark,
+            favicon: Option<&'a String>,
+        }
+        self.items
+            .iter()
+            .map(|row| Legacy {
+                bookmark: &row.bookmark,
+                favicon: self.icons.get(&row.host),
+            })
+            .collect::<Vec<_>>()
+    }
+}
+
 /// The toolbar's maximum resident button count. The overflow menu asks for
 /// its first row using the *actual* number of buttons that fit on screen.
 pub const BAR_BUTTONS: usize = 120;
@@ -238,6 +303,40 @@ mod tests {
     use super::*;
     use crate::bookmarks::{add, append, remove, tree, NewBookmark};
     use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    #[test]
+    fn search_shares_images_and_preserves_legacy_fields() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        for n in 0..210 {
+            add(
+                &db,
+                BAR_ID,
+                "Result",
+                Some(&format!("https://example.org/{n}")),
+                None,
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO favicons VALUES('www.example.org', 'disk', 1)",
+            [],
+        )
+        .unwrap();
+        let mut page = SearchPage::load(&db, "result").unwrap();
+        assert_eq!(page.items.len(), 200);
+        assert_eq!(page.hosts, ["example.org"]);
+        assert_eq!(page.icons["example.org"], "disk");
+        let live = "live image".to_owned();
+        page.prefer_live_icons(|_| Some(&live));
+        let grouped = serde_json::to_value(&page).unwrap();
+        assert_eq!(grouped["items"][0]["host"], "example.org");
+        assert_eq!(grouped.to_string().matches("live image").count(), 1);
+        let legacy = serde_json::to_value(page.legacy()).unwrap();
+        assert_eq!(legacy[0]["favicon"], "live image");
+        assert_eq!(legacy[0]["parent_id"], BAR_ID);
+        assert_eq!(legacy[0]["id"], grouped["items"][0]["id"]);
+        assert!(legacy[0].get("host").is_none());
+    }
 
     #[test]
     fn toolbar_and_overflow_page_through_a_large_folder_in_order() {

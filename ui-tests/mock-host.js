@@ -498,6 +498,18 @@ async function installMockHost(page, overrides = {}) {
           visit(roots, []);
           stored = message.cmd === "bookmarks.view" ? pages.get(message.args.id) || pages.get(1) : folders;
         }
+        if (message.cmd === "bookmarks.search" && message.args.grouped && Array.isArray(stored)) {
+          stored = { items: stored };
+        }
+        if ((message.cmd === "bookmarks.view" || message.cmd === "bookmarks.search") && stored?.items) {
+          const icons = { ...stored.icons };
+          const items = stored.items.map(row => {
+            const host = row.host || (row.url ? new URL(row.url).hostname : "");
+            if (host && row.favicon) icons[host] = row.favicon;
+            return { ...row, host };
+          });
+          stored = { ...stored, items, icons };
+        }
         // `{ __delay: ms, __data: answer }` answers later, like a long
         // operation of the host.
         const delay = stored && typeof stored.__delay === "number" ? stored.__delay : 0;

@@ -1164,39 +1164,23 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Search {
                 text: String,
+                #[serde(default)]
+                grouped: bool,
             }
             let search: Search = parse!(raw);
             core.db_then(
-                move |conn| {
-                    let items = match bookmarks::search(conn, &search.text, 200) {
-                        Ok(items) => items,
-                        Err(err) => return Ok(Err(bookmark_error(err))),
-                    };
-                    let hosts: Vec<String> = items
-                        .iter()
-                        .filter_map(|item| item.url.as_deref())
-                        .map(crate::navigation::host_of)
-                        .filter(|host| !host.is_empty())
-                        .collect();
-                    let icons = history::favicons_of(conn, &hosts)?;
-                    Ok(Ok((items, icons)))
-                },
+                move |conn| Ok(bookmarks::view::SearchPage::load(conn, &search.text)),
                 move |app, result| {
                     let reply = match result {
-                        Ok(Ok((items, icons))) => to_value(items).map(|mut list| {
-                            for item in list.as_array_mut().into_iter().flatten() {
-                                let favicon = item["url"].as_str().and_then(|url| {
-                                    let host = crate::navigation::host_of(url);
-                                    app.core
-                                        .favicon_for_host(&host)
-                                        .or_else(|| icons.get(&host))
-                                        .cloned()
-                                });
-                                item["favicon"] = json!(favicon);
+                        Ok(Ok(mut page)) => {
+                            page.prefer_live_icons(|host| app.core.favicon_for_host(host));
+                            if search.grouped {
+                                to_value(page)
+                            } else {
+                                to_value(page.legacy())
                             }
-                            list
-                        }),
-                        Ok(Err(err)) => Err(err),
+                        }
+                        Ok(Err(err)) => Err(bookmark_error(err)),
                         Err(err) => Err(err.into()),
                     };
                     responder.send(reply);

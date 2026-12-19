@@ -1366,6 +1366,35 @@ test("bookmarks: a row is dragged to another place or into a folder, and moved w
   expect(errors).toEqual([]);
 });
 
+test("bookmarks: search shares icons and updates a site without reparsing every row", async ({ page }) => {
+  const icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const items = Array.from({ length: 60 }, (_, i) => ({
+    id: 100 + i, parent_id: 1, title: "Test " + i, is_folder: false,
+    host: i < 2 ? "docs.example" : "other.example",
+    url: "https://" + (i < 2 ? "docs.example" : "other.example") + "/" + i,
+  }));
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.search": { items, icons: { "other.example": icon } },
+  });
+  await page.getByRole("searchbox").fill("Test");
+  await expect(page.locator(".list-item")).toHaveCount(60);
+  await expect(page.locator(".list-item img.favicon")).toHaveCount(58);
+  const parsed = await page.evaluate(data => {
+    const Original = window.URL;
+    let count = 0;
+    window.URL = class extends Original {
+      constructor(...args) { super(...args); count++; }
+    };
+    try {
+      window.__mock.emit("favicons.changed", { host: "www.docs.example", data });
+      return count;
+    } finally { window.URL = Original; }
+  }, icon);
+  await expect(page.locator(".list-item img.favicon")).toHaveCount(60);
+  expect(parsed).toBe(0);
+  expect(errors).toEqual([]);
+});
+
 test("bookmarks: site rows render favicons and update live on favicons.changed", async ({ page }) => {
   const iconA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
   const iconB = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiI+PGNpcmNsZSBjeD0iOCIgY3k9IjgiIHI9IjYiLz48L3N2Zz4=";

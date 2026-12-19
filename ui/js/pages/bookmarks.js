@@ -234,7 +234,7 @@ function render(focusFolder = false) {
   mount(
     crumbs,
     found
-      ? h("span.muted", { text: tn("bm.results", found.length) })
+      ? h("span.muted", { text: tn("bm.results", found.items.length) })
       : path.map((node, index) => [
           index ? h("span.sep", { text: "›", attrs: { "aria-hidden": "true" } }) : null,
           crumbTarget(
@@ -249,7 +249,7 @@ function render(focusFolder = false) {
         ])
   );
   const current = path[path.length - 1];
-  const items = found || view.items;
+  const items = found?.items || view.items;
   // The link to the other root is navigation, never a reorder destination.
   const siblings = items.at(-1)?.id === 2 ? items.slice(0, -1) : items;
   if (!items.length) {
@@ -285,9 +285,9 @@ async function runSearch() {
   const text = search.value.trim();
   const current = () => revision === searchRevision && text === search.value.trim();
   try {
-    const results = text ? await call("bookmarks.search", { text }) : null;
+    const results = text ? await call("bookmarks.search", { text, grouped: true }) : null;
     if (!current()) return;
-    found = results;
+    found = results && indexSites(results);
     render();
   } catch (error) {
     if (current()) showError(error);
@@ -307,12 +307,9 @@ async function load(trigger = null) {
   try {
     const next = await call("bookmarks.view", { id: folder });
     if (revision !== viewRevision) return;
-    for (const item of next.items) {
-      if (item.host) item.favicon = next.icons?.[item.host] || null;
-    }
     folder = next.path.at(-1).id;
     const first = !view.path.length;
-    view = next;
+    view = indexSites(next);
     // Typing already schedules a search. The initial folder has no old
     // results to refresh, and must not wait on a second copy of that query.
     // Navigation removes the focused row or parent crumb. Move focus only
@@ -430,22 +427,27 @@ async function exportFile() {
   }
 }
 
-function sameSiteHost(url, host) {
-  try {
-    const a = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
-    const b = host.toLowerCase().replace(/^www\./, "");
-    return Boolean(a) && a === b;
-  } catch {
-    return false;
+const siteKey = host => host.toLowerCase().replace(/^www\./, "");
+
+// Rust has already parsed each URL. Both lists can be open at once, so
+// keep each index with its own results and discard it on replacement.
+function indexSites(page) {
+  const sites = new Map();
+  for (const row of page.items) {
+    if (!row.host || row.is_folder) continue;
+    const site = siteKey(row.host);
+    if (!sites.has(site)) sites.set(site, []);
+    sites.get(site).push(row);
+    row.favicon = Object.hasOwn(page.icons || {}, row.host) ? page.icons[row.host] : null;
   }
+  return { path: page.path, items: page.items, sites };
 }
 
-function applyFavicon(nodes, host, data, changed) {
-  for (const node of nodes || []) {
-    if (!node.is_folder && node.url && node.favicon !== data && sameSiteHost(node.url, host)) {
-      node.favicon = data;
-      changed.set(node.id, node.url);
-    }
+function applyFavicon(page, site, data, changed) {
+  for (const row of page?.sites?.get(site) || []) {
+    if (row.favicon === data) continue;
+    row.favicon = data;
+    changed.set(row.id, row.url);
   }
 }
 
@@ -454,8 +456,10 @@ on("favicons.changed", (payload) => {
   if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
   const { host, data } = payload;
   const changed = new Map();
-  applyFavicon(view.items, host, data, changed);
-  applyFavicon(found, host, data, changed);
+  const site = siteKey(host);
+  if (!site) return;
+  applyFavicon(view, site, data, changed);
+  applyFavicon(found, site, data, changed);
   for (const [id, url] of changed) {
     const current = visibleRows.get(id)?.querySelector(".favicon");
     if (current) current.replaceWith(favicon(data, url));
