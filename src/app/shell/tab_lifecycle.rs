@@ -20,13 +20,21 @@ impl App {
     }
 
     /// Applies the sleep/discard policy to background tabs.
-    pub(super) fn housekeeping(&mut self) {
+    pub(super) fn housekeeping(&mut self, instant: Instant) {
         self.check_extension_bridges();
         let policy = self.lifecycle_policy();
         // A disabled timer policy cannot act on any tab. Keep the
         // extension bridge and view routing maintenance independent of it.
-        if policy.sleep_minutes != 0 || policy.discard_minutes != 0 {
-            self.apply_tab_timers(policy);
+        if !self.core.memory_short && (policy.sleep_minutes != 0 || policy.discard_minutes != 0) {
+            let now = now_ms();
+            let candidates = self.windows.iter().flat_map(|(&window, win)| {
+                win.strip.tabs().iter().filter_map(move |tab| {
+                    let action =
+                        lifecycle::decide_with_activity(policy, tab, now, || win.tab_activity(tab));
+                    (action != LifecycleAction::Keep).then_some((window, tab.id))
+                })
+            });
+            self.tab_work.schedule(instant, candidates);
         }
         // Moved views can outlive their tabs while a download finishes.
         // Keep routing their callbacks until the detached view is gone too.
@@ -38,33 +46,29 @@ impl App {
         });
     }
 
-    fn apply_tab_timers(&mut self, policy: LifecyclePolicy) {
+    pub(super) fn apply_tab_timers(&mut self, instant: Instant) {
+        let policy = self.lifecycle_policy();
+        if self.core.memory_short || (policy.sleep_minutes == 0 && policy.discard_minutes == 0) {
+            self.tab_work.cancel();
+            return;
+        }
         let now = now_ms();
-        // Reuse storage between windows. The common all-keep pass allocates nothing.
-        let mut decisions = Vec::new();
-        for win in self.windows.values_mut() {
-            for tab in win.strip.tabs() {
-                if !matches!(tab.state, TabState::Live | TabState::Sleeping) {
-                    continue;
+        for (window, id) in self.tab_work.take_due(instant) {
+            let Some(win) = self.windows.get_mut(&window) else {
+                continue;
+            };
+            let Some(tab) = win.strip.get(id) else {
+                continue;
+            };
+            // A tab can be activated, start a call, or gain a draft while queued.
+            match lifecycle::decide_with_activity(policy, tab, now, || win.tab_activity(tab)) {
+                LifecycleAction::Keep => {}
+                LifecycleAction::CheckInput => win.check_input(&self.core, id),
+                LifecycleAction::Sleep => {
+                    win.sleep_tab(&mut self.core, id);
                 }
-                let decision =
-                    lifecycle::decide_with_activity(policy, tab, now, || win.tab_activity(tab));
-                if decision != LifecycleAction::Keep {
-                    decisions.push((tab.id, decision));
-                }
-            }
-            for (tab, decision) in decisions.drain(..) {
-                match decision {
-                    LifecycleAction::Keep => {}
-                    LifecycleAction::CheckInput => {
-                        win.check_input(&self.core, tab);
-                    }
-                    LifecycleAction::Sleep => {
-                        win.sleep_tab(&mut self.core, tab);
-                    }
-                    LifecycleAction::Discard => {
-                        win.discard_tab(&mut self.core, tab);
-                    }
+                LifecycleAction::Discard => {
+                    win.discard_tab(&mut self.core, id);
                 }
             }
         }

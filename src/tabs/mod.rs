@@ -6,6 +6,8 @@
 //! (restored lazily, or discarded to save memory).
 
 pub mod lifecycle;
+#[cfg(any(shell, test))]
+pub(crate) mod maintenance;
 pub mod session;
 
 use std::collections::VecDeque;

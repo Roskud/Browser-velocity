@@ -46,6 +46,7 @@ use crate::{
     settings::{Settings, StartupMode},
     storage::{now_ms, Db, GLOBAL_SCHEMA, PROFILE_SCHEMA},
     tabs::{
+        maintenance::Maintenance,
         session::{self, Session},
         InsertAt, TabId, DEFAULT_CONTEXT,
     },
@@ -134,6 +135,7 @@ pub struct App {
     exit_code: Option<i32>,
     session_save_due: Option<Instant>,
     next_housekeeping: Instant,
+    tab_work: Maintenance<(WindowId, TabId)>,
     /// When to look at the memory of the system again.
     next_memory_check: Instant,
     /// When to look again for VPN subscriptions that are due an update.
@@ -197,6 +199,7 @@ impl App {
             exit_code: None,
             session_save_due: None,
             next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
+            tab_work: Maintenance::new(),
             next_memory_check: Instant::now() + MEMORY_CHECK_INTERVAL,
             next_subscription_check: Instant::now() + subscriptions::CHECK_EVERY,
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
@@ -2117,21 +2120,28 @@ impl App {
             }
         }
 
-        if now >= self.next_housekeeping {
-            self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
-            watchdog::note("housekeeping of tabs");
-            self.housekeeping();
-            self.core.tick();
-        }
         if now >= self.next_memory_check {
             watchdog::note("looking at the memory");
             let short = self.relieve_memory();
+            if short {
+                // Memory relief has a stricter, process-wide unload limit.
+                self.tab_work.cancel();
+            }
             self.next_memory_check = now
                 + if short {
                     MEMORY_SHORT_CHECK_INTERVAL
                 } else {
                     MEMORY_CHECK_INTERVAL
                 };
+        }
+        if now >= self.next_housekeeping {
+            self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
+            watchdog::note("housekeeping of tabs");
+            self.housekeeping(now);
+            self.core.tick();
+        }
+        if self.tab_work.deadline().is_some_and(|due| due <= now) {
+            self.apply_tab_timers(now);
         }
         if now >= self.next_subscription_check {
             self.next_subscription_check = now + subscriptions::CHECK_EVERY;
@@ -2249,6 +2259,7 @@ impl App {
             .min();
         for due in [
             popup_due,
+            self.tab_work.deadline(),
             state_due,
             self.session_save_due,
             self.warmup_due,

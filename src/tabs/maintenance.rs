@@ -1,0 +1,100 @@
+//! Limit bursts after an idle period or system resume. Store identities
+//! only: policy, activity and even the tab's existence may change by dispatch.
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+const PER_TURN: usize = 8;
+const GAP: Duration = Duration::from_millis(500);
+
+pub(crate) struct Maintenance<T> {
+    pending: VecDeque<T>,
+    due: Option<Instant>,
+}
+
+impl<T> Maintenance<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            due: None,
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    pub(crate) fn schedule(&mut self, now: Instant, items: impl Iterator<Item = T>) {
+        // A slow machine can still be working through the preceding pass.
+        if self.due.is_some() {
+            return;
+        }
+        self.pending.extend(items);
+        if !self.pending.is_empty() {
+            self.due = Some(now);
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.pending.clear();
+        self.due = None;
+    }
+
+    pub(crate) fn take_due(&mut self, now: Instant) -> impl Iterator<Item = T> + '_ {
+        let count = if self.due.is_some_and(|due| now >= due) {
+            let count = self.pending.len().min(PER_TURN);
+            // Do not play catch-up after a stall. Always yield to the UI.
+            self.due = (self.pending.len() > count).then(|| now + GAP);
+            count
+        } else {
+            0
+        };
+        self.pending.drain(..count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_budget_across_windows_and_no_wakes_after_drain() {
+        for size in [0usize, 1, 8, 10, 20, 50, 100] {
+            let mut work = Maintenance::new();
+            let start = Instant::now();
+            let ids = (0..size).map(|id| (id % 3, id));
+            work.schedule(start, ids.clone());
+            let mut done = Vec::new();
+            let mut turns = 0;
+            while let Some(now) = work.deadline() {
+                let before = done.len();
+                done.extend(work.take_due(now));
+                assert!((1..=PER_TURN).contains(&(done.len() - before)));
+                assert_eq!(work.take_due(now).count(), 0);
+                turns += 1;
+                assert!(turns <= size);
+            }
+            assert_eq!(done, ids.collect::<Vec<_>>());
+            assert_eq!(turns, size.div_ceil(PER_TURN));
+            assert_eq!(work.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn no_catchup_duplicates_or_leftovers_under_pressure() {
+        let mut work = Maintenance::new();
+        let now = Instant::now();
+        work.schedule(now, 0..100);
+        assert_eq!(work.take_due(now).count(), 8);
+        let after_resume = now + Duration::from_secs(3600);
+        work.schedule(after_resume, 0..100);
+        assert!(work.take_due(after_resume).eq(8..16));
+        assert_eq!(work.deadline(), Some(after_resume + GAP));
+        work.cancel();
+        assert_eq!(work.deadline(), None);
+        assert_eq!(work.take_due(after_resume + GAP).count(), 0);
+        work.schedule(after_resume, 150..151);
+        assert!(work.take_due(after_resume).eq(150..151));
+    }
+}
