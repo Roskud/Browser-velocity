@@ -68,7 +68,7 @@
     "b.kill.on": "Sites that require this proxy will wait until it reconnects.",
     "b.kill.off": "Proxy down — sites would go out directly, and you're told.",
     "b.rules.t": "Choose which sites use VPN",
-    "b.rules.d": "Click the button next to a site to switch between VPN, a direct connection and blocking.",
+    "b.rules.d": "Choose a server or a group with automatic failover for each site. Try the button next to an address.",
     "b.rules.direct": "direct",
     "b.rules.block": "block",
     "b.import.t": "Bring your bookmarks",
