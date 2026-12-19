@@ -91,8 +91,10 @@ pub fn handle(
             let mut snapshot = win.next_snapshot(core);
             // The icons of the extensions on the toolbar travel apart from
             // the state, which is sent often.
-            snapshot["extension_icons"] =
-                crate::extensions::toolbar::icons(&core.extensions_installed);
+            if !win.private {
+                snapshot["extension_icons"] =
+                    crate::extensions::toolbar::icons(&core.extensions_installed);
+            }
             Some(Ok(snapshot))
         }
         "chrome.layout" => {

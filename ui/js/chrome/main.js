@@ -62,6 +62,7 @@ const actionsByContext = new Map();
 let extensionActionsRev = 0;
 /** Buttons of the pinned extensions by id, reused across renders. */
 const pinNodes = new Map();
+let lastPins = null;
 
 // ---------------------------------------------------------------- helpers --
 
@@ -1013,7 +1014,7 @@ function renderExtensions() {
   const shown = !!extensions.shown;
   els.extensions.hidden = !shown;
   els.extPins.hidden = !shown;
-  const pinned = shown && Array.isArray(extensions.items) ? extensions.items.filter((item) => item.pinned) : [];
+  const pinned = shown ? extensions.pins : [];
   // Extensions that cannot run now (a restart, a mandatory proxy waiting
   // for one, an engine error) are drawn dimmed, and stay clickable.
   const stopped = !extensions.running || !!extensions.held;
@@ -1023,9 +1024,9 @@ function renderExtensions() {
   const page = activeTab && typeof activeTab.url === "string" ? activeTab.url : "";
   const context = activeTab?.context || "default";
   const extensionActions = actionsByContext.get(context) || {};
-  const signature = JSON.stringify([pinned, stopped, extensionIconsRev, extensionActionsRev, context, page]);
-  if (els.extPins.dataset.sig === signature) return;
-  els.extPins.dataset.sig = signature;
+  if (lastPins && lastPins.extensions === extensions && lastPins.icons === extensionIconsRev &&
+      lastPins.actions === extensionActionsRev && lastPins.context === context && lastPins.page === page) return;
+  lastPins = { extensions, icons: extensionIconsRev, actions: extensionActionsRev, context, page };
   const seen = new Set();
   let previous = null;
   for (const item of pinned) {
@@ -1932,6 +1933,13 @@ function receiveState(snapshot, baseline = false) {
     for (const id of ids) favicons.set(id, data);
   }
   delete snapshot.tab_icons;
+  // Extension changes are revisioned like bookmarks. A new baseline
+  // cannot inherit pins from a previous document.
+  if (!snapshot.extensions && !baseline) snapshot.extensions = state?.extensions;
+  if (snapshot.extensions && !snapshot.extensions.pins) {
+    // Older hosts send the complete list.
+    snapshot.extensions.pins = (snapshot.extensions.items || []).filter(item => item.pinned);
+  }
   takeBookmarks(snapshot);
   state = snapshot;
   render(updateStrip, changedTabs);

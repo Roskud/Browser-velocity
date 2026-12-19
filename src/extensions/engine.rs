@@ -115,19 +115,10 @@ impl App {
     /// extensions menu, an open extension's window that may not stay open,
     /// and the internal pages.
     pub fn extensions_changed(&mut self) {
-        use std::hash::{Hash, Hasher};
-        let icons = super::toolbar::icons(&self.core.extensions_installed);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        icons.to_string().hash(&mut hasher);
-        let fingerprint = hasher.finish();
-        let icons_changed = fingerprint != self.core.extension_icons_sent;
-        self.core.extension_icons_sent = fingerprint;
+        self.core.extension_rev = self.core.extension_rev.wrapping_add(1);
         let core = &mut self.core;
         for win in self.windows.values_mut() {
             win.mark_dirty();
-            if icons_changed {
-                win.chrome_event("extension_icons", &serde_json::json!({ "icons": icons }));
-            }
             win.extensions_menu_changed(core);
             win.check_extension_popup(core);
             win.broadcast_page_event("extensions.changed", &serde_json::Value::Null);
@@ -152,6 +143,14 @@ impl App {
                             let core = &mut app.core;
                             for win in app.windows.values_mut() {
                                 win.remake_tab_views(core);
+                            }
+                        }
+                        if super::toolbar::icons_changed(&app.core.extensions_installed, &installed)
+                        {
+                            let mut payload = serde_json::json!({});
+                            payload["icons"] = super::toolbar::icons(&installed);
+                            for win in app.windows.values().filter(|win| !win.private) {
+                                win.chrome_event("extension_icons", &payload);
                             }
                         }
                         app.core.extensions_installed = installed;

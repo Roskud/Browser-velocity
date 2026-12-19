@@ -350,6 +350,7 @@ pub struct BrowserWindow {
     chrome_bookmarks: u32,
     /// The version of the bookmarks bar the toolbar was last sent.
     chrome_bookmarks_rev: Option<u64>,
+    chrome_pins: crate::extensions::toolbar::ToolbarPins,
     /// When the toolbar was last sent its state.
     last_flush: Option<Instant>,
     pub fullscreen: bool,
@@ -564,6 +565,7 @@ impl BrowserWindow {
             chrome_language: String::new(),
             chrome_bookmarks: 0,
             chrome_bookmarks_rev: None,
+            chrome_pins: Default::default(),
             last_flush: None,
             fullscreen: false,
             page_fullscreen: false,
@@ -854,6 +856,15 @@ impl BrowserWindow {
         let mut snapshot = self.toolbar_state(core);
         self.chrome_tabs.write(self.strip.tabs(), &mut snapshot);
         snapshot["rev"] = json!(self.chrome_rev);
+        if let Some(pins) = self.chrome_pins.update(
+            core.extension_rev,
+            &core.extensions_installed,
+            &core.extension_problems,
+            core.extension_state(),
+            self.private,
+        ) {
+            snapshot["extensions"] = pins;
+        }
         // The bookmarks bar, with its sites' icons, only when it changed
         // since the toolbar was last sent it: it is most of a state's
         // weight, and a state is sent many times a second.
@@ -884,6 +895,7 @@ impl BrowserWindow {
     pub fn forget_toolbar_state(&mut self) {
         self.chrome_tabs = ToolbarTabs::default();
         self.chrome_bookmarks_rev = None;
+        self.chrome_pins = Default::default();
     }
 
     /// When the toolbar is to be sent its state next, if it is to be sent
@@ -2103,12 +2115,6 @@ impl BrowserWindow {
         snapshot["nav"] = nav;
         snapshot["proxy"] = core.proxy_summary(active);
         snapshot["downloads"] = core.downloads_summary(self.private);
-        snapshot["extensions"] = crate::extensions::toolbar::toolbar(
-            &core.extensions_installed,
-            &core.extension_problems,
-            core.extension_state(),
-            self.private,
-        );
         snapshot
     }
 

@@ -303,8 +303,8 @@ pub struct Core {
     /// The installed extensions as the extensions page lists them, by name:
     /// what the toolbar and its extensions menu show.
     pub extensions_installed: Vec<crate::extensions::store::Installed>,
-    /// A fingerprint of the extension icons the toolbars were last sent.
-    pub extension_icons_sent: u64,
+    /// Advances on install, pin, enable or engine problem changes.
+    pub extension_rev: u64,
     /// Extensions whose toolbar button was clicked without a `default_popup`,
     /// waiting for `extension_windows` to dispatch `action.onClicked`.
     pub extension_action_clicks: Vec<ExtensionClick>,
@@ -468,7 +468,7 @@ impl Core {
             http_only_hosts: std::collections::HashSet::new(),
             extensions_wanted: Vec::new(),
             extensions_installed: Vec::new(),
-            extension_icons_sent: 0,
+            extension_rev: 0,
             extension_action_clicks: Vec::new(),
             last_download_id: 0,
             extension_upload: None,

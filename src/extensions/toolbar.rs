@@ -56,7 +56,39 @@ fn icon_of(extension: &Installed) -> Option<&str> {
         .filter(|icon| icon.starts_with("data:image/"))
 }
 
-/// The toolbar's part of the window state.
+/// A window remembers only which version of its pins was delivered.
+/// Engine state can change independently of the installed extensions.
+#[derive(Debug, Default)]
+pub struct ToolbarPins {
+    sent: Option<(u64, EngineState, bool)>,
+}
+
+impl ToolbarPins {
+    pub fn update(
+        &mut self,
+        revision: u64,
+        installed: &[Installed],
+        problems: &HashMap<String, String>,
+        state: EngineState,
+        private: bool,
+    ) -> Option<Value> {
+        let key = (revision, state, private);
+        if self.sent == Some(key) {
+            return None;
+        }
+        let shown = state.supported && !private && !installed.is_empty();
+        let pins: Vec<Value> = offered(installed)
+            .filter(|item| shown && item.pinned)
+            .map(|item| json!({"id":item.id,"name":item.name,"problem":problems.contains_key(&item.id)}))
+            .collect();
+        self.sent = Some(key);
+        let mut projection = json!({"shown":shown, "running":state.running, "held":state.held});
+        projection["pins"] = Value::Array(pins);
+        Some(projection)
+    }
+}
+
+/// The full extension list for callers of the original toolbar API.
 pub fn toolbar(
     installed: &[Installed],
     problems: &HashMap<String, String>,
@@ -82,6 +114,15 @@ pub fn toolbar(
         "held": state.held,
         "items": items,
     })
+}
+
+/// Compare borrowed image data before constructing any message. Reordering
+/// may resend a map, but pinning or changing a warning cannot lose an icon.
+pub fn icons_changed(before: &[Installed], after: &[Installed]) -> bool {
+    fn entries(installed: &[Installed]) -> impl Iterator<Item = (&str, &str)> {
+        offered(installed).filter_map(|item| Some((item.id.as_str(), icon_of(item)?)))
+    }
+    entries(before).ne(entries(after))
 }
 
 /// The icons of the extensions the toolbar shows, by identifier.
@@ -454,6 +495,47 @@ mod tests {
         let icons = icons(&installed);
         assert_eq!(icons.as_object().unwrap().len(), 1);
         assert_eq!(icons["a".repeat(32)], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn only_enabled_pins_are_sent_and_only_on_change() {
+        let mut bar = ToolbarPins::default();
+        let mut items = vec![
+            extension("a", "One", true, true),
+            extension("b", "Two", true, false),
+            extension("c", "Off", false, true),
+        ];
+        let problems = HashMap::new();
+        let first = bar.update(1, &items, &problems, running(), false).unwrap();
+        assert_eq!(first["pins"].as_array().unwrap().len(), 1);
+        assert_eq!(first["pins"][0]["name"], "One");
+        assert!(!first.to_string().contains("data:image"));
+        for _ in 0..100 {
+            assert!(bar.update(1, &items, &problems, running(), false).is_none());
+        }
+        let held = EngineState {
+            held: true,
+            ..running()
+        };
+        assert_eq!(
+            bar.update(1, &items, &problems, held, false).unwrap()["held"],
+            true
+        );
+        let old = items.clone();
+        items[1].pinned = true;
+        assert!(!icons_changed(&old, &items));
+        assert_eq!(
+            bar.update(2, &items, &problems, held, false).unwrap()["pins"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        items[0].icon = None;
+        assert!(icons_changed(&old, &items));
+        let hidden = bar.update(2, &items, &problems, held, true).unwrap();
+        assert_eq!(hidden["shown"], false);
+        assert_eq!(hidden["pins"], json!([]));
     }
 
     #[test]

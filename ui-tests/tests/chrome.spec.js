@@ -2666,3 +2666,23 @@ test("the bounded toolbar snapshot keeps unseen bookmarks accessible", async ({ 
   });
   expect(errors).toEqual([]);
 });
+
+test("Rust toolbar pin snapshots survive incremental updates and react to engine holds", async ({ page }) => {
+  const { extensions, tabs, ...base } = snapshot;
+  const pins = extensions.items.filter(item => item.pinned);
+  const projection = { shown: true, running: true, held: false, pins };
+  const errors = await open(page, { "chrome.ready": { ...base, tabs, rev: 1, extensions: projection } });
+  const button = page.locator("#ext-pins .ext-pin");
+  await expect(button).toHaveAttribute("title", "uBlock Origin Lite");
+  const original = await button.elementHandle();
+  const push = change => page.evaluate(s => window.__mock.emit("state", s), { ...base, tab_changes: [], ...change });
+  await push({ rev: 2, tab_changes: [{ ...tabs[0], title: "updated" }] });
+  await expect(button).toBeVisible();
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await push({ rev: 3, extensions: { ...projection, held: true } });
+  await expect(button).toHaveClass(/dim/);
+  await push({ rev: 4, extensions: { ...projection, pins: [] } });
+  await expect(button).toHaveCount(0);
+  await expect(page.locator("#btn-extensions")).toBeVisible();
+  expect(errors).toEqual([]);
+});
