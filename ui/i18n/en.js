@@ -2008,6 +2008,8 @@ export default {
   "proxy.page.rule_down": "The proxy “{name}” from the site rule is not responding — the site is not opened any other way",
   "proxy.page.rule_proxy_missing": "The proxy from the site rule is unavailable — the site is blocked",
   "proxy.page.local": "Local addresses are reached directly, without the proxy",
+  "proxy.page.store_changed": "Cookie store changed. You may need to sign in again.",
+  "proxy.page.server_changed": "Server changed. Your IP address may have changed.",
   "proxy.page.site": "This site opens through the proxy “{name}” — in this rotation every site has a proxy of its own",
   "infobar.restart_paused": "The proxy starts working after a restart. Until then ordinary tabs don't load, so nothing goes out directly.",
   "neterror.proxy_restart.title": "Not loaded until Velocity is restarted",

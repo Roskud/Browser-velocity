@@ -2611,3 +2611,24 @@ test("a full snapshot reads no accessibility attributes of unchanged tab buttons
   expect(reads).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("route chip distinguishes a server change from a cookie store change", async ({ page }) => {
+  const errors = await open(page);
+  const chip = page.locator("#proxy-chip");
+  const push = (id, context = "default", active = 2) => page.evaluate(({ model, id, context, active }) => {
+    model.active = active;
+    model.tabs.find(tab => tab.id === active).context = context;
+    model.proxy = { ...model.proxy, status: "ok", proxied: true, mode: "fixed", label: "Same label",
+      route_id: id, tab_proxy: context !== "default" };
+    window.__mock.emit("state", model);
+  }, { model: snapshot, id, context, active });
+  await push(7);
+  await expect(chip).not.toHaveAttribute("title", /Server changed/);
+  await push(8);
+  await expect(chip).toHaveAttribute("title", /Server changed/);
+  await push(8, "proxy:8");
+  await expect(chip).toHaveAttribute("title", /Cookie store changed/);
+  await push(7, "default", 1);
+  await expect(chip).not.toHaveAttribute("title", /changed/);
+  expect(errors).toEqual([]);
+});

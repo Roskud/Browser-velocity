@@ -114,6 +114,7 @@ impl DefaultLabel {
 
 /// The route of one page where it differs from the default route.
 struct PageRoute {
+    route_id: Option<i64>,
     label: String,
     status: &'static str,
     proxied: bool,
@@ -1351,6 +1352,7 @@ impl ProxyService {
         }
         let host = rules::normalize_destination(&crate::navigation::host_of(&tab.url));
         let through = |upstream: &Upstream, via: &'static str, status: &'static str| PageRoute {
+            route_id: Some(upstream.id),
             label: upstream.name.clone(),
             status: if self.shared.router.status().down.contains(&upstream.id) {
                 "down"
@@ -1362,6 +1364,7 @@ impl ProxyService {
             via,
         };
         let direct = |via: &'static str| PageRoute {
+            route_id: None,
             label: String::new(),
             status: "ok",
             proxied: false,
@@ -1387,6 +1390,7 @@ impl ProxyService {
             Decision::Block {
                 why: router::BlockWhy::Rule(_),
             } => Some(PageRoute {
+                route_id: None,
                 label: String::new(),
                 status: "blocked",
                 proxied: false,
@@ -1401,6 +1405,7 @@ impl ProxyService {
                 let matched_rule = self.rules.iter().find(|candidate| candidate.id == rule);
                 if matched_rule.is_some_and(|rule| rule.proxy_pool.is_some()) {
                     return Some(PageRoute {
+                        route_id: None,
                         label: String::new(),
                         status: "blocked",
                         proxied: false,
@@ -1413,6 +1418,7 @@ impl ProxyService {
                     .and_then(|id| self.profile(id));
                 let disabled = proxy.filter(|p| !p.enabled);
                 Some(PageRoute {
+                    route_id: None,
                     label: disabled.map(|p| p.name.clone()).unwrap_or_default(),
                     status: "blocked",
                     proxied: false,
@@ -1434,6 +1440,7 @@ impl ProxyService {
     pub fn chip(&self, settings: &Settings, active: Option<&Tab>) -> Value {
         let tab_proxy = active.and_then(Tab::proxy_id);
         let mut via = None;
+        let mut route_id = tab_proxy;
         let (label, status, proxied, country) = match tab_proxy {
             Some(id) => {
                 let profile = self.profile(id);
@@ -1456,6 +1463,7 @@ impl ProxyService {
             }
             None => match active.and_then(|tab| self.page_route(settings, tab)) {
                 Some(page) => {
+                    route_id = page.route_id;
                     via = Some(page.via);
                     let kind = if page.proxied {
                         "proxy"
@@ -1477,6 +1485,9 @@ impl ProxyService {
                     // Until the restart nothing is proxied, whatever is
                     // selected.
                     let in_force = status != "restart";
+                    if in_force && settings.proxy_mode.is_proxied() {
+                        route_id = current;
+                    }
                     (
                         label,
                         status,
@@ -1510,6 +1521,7 @@ impl ProxyService {
             "paused": default_route && self.route_paused(settings),
             "country": country,
             "tab_proxy": tab_proxy.is_some(),
+            "route_id": route_id,
             // Why the page's route differs from the default one: "rule" (a
             // site rule), "rule_proxy_missing" (a rule whose proxy is gone),
             // "local" (a local address) or "site" (the proxy of this site in
@@ -2697,6 +2709,7 @@ mod tests {
         assert_eq!(state["proxies"][0]["username"], "alice");
         assert_eq!(state["proxies"][0]["has_password"], true);
         let chip = fx.service.chip(&fx.settings, None);
+        assert_eq!(chip["route_id"], id);
         assert_eq!(chip["label"], format!("proxy-{}", proxy.port()));
         assert_eq!(chip["label_kind"], "proxy");
         assert_eq!(chip["proxied"], true);

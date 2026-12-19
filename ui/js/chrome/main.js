@@ -840,8 +840,40 @@ function pageRouteNote(proxy) {
   return "";
 }
 
+// Keep only the last site and route on the live button. A renamed profile
+// is not a switch. A new tab or a different host starts fresh.
+function routeNotice(proxy) {
+  const parts = tabNodes.get(state.active)?.parts;
+  if (!parts || !Object.hasOwn(proxy, "route_id")) return "";
+  const url = state.nav.display?.full || "";
+  const host = /^https?:/.test(url) ? hostOf(url) : "";
+  const previous = parts.route;
+  if (previous?.host === host && previous.id === proxy.route_id && previous.isolated === proxy.tab_proxy &&
+      previous.status === proxy.status) return previous.notice;
+  const id = proxy.route_id;
+  const isolated = proxy.tab_proxy;
+  let notice = "";
+  if (host && previous?.host === host) {
+    if (previous.isolated !== isolated || (isolated && id !== previous.id)) {
+      notice = "proxy.page.store_changed";
+    } else if (previous.id !== id && ["ok", "failover"].includes(proxy.status) &&
+               ["ok", "failover"].includes(previous.status)) {
+      notice = "proxy.page.server_changed";
+    } else if (previous.id === id) {
+      notice = previous.notice;
+    }
+  }
+  parts.route = { host, id, isolated, status: proxy.status, notice };
+  if (notice && (previous.id !== id || previous.isolated !== isolated) &&
+      proxy.mode !== "rotation" && els.toast.classList.contains("hidden")) {
+    showToast({ text_key: notice });
+  }
+  return notice;
+}
+
 function renderProxy(proxy) {
-  const signature = JSON.stringify(proxy);
+  const notice = routeNotice(proxy);
+  const signature = JSON.stringify(proxy) + notice;
   if (els.proxy.dataset.sig === signature) return;
   els.proxy.dataset.sig = signature;
   // The chip says what happens, not what is selected: a route that is not in
@@ -868,7 +900,8 @@ function renderProxy(proxy) {
   els.proxy.dataset.status = proxy.status || "ok";
   els.proxy.dataset.via = proxy.via || "";
   const label = (special && special.label) || routeName(proxy) || t("proxy.direct");
-  const title = pageRouteNote(proxy) || (special && special.tip) || proxy.tooltip || t("chrome.proxy");
+  const reason = pageRouteNote(proxy) || (special && special.tip) || proxy.tooltip || t("chrome.proxy");
+  const title = notice ? reason + "\n" + t(notice) : reason;
   // Without its words (a narrow window), the tooltip names the route.
   const named = t("chrome.proxy_named", { name: label });
   els.proxy.titles = { full: title, compact: title === t("chrome.proxy") ? named : `${named}\n${title}` };
