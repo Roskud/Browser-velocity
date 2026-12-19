@@ -359,14 +359,42 @@ fn save_closed_tabs(conn: &mut Connection, newest_first: &[ClosedTab]) -> storag
 }
 
 fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage::Result<()> {
-    conn.execute("DELETE FROM closed_tabs", [])?;
-    let mut stmt =
-        conn.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
-    // Oldest first so ids ascend with recency.
+    // IDs encode recency, even if several tabs closed in one millisecond.
+    // Reuse the identical oldest prefix. Only replace the differing suffix
+    // (usually a single push/pop, or nothing on a regular checkpoint).
+    let mut existing =
+        conn.prepare_cached("SELECT id, data, closed_at FROM closed_tabs ORDER BY id")?;
+    let mut rows = existing.query([])?;
+    let mut keep = None;
+    let mut tail = Vec::new();
     for tab in newest_first.iter().take(CLOSED_TABS_LIMIT).rev() {
         let data =
             serde_json::to_string(tab).map_err(|e| storage::Error::Invalid(e.to_string()))?;
-        stmt.execute(params![data, tab.closed_at_ms])?;
+        if tail.is_empty() {
+            if let Some(row) = rows.next()? {
+                if row.get_ref(1)?.as_str().ok() == Some(&data)
+                    && row.get_ref(2)?.as_i64().ok() == Some(tab.closed_at_ms)
+                {
+                    keep = Some(row.get::<_, i64>(0)?);
+                    continue;
+                }
+            }
+        }
+        tail.push((data, tab.closed_at_ms));
+    }
+    drop(rows);
+    if let Some(id) = keep {
+        conn.prepare_cached("DELETE FROM closed_tabs WHERE id > ?1")?
+            .execute([id])?;
+    } else {
+        conn.execute("DELETE FROM closed_tabs", [])?;
+    }
+    if !tail.is_empty() {
+        let mut stmt =
+            conn.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
+        for (data, time) in tail {
+            stmt.execute(params![data, time])?;
+        }
     }
     Ok(())
 }
@@ -383,6 +411,84 @@ pub fn load_closed_tabs(conn: &Connection) -> storage::Result<Vec<ClosedTab>> {
     }
     tabs.reverse();
     Ok(tabs)
+}
+
+// The event loop is not a storage acknowledgement. Keep a single scheduled
+// write while SQLite is busy, and rebuild from the live windows on retry.
+// An immediate window/exit save supersedes any previous acknowledgement.
+#[cfg(any(shell, test))]
+#[derive(Default)]
+pub(crate) struct SaveSchedule {
+    due: Option<std::time::Instant>,
+    serial: u64,
+    busy: bool,
+    failures: u32,
+}
+
+#[cfg(any(shell, test))]
+impl SaveSchedule {
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.due
+    }
+
+    pub fn ready(&mut self, now: std::time::Instant, dirty: bool) -> bool {
+        if self.busy {
+            return false;
+        }
+        if dirty && self.due.is_none() {
+            self.due = Some(now + std::time::Duration::from_millis(1500));
+        }
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    pub fn begin(&mut self) -> u64 {
+        self.due = None;
+        self.busy = true;
+        self.serial = self.serial.wrapping_add(1);
+        self.serial
+    }
+
+    pub fn finish(&mut self, serial: u64, success: bool, now: std::time::Instant) {
+        if serial != self.serial || !self.busy {
+            return;
+        }
+        self.busy = false;
+        if success {
+            self.failures = 0;
+        } else {
+            // 2, 4, 8, 16, 32 seconds. Never spin on a full disk.
+            self.failures = (self.failures + 1).min(5);
+            self.due = Some(now + std::time::Duration::from_secs(1 << self.failures));
+        }
+    }
+}
+
+#[test]
+fn retry_latest_session_after_failure_without_another_edit() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut schedule = SaveSchedule::default();
+    assert!(!schedule.ready(now, false));
+    assert_eq!(schedule.deadline(), None);
+    assert!(!schedule.ready(now, true));
+    assert!(schedule.ready(now + Duration::from_secs(2), true));
+    let old = schedule.begin();
+    assert!(!schedule.ready(now + Duration::from_secs(60), true));
+    let current = schedule.begin();
+    schedule.finish(old, false, now);
+    assert_eq!(schedule.deadline(), None);
+    schedule.finish(current, false, now);
+    assert!(!schedule.ready(now, false));
+    assert!(schedule.ready(now + Duration::from_secs(2), false));
+    let retry = schedule.begin();
+    schedule.finish(retry, true, now);
+    schedule.finish(current, false, now);
+    assert_eq!(schedule.deadline(), None);
+    for delay in [2, 4, 8, 16, 32, 32] {
+        let n = schedule.begin();
+        schedule.finish(n, false, now);
+        assert_eq!(schedule.deadline(), Some(now + Duration::from_secs(delay)));
+    }
 }
 
 #[cfg(test)]
@@ -714,8 +820,8 @@ mod tests {
             ..Session::default()
         };
         let new_closed: Vec<_> = strip.closed().cloned().collect();
-        // Fail after the current snapshot was written and the old rows
-        // deleted, and after one replacement row has already been inserted.
+        // Fail after the current snapshot was written but before
+        // the additional closed tab has been inserted.
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_second_closed_tab BEFORE INSERT ON closed_tabs
              WHEN NEW.closed_at = 101 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
@@ -733,6 +839,51 @@ mod tests {
             load_closed_tabs(&conn).unwrap(),
             new_closed.into_iter().rev().collect::<Vec<_>>(),
         );
+    }
+
+    #[test]
+    fn checkpoints_keep_unchanged_closed_rows_and_reconcile_the_tail() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut closed = Vec::new();
+        let mut session = Session::default();
+        for index in 0..CLOSED_TABS_LIMIT {
+            closed.insert(
+                0,
+                ClosedTab {
+                    url: format!("https://example.org/{index}"),
+                    title: "Test".into(),
+                    pinned: false,
+                    context: "default".into(),
+                    index,
+                    closed_at_ms: 100,
+                },
+            );
+        }
+        let mut write = |conn: &mut Connection, tabs: &[ClosedTab]| {
+            session.saved_at_ms += 1;
+            let before = conn.total_changes();
+            save_current_with_closed_tabs(conn, &session, tabs).unwrap();
+            assert_eq!(load(conn, "current").unwrap().as_ref(), Some(&session));
+            let actual = load_closed_tabs(conn).unwrap();
+            assert_eq!(
+                actual.iter().rev().collect::<Vec<_>>(),
+                tabs.iter().take(CLOSED_TABS_LIMIT).collect::<Vec<_>>()
+            );
+            conn.total_changes() - before
+        };
+        write(&mut conn, &closed);
+        assert_eq!(write(&mut conn, &closed), 1);
+        let last = closed.remove(0);
+        assert_eq!(write(&mut conn, &closed), 2);
+        closed.insert(0, last);
+        assert_eq!(write(&mut conn, &closed), 2);
+        closed.remove(10);
+        closed[12].title = "Renamed".into();
+        write(&mut conn, &closed);
+        closed.insert(0, closed[1].clone());
+        closed.insert(0, closed[2].clone());
+        write(&mut conn, &closed);
+        write(&mut conn, &[]);
     }
 
     #[test]

@@ -83,8 +83,6 @@ pub enum UserEvent {
     Engine(Duration),
 }
 
-/// How long tab changes are batched before the session file is rewritten.
-const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// How often background tabs are checked against the sleep/discard policy.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the memory of the system is looked at, and again while it is
@@ -133,7 +131,7 @@ pub struct App {
     torn_off: Option<WindowId>,
     _instance: Option<InstanceGuard>,
     exit_code: Option<i32>,
-    session_save_due: Option<Instant>,
+    session_save: session::SaveSchedule,
     next_housekeeping: Instant,
     tab_work: Maintenance<(WindowId, TabId)>,
     /// When to look at the memory of the system again.
@@ -197,7 +195,7 @@ impl App {
             torn_off: None,
             _instance: Some(instance),
             exit_code: None,
-            session_save_due: None,
+            session_save: Default::default(),
             next_housekeeping: Instant::now() + HOUSEKEEPING_INTERVAL,
             tab_work: Maintenance::new(),
             next_memory_check: Instant::now() + MEMORY_CHECK_INTERVAL,
@@ -1818,7 +1816,7 @@ impl App {
     }
 
     pub(super) fn save_session(&mut self, clean_exit: bool) {
-        self.session_save_due = None;
+        let serial = self.session_save.begin();
         for win in self.windows.values_mut() {
             win.session_dirty = false;
         }
@@ -1833,9 +1831,21 @@ impl App {
             .find(|win| !win.private)
             .map(|win| win.strip.closed().cloned().collect())
             .unwrap_or_default();
-        self.core.db.execute("save session", move |conn| {
+        let write = move |conn: &mut rusqlite::Connection| {
             session::save_current_with_closed_tabs(conn, &snapshot, &closed)
-        });
+        };
+        if clean_exit {
+            // The event loop is stopping. Drain the final write before close.
+            self.core.db.execute("save final session", write);
+        } else {
+            self.core.db_then(write, move |app, result| {
+                app.session_save
+                    .finish(serial, result.is_ok(), Instant::now());
+                if let Err(error) = result {
+                    tracing::error!(%error, "could not save session, will retry latest state");
+                }
+            });
+        }
     }
 
     /// "Clear on exit" does not run when the browser is killed or crashes.
@@ -2150,10 +2160,11 @@ impl App {
             self.refresh_due_subscriptions(false);
         }
 
-        if self.windows.values().any(|win| win.session_dirty) && self.session_save_due.is_none() {
-            self.session_save_due = Some(now + SESSION_SAVE_DELAY);
-        }
-        if self.session_save_due.map(|due| now >= due).unwrap_or(false) {
+        let dirty = self
+            .windows
+            .values()
+            .any(|win| !win.private && win.session_dirty);
+        if self.session_save.ready(now, dirty) {
             watchdog::note("saving the session");
             self.save_session(false);
         }
@@ -2263,7 +2274,7 @@ impl App {
             self.tab_work.deadline(),
             self.extension_windows.click_due,
             state_due,
-            self.session_save_due,
+            self.session_save.deadline(),
             self.warmup_due,
             self.spare_due,
             self.filters_due,
