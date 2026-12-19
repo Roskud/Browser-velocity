@@ -406,3 +406,44 @@ test("a localized selected price uses the host's amount and waits for a click", 
   await page.locator('[data-action="sel-money"]').click();
   expect(await last(page, "selection.currency")).toEqual(money);
 });
+
+test("Escape and scroll cancel selection work before its delayed toolbar opens", async ({ page }) => {
+  await webPage(page);
+  for (const type of ["keydown", "scroll"]) {
+    await page.evaluate(type => {
+      const selection = document.getSelection();
+      selection.selectAllChildren(document.getElementById("word"));
+      document.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true }));
+      window.dispatchEvent(type === "keydown" ? new KeyboardEvent(type, { key: "Escape" }) : new Event(type));
+    }, type);
+    await page.waitForTimeout(140);
+    expect(await sent(page)).toEqual([]);
+  }
+});
+
+test("recycling a card does not preview its replacement URL while Shift is held", async ({ page }) => {
+  await webPage(page);
+  await page.hover("#link");
+  await page.keyboard.down("Shift");
+  await page.locator("#link").evaluate(el => el.href = "/replaced");
+  await page.waitForTimeout(450);
+  await page.keyboard.up("Shift");
+  expect(await sent(page)).toEqual([]);
+  await page.keyboard.down("Shift");
+  await expect.poll(() => sent(page)).toEqual([{ kind: "peek", url: new URL("/replaced", page.url()).href }]);
+  await page.keyboard.up("Shift");
+});
+
+test("a link inside a web component supports preview over its icon", async ({ page }) => {
+  await webPage(page);
+  await page.evaluate(() => {
+    const link = document.getElementById("link");
+    const span = document.createElement("span");
+    link.replaceChildren(span);
+    span.attachShadow({ mode: "open" }).innerHTML = "<b>web icon</b>";
+  });
+  await page.hover("#link b");
+  await page.keyboard.down("Shift");
+  await expect.poll(() => sent(page)).toEqual([{ kind: "peek", url: new URL("/next.html?a=1", page.url()).href }]);
+  await page.keyboard.up("Shift");
+});

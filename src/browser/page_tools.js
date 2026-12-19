@@ -62,19 +62,25 @@
         cancel();
         if (!hovered) return;
         const link = hovered;
+        // A virtual list can reuse the same element for another article.
+        const url = link.href;
         timer = setTimeout(() => {
           timer = 0;
           if (hovered !== link || !link.isConnected) return;
-          const url = link.href;
-          if (url === sent) return;
+          if (url !== link.href || url === sent) return;
           sent = url;
           send({ kind: "peek", url });
         }, 350);
       };
       listen(document, "mouseover", (e) => {
-        const target = (typeof e.composedPath === "function" && e.composedPath()[0]) || e.target;
-        hovered = linkOf(target);
-        if (hovered && held(e)) arm();
+        // The visible target can be an icon inside a custom element
+        // inside a link, or a link inside an open shadow tree.
+        const path = e.composedPath?.();
+        hovered = linkOf(e.target);
+        if (!hovered && path && path[0] !== e.target) {
+          hovered = linkOf(path.find(node => node.matches?.("a[href], area[href]")));
+        }
+        if (hovered && held(e) && !e.buttons) arm();
         else cancel();
       }, true);
       listen(document, "mouseout", (e) => {
@@ -106,11 +112,16 @@
     // ---------------------------------------------------- Smart Selection --
     if (SELECT) {
       let shown = false;
+      let pending = 0;
+      let scrollX = 0;
+      let scrollY = 0;
       const editable = (node) => {
         const el = node && node.nodeType === 1 ? node : node && node.parentElement;
         return !!(el && el.closest && el.closest("input, textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']"));
       };
       const hide = () => {
+        if (pending) clearTimeout(pending);
+        pending = 0;
         if (!shown) return;
         shown = false;
         send({ kind: "unselect" });
@@ -150,9 +161,10 @@
         shown = true;
         send({ kind: "select", text: text.slice(0, 2000), rect: [left, top, right - left, bottom - top] });
       };
-      let pending = 0;
       const later = () => {
         if (pending) clearTimeout(pending);
+        scrollX = window.scrollX;
+        scrollY = window.scrollY;
         pending = setTimeout(() => {
           pending = 0;
           report();
@@ -170,7 +182,13 @@
         const selection = document.getSelection();
         if (!selection || selection.isCollapsed || !String(selection).trim()) hide();
       });
-      listen(window, "scroll", hide, { capture: true, passive: true });
+      listen(window, "scroll", event => {
+        // A scroll that brought the word into view before the click may
+        // arrive after mouseup. Keep a new selection at the same position.
+        if (pending && !shown && event.target === document &&
+            scrollX === window.scrollX && scrollY === window.scrollY) return;
+        hide();
+      }, { capture: true, passive: true });
       listen(window, "resize", hide, { passive: true });
       listen(window, "keydown", (e) => {
         if (e.key === "Escape") hide();
