@@ -271,7 +271,7 @@ const defaults = {
       ui_font_size: "medium", corner_style: "rounded", tinted_chrome: false, tab_close_buttons: "hover",
       thin_scrollbars: true, menu_icons: true, newtab_background: "glow", newtab_clock: true,
       tab_sleep_minutes: 15, tab_discard_minutes: 120,
-      preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
+      prefetch_site_icons: false, preload_new_tab: true, confirm_close_multiple: true, new_tab_next_to_current: true, download_dir: "",
       ask_download_location: false, tracking_prevention: "balanced", adblock_enabled: true, webrtc_policy: "auto",
       password_autosave: false, general_autofill: false, password_autofill: true, password_offer_save: true, password_suggest: true, password_never_save: ["http://old.example"], block_notification_requests: false,
       clear_on_exit: { history: false, downloads: false, cookies: false, cache: false },

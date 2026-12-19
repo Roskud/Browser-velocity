@@ -893,7 +893,7 @@ impl Core {
         if bar_changed {
             self.bookmarks_rev += 1;
         }
-        if persist {
+        if persist && changed {
             let (host, data) = (host.to_string(), data_url.to_string());
             self.db.execute("store favicon", move |conn| {
                 conn.execute(
@@ -943,6 +943,11 @@ impl Core {
         Value::Object(icons)
     }
 
+    /// Startup and import self-tests check that no unsolicited probe was queued.
+    pub(super) fn favicon_probe_count(&self) -> usize {
+        self.favicon_probed.len()
+    }
+
     /// Probes `/favicon.ico` in the background for bookmarked / New Tab web
     /// URLs that have no cached icon yet, strictly through the default proxy
     /// context (honoring site rules and kill switch) and at most once per host
@@ -951,6 +956,10 @@ impl Core {
         const MAX_BATCH: usize = 12;
         const MAX_PROBED: usize = 256;
 
+        // The user may have opted out while the bookmark query was pending.
+        if !self.settings.prefetch_site_icons {
+            return;
+        }
         let mut queued = 0usize;
         for raw_url in urls {
             if queued >= MAX_BATCH || self.favicon_probed.len() >= MAX_PROBED {
@@ -987,6 +996,14 @@ impl Core {
                     };
                     let _ = events.send_event(UserEvent::Task(Box::new(
                         move |app: &mut super::App| {
+                            // A tab or the startup cache may already have supplied
+                            // a better icon while this speculative download ran.
+                            if !app.core.settings.prefetch_site_icons
+                                || app.core.favicon_for_host(&host).is_some()
+                                || !app.windows.values().any(|win| !win.private)
+                            {
+                                return;
+                            }
                             let (changed, bar_changed) =
                                 app.core.remember_favicon(&host, &data_url, true);
                             if changed {

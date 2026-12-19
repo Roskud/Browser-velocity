@@ -2111,6 +2111,9 @@ fn step_upgrade_bookmark(test: &mut SelfTest, app: &mut App, _first: bool) -> Po
     }) {
         return Poll::Fail("previous release's bookmark missing or changed".into());
     }
+    if !app.core.settings.prefetch_site_icons && app.core.favicon_probe_count() != 0 {
+        return Poll::Fail("startup queued icon downloads without consent".into());
+    }
     Poll::Pass(format!(
         "profile {} retained its bookmark on the toolbar",
         app.core.profile.id
@@ -4577,6 +4580,11 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
         2 => {
             if !(on_bar(core, BAR_URL) && core.bookmarks_bar.len() == 2 && shown >= 2) {
                 return Poll::Pending;
+            }
+            if !core.settings.prefetch_site_icons && core.favicon_probe_count() != 0 {
+                return Poll::Fail(
+                    "import queued background icon downloads without consent".into(),
+                );
             }
             // The other browser runs - in the background, as Edge does when
             // its windows are closed - and keeps its cookie database to

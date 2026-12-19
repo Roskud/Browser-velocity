@@ -2809,6 +2809,7 @@ const views = {
         h(
           "div.group",
           linkRow(t("page.proxy"), t("set.find.proxy"), "velocity://proxy", t("set.find.proxy.keywords")),
+          row(t("set.prefetch_site_icons"), t("set.prefetch_site_icons.desc"), bool("prefetch_site_icons")),
           row(t("set.notify_proxy_issues"), t("set.notify_proxy_issues.desc"), bool("notify_proxy_issues"))
         )
       ),

@@ -963,3 +963,13 @@ test("website color preference is independent of the window theme", async ({ pag
   await expect(page.getByRole("radio", { name: "Тёмная" })).toBeChecked();
   expect(errors).toEqual([]);
 });
+
+test("background icon downloads require opt-in in privacy settings", async ({ page }) => {
+  const errors = await open(page, {}, { section: "privacy" });
+  const control = page.getByRole("switch", { name: "Загружать значки сайтов в фоне" });
+  await expect(control).toBeVisible();
+  await expect(control).not.toBeChecked();
+  await control.click();
+  await expect.poll(() => last(page, "settings.set")).toEqual({ key: "prefetch_site_icons", value: true });
+  expect(errors).toEqual([]);
+});

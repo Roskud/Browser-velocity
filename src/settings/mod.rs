@@ -301,6 +301,9 @@ pub struct Settings {
     // ---- Privacy ---------------------------------------------------------
     pub tracking_prevention: TrackingLevel,
     pub adblock_enabled: bool,
+    /// Contact unvisited bookmarks and shortcuts for their missing icons.
+    #[serde(default)]
+    pub prefetch_site_icons: bool,
     pub webrtc_policy: WebRtcPolicy,
     /// The engine's own password saving (WebView2's built-in, which keeps
     /// what it saves to itself).
@@ -450,6 +453,7 @@ impl Default for Settings {
 
             tracking_prevention: TrackingLevel::Balanced,
             adblock_enabled: true,
+            prefetch_site_icons: false,
             webrtc_policy: WebRtcPolicy::Auto,
             password_autosave: false,
             general_autofill: true,
@@ -522,6 +526,10 @@ impl Settings {
         }
         self.proxy_mode = ProxyMode::Direct;
         true
+    }
+
+    pub fn may_prefetch_site_icons(&self, private: bool) -> bool {
+        self.prefetch_site_icons && !private
     }
 
     pub fn keys() -> Vec<String> {
@@ -883,6 +891,19 @@ mod tests {
         let restored = Settings::load(&conn).unwrap();
         assert_eq!(restored.website_theme, WebsiteTheme::Light);
         assert_eq!(restored.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn missing_site_icons_are_local_by_default_and_in_private_windows() {
+        let conn = conn();
+        let settings = Settings::load(&conn).unwrap();
+        assert!(!settings.may_prefetch_site_icons(false));
+        assert!(!settings.may_prefetch_site_icons(true));
+        let enabled = settings.with("prefetch_site_icons", json!(true)).unwrap();
+        enabled.save_key(&conn, "prefetch_site_icons").unwrap();
+        let reloaded = Settings::load(&conn).unwrap();
+        assert!(reloaded.may_prefetch_site_icons(false));
+        assert!(!reloaded.may_prefetch_site_icons(true));
     }
 
     #[test]

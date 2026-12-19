@@ -83,7 +83,7 @@ fn attach_bookmark_tree_favicons(
     value: &mut Value,
     core: &Core,
     stored: &std::collections::HashMap<String, String>,
-    missing_urls: &mut Vec<String>,
+    missing_urls: &mut Option<Vec<String>>,
 ) {
     let Some(list) = value.as_array_mut() else {
         return;
@@ -96,7 +96,9 @@ fn attach_bookmark_tree_favicons(
                 .or_else(|| stored.get(&host))
                 .cloned();
             if favicon.is_none() {
-                missing_urls.push(url.to_string());
+                if let Some(urls) = missing_urls {
+                    urls.push(url.to_string());
+                }
             }
             node["favicon"] = json!(favicon);
         }
@@ -321,6 +323,8 @@ pub fn handle(
     raw: &Value,
     responder: Responder,
 ) -> Handled {
+    // Capture the requesting window's privacy mode before asynchronous DB work.
+    let prefetch_icons = core.settings.may_prefetch_site_icons(win.private);
     match command {
         // ---- settings ----------------------------------------------------
         "settings.get" => Some(Ok(settings_payload(core))),
@@ -542,7 +546,7 @@ pub fn handle(
                                     .core
                                     .favicon_for_host(&site.host)
                                     .or_else(|| icons.get(&site.host));
-                                if favicon.is_none() {
+                                if prefetch_icons && favicon.is_none() {
                                     missing_urls.push(site.url.clone());
                                 }
                                 json!({
@@ -596,7 +600,7 @@ pub fn handle(
                             .favicon_for_host(&site.host)
                             .or_else(|| stored.get(&site.host))
                             .cloned();
-                        if favicon.is_none() {
+                        if prefetch_icons && favicon.is_none() {
                             app.core.prefetch_missing_favicons([site.url.clone()]);
                         }
                         newtab_changed(app);
@@ -899,14 +903,16 @@ pub fn handle(
                                     icons.insert(host, icon.clone());
                                 }
                             }
-                            let missing = page
-                                .items
-                                .iter()
-                                .filter(|item| {
-                                    !item.host.is_empty() && !icons.contains_key(&item.host)
-                                })
-                                .filter_map(|item| item.url.clone());
-                            app.core.prefetch_missing_favicons(missing);
+                            if prefetch_icons {
+                                let missing = page
+                                    .items
+                                    .iter()
+                                    .filter(|item| {
+                                        !item.host.is_empty() && !icons.contains_key(&item.host)
+                                    })
+                                    .filter_map(|item| item.url.clone());
+                                app.core.prefetch_missing_favicons(missing);
+                            }
                             to_value(page).map(|mut view| {
                                 view["icons"] = json!(icons);
                                 view
@@ -935,15 +941,15 @@ pub fn handle(
                 move |app, result| {
                     let reply = match result {
                         Ok(Ok((tree, icons))) => to_value(tree).map(|mut value| {
-                            let mut missing_urls = Vec::new();
+                            let mut missing_urls = prefetch_icons.then(Vec::new);
                             attach_bookmark_tree_favicons(
                                 &mut value,
                                 &app.core,
                                 &icons,
                                 &mut missing_urls,
                             );
-                            if !missing_urls.is_empty() {
-                                app.core.prefetch_missing_favicons(missing_urls);
+                            if let Some(urls) = missing_urls {
+                                app.core.prefetch_missing_favicons(urls);
                             }
                             value
                         }),
@@ -989,7 +995,7 @@ pub fn handle(
                                         .or_else(|| icons.get(&host))
                                         .cloned()
                                 });
-                                if favicon.is_none() {
+                                if prefetch_icons && favicon.is_none() {
                                     if let Some(url) = item["url"].as_str() {
                                         missing_urls.push(url.to_string());
                                     }

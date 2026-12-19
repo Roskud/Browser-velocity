@@ -2304,6 +2304,8 @@ export default {
   "onboarding.restart_needed": "Some of these settings take effect after a restart of the browser.",
   "pm.safe.connect_on_start": "Connect when the browser starts",
   "pm.safe.connect_on_start.desc": "Off: every start is direct; the proxy or VPN you chose stays chosen and is switched on with one click in the toolbar.",
+  "set.prefetch_site_icons": "Fetch site icons in the background",
+  "set.prefetch_site_icons.desc": "Contact sites in bookmarks and New Tab shortcuts before you visit them. Disabled in private windows.",
   "set.notify_proxy_issues": "Notify about proxy and VPN problems",
   "set.notify_proxy_issues.desc": "A notice when the proxy or VPN stops responding. That traffic went out directly instead is always reported.",
 };

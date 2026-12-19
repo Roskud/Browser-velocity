@@ -1236,12 +1236,16 @@ impl App {
                 for (host, data) in icons {
                     app.core.remember_loaded_favicon(host, data);
                 }
-                let missing_urls: Vec<String> = items
-                    .iter()
-                    .filter_map(|item| item.url.as_ref())
-                    .filter(|url| app.core.favicon_for_url(url).is_none())
-                    .cloned()
-                    .collect();
+                let private_only = !app.windows.values().any(|win| !win.private);
+                if app.core.settings.may_prefetch_site_icons(private_only) {
+                    let missing_urls = items
+                        .iter()
+                        .filter_map(|item| item.url.as_ref())
+                        .filter(|url| app.core.favicon_for_url(url).is_none())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    app.core.prefetch_missing_favicons(missing_urls);
+                }
                 app.core.bookmarks_other = other;
                 app.core.bookmarks_loaded = true;
                 // The sites' icons go apart from the items (see
@@ -1256,9 +1260,6 @@ impl App {
                     })
                     .collect();
                 app.core.bookmarks_rev += 1;
-                if !missing_urls.is_empty() {
-                    app.core.prefetch_missing_favicons(missing_urls);
-                }
                 let ids: Vec<WindowId> = app.windows.keys().copied().collect();
                 for id in ids {
                     if let Some(win) = app.windows.get_mut(&id) {
