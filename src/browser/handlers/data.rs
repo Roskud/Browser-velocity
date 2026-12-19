@@ -52,6 +52,14 @@ macro_rules! parse {
     };
 }
 
+fn deleted_if_current(removed: bool) -> CmdResult {
+    if removed {
+        Ok(Value::Null)
+    } else {
+        Err(CmdError::new("history_changed", "History changed"))
+    }
+}
+
 fn bookmark_error(err: bookmarks::BookmarkError) -> CmdError {
     use bookmarks::BookmarkError as E;
     match err {
@@ -811,15 +819,23 @@ pub fn handle(
                 return None;
             }
             core.db_then(
-                move |conn| history::query_visits(conn, &query.text, before, limit),
+                move |conn| {
+                    history::query_visits(conn, &query.text, before, limit).map(|visits| {
+                        visits
+                            .into_iter()
+                            .map(|v| (v.stamp(), v))
+                            .collect::<Vec<_>>()
+                    })
+                },
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|visits| {
                         Value::Array(
                             visits
                                 .into_iter()
-                                .map(|visit| {
+                                .map(|(stamp, visit)| {
                                     let mut value =
                                         serde_json::to_value(&visit).unwrap_or(Value::Null);
+                                    value["stamp"] = json!(stamp);
                                     value["favicon"] =
                                         json!(app.core.favicon_for_host(&visit.host));
                                     value
@@ -833,35 +849,43 @@ pub fn handle(
         }
         "history.delete_visit" => {
             #[derive(Deserialize)]
-            struct Id {
+            struct Visit {
                 id: i64,
+                stamp: String,
             }
-            let id: Id = parse!(raw);
+            let visit: Visit = parse!(raw);
             db(core, responder, move |conn| {
-                history::delete_visit(conn, id.id)?;
-                Ok(Value::Null)
+                deleted_if_current(history::delete_displayed(
+                    conn,
+                    &[visit.id],
+                    &[visit.stamp],
+                )?)
             })
         }
         "history.delete_selected" => {
             #[derive(Deserialize)]
             struct Selection {
                 ids: Vec<i64>,
+                stamps: Vec<String>,
             }
             let selection: Selection = parse!(raw);
             db(core, responder, move |conn| {
-                history::delete_selected(conn, &selection.ids)?;
-                Ok(Value::Null)
+                deleted_if_current(history::delete_displayed(
+                    conn,
+                    &selection.ids,
+                    &selection.stamps,
+                )?)
             })
         }
         "history.delete_url" => {
             #[derive(Deserialize)]
-            struct Id {
+            struct Page {
                 id: i64,
+                url: String,
             }
-            let id: Id = parse!(raw);
+            let page: Page = parse!(raw);
             db(core, responder, move |conn| {
-                history::delete_url(conn, id.id)?;
-                Ok(Value::Null)
+                deleted_if_current(history::delete_displayed_url(conn, page.id, &page.url)?)
             })
         }
         "history.clear" => {

@@ -459,7 +459,7 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   await page.locator(".list-item").first().getByTitle("More").click();
   await expect(page.locator(".page-menu-item")).toHaveText(["Remove from history", "Remove all visits to this page"]);
   await page.locator('.page-menu [data-action="delete-visit"]').click();
-  expect(await last(page, "history.delete_visit")).toEqual({ id: 31 });
+  expect(await last(page, "history.delete_visit")).toEqual({ id: 31, stamp: "visit-31" });
   await expect(page.locator(".list-item")).toHaveCount(2);
   await page.locator(".list-item").first().hover();
   await page.locator(".list-item").first().getByTitle("More").click();
@@ -467,7 +467,7 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   await expect(page.getByRole("dialog")).toContainText("including visits outside the current list");
   expect(await count(page, "history.delete_url")).toBe(0);
   await page.getByRole("dialog").getByRole("button", { name: "Delete", exact: true }).click();
-  expect(await last(page, "history.delete_url")).toEqual({ id: 2 });
+  expect(await last(page, "history.delete_url")).toEqual({ id: 2, url: "https://docs.rs/" });
 
   // Clearing is an ordinary button; only the dialog's is red.
   await expect(page.locator('.page-header [data-action="clear"]')).not.toHaveClass(/danger/);
@@ -520,7 +520,7 @@ test("history: several specific visits are ticked and deleted together, across d
   await dialog.getByRole("button", { name: "Delete" }).click();
 
   await expect.poll(() => count(page, "history.delete_selected")).toBe(1);
-  expect(await last(page, "history.delete_selected")).toEqual({ ids: [31, 29] });
+  expect(await last(page, "history.delete_selected")).toEqual({ ids: [31, 29], stamps: ["visit-31", "visit-29"] });
   expect(await count(page, "history.delete_visit")).toBe(0);
   await expect(rows).toHaveCount(1);
   await expect(rows.first()).toContainText("Docs.rs");
@@ -1662,4 +1662,35 @@ test("history shift click selects and clears ranges across days and resets after
   await expect(page.locator(".bulk-bar")).toBeHidden();
   await boxes.last().click({ modifiers: ["Shift"] });
   await expect(page.locator(".check:checked")).toHaveCount(1);
+});
+
+test("history cleared in another window immediately drops rows and pending replies", async ({ page }) => {
+  await open(page, "history");
+  await expect(page.locator(".list-item")).toHaveCount(3);
+  await page.locator(".check").first().check();
+  await page.evaluate(() => {
+    window.__mock.fixtures["history.query"] = { __delay: 450, __data: window.__mock.fixtures["history.query"] };
+  });
+  await page.getByPlaceholder("Search history").fill("rust");
+  await expect.poll(() => count(page, "history.query")).toBe(2);
+  await page.evaluate(() => window.__mock.emit("history.cleared", {}));
+  await page.waitForTimeout(550);
+  expect(await page.locator(".list-item").count()).toBe(0);
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  await expect(page.locator(".tools .muted")).toBeHidden();
+});
+
+test("history: a stale selection is refreshed without retrying deletion", async ({ page }) => {
+  await open(page, "history", { "history.delete_selected": { __error: { code: "history_changed", message: "stale" } } });
+  await page.locator(".check").first().check();
+  await page.locator(".bulk-bar").getByRole("button", { name: "Delete selected" }).click();
+  await page.evaluate(() => {
+    const row = window.__mock.fixtures["history.query"][0];
+    window.__mock.fixtures["history.query"] = [{ ...row, title: "Replacement", stamp: "replacement" }];
+  });
+  await page.locator(".dialog").getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByText(/History changed. Nothing was deleted/)).toBeVisible();
+  await expect(page.locator(".list-item")).toHaveText(/Replacement/);
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  expect(await count(page, "history.delete_selected")).toBe(1);
 });

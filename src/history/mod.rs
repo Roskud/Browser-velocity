@@ -666,22 +666,85 @@ pub fn delete_visit(conn: &mut Connection, visit_id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Remove a selection in one transaction. Binding a single JSON array avoids
-/// SQLite's host parameter limit even when many history pages are selected.
-pub fn delete_selected(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
+fn selection_json(ids: &[i64]) -> Result<String> {
+    serde_json::to_string(ids).map_err(|err| crate::storage::Error::Invalid(err.to_string()))
+}
+
+fn remove_selected(conn: &Connection, selection: &str) -> Result<usize> {
+    delete_visits(
+        conn,
+        "v.id IN (SELECT value FROM json_each(?1))",
+        &[&selection],
+    )
+}
+
+#[cfg(test)]
+fn delete_selected(conn: &mut Connection, ids: &[i64]) -> Result<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let selection = serde_json::to_string(ids)
-        .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
     let tx = conn.transaction()?;
-    let removed = delete_visits(
-        &tx,
-        "v.id IN (SELECT value FROM json_each(?1))",
-        &[&selection],
-    )?;
+    let removed = remove_selected(&tx, &selection_json(ids)?)?;
     tx.commit()?;
     Ok(removed)
+}
+
+/// SQLite may reuse a deleted rowid. This short-lived comparison key lets
+/// the history page detect a replacement without sending thousands of URLs
+/// back over IPC. It is not persisted or used for authorization.
+fn visit_stamp(url: &str, time: i64) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (url, time).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+impl Visit {
+    pub fn stamp(&self) -> String {
+        visit_stamp(&self.url, self.visit_time)
+    }
+}
+
+/// Check the entire selection before deleting any row, in the same transaction.
+/// A stale dialog must never delete a different page in another window.
+pub fn delete_displayed(conn: &mut Connection, ids: &[i64], stamps: &[String]) -> Result<bool> {
+    if ids.len() != stamps.len() || ids.is_empty() {
+        return Ok(false);
+    }
+    let selection = selection_json(ids)?;
+    let tx = conn.transaction()?;
+    {
+        // Bind once even for selections spanning many pages. json_each.key
+        // is the original array index regardless of SQLite's join order.
+        let mut query = tx.prepare_cached(
+            "SELECT j.key, u.url, v.visit_time FROM json_each(?1) j
+             JOIN history_visits v ON v.id = j.value
+             JOIN history_urls u ON u.id = v.url_id",
+        )?;
+        let mut rows = query.query([&selection])?;
+        let mut matched = 0;
+        while let Some(row) = rows.next()? {
+            let index = row.get::<_, u32>(0)? as usize;
+            let stamp = visit_stamp(&row.get::<_, String>(1)?, row.get(2)?);
+            if stamps.get(index) != Some(&stamp) {
+                return Ok(false);
+            }
+            matched += 1;
+        }
+        if matched != ids.len() {
+            return Ok(false);
+        }
+    }
+    remove_selected(&tx, &selection)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn delete_displayed_url(conn: &Connection, id: i64, url: &str) -> Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM history_urls WHERE id = ?1 AND url = ?2",
+        params![id, url],
+    )? == 1)
 }
 
 /// Deletes a URL and all of its visits.
@@ -1624,6 +1687,29 @@ mod tests {
     }
 
     #[test]
+    fn stale_history_selection_never_deletes_reused_row_ids() {
+        let mut conn = conn();
+        for url in ["https://keep.example/", "https://old.example/"] {
+            record_visit(&conn, url, "Page", 42, Transition::Link).unwrap();
+        }
+        let old = query_visits(&conn, "", None, 10).unwrap();
+        delete_url(&conn, old[0].url_id).unwrap();
+        record_visit(&conn, "https://new.example/", "Page", 42, Transition::Link).unwrap();
+        let now = query_visits(&conn, "", None, 10).unwrap();
+        assert_eq!(old[0].url_id, now[0].url_id);
+        assert_eq!(old[0].visit_id, now[0].visit_id);
+        let ids: Vec<_> = old.iter().map(|v| v.visit_id).collect();
+        let stamps: Vec<_> = old.iter().map(Visit::stamp).collect();
+        assert!(!delete_displayed(&mut conn, &ids, &stamps).unwrap());
+        assert!(!delete_displayed(&mut conn, &ids[..1], &stamps[..1]).unwrap());
+        assert!(!delete_displayed_url(&conn, old[0].url_id, &old[0].url).unwrap());
+        assert_eq!(query_visits(&conn, "", None, 10).unwrap(), now);
+        assert!(delete_displayed(&mut conn, &ids[1..], &stamps[1..]).unwrap());
+        assert!(delete_displayed_url(&conn, now[0].url_id, &now[0].url).unwrap());
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+    }
+
+    #[test]
     fn privacy_clear_is_scoped_and_rolls_back_both_lists() {
         use crate::downloads::{self, DownloadState};
         let mut conn = conn();
@@ -2464,7 +2550,7 @@ mod tests {
     #[test]
     #[ignore = "manual timing of individual and bulk history deletion"]
     fn history_delete_timing() {
-        for batch in [false, true] {
+        for mode in ["individual", "batch", "validated batch"] {
             let mut conn = conn();
             for i in 1..=500 {
                 record_visit(
@@ -2476,21 +2562,21 @@ mod tests {
                 )
                 .unwrap();
             }
-            let ids: Vec<_> = query_visits(&conn, "", None, 500)
-                .unwrap()
-                .iter()
-                .map(|v| v.visit_id)
-                .collect();
+            let visits = query_visits(&conn, "", None, 500).unwrap();
+            let ids: Vec<_> = visits.iter().map(|v| v.visit_id).collect();
+            let stamps: Vec<_> = visits.iter().map(Visit::stamp).collect();
             assert_eq!(ids.len(), 500);
             let start = std::time::Instant::now();
-            if batch {
-                assert_eq!(delete_selected(&mut conn, &ids).unwrap(), ids.len());
-            } else {
-                for id in ids {
-                    delete_visit(&mut conn, id).unwrap();
+            match mode {
+                "individual" => {
+                    for id in ids {
+                        delete_visit(&mut conn, id).unwrap();
+                    }
                 }
+                "batch" => assert_eq!(delete_selected(&mut conn, &ids).unwrap(), ids.len()),
+                _ => assert!(delete_displayed(&mut conn, &ids, &stamps).unwrap()),
             }
-            eprintln!("batch={batch}: {:?}", start.elapsed());
+            eprintln!("{mode}: {:?}", start.elapsed());
             assert!(query_visits(&conn, "", None, 1).unwrap().is_empty());
         }
     }

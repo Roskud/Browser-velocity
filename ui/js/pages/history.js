@@ -1,5 +1,5 @@
 // velocity://history
-import { call } from "../lib/bridge.js";
+import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import { dayKey, dayLabel, formatTime } from "../lib/format.js";
@@ -15,7 +15,7 @@ let loading = false;
 let stats = { urls: 0, visits: 0 };
 // Several specific, unrelated visits ticked to be removed together - the
 // same pattern the Proxies page uses for its own bulk actions.
-const selected = new Set();
+const selected = new Map();
 let anchor = null;
 
 // Use stable visit IDs so removing a row cannot move the range anchor.
@@ -27,7 +27,7 @@ function setRange(visit, checked, extend) {
   const from = start < 0 ? end : Math.min(start, end);
   for (let i = from; i <= Math.max(start, end); i++) {
     if (boxes) boxes[i].checked = checked;
-    if (checked) selected.add(visits[i].visit_id);
+    if (checked) selected.set(visits[i].visit_id, visits[i].stamp);
     else selected.delete(visits[i].visit_id);
   }
   anchor = visit.visit_id;
@@ -98,7 +98,7 @@ function visitRow(visit) {
           label: t("hist.delete_visit"),
           icon: "close",
           action: "delete-visit",
-          onclick: () => forget("history.delete_visit", visit.visit_id, (other) => other.visit_id !== visit.visit_id),
+          onclick: () => forget("history.delete_visit", { id: visit.visit_id, stamp: visit.stamp }, (other) => other.visit_id !== visit.visit_id),
         },
         {
           label: t("hist.delete_site"),
@@ -111,7 +111,7 @@ function visitRow(visit) {
               confirmLabel: t("common.delete"),
               danger: true,
             });
-            if (ok) await forget("history.delete_url", visit.url_id, other => other.url_id !== visit.url_id);
+            if (ok) await forget("history.delete_url", { id: visit.url_id, url: visit.url }, other => other.url_id !== visit.url_id);
           },
         },
       ])
@@ -121,32 +121,31 @@ function visitRow(visit) {
 }
 
 /** Deletes visits through `command` and drops them from the list. */
-async function forget(command, id, keep) {
+async function forget(command, args, keep) {
   try {
-    await call(command, { id });
+    await call(command, args);
     // "Remove all visits to this page" can take more than one visit_id -
     // every one of them, not just `id` itself, leaves the selection too.
     for (const visit of visits) if (!keep(visit)) selected.delete(visit.visit_id);
     visits = visits.filter(keep);
     afterRemoval();
   } catch (error) {
-    showError(error);
+    removalFailed(error);
   }
 }
 
 let deletingSelection = false;
 
 function renderBulkBar() {
-  const ids = [...selected];
-  if (ids.length === 0) {
+  if (!selected.size) {
     bulkBar.hidden = true;
     return;
   }
   bulkBar.hidden = false;
   mount(
     bulkBar,
-    h("span", { text: tn("hist.selected", ids.length) }),
-    h("button.btn.small.danger", { text: t("hist.delete_selected"), disabled: deletingSelection, onclick: () => deleteSelected(ids) }),
+    h("span", { text: tn("hist.selected", selected.size) }),
+    h("button.btn.small.danger", { text: t("hist.delete_selected"), disabled: deletingSelection, onclick: () => deleteSelected([...selected.keys()], [...selected.values()]) }),
     h("button.linkish", {
       text: t("hist.clear_selection"),
       onclick: () => {
@@ -159,7 +158,7 @@ function renderBulkBar() {
   );
 }
 
-async function deleteSelected(ids) {
+async function deleteSelected(ids, stamps) {
   if (deletingSelection) return;
   const ok = await confirmDialog({
     title: t("hist.delete_selected.title"),
@@ -171,13 +170,13 @@ async function deleteSelected(ids) {
   deletingSelection = true;
   renderBulkBar();
   try {
-    await call("history.delete_selected", { ids });
+    await call("history.delete_selected", { ids, stamps });
     const removed = new Set(ids);
     visits = visits.filter((visit) => !removed.has(visit.visit_id));
     for (const id of removed) selected.delete(id);
     afterRemoval();
   } catch (error) {
-    showError(error);
+    removalFailed(error);
   } finally {
     deletingSelection = false;
     renderBulkBar();
@@ -315,14 +314,32 @@ async function clearDialog() {
     showError(error);
     return;
   }
-  // Do not keep cleared history on screen if the follow-up read fails.
+  resetList();
+  if (range !== "all") await Promise.all([load(true), refreshStats()]);
+}
+
+function removalFailed(error) {
+  showError(error);
+  if (error.code === "history_changed") {
+    resetList();
+    load(true);
+    refreshStats();
+  }
+}
+
+// A reply queued before a full clear in another window must not restore
+// the old rows, selection or visit count.
+function resetList() {
+  latest++;
+  statsRevision++;
+  loading = false;
   visits = [];
   selected.clear();
   anchor = null;
   stats = { urls: 0, visits: 0 };
-  exhausted = false;
+  exhausted = true;
   render();
-  await Promise.all([load(true), refreshStats()]);
 }
 
+on("history.cleared", resetList);
 await Promise.all([load(true), refreshStats()]);

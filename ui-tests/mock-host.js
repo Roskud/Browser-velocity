@@ -327,9 +327,9 @@ const defaults = {
   "extensions.pin": { pinned: true },
   "history.stats": { urls: 2, visits: 3 },
   "history.query": [
-    { visit_id: 31, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },
-    { visit_id: 30, url_id: 2, url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visit_time: Date.now() - 3600000, favicon: null },
-    { visit_id: 29, url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 2 * 86400000, favicon: null },
+    { visit_id: 31, stamp: "visit-31", url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 60000, favicon: null },
+    { visit_id: 30, stamp: "visit-30", url_id: 2, url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visit_time: Date.now() - 3600000, favicon: null },
+    { visit_id: 29, stamp: "visit-29", url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: Date.now() - 2 * 86400000, favicon: null },
   ],
   "bookmarks.tree": [
     { id: 1, parent_id: null, position: 0, is_folder: true, title: "Bookmarks bar", url: null, created_at: 1, children: [

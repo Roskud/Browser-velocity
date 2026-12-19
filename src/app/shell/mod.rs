@@ -1757,6 +1757,10 @@ impl App {
         self.core.http_only_hosts.clear();
         for win in self.windows.values_mut() {
             win.strip.clear_closed();
+            win.broadcast_page_event("history.cleared", &json!({}));
+            if win.overlay_kind() == Some("tab_search") {
+                win.dismiss_overlay(&mut self.core, "history cleared");
+            }
             win.remove_infobars_tagged("restore-session");
             win.mark_dirty();
         }

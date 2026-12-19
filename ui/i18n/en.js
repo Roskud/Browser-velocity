@@ -1269,6 +1269,7 @@ export default {
   "error.folder_missing": "The folder was moved or deleted, or its drive is not connected.",
   "error.folder_picker_open": "The folder picker is already open in another Velocity window. Close it first.",
   "error.network_folder": "A network folder can't be used for downloads. Choose a folder on a drive of this computer.",
+  "error.history_changed": "History changed. Nothing was deleted. Select the visits again.",
   "error.storage": "Couldn't read or save the data. Try again.",
   "error.not_found": "Not found — it may have been deleted.",
   "error.too_large": "That's too much data.",
