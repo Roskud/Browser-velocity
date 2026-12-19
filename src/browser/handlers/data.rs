@@ -1212,14 +1212,11 @@ pub fn handle(
                         Ok(Err(err)) => return responder.send(Err(err)),
                         Err(err) => return responder.send(Err(err.into())),
                     };
+                    let reply = move |result| responder.send(shell_reply(result, "file_missing"));
                     if show {
-                        // Explorer is started, and is not waited for.
-                        let shown = crate::app::shell::platform::show_in_folder(&path);
-                        responder.send(shown.map(|()| Value::Null).map_err(CmdError::internal));
+                        crate::app::shell::platform::show_in_folder(&path, reply);
                     } else {
-                        crate::app::shell::platform::open_path(&path, move |opened| {
-                            responder.send(shell_reply(opened, "file_missing"))
-                        });
+                        crate::app::shell::platform::open_path(&path, reply);
                     }
                 },
             );

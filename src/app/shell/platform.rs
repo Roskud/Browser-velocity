@@ -20,24 +20,58 @@ pub fn open_path(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static
 /// process without a window alive for long. A limit chosen, not measured.
 const EXTERNAL_OPEN_LIMIT: Duration = Duration::from_secs(10);
 
-/// Opens the folder containing `path` with the file selected.
-pub fn show_in_folder(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        // `explorer /select,<path>`: the path is passed as one argument, so a
-        // crafted file name cannot add switches.
-        let mut argument = std::ffi::OsString::from("/select,");
-        argument.push(path.as_os_str());
-        Command::new("explorer.exe")
-            .arg(argument)
-            .spawn()
-            .map(|_| ())
+/// Ask the shell to reveal the completed download. Parsing a shell item may
+/// touch a network drive, so use the same COM thread as opening a download.
+pub fn show_in_folder(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static) {
+    let path = path.to_path_buf();
+    on_shell_thread(move || show_now(&path), done);
+}
+
+#[cfg(windows)]
+fn show_now(path: &Path) -> io::Result<()> {
+    use windows::Win32::UI::Shell::SHOpenFolderAndSelectItems;
+    with_download_item(path, |item| {
+        // SAFETY: with no child array, the absolute PIDL identifies the
+        // file to select in its parent. It remains valid for this call.
+        unsafe { SHOpenFolderAndSelectItems(item, None, 0) }
+            .map_err(|err| io::Error::other(err.to_string()))
+    })
+}
+
+#[cfg(windows)]
+fn with_download_item(
+    path: &Path,
+    select: impl FnOnce(*const windows::Win32::UI::Shell::Common::ITEMIDLIST) -> io::Result<()>,
+) -> io::Result<()> {
+    use windows::{
+        core::HSTRING,
+        Win32::{System::Com::CoTaskMemFree, UI::Shell::SHParseDisplayName},
+    };
+    // Never let an empty/relative path fall back to Explorer's default folder.
+    if !path.is_absolute() || !path.is_file() {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
     }
-    #[cfg(not(windows))]
-    {
-        let folder = path.parent().unwrap_or(path);
-        Command::new("xdg-open").arg(folder).spawn().map(|_| ())
+    let name = HSTRING::from(path.as_os_str());
+    let mut item = std::ptr::null_mut();
+    // SAFETY: name is a live UTF-16 string, item is an out parameter. The
+    // shell allocates the absolute PIDL with the COM task allocator.
+    unsafe { SHParseDisplayName(&name, None, &mut item, 0, None) }
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    if item.is_null() {
+        return Err(io::Error::other("Windows returned no shell item"));
     }
+    let result = select(item);
+    // SAFETY: the shell item belongs to this function and has been consumed.
+    unsafe { CoTaskMemFree(Some(item.cast())) };
+    result
+}
+
+#[cfg(not(windows))]
+fn show_now(path: &Path) -> io::Result<()> {
+    Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn()
+        .map(|_| ())
 }
 
 /// Opens a web address in the system's default browser (used only for the
@@ -945,6 +979,42 @@ mod tests {
         },
         time::Instant,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn reveal_download_resolves_the_file_in_its_actual_folder() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+        use windows::Win32::UI::Shell::SHGetPathFromIDListW;
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Мои загрузки, 1");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("Карта с постройками.rar");
+        std::fs::write(&path, b"test").unwrap();
+        let expected = path.clone();
+        let (send, receive) = mpsc::channel();
+        on_shell_thread(
+            move || {
+                with_download_item(&path, |item| {
+                    let mut buffer = [0u16; 260];
+                    // SAFETY: the callback borrows a valid PIDL and the API writes
+                    // at most MAX_PATH UTF-16 units into the stack buffer.
+                    unsafe { SHGetPathFromIDListW(item, &mut buffer) }
+                        .ok()
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                    let end = buffer.iter().position(|&c| c == 0).unwrap();
+                    let resolved = PathBuf::from(OsString::from_wide(&buffer[..end]));
+                    assert_eq!(resolved.canonicalize()?, expected.canonicalize()?);
+                    Ok(())
+                })
+            },
+            move |result| send.send(result).unwrap(),
+        );
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn shell_execute_outcome_boundaries() {
