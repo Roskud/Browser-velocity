@@ -904,31 +904,37 @@ pub fn favicons_of(
     conn: &Connection,
     hosts: &[String],
 ) -> Result<std::collections::HashMap<String, String>> {
-    let mut stmt = conn.prepare_cached("SELECT data FROM favicons WHERE host = ?1")?;
-    let mut out = std::collections::HashMap::new();
-    let mut checked_missing = std::collections::HashSet::new();
-    for host in hosts {
-        if host.is_empty() || out.contains_key(host) || checked_missing.contains(host.as_str()) {
-            continue;
-        }
-        if let Some(data) = stmt
-            .query_row([host], |row| row.get::<_, String>(0))
-            .optional()?
-        {
-            out.insert(host.clone(), data);
-            continue;
-        }
-        if let Some(alt) = favicon_host_alternate(host) {
-            if let Some(data) = stmt
-                .query_row([&alt], |row| row.get::<_, String>(0))
-                .optional()?
-            {
-                out.insert(host.clone(), data);
-                continue;
+    use std::collections::{HashMap, HashSet};
+    // A single statement per batch, even for misses. SQLite evaluates
+    // COALESCE lazily, so the www alternate is only looked up on a miss.
+    // Only the placeholder count is dynamic. Hosts are always bound.
+    const BATCH: usize = 128;
+    let mut seen = HashSet::with_capacity(hosts.len());
+    let unique: Vec<_> = hosts
+        .iter()
+        .map(String::as_str)
+        .filter(|host| !host.is_empty() && seen.insert(*host))
+        .collect();
+    let mut out = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(BATCH) {
+        let pairs = "(?),".repeat(chunk.len() - 1);
+        let sql = format!(
+            "WITH wanted(host) AS (VALUES {pairs}(?))
+             SELECT w.host, COALESCE(
+                (SELECT data FROM favicons WHERE host = w.host),
+                (SELECT data FROM favicons WHERE host = CASE
+                    WHEN w.host = 'www.' THEN NULL
+                    WHEN substr(w.host, 1, 4) = 'www.' THEN substr(w.host, 5)
+                    ELSE 'www.' || w.host END))
+             FROM wanted w"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+        while let Some(row) = rows.next()? {
+            if let Some(value) = row.get::<_, Option<String>>(1)? {
+                out.insert(row.get(0)?, value);
             }
         }
-        // Remember misses only for this batch; a later request can see new icons.
-        checked_missing.insert(host.as_str());
     }
     Ok(out)
 }
@@ -2132,6 +2138,48 @@ mod tests {
         assert!(move_newtab_site(&mut conn, again.id, 1).unwrap());
         assert_eq!(order(&conn), ["b", "c", "a", "d"]);
         assert!(!move_newtab_site(&mut conn, 9_999, 0).unwrap());
+    }
+
+    #[test]
+    fn icon_batches_preserve_exact_matches_across_boundaries_and_www_aliases() {
+        let conn = conn();
+        let mut hosts = Vec::new();
+        for n in 0..1030 {
+            let host = format!("s{n}.example");
+            hosts.extend([host.clone(), host.clone()]);
+            if n % 3 != 0 {
+                conn.execute(
+                    "INSERT INTO favicons VALUES(?1, ?2, 1)",
+                    params![format!("www.{host}"), format!("alternate-{n}")],
+                )
+                .unwrap();
+            }
+            if n % 3 == 2 {
+                conn.execute(
+                    "INSERT INTO favicons VALUES(?1, ?2, 2)",
+                    params![host, format!("exact-{n}")],
+                )
+                .unwrap();
+            }
+        }
+        hosts.extend([
+            "www.s2.example".into(),
+            String::new(),
+            "a' OR 1=1 --".into(),
+        ]);
+        let icons = favicons_of(&conn, &hosts).unwrap();
+        assert_eq!(icons["www.s2.example"], "alternate-2");
+        assert!(!icons.contains_key(""));
+        assert!(!icons.contains_key("a' OR 1=1 --"));
+        for n in 0..1030 {
+            let value = icons.get(&format!("s{n}.example")).cloned();
+            let expected = match n % 3 {
+                0 => None,
+                1 => Some(format!("alternate-{n}")),
+                _ => Some(format!("exact-{n}")),
+            };
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]
