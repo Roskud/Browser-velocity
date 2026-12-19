@@ -146,6 +146,7 @@ pub enum TabDestination {
 
 /// Capture the target before the event loop can change focus or switch tabs.
 pub struct ExtensionClick {
+    pub requested: Instant,
     pub extension: String,
     pub context: String,
     pub tab: Value,
@@ -159,6 +160,7 @@ impl ExtensionClick {
             json!({ "active": true })
         };
         Self {
+            requested: Instant::now(),
             extension,
             context: tab.context.clone(),
             tab: details,
@@ -307,7 +309,7 @@ pub struct Core {
     pub extension_rev: u64,
     /// Extensions whose toolbar button was clicked without a `default_popup`,
     /// waiting for `extension_windows` to dispatch `action.onClicked`.
-    pub extension_action_clicks: Vec<ExtensionClick>,
+    pub extension_action_clicks: Vec<(ExtensionClick, Responder)>,
     /// The number the last download was recorded under: the next one is
     /// numbered at once, and written down without the window waiting.
     pub last_download_id: i64,

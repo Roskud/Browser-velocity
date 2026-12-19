@@ -999,8 +999,18 @@ function createPin(id) {
   const node = h("button.icon-btn.ext-pin", { dataset: { extension: id } });
   // The extension's own window, under its button. An extension without one,
   // or one that cannot run now, gets its menu instead, which says why.
-  node.addEventListener("click", () => {
-    call("extensions.popup", { id, anchor: rectOf(node) }).catch(() => openPopup("extension_menu", node, "end", { id }));
+  let pending = false;
+  node.addEventListener("click", async () => {
+    if (pending) return;
+    pending = true;
+    const active = state.active;
+    try {
+      await call("extensions.popup", { id, anchor: rectOf(node) });
+    } catch {
+      if (node.isConnected && state.active === active) openPopup("extension_menu", node, "end", { id });
+    } finally {
+      pending = false;
+    }
   });
   node.addEventListener("contextmenu", (event) => {
     event.preventDefault();

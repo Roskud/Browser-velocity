@@ -2120,6 +2120,7 @@ impl App {
             }
         }
 
+        self.extension_windows.expire_clicks(now);
         if now >= self.next_memory_check {
             watchdog::note("looking at the memory");
             let short = self.relieve_memory();
@@ -2260,6 +2261,7 @@ impl App {
         for due in [
             popup_due,
             self.tab_work.deadline(),
+            self.extension_windows.click_due,
             state_due,
             self.session_save_due,
             self.warmup_due,

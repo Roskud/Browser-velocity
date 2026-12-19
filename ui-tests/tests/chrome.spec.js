@@ -2686,3 +2686,32 @@ test("Rust toolbar pin snapshots survive incremental updates and react to engine
   await expect(page.locator("#btn-extensions")).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("rapid extension clicks produce one pending action and recover with the menu on failure", async ({ page }) => {
+  const errors = await open(page);
+  const pin = page.locator("#ext-pins .ext-pin").first();
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.actionRequests = [];
+    window.ipc.postMessage = text => {
+      const msg = JSON.parse(text);
+      if (msg.cmd !== "extensions.popup") return post(text);
+      window.actionRequests.push(msg);
+      window.rejectAction = () => window["__vb_" + msg.t]({
+        id: msg.id, ok: false, error: { code: "extension_unavailable", message: "no bridge" },
+      });
+    };
+  });
+  await pin.evaluate(node => { node.click(); node.click(); });
+  expect(await page.evaluate(() => window.actionRequests.length)).toBe(1);
+  await page.evaluate(() => window.rejectAction());
+  await expect.poll(() => page.evaluate(() => window.__mock.last("overlay.open")?.kind)).toBe("extension_menu");
+  await pin.evaluate(node => node.click());
+  expect(await page.evaluate(() => window.actionRequests.length)).toBe(2);
+  await page.evaluate(next => {
+    window.__mock.emit("state", next);
+    window.rejectAction();
+  }, { ...snapshot, active: 1 });
+  expect(await page.evaluate(() => window.__mock.count("overlay.open"))).toBe(1);
+  expect(errors).toEqual([]);
+});

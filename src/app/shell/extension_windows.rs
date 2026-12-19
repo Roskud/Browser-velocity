@@ -30,6 +30,7 @@ use super::{state::AppAction, App, UserEvent};
 use crate::{
     browser::{commands::Command, layout::Rect},
     extensions::{
+        action::PendingAction,
         id::extension_of_url,
         windows::{self as rules, Bounds, Kind, Placement, Request, TabFacts, Target, WindowFacts},
     },
@@ -71,6 +72,7 @@ pub struct ExtensionWindows {
     /// The unseen window the bridge pages live in.
     host: Option<Window>,
     bridges: Vec<Bridge>,
+    pub(super) click_due: Option<Instant>,
     windows: Vec<OwnWindow>,
     /// Windows asked for and not made yet: they need the event loop.
     asked: Vec<Asked>,
@@ -99,6 +101,7 @@ impl Default for ExtensionWindows {
         ExtensionWindows {
             host: None,
             bridges: Vec::new(),
+            click_due: None,
             windows: Vec::new(),
             asked: Vec::new(),
             next_window: rules::FIRST_WINDOW_ID,
@@ -117,12 +120,20 @@ struct Bridge {
     extension: String,
     context: String,
     view: ExtensionPopupView,
+    pending_click: Option<PendingAction>,
     /// Its page said it is there.
-    pending_click: Option<Value>,
     ready: bool,
     opened: Instant,
-    /// It was reported in the log as not there yet.
-    late: bool,
+}
+
+impl Bridge {
+    fn dispatch(&self, action: PendingAction) {
+        action.dispatch(Instant::now(), |tab| {
+            self.view.eval(&format!(
+                r#"window.__velocityWindowsEvent("action.onClicked", [{tab}]);"#
+            ));
+        });
+    }
 }
 
 /// A window of Velocity's with a page of an extension in it.
@@ -272,6 +283,24 @@ impl ExtensionWindows {
             .iter()
             .map(|own| (own.extension.clone(), own.view.url(), own.id))
             .collect()
+    }
+
+    pub(super) fn expire_clicks(&mut self, now: Instant) {
+        if self.click_due.is_none_or(|due| now < due) {
+            return;
+        }
+        self.click_due = self
+            .bridges
+            .iter_mut()
+            .filter_map(|bridge| {
+                let due = bridge.pending_click.as_ref()?.deadline;
+                if now >= due {
+                    bridge.pending_click = None;
+                    return None;
+                }
+                Some(due)
+            })
+            .min();
     }
 
     pub fn bridge_ready(&self, context: &str, id: &str) -> bool {
@@ -454,23 +483,37 @@ impl App {
     /// the windows asked for.
     pub(crate) fn extension_windows_work(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         self.open_extension_bridges(target);
-        for click in std::mem::take(&mut self.core.extension_action_clicks) {
-            if let Some(bridge) =
-                self.extension_windows.bridges.iter_mut().find(|b| {
-                    b.context == click.context && b.extension == click.extension && !b.ready
-                })
-            {
-                // A toolbar click can be what first created this bridge. Keep
-                // only the latest activation until its listener is installed.
-                bridge.pending_click = Some(click.tab);
+        for (click, reply) in std::mem::take(&mut self.core.extension_action_clicks) {
+            let action = PendingAction::new(click.tab, click.requested, move |dispatched| {
+                reply.send(if dispatched {
+                    Ok(Value::Null)
+                } else {
+                    Err(crate::ui::ipc::CmdError::new(
+                        "extension_unavailable",
+                        "extension action unavailable",
+                    ))
+                });
+            });
+            let windows = &mut self.extension_windows;
+            let Some(bridge) = windows
+                .bridges
+                .iter_mut()
+                .find(|b| b.context == click.context && b.extension == click.extension)
+            else {
+                // No listener in this context. Dropping the request lets the
+                // toolbar open the extension menu instead.
                 continue;
+            };
+            if bridge.ready {
+                bridge.dispatch(action);
+            } else {
+                windows.click_due = Some(
+                    windows
+                        .click_due
+                        .map_or(action.deadline, |due| due.min(action.deadline)),
+                );
+                bridge.pending_click = Some(action);
             }
-            self.extension_windows.tell(
-                &click.context,
-                &click.extension,
-                "action.onClicked",
-                json!([click.tab]),
-            );
         }
         for asked in std::mem::take(&mut self.extension_windows.asked) {
             let made = self.make_extension_window(target, &asked);
@@ -532,9 +575,8 @@ impl App {
             .map(|window| window.hwnd())
     }
 
-    /// Looks again at the bridges (housekeeping): one whose page has not
-    /// said it is there is reported, and those of an engine that started
-    /// again are opened.
+    /// Reopen stalled or missing bridges on the housekeeping cadence.
+    /// The retry never starts a network context or switches routes.
     pub(crate) fn check_extension_bridges(&mut self) {
         let windows = &mut self.extension_windows;
         // A hidden bridge must not keep an idle proxy store in use.
@@ -553,12 +595,13 @@ impl App {
                             .any(|tab| tab.context == bridge.context)
                 })
         });
-        for bridge in &mut windows.bridges {
-            if !bridge.ready && !bridge.late && bridge.opened.elapsed() >= BRIDGE_PATIENCE {
-                bridge.late = true;
-                tracing::warn!(extension = %bridge.extension, "an extension's bridge page did not start");
+        windows.bridges.retain(|bridge| {
+            if bridge.ready || bridge.opened.elapsed() < BRIDGE_PATIENCE {
+                return true;
             }
-        }
+            tracing::warn!(extension = %bridge.extension, "an extension's bridge page did not start");
+            false
+        });
         if self.missing_extension_bridges().next().is_some() {
             self.core.queue(AppAction::ExtensionWindows);
         }
@@ -570,6 +613,11 @@ impl App {
             .iter()
             .filter(|(name, _)| {
                 (*name == crate::tabs::DEFAULT_CONTEXT
+                    || self
+                        .extension_windows
+                        .windows
+                        .iter()
+                        .any(|own| own.context == **name)
                     || self.windows.values().any(|win| {
                         !win.private && win.strip.tabs().iter().any(|tab| tab.context == **name)
                     }))
@@ -638,12 +686,11 @@ impl App {
                         pending_click: None,
                         ready: false,
                         opened: Instant::now(),
-                        late: false,
                     });
                 }
                 Err(err) => {
+                    // A broken extension cannot prevent the others from starting.
                     tracing::warn!(%extension, %err, "an extension's bridge page could not be opened");
-                    return;
                 }
             }
         }
@@ -1003,6 +1050,15 @@ impl App {
         }
     }
 
+    // A replacement may reuse call numbers. Do not deliver old requests
+    // to it. Recreate on demand or at housekeeping, never in a crash loop.
+    fn retire_bridge(&mut self, index: usize) {
+        let failed = self.extension_windows.bridges.remove(index);
+        self.extension_windows
+            .asked
+            .retain(|ask| ask.context != failed.context || ask.extension != failed.extension);
+    }
+
     fn on_bridge_event(&mut self, index: usize, event: ViewEvent) {
         let bridge = &mut self.extension_windows.bridges[index];
         match event {
@@ -1020,10 +1076,8 @@ impl App {
                         tracing::debug!(extension = %bridge.extension, "an extension's bridge page is there");
                     }
                     bridge.ready = true;
-                    if let Some(tab) = bridge.pending_click.take() {
-                        bridge.view.eval(&format!(
-                            r#"window.__velocityWindowsEvent("action.onClicked", [{tab}]);"#
-                        ));
+                    if let Some(action) = bridge.pending_click.take() {
+                        bridge.dispatch(action);
                     }
                     return;
                 }
@@ -1078,6 +1132,10 @@ impl App {
                 } else {
                     tracing::debug!(extension = %bridge.extension, "the bridge page of an extension that went closed with it");
                 }
+                self.retire_bridge(index);
+            }
+            ViewEvent::ProcessFailed { kind } if kind == "renderer" => {
+                self.retire_bridge(index);
             }
             _ => {}
         }

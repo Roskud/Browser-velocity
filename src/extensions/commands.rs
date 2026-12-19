@@ -1081,11 +1081,10 @@ pub fn handle(
                 let Some(tab) = win.strip.active() else {
                     return Some(Err(CmdError::not_found("no active tab")));
                 };
-                core.extension_action_clicks.push(
-                    crate::app::shell::state::ExtensionClick::from_tab(popup.id, tab),
-                );
+                let click = crate::app::shell::state::ExtensionClick::from_tab(popup.id, tab);
+                core.extension_action_clicks.push((click, responder));
                 core.queue(crate::app::shell::state::AppAction::ExtensionWindows);
-                return Some(Ok(Value::Null));
+                return None;
             }
             Some(
                 win.open_extension_popup(core, &popup.id, anchor)

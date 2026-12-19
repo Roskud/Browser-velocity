@@ -14,6 +14,8 @@
 //! their own, which no extension is given access to (see
 //! `navigation::internal`).
 
+#[cfg(any(shell, test))]
+pub(crate) mod action;
 pub mod chromium;
 #[cfg(shell)]
 pub mod commands;
