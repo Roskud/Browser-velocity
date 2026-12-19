@@ -24,7 +24,7 @@
     "demo.mail": "Mail",
     "demo.music": "Music",
     "find.title": "Find a tab with a few letters",
-    "find.note": "Ctrl + Shift + A searches open tabs, recently closed tabs and recent history. Try typing “yt” or “wkp” here.",
+    "find.note": "Ctrl + Shift + A searches tabs, bookmarks and history. Try “gthb” or “rust”.",
     "find.label": "Search tabs",
     "calc.title": "Select text to calculate",
     "calc.note": "In Velocity, select an expression or measurement to see the result. Here, choose an example.",
@@ -692,10 +692,10 @@ void main(){
   const query = document.querySelector(".find-input");
   const results = document.querySelector(".find-results");
   function findTabs() {
-    const labels = lang === "ru" ? ["Открыта", "Недавно закрыта", "История"] : ["Open", "Recently closed", "History"];
+    const labels = lang === "ru" ? ["Открыта", "Недавно закрыта", "История", "Закладка"] : ["Open", "Recently closed", "History", "Bookmark"];
     const letters = query.value.toLowerCase().replace(/\s/g, "");
     results.replaceChildren();
-    ["GitHub гитхаб", "YouTube ютуб", "Wikipedia википедия"].forEach((title, i) => {
+    ["GitHub гитхаб", "YouTube ютуб", "Wikipedia википедия", "Rust"].forEach((title, i) => {
       let pos = 0;
       for (const c of title.toLowerCase()) if (c === letters[pos]) pos++;
       if (pos !== letters.length) return;
