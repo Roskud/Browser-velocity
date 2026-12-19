@@ -581,6 +581,7 @@ impl ProxyService {
         let mut config = router::Config {
             mode: settings.proxy_mode,
             selected: settings.proxy_active_id,
+            auto_country: None,
             kill_switch: settings.effective_kill_switch(),
             bypass_local: settings.proxy_bypass_lan,
             rules: rules::compile(&self.rules),
@@ -612,6 +613,7 @@ impl ProxyService {
         if settings.proxy_mode == ProxyMode::Fixed {
             if let Some(key) = &settings.proxy_auto_country {
                 let ids = self.country_ids(key);
+                config.auto_country = Some(key.clone());
                 config.selected = ids.first().copied();
                 config.failover.enabled = true;
                 config.failover.use_group = false;
@@ -2055,6 +2057,14 @@ mod tests {
         assert_eq!(popup["countries"][0]["suffix"], "#1");
         assert!(popup["countries"][1]["suffix"].is_null());
         assert_eq!(state["countries"][2]["suffix"], "#2");
+        // A subsequent latency sample should not switch a healthy connection.
+        let mut check = CheckResult::failed(CheckStatus::Refused, "test", 0);
+        check.ok = true;
+        check.status = CheckStatus::Ok;
+        check.latency_ms = Some(5);
+        fx.service.on_checked(ids[0], &check);
+        fx.service.finish_country_check(&fx.settings, ids[0]);
+        assert_eq!(fx.service.shared.router.status().current, Some(ids[1]));
         fx.service.shared.router.mark_checked(ids[1], false, "down");
         assert_eq!(fx.service.shared.router.status().current, Some(ids[0]));
         fx.service.shared.router.mark_checked(ids[0], false, "down");

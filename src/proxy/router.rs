@@ -182,6 +182,7 @@ pub struct Config {
     pub mode: ProxyMode,
     /// The proxy chosen by the user (fixed mode).
     pub selected: Option<i64>,
+    pub auto_country: Option<super::config::CountryKey>,
     pub kill_switch: bool,
     /// Connect directly to destinations that are local by name or address.
     pub bypass_local: bool,
@@ -481,6 +482,65 @@ impl Router {
         self.configure_with(config, true, || {});
     }
 
+    /// Re-ranking is useful on the first probe and after a failure. A faster
+    /// sample alone should not change an established session's exit server.
+    fn keep_ranked_routes(&self, next: &mut Config) {
+        if next.auto_country.is_none() && next.rule_pools.is_empty() {
+            return;
+        }
+        let (previous, current, down) = {
+            let (compiled, dynamic) = self.snapshot();
+            let down = dynamic
+                .health
+                .iter()
+                .filter_map(|(&id, h)| h.down.then_some(id))
+                .collect::<HashSet<_>>();
+            (compiled, dynamic.current, down)
+        };
+        let old = &previous.config;
+        let stable = |id: &i64| {
+            old.latency.contains_key(id)
+                && next.latency.contains_key(id)
+                && !down.contains(id)
+                && old
+                    .proxies
+                    .get(id)
+                    .zip(next.proxies.get(id))
+                    .is_some_and(|(a, b)| a.same_connection(b))
+        };
+        if next.auto_country.is_some() && old.auto_country == next.auto_country {
+            if let Some(id) = current
+                .filter(stable)
+                .filter(|id| next.failover.backups.contains(id))
+            {
+                next.selected = Some(id);
+            }
+        }
+        // Rules targeting the same pool share a single ranked slice.
+        let mut reordered = HashMap::new();
+        for (rule, members) in &mut next.rule_pools {
+            let Some(&id) = old
+                .rule_pools
+                .get(rule)
+                .and_then(|ids| ids.iter().find(|id| !down.contains(id)))
+            else {
+                continue;
+            };
+            if members.first() == Some(&id) || !stable(&id) {
+                continue;
+            }
+            let key = (members.as_ptr(), members.len(), id);
+            let ranked = reordered.entry(key).or_insert_with(|| {
+                let mut ranked = members.clone();
+                if let Some(pos) = members.iter().position(|&candidate| candidate == id) {
+                    Arc::make_mut(&mut ranked)[..=pos].rotate_right(1);
+                }
+                ranked
+            });
+            *members = Arc::clone(ranked);
+        }
+    }
+
     /// `configure`'s own work, with a hook run right after `compiled` is
     /// swapped but before `dynamic` catches up to it - for a test to pause
     /// there and show that no other call can read the two apart, since
@@ -490,7 +550,8 @@ impl Router {
     /// dynamic, or the reverse, for the one decision made right at that
     /// moment - which, for a kill switch or a selected proxy just changed,
     /// is exactly the one connection that must not be misrouted.
-    fn configure_with(&self, config: Config, automatic: bool, after_swap: impl FnOnce()) {
+    fn configure_with(&self, mut config: Config, automatic: bool, after_swap: impl FnOnce()) {
+        self.keep_ranked_routes(&mut config);
         let compiled = Arc::new(Compiled {
             pool: config.pool(),
             backups: config.backups(),
@@ -1611,6 +1672,28 @@ mod tests {
             code: "pool:ai".into(),
         });
         rule
+    }
+
+    #[test]
+    fn ranked_rule_stays_on_healthy_member_until_removed_or_down() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Direct, &[1, 2, 3]);
+        cfg.rules = compile(&[pool_rule(5, "work.example")]);
+        cfg.rule_pools.insert(5, Arc::from([1, 2]));
+        cfg.latency.insert(1, 25);
+        router.configure(cfg.clone());
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+        cfg.rule_pools.insert(5, Arc::from([2, 1]));
+        cfg.latency.insert(2, 10);
+        router.configure(cfg.clone());
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(1)));
+        for _ in 0..cfg.failover.failure_threshold {
+            router.mark_checked(1, false, "offline");
+        }
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(2)));
+        cfg.rule_pools.insert(5, Arc::from([3]));
+        router.configure(cfg);
+        assert_eq!(via(&router, "work.example"), Some(Via::Proxy(3)));
     }
 
     #[test]
