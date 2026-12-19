@@ -2589,3 +2589,25 @@ test("the toolbar applies a newer tab edit arriving before the initial snapshot 
   expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
   expect(errors).toEqual([]);
 });
+
+test("a full snapshot reads no accessibility attributes of unchanged tab buttons", async ({ page }) => {
+  const errors = await open(page, { "chrome.ready": { ...snapshot, rev: 1 } });
+  const reads = await page.evaluate((model) => {
+    const original = Element.prototype.getAttribute;
+    let reads = 0;
+    Element.prototype.getAttribute = function (name) {
+      if (name === "aria-label" && this.classList.contains("tab") && this.dataset.id !== "1") reads++;
+      return original.call(this, name);
+    };
+    try {
+      model.tabs[0].title = "Renamed";
+      window.__mock.emit("state", { ...model, rev: 2 });
+      return reads;
+    } finally {
+      Element.prototype.getAttribute = original;
+    }
+  }, snapshot);
+  await expect(page.locator(".tab").first()).toHaveAttribute("aria-label", "Renamed");
+  expect(reads).toBe(0);
+  expect(errors).toEqual([]);
+});

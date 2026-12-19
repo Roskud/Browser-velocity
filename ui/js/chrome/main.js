@@ -222,30 +222,38 @@ function internalIcon(url) {
 function renderTabContents(node, tab) {
   const active = tab.id === state.active;
   const cls = tabClasses(tab, active) + (tabTransitions.has(node) ? " settling" : "");
-  if (node.className !== cls && !node.classList.contains("dragging")) node.className = cls;
-  const selected = String(active);
-  if (node.getAttribute("aria-selected") !== selected) node.setAttribute("aria-selected", selected);
-  // Roving tabindex: only the active tab is in the Tab order, like
-  // segmented() in lib/page.js - arrow keys move within the strip.
-  const index = active ? "0" : "-1";
-  if (node.getAttribute("tabindex") !== index) node.setAttribute("tabindex", index);
+  // Keep the last values applied to this button. A full snapshot still
+  // reconciles order, but unchanged siblings need no DOM attribute reads.
+  const parts = node.parts;
+  if (parts.cls !== cls && !node.classList.contains("dragging")) {
+    node.className = cls;
+    parts.cls = cls;
+  }
+  if (parts.active !== active) {
+    parts.active = active;
+    node.setAttribute("aria-selected", String(active));
+    // Roving tabindex: only the active tab is in the Tab order.
+    node.tabIndex = active ? 0 : -1;
+  }
   const title = tab.title || tab.url || t("chrome.new_tab");
-  if (node.parts.title.textContent !== title) node.parts.title.textContent = title;
-  // The card says what the tab is (see tabCardWanted); no system tooltip
-  // under it. Screen readers have the title.
-  if (node.getAttribute("aria-label") !== title) node.setAttribute("aria-label", title);
+  if (parts.label !== title) {
+    parts.label = title;
+    parts.title.textContent = title;
+    node.setAttribute("aria-label", title);
+  }
   renderTabIcon(node, tab);
 
-  const audio = node.parts.audio;
+  const audio = parts.audio;
   const showAudio = tab.audible || tab.muted;
-  audio.classList.toggle("hidden", !showAudio);
-  if (showAudio) {
-    const muted = tab.muted ? "1" : "0";
-    if (audio.dataset.muted !== muted) {
-      audio.dataset.muted = muted;
-      audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
-      mount(audio, icon(tab.muted ? "volume-off" : "volume"));
-    }
+  if (parts.showAudio !== showAudio) {
+    parts.showAudio = showAudio;
+    audio.classList.toggle("hidden", !showAudio);
+  }
+  if (showAudio && parts.muted !== tab.muted) {
+    parts.muted = tab.muted;
+    audio.dataset.muted = tab.muted ? "1" : "0";
+    audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
+    mount(audio, icon(tab.muted ? "volume-off" : "volume"));
   }
 }
 
