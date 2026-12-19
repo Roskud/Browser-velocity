@@ -5753,12 +5753,27 @@ fn step_frozen_tab(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             if !win.sleep_tab(core, check.tab) {
                 return Poll::Fail("the tab could not be put to sleep".into());
             }
+            // The engine replies on the event loop, never inline. Exercise
+            // the final unload guard before the callback can be processed.
+            if win
+                .strip
+                .get(check.tab)
+                .is_none_or(|tab| !tab.sleep_pending)
+                || win.discard_tab(core, check.tab)
+            {
+                return Poll::Fail("an unconfirmed freeze allowed an unload".into());
+            }
             check.phase = 1;
             Poll::Pending
         }
         // The engine said it froze the page: left so for a while.
         1 => {
-            if slept == check.slept_before {
+            if slept == check.slept_before
+                || win
+                    .strip
+                    .get(check.tab)
+                    .is_some_and(|tab| tab.sleep_pending)
+            {
                 if state.1 != TabState::Sleeping {
                     return Poll::Fail(format!(
                         "the engine did not freeze the page: {:?}",
