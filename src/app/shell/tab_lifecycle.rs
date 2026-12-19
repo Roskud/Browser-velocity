@@ -23,6 +23,22 @@ impl App {
     pub(super) fn housekeeping(&mut self) {
         self.check_extension_bridges();
         let policy = self.lifecycle_policy();
+        // A disabled timer policy cannot act on any tab. Keep the
+        // extension bridge and view routing maintenance independent of it.
+        if policy.sleep_minutes != 0 || policy.discard_minutes != 0 {
+            self.apply_tab_timers(policy);
+        }
+        // Moved views can outlive their tabs while a download finishes.
+        // Keep routing their callbacks until the detached view is gone too.
+        self.core.view_windows.retain(|view, window| {
+            self.windows
+                .get(window)
+                .and_then(|win| win.view_by_id(*view))
+                .is_some()
+        });
+    }
+
+    fn apply_tab_timers(&mut self, policy: LifecyclePolicy) {
         let now = now_ms();
         // Reuse storage between windows. The common all-keep pass allocates nothing.
         let mut decisions = Vec::new();
@@ -52,14 +68,6 @@ impl App {
                 }
             }
         }
-        // Moved views can outlive their tabs while a download finishes.
-        // Keep routing their callbacks until the detached view is gone too.
-        self.core.view_windows.retain(|view, window| {
-            self.windows
-                .get(window)
-                .and_then(|win| win.view_by_id(*view))
-                .is_some()
-        });
     }
 
     /// While the system is short of memory: background tabs left a while

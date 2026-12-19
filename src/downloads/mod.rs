@@ -523,8 +523,9 @@ pub fn finish(
     finish_with_bytes(conn, id, state, path, error, 0, 0)
 }
 
-/// Marks a download as finished, recording final byte counts when known so a
-/// fast download whose progress notifications were throttled still ends at 100%.
+/// Marks a download as finished. On success, the final received byte count
+/// describes the saved file more accurately than an earlier expected size.
+/// Keep the existing fallback when the engine reports no final byte counts.
 pub fn finish_with_bytes(
     conn: &Connection,
     id: i64,
@@ -538,11 +539,12 @@ pub fn finish_with_bytes(
         "UPDATE downloads SET state = ?2, error = ?3, ended_at = ?4,
              path = COALESCE(?5, path),
              danger = CASE WHEN ?5 IS NULL THEN danger ELSE ?6 END,
-             total_bytes = CASE WHEN ?7 > 0 THEN ?7
-                                WHEN ?2 = 'completed' AND total_bytes <= 0 AND ?8 > 0 THEN ?8
+             total_bytes = CASE WHEN ?2 = 'completed' AND ?8 > 0 THEN ?8
+                                WHEN ?7 > 0 THEN ?7
                                 ELSE total_bytes END,
-             received_bytes = CASE WHEN ?2 = 'completed'
-                                   THEN MAX(received_bytes, total_bytes, ?7, ?8)
+             received_bytes = CASE WHEN ?2 = 'completed' AND ?8 > 0 THEN ?8
+                                   WHEN ?2 = 'completed' AND ?7 > 0 THEN ?7
+                                   WHEN ?2 = 'completed' THEN MAX(received_bytes, total_bytes)
                                    ELSE MAX(received_bytes, ?8) END
          WHERE id = ?1",
     )?
@@ -1170,6 +1172,27 @@ mod tests {
         let fast_row = get(&conn, fast).unwrap().unwrap();
         assert_eq!(fast_row.state, DownloadState::Completed);
         assert_eq!((fast_row.received_bytes, fast_row.total_bytes), (512, 512));
+    }
+
+    #[test]
+    fn completed_download_replaces_a_stale_size_estimate_with_final_bytes() {
+        let conn = conn();
+        for (final_received, final_total) in [(512, -1), (512, 1024), (-1, 512)] {
+            let id = insert(&conn, "https://example.com/a", "/d/a", "", 1024, false).unwrap();
+            update_progress(&conn, id, 800, 1024, DownloadState::InProgress, None).unwrap();
+            finish_with_bytes(
+                &conn,
+                id,
+                DownloadState::Completed,
+                None,
+                None,
+                final_received,
+                final_total,
+            )
+            .unwrap();
+            let row = get(&conn, id).unwrap().unwrap();
+            assert_eq!((row.received_bytes, row.total_bytes), (512, 512));
+        }
     }
 
     #[test]

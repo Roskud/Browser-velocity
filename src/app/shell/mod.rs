@@ -1820,14 +1820,16 @@ impl App {
         let snapshot = self.session_snapshot(clean_exit);
         // Closed tabs of the most recent normal window are kept across runs.
         let closed: Vec<_> = self
-            .current_window_id()
-            .and_then(|id| self.windows.get(&id))
-            .filter(|win| !win.private)
+            .focus_order
+            .iter()
+            .rev()
+            .chain(self.windows.keys())
+            .filter_map(|id| self.windows.get(id))
+            .find(|win| !win.private)
             .map(|win| win.strip.closed().cloned().collect())
             .unwrap_or_default();
         self.core.db.execute("save session", move |conn| {
-            session::save(conn, "current", &snapshot)?;
-            session::save_closed_tabs(conn, &closed)
+            session::save_current_with_closed_tabs(conn, &snapshot, &closed)
         });
     }
 
@@ -2296,12 +2298,15 @@ fn spare_view_follows(keys: &[String]) -> bool {
 fn resolve_profile(global: &Db, requested: Option<String>) -> Result<Profile, String> {
     global
         .call(move |conn| {
-            let all = profiles::ensure_default(conn)
-                .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
             let profile = match requested {
-                Some(id) => all.into_iter().find(|p| p.id == id).ok_or_else(|| {
-                    crate::storage::Error::Invalid(format!("profile '{id}' does not exist"))
-                })?,
+                Some(id) => profiles::ensure_default(conn)
+                    .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| {
+                        crate::storage::Error::Invalid(format!("profile '{id}' does not exist"))
+                    })?,
+                // last_used already ensures and reads the profile registry.
                 None => profiles::last_used(conn)
                     .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?,
             };
@@ -2434,6 +2439,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // remove (a crash, the power) does not stay.
     crate::migration::remove_leftover_copies(profile_paths.dir());
     let extensions_root = crate::extensions::store::root_of(profile_paths.dir());
+    let startup_marks = metrics.clone();
     let startup = db.call(move |conn| {
         let mut settings = Settings::load(conn)?;
         // "Connect at start" off: this run starts without the proxy or VPN.
@@ -2454,7 +2460,9 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         let closed = session::load_closed_tabs(conn)?;
         // Versions of extensions that were replaced, and extensions that
         // were removed while the engine still held their files.
+        startup_marks.mark("extension_gc_start");
         crate::extensions::store::collect_garbage(conn, &extensions_root)?;
+        startup_marks.mark("extension_gc_end");
         // Extensions installed before Velocity gave extensions windows of
         // their own get them now, once (each in a copy of its own).
         match crate::extensions::store::equip_installed(conn, &extensions_root) {
@@ -2677,7 +2685,10 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
         },
         switches,
     };
-    crate::webview::cef::start(&settings, wake).map_err(|err| err.to_string())
+    core.metrics.mark("cef_runtime_start");
+    crate::webview::cef::start(&settings, wake).map_err(|err| err.to_string())?;
+    core.metrics.mark("cef_runtime_ready");
+    Ok(())
 }
 
 /// Whether the main mouse button is down, and where the pointer is

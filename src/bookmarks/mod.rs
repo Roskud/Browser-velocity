@@ -60,12 +60,17 @@ pub struct BookmarkNode {
 /// URLs that may be stored as bookmarks. Script URLs (bookmarklets) are
 /// refused: opening one would run arbitrary script in the current page.
 pub fn is_allowed_url(url: &str) -> bool {
-    let lower = url.trim_start().to_ascii_lowercase();
-    url.len() <= 4096
-        && (lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("file://")
-            || lower.starts_with("velocity://"))
+    if url.len() > 4096 {
+        return false;
+    }
+    let bytes = url.trim_start().as_bytes();
+    ["http://", "https://", "file://", "velocity://"]
+        .into_iter()
+        .any(|scheme| {
+            bytes
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme.as_bytes()))
+        })
 }
 
 fn search_text(title: &str, url: Option<&str>) -> String {
@@ -604,6 +609,25 @@ mod tests {
             update(&conn, leaf, None, Some("javascript:alert(1)")),
             Err(BookmarkError::UrlNotAllowed)
         ));
+    }
+
+    #[test]
+    fn bookmark_scheme_matches_only_the_trimmed_ascii_prefix_within_the_byte_limit() {
+        for url in [
+            "\u{2003}HtTpS://example.org/путь",
+            "HTTP://example.org/",
+            "FiLe:///tmp/a",
+            "VELOCITY://settings",
+        ] {
+            assert!(is_allowed_url(url), "{url}");
+        }
+        for url in ["hтtps://example.org/", "about:blank", "https:", ""] {
+            assert!(!is_allowed_url(url), "{url}");
+        }
+        let base = "https://example.org/";
+        let max = format!("{base}{}", "a".repeat(4096 - base.len()));
+        assert!(is_allowed_url(&max));
+        assert!(!is_allowed_url(&format!(" {max}")));
     }
 
     #[test]

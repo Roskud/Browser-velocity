@@ -300,8 +300,14 @@ pub fn update_title(conn: &Connection, url: &str, title: &str) -> Result<()> {
     if title.is_empty() {
         return Ok(());
     }
-    conn.prepare_cached("UPDATE history_urls SET title = ?2, search_text = ?3 WHERE url = ?1")?
-        .execute(params![url, title, search_text(url, title)])?;
+    // Tabs track their titles separately, so a title change in one tab
+    // can report the same value already stored by another tab for this URL.
+    // Still repair stale search text even when the visible title matches.
+    conn.prepare_cached(
+        "UPDATE history_urls SET title = ?2, search_text = ?3
+         WHERE url = ?1 AND (title != ?2 OR search_text != ?3)",
+    )?
+    .execute(params![url, title, search_text(url, title)])?;
     Ok(())
 }
 
@@ -388,28 +394,29 @@ fn recency_weight(age_ms: i64) -> f64 {
 }
 
 /// How many of the address bar's candidates are weighed at most: the most
-/// visited pages whose text holds the first word typed.
+/// visited pages matching all words typed.
 const SUGGEST_CANDIDATES: usize = 400;
 
 /// How far down the most visited pages the quick look for candidates goes
 /// before the whole history is searched.
 const SUGGEST_QUICK_SCAN: i64 = 4000;
 
-type Candidate = (String, String, String, i64, i64, i64);
+type Candidate = (String, String, i64, i64, i64);
 
-/// The most visited pages whose text holds `pattern`, most visited first,
-/// at most [`SUGGEST_CANDIDATES`] of them.
+/// The most visited pages matching the first word and every remaining word,
+/// most visited first, at most [`SUGGEST_CANDIDATES`] of them.
 ///
-/// Asked for on every key typed in the address bar. The plain query matches
-/// the whole history and sorts what matched: a short word such as "a"
-/// matches nearly every page, and on a history of 100 000 pages that took
-/// 60-80 ms each time. So the most visited pages are looked through first,
-/// in the order the rank index keeps them: when enough of them match, those
-/// are exactly the candidates the plain query would give (it would have
-/// taken the same pages from the top of the same order). Only a word too
-/// rare for that falls back to the plain query - and the plain query is
-/// cheap for a rare word, as it has little to sort.
-fn suggestion_candidates(conn: &Connection, pattern: &str) -> Result<Vec<Candidate>> {
+/// Asked for on every key typed in the address bar. Search the rank index's
+/// first pages before falling back to the full history. Apply all word
+/// filters before the candidate limit in either path: otherwise a common
+/// first word could fill the entire sample and hide a less-visited match.
+/// Use literal substring matching for the remaining folded words, as the
+/// former Rust-side filter did. One binding carries them all.
+fn suggestion_candidates(
+    conn: &Connection,
+    pattern: &str,
+    remaining_words: &[&str],
+) -> Result<Vec<Candidate>> {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Candidate> {
         Ok((
             row.get(0)?,
@@ -417,40 +424,58 @@ fn suggestion_candidates(conn: &Connection, pattern: &str) -> Result<Vec<Candida
             row.get(2)?,
             row.get(3)?,
             row.get(4)?,
-            row.get(5)?,
         ))
     }
+    let remaining = if remaining_words.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(remaining_words)
+                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?,
+        )
+    };
     let quick: Vec<Candidate> = conn
         .prepare_cached(
-            "SELECT url, title, search_text, visit_count, typed_count, last_visit
+            "SELECT url, title, visit_count, typed_count, last_visit
              FROM (SELECT url, title, search_text, visit_count, typed_count, last_visit
                    FROM history_urls INDEXED BY history_urls_rank
                    ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
                    LIMIT ?2)
              WHERE search_text LIKE ?1 ESCAPE '\\'
+               AND (?4 IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM json_each(?4) AS word WHERE instr(search_text, word.value) = 0
+               ))
              ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
              LIMIT ?3",
         )?
         .query_map(
-            params![pattern, SUGGEST_QUICK_SCAN, SUGGEST_CANDIDATES as i64],
+            params![
+                pattern,
+                SUGGEST_QUICK_SCAN,
+                SUGGEST_CANDIDATES as i64,
+                remaining
+            ],
             read,
         )?
         .collect::<rusqlite::Result<_>>()?;
     if quick.len() >= SUGGEST_CANDIDATES {
         return Ok(quick);
     }
-    // A rare word: few pages match, and a plain scan with little to sort
+    // A rare query: few pages match, and a plain scan with little to sort
     // is the quickest way to them (walking the rank index would look every
     // page up one at a time).
     let all = conn
         .prepare_cached(
-            "SELECT url, title, search_text, visit_count, typed_count, last_visit
+            "SELECT url, title, visit_count, typed_count, last_visit
              FROM history_urls NOT INDEXED
              WHERE search_text LIKE ?1 ESCAPE '\\'
+               AND (?3 IS NULL OR NOT EXISTS (
+                 SELECT 1 FROM json_each(?3) AS word WHERE instr(search_text, word.value) = 0
+               ))
              ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC
              LIMIT ?2",
         )?
-        .query_map(params![pattern, SUGGEST_CANDIDATES as i64], read)?
+        .query_map(params![pattern, SUGGEST_CANDIDATES as i64, remaining], read)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(all)
 }
@@ -497,13 +522,10 @@ pub fn suggest(
     }
     let words: Vec<&str> = needle.split_whitespace().collect();
     let pattern = format!("%{}%", escape_like(words[0]));
-    let rows = suggestion_candidates(conn, &pattern)?;
+    let rows = suggestion_candidates(conn, &pattern, &words[1..])?;
     let typed_prefix = strip_url_prefix(&needle).to_string();
     let mut suggestions = Vec::new();
-    for (url, title, haystack, visits, typed, last_visit) in rows {
-        if !words[1..].iter().all(|w| haystack.contains(w)) {
-            continue;
-        }
+    for (url, title, visits, typed, last_visit) in rows {
         let url_lower = url.to_lowercase();
         let stripped = strip_url_prefix(&url_lower);
         let host_prefix_match =
@@ -884,8 +906,9 @@ pub fn favicons_of(
 ) -> Result<std::collections::HashMap<String, String>> {
     let mut stmt = conn.prepare_cached("SELECT data FROM favicons WHERE host = ?1")?;
     let mut out = std::collections::HashMap::new();
+    let mut checked_missing = std::collections::HashSet::new();
     for host in hosts {
-        if host.is_empty() || out.contains_key(host) {
+        if host.is_empty() || out.contains_key(host) || checked_missing.contains(host.as_str()) {
             continue;
         }
         if let Some(data) = stmt
@@ -901,8 +924,11 @@ pub fn favicons_of(
                 .optional()?
             {
                 out.insert(host.clone(), data);
+                continue;
             }
         }
+        // Remember misses only for this batch; a later request can see new icons.
+        checked_missing.insert(host.as_str());
     }
     Ok(out)
 }
@@ -1138,6 +1164,30 @@ mod tests {
                 .title,
             "New"
         );
+    }
+
+    #[test]
+    fn duplicate_title_updates_do_not_rewrite_a_current_history_row() {
+        let conn = conn();
+        let url = "https://a.example/";
+        let title = "Ёлка";
+        record_visit(&conn, url, title, 1, Transition::Link).unwrap();
+
+        let before = conn.total_changes();
+        update_title(&conn, url, title).unwrap();
+        assert_eq!(conn.total_changes(), before);
+
+        // A title that matches must not prevent a stale search row from
+        // being repaired. Search still uses the same Unicode folding.
+        conn.execute(
+            "UPDATE history_urls SET search_text = '' WHERE url = ?1",
+            [url],
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        update_title(&conn, url, title).unwrap();
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(query_visits(&conn, "елка", None, 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1846,6 +1896,31 @@ mod tests {
     }
 
     #[test]
+    fn address_bar_matches_all_words_before_the_candidate_cutoff() {
+        let conn = conn();
+        let tx = conn.unchecked_transaction().unwrap();
+        for index in 0..SUGGEST_CANDIDATES {
+            record_visit(
+                &tx,
+                &format!("https://popular.example/{index}"),
+                "Ёлка % separated _",
+                2,
+                Transition::Typed,
+            )
+            .unwrap();
+        }
+        let target = "https://rare.example/";
+        record_visit(&tx, target, r"Ёлка %_\", 1, Transition::Link).unwrap();
+        tx.commit().unwrap();
+
+        // All popular rows match the first word and outrank the rare row
+        // by visit count. Punctuation in later words is a literal substring.
+        let found = suggest(&conn, r"ЕЛКА %_\", 10, 6).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, target);
+    }
+
+    #[test]
     fn quick_suggestion_candidates_are_those_of_the_whole_history() {
         let conn = conn();
         let tx = conn.unchecked_transaction().unwrap();
@@ -1867,7 +1942,7 @@ mod tests {
             let pattern = format!("%{}%", escape_like(word));
             let plain: Vec<Candidate> = conn
                 .prepare(
-                    "SELECT url, title, search_text, visit_count, typed_count, last_visit
+                    "SELECT url, title, visit_count, typed_count, last_visit
                      FROM history_urls NOT INDEXED
                      WHERE search_text LIKE ?1 ESCAPE '\\'
                      ORDER BY (visit_count + typed_count * 2) DESC, last_visit DESC",
@@ -1880,18 +1955,17 @@ mod tests {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
-                        row.get(5)?,
                     ))
                 })
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
-            let found = suggestion_candidates(&conn, &pattern).unwrap();
+            let found = suggestion_candidates(&conn, &pattern, &[]).unwrap();
             assert_eq!(found.len(), plain.len().min(SUGGEST_CANDIDATES), "{word}");
             // The same ranks in the same order; pages of equal rank may come
             // in either order, so the ranks are compared, and then the pages
             // of the ranks both lists hold in full.
-            let rank = |c: &Candidate| (c.3 + 2 * c.4, c.5);
+            let rank = |c: &Candidate| (c.2 + 2 * c.3, c.4);
             assert_eq!(
                 found.iter().map(rank).collect::<Vec<_>>(),
                 plain.iter().take(found.len()).map(rank).collect::<Vec<_>>(),
@@ -2073,12 +2147,20 @@ mod tests {
             &[
                 "old.example".to_string(),
                 "none.example".to_string(),
+                "none.example".to_string(),
                 String::new(),
             ],
         )
         .unwrap();
         assert_eq!(icons.len(), 1);
         assert_eq!(icons["old.example"], "data:image/png;base64,AA==");
+        conn.execute(
+            "INSERT INTO favicons (host, data, updated_at) VALUES ('none.example', 'data:image/png;base64,AA==', 2)",
+            [],
+        )
+        .unwrap();
+        let now_present = favicons_of(&conn, &["none.example".to_string()]).unwrap();
+        assert_eq!(now_present["none.example"], "data:image/png;base64,AA==");
         // Matching toggles `www.` so `www.old.example` finds `old.example`.
         let www = favicons_of(&conn, &["www.old.example".to_string()]).unwrap();
         assert_eq!(www["www.old.example"], "data:image/png;base64,AA==");

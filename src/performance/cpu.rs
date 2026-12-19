@@ -28,25 +28,33 @@ pub fn busy_percent(before: CpuTimes, after: CpuTimes) -> Option<f64> {
 /// Readings closer together than this say little: the last one stands.
 const MIN_INTERVAL: Duration = Duration::from_millis(500);
 
-static LAST: Mutex<Option<(Instant, CpuTimes, Option<f64>)>> = Mutex::new(None);
+type Reading = (Instant, CpuTimes, Option<f64>);
+static LAST: Mutex<Option<Reading>> = Mutex::new(None);
+
+fn sample_busy_percent(
+    last: &mut Option<Reading>,
+    at: Instant,
+    read: impl FnOnce() -> Option<CpuTimes>,
+) -> Option<f64> {
+    if let Some((previous, _, value)) = *last {
+        if at.saturating_duration_since(previous) < MIN_INTERVAL {
+            return value;
+        }
+    }
+
+    let now = read()?;
+    let value = last.and_then(|(_, before, _)| busy_percent(before, now));
+    *last = Some((at, now, value));
+    value
+}
 
 /// How busy the processor was since this was last asked, in percent. The
 /// first time there is nothing to compare with yet: none.
 pub fn system_busy_percent() -> Option<f64> {
-    let now = read_times()?;
     let mut last = LAST.lock().ok()?;
-    match *last {
-        Some((at, _, value)) if at.elapsed() < MIN_INTERVAL => value,
-        Some((_, before, _)) => {
-            let value = busy_percent(before, now);
-            *last = Some((Instant::now(), now, value));
-            value
-        }
-        None => {
-            *last = Some((Instant::now(), now, None));
-            None
-        }
-    }
+    // Check the cache before asking the OS. Hold the lock through a new
+    // reading so concurrent widgets cannot publish samples out of order.
+    sample_busy_percent(&mut last, Instant::now(), read_times)
 }
 
 /// The processor's times now, as the system reports them.
@@ -122,6 +130,34 @@ mod tests {
             })
         );
         assert_eq!(parse_proc_stat("intr 1"), None);
+    }
+
+    #[test]
+    fn frequent_widgets_share_one_os_read_per_sampling_interval() {
+        let start = Instant::now();
+        let mut last = None;
+        let first = CpuTimes {
+            total: 1000,
+            idle: 800,
+        };
+        let next = CpuTimes {
+            total: 2000,
+            idle: 1550,
+        };
+
+        assert_eq!(sample_busy_percent(&mut last, start, || Some(first)), None);
+        let cached = || panic!("a cache hit must not read the system counters");
+        for update in 1..=120 {
+            let at = start + Duration::from_millis(update * 4);
+            assert_eq!(sample_busy_percent(&mut last, at, cached), None);
+        }
+
+        let due = start + MIN_INTERVAL;
+        assert_eq!(
+            sample_busy_percent(&mut last, due, || Some(next)),
+            Some(25.0)
+        );
+        assert_eq!(sample_busy_percent(&mut last, due, cached), Some(25.0));
     }
 
     #[test]

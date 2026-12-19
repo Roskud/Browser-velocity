@@ -509,7 +509,7 @@ impl Sizing {
     }
 
     /// What is due at `now`.
-    fn tick(&mut self, now: Instant, window: (f64, f64)) -> Due {
+    fn tick(&mut self, now: Instant, window: impl FnOnce() -> (f64, f64)) -> Due {
         if self.shown.is_none() && now.duration_since(self.opened) >= LOAD_LIMIT {
             return Due::GiveUp;
         }
@@ -518,7 +518,7 @@ impl Sizing {
                 .measuring_since
                 .is_some_and(|since| now.duration_since(since) >= MEASURE_LIMIT)
         {
-            return Due::Fallback(self.initial_bounds(window));
+            return Due::Fallback(self.initial_bounds(window()));
         }
         if self.next_measure.is_some_and(|due| now >= due) {
             self.next_measure = None;
@@ -1091,11 +1091,11 @@ impl BrowserWindow {
     /// Measures an open extension's window again when it is time, and gives
     /// up on one whose page never came.
     pub fn extension_popup_tick(&mut self, core: &Core, now: Instant) {
-        let window = logical_size(&self.window);
         let Some(open) = self.extension_popup.as_mut() else {
             return;
         };
-        match open.sizing.tick(now, window) {
+        let window = &self.window;
+        match open.sizing.tick(now, || logical_size(window)) {
             Due::Nothing => {}
             Due::GiveUp => {
                 tracing::warn!(extension = %open.extension, "an extension's window took too long to load");
@@ -1285,11 +1285,11 @@ mod tests {
             Measured::Nothing
         );
         assert_eq!(sizing.next_measure, Some(now + REMEASURE));
-        assert_eq!(sizing.tick(now + REMEASURE, WINDOW), Due::Measure);
+        assert_eq!(sizing.tick(now + REMEASURE, || WINDOW), Due::Measure);
         // Shown at the size most windows have, as it never said its own.
         let second = sizing.ask(now + REMEASURE);
         sizing.answered(second, "[0, 0]", WINDOW, now + REMEASURE);
-        let Due::Fallback(bounds) = sizing.tick(now + MEASURE_LIMIT, WINDOW) else {
+        let Due::Fallback(bounds) = sizing.tick(now + MEASURE_LIMIT, || WINDOW) else {
             panic!("not shown at the fallback size");
         };
         assert_eq!((bounds.width, bounds.height), FALLBACK_SIZE);
@@ -1299,7 +1299,7 @@ mod tests {
         let mut at = now + MEASURE_LIMIT;
         for answer in ["[0, 0]", "null", ""] {
             at += REMEASURE;
-            assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+            assert_eq!(sizing.tick(at, || WINDOW), Due::Measure);
             let asked = sizing.ask(at);
             assert_eq!(
                 sizing.answered(asked, answer, WINDOW, at),
@@ -1308,17 +1308,17 @@ mod tests {
             assert_eq!(sizing.due(), Some(at + REMEASURE));
         }
         at += REMEASURE;
-        assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+        assert_eq!(sizing.tick(at, || WINDOW), Due::Measure);
         sizing.ask(at);
         // No answer at all.
-        assert_eq!(sizing.tick(at + REMEASURE, WINDOW), Due::Nothing);
-        assert_eq!(sizing.tick(at + ANSWER_LIMIT, WINDOW), Due::Measure);
+        assert_eq!(sizing.tick(at + REMEASURE, || WINDOW), Due::Nothing);
+        assert_eq!(sizing.tick(at + ANSWER_LIMIT, || WINDOW), Due::Measure);
         // A question that could not be put.
         sizing.not_asked(at + ANSWER_LIMIT);
         assert_eq!(sizing.due(), Some(at + ANSWER_LIMIT + REMEASURE));
         // And once it has content, it gets its size.
         at += ANSWER_LIMIT + REMEASURE;
-        assert_eq!(sizing.tick(at, WINDOW), Due::Measure);
+        assert_eq!(sizing.tick(at, || WINDOW), Due::Measure);
         let asked = sizing.ask(at);
         assert!(matches!(
             sizing.answered(asked, "[300, 150]", WINDOW, at),
@@ -1330,9 +1330,10 @@ mod tests {
     fn a_page_that_never_comes_is_given_up() {
         let now = Instant::now();
         let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let unused_size = || panic!("window size queried outside fallback");
         assert_eq!(sizing.due(), Some(now + LOAD_LIMIT));
-        assert_eq!(sizing.tick(now + SETTLE, WINDOW), Due::Nothing);
-        assert_eq!(sizing.tick(now + LOAD_LIMIT, WINDOW), Due::GiveUp);
+        assert_eq!(sizing.tick(now + SETTLE, unused_size), Due::Nothing);
+        assert_eq!(sizing.tick(now + LOAD_LIMIT, unused_size), Due::GiveUp);
     }
 
     #[test]
@@ -1344,12 +1345,12 @@ mod tests {
         let made = asked + Duration::from_secs(12);
         sizing.started(made);
         assert_eq!(sizing.due(), Some(made + LOAD_LIMIT));
-        assert_eq!(sizing.tick(made, WINDOW), Due::Nothing);
+        assert_eq!(sizing.tick(made, || WINDOW), Due::Nothing);
         assert_eq!(
-            sizing.tick(made + LOAD_LIMIT - Duration::from_millis(1), WINDOW),
+            sizing.tick(made + LOAD_LIMIT - Duration::from_millis(1), || WINDOW),
             Due::Nothing
         );
-        assert_eq!(sizing.tick(made + LOAD_LIMIT, WINDOW), Due::GiveUp);
+        assert_eq!(sizing.tick(made + LOAD_LIMIT, || WINDOW), Due::GiveUp);
     }
 
     #[test]

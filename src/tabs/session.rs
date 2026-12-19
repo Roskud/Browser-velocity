@@ -106,13 +106,18 @@ impl Session {
 /// Snapshot of a window's tab strip for the session file.
 pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> SessionWindow {
     let mut tabs = Vec::new();
-    let mut active = 0;
+    let mut active = None;
+    let mut fallback = None;
     for tab in strip.tabs() {
         if !is_restorable(&tab.url) && !tab.pinned {
             continue;
         }
         if strip.active_id() == Some(tab.id) {
-            active = tabs.len();
+            active = Some(tabs.len());
+        }
+        let candidate = (tabs.len(), tab.last_active_ms);
+        if fallback.is_none_or(|(_, last_active_ms)| candidate.1 > last_active_ms) {
+            fallback = Some(candidate);
         }
         tabs.push(SessionTab {
             url: tab.url.clone(),
@@ -123,9 +128,28 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
             last_active_ms: tab.last_active_ms,
         });
     }
+    let active = active.or_else(|| {
+        let saved_indices: std::collections::HashMap<_, _> = strip
+            .tabs()
+            .iter()
+            .filter(|tab| is_restorable(&tab.url) || tab.pinned)
+            .enumerate()
+            .map(|(index, tab)| (tab.id, index))
+            .collect();
+        strip
+            .mru()
+            .iter()
+            .rev()
+            .find_map(|id| saved_indices.get(id).copied())
+    });
     SessionWindow {
         tabs,
-        active,
+        // An empty new tab is not saved. Prefer actually activated tabs:
+        // a background open also sets the timestamp. If no saved tab was
+        // activated in this run, fall back to the stored timestamps.
+        active: active
+            .or_else(|| fallback.map(|(index, _)| index))
+            .unwrap_or(0),
         placement,
     }
 }
@@ -283,25 +307,40 @@ pub fn begin_supervised_run(
     Ok(last)
 }
 
-/// Saves the recent history in the newest-first order returned by `TabStrip::closed`.
-#[cfg(any(shell, test))]
-pub(crate) fn save_closed_tabs(
+/// Saves the current window snapshot and recently closed tabs as one
+/// checkpoint. In particular, closing a tab cannot be persisted in only
+/// one of the two collections if the second write fails.
+pub fn save_current_with_closed_tabs(
     conn: &mut Connection,
+    session: &Session,
     newest_first: &[ClosedTab],
 ) -> storage::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM closed_tabs", [])?;
-    {
-        let mut stmt =
-            tx.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
-        // Oldest first so ids ascend with recency.
-        for tab in newest_first.iter().take(CLOSED_TABS_LIMIT).rev() {
-            let data =
-                serde_json::to_string(tab).map_err(|e| storage::Error::Invalid(e.to_string()))?;
-            stmt.execute(params![data, tab.closed_at_ms])?;
-        }
-    }
+    save(&tx, "current", session)?;
+    replace_closed_tabs(&tx, newest_first)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Saves the recent history in the newest-first order returned by `TabStrip::closed`.
+#[cfg(test)]
+fn save_closed_tabs(conn: &mut Connection, newest_first: &[ClosedTab]) -> storage::Result<()> {
+    let tx = conn.transaction()?;
+    replace_closed_tabs(&tx, newest_first)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage::Result<()> {
+    conn.execute("DELETE FROM closed_tabs", [])?;
+    let mut stmt =
+        conn.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
+    // Oldest first so ids ascend with recency.
+    for tab in newest_first.iter().take(CLOSED_TABS_LIMIT).rev() {
+        let data =
+            serde_json::to_string(tab).map_err(|e| storage::Error::Invalid(e.to_string()))?;
+        stmt.execute(params![data, tab.closed_at_ms])?;
+    }
     Ok(())
 }
 
@@ -354,6 +393,25 @@ mod tests {
         let window = snapshot_window(&strip, None);
         assert_eq!(window.tabs.len(), 3);
         assert_eq!(window.tabs[window.active].url, "https://b.example/page");
+    }
+
+    #[test]
+    fn selected_empty_tab_restores_the_most_recent_saved_tab() {
+        let mut strip = sample_strip();
+        let ids = strip.ids();
+        strip.set_pinned(ids[0], true);
+        strip.activate_at(ids[0], 10);
+        strip.activate_at(ids[2], 20);
+        strip.activate_at(ids[1], 30);
+        // Opening a tab in the background stamps it without activating it.
+        strip.get_mut(ids[3]).unwrap().last_active_ms = 31;
+
+        let snapshot = snapshot_window(&strip, None);
+        assert_eq!(snapshot.tabs.len(), 3);
+        assert_eq!(
+            restore_window(&snapshot).active().unwrap().url,
+            "https://b.example/page"
+        );
     }
 
     #[test]
@@ -458,6 +516,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_rotation_does_not_replace_previous_with_unclean_current() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let strip = sample_strip();
+        let previous = Session {
+            windows: vec![snapshot_window(&strip, None)],
+            saved_at_ms: 10,
+            ..Session::default()
+        };
+        let current = Session {
+            saved_at_ms: 20,
+            clean_exit: false,
+            windows: vec![snapshot_window(&strip, None), snapshot_window(&strip, None)],
+            ..Session::default()
+        };
+        save(&conn, "previous", &previous).unwrap();
+        save(&conn, "current", &current).unwrap();
+        // Non-supervised startup writes "previous" first. Failing the
+        // subsequent removal of "current" must roll back that first write.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_rotation BEFORE DELETE ON sessions
+             WHEN OLD.kind = 'current' BEGIN SELECT RAISE(ABORT, 'fixture delete failure'); END;",
+        )
+        .unwrap();
+        assert!(rotate_at_startup(&conn).is_err());
+        assert_eq!(load(&conn, "previous").unwrap(), Some(previous));
+        assert_eq!(load(&conn, "current").unwrap().as_ref(), Some(&current));
+
+        conn.execute_batch("DROP TRIGGER fail_rotation").unwrap();
+        assert_eq!(rotate_at_startup(&conn).unwrap().as_ref(), Some(&current));
+        assert_eq!(load(&conn, "previous").unwrap(), Some(current));
+        assert_eq!(load(&conn, "current").unwrap(), None);
+    }
+
+    #[test]
     fn corrupt_session_is_ignored() {
         let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
         conn.execute(
@@ -555,6 +647,46 @@ mod tests {
         assert!(ok.is_sane());
         assert!(!WindowPlacement { width: 10, ..ok }.is_sane());
         assert!(!WindowPlacement { x: 1_000_000, ..ok }.is_sane());
+    }
+
+    #[test]
+    fn failed_closed_tab_write_keeps_the_entire_previous_checkpoint() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut strip = sample_strip();
+        let ids = strip.ids();
+        strip.close(ids[0], 100);
+        let before = Session {
+            windows: vec![snapshot_window(&strip, None)],
+            ..Session::default()
+        };
+        let old_closed: Vec<_> = strip.closed().cloned().collect();
+        save_current_with_closed_tabs(&mut conn, &before, &old_closed).unwrap();
+
+        strip.close(ids[2], 101);
+        let after = Session {
+            windows: vec![snapshot_window(&strip, None)],
+            ..Session::default()
+        };
+        let new_closed: Vec<_> = strip.closed().cloned().collect();
+        // Fail after the current snapshot was written and the old rows
+        // deleted, and after one replacement row has already been inserted.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_second_closed_tab BEFORE INSERT ON closed_tabs
+             WHEN NEW.closed_at = 101 BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )
+        .unwrap();
+        assert!(save_current_with_closed_tabs(&mut conn, &after, &new_closed).is_err());
+        assert_eq!(load(&conn, "current").unwrap(), Some(before));
+        assert_eq!(load_closed_tabs(&conn).unwrap(), old_closed);
+
+        conn.execute_batch("DROP TRIGGER fail_second_closed_tab")
+            .unwrap();
+        save_current_with_closed_tabs(&mut conn, &after, &new_closed).unwrap();
+        assert_eq!(load(&conn, "current").unwrap(), Some(after));
+        assert_eq!(
+            load_closed_tabs(&conn).unwrap(),
+            new_closed.into_iter().rev().collect::<Vec<_>>(),
+        );
     }
 
     #[test]

@@ -140,6 +140,16 @@ pub fn handle(
                     visible = layout.visible,
                     "toolbar layout reported"
                 );
+                // Unlike chrome_ready (request for the first snapshot),
+                // this follows layout of a numbered snapshot in a visible
+                // toolbar document. It does not measure compositor paint.
+                if layout.visible
+                    && layout.height > 0.0
+                    && layout.rev > 0
+                    && layout.rev <= win.chrome_rev()
+                {
+                    core.metrics.mark("chrome_visible_layout");
+                }
                 win.set_chrome_layout(layout.height, layout.rev);
             }
             win.set_chrome_theme(&layout.theme);

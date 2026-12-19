@@ -1147,6 +1147,11 @@ impl BrowserWindow {
     /// stays (see [`Infobars::forget_tab_keeping`]).
     pub(super) fn forget_page_requests(&mut self, id: TabId) {
         self.forget_requests(id, true);
+        // A replaced document cannot inherit the old page's answer, even
+        // when both documents use the same content view in a background tab.
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.input_check = InputCheck::Unchecked;
+        }
     }
 
     fn forget_requests(&mut self, id: TabId, keep_external: bool) {
@@ -1679,6 +1684,7 @@ impl BrowserWindow {
             return;
         };
         let view_id = view.id;
+        let document = self.nav.get(&id).map_or(0, |meta| meta.document);
         let since_ms = now_ms();
         tab.input_check = InputCheck::Pending { since_ms };
         let events = core.events.clone();
@@ -1690,8 +1696,16 @@ impl BrowserWindow {
                     if win.view(id).map(|view| view.id) != Some(view_id) {
                         return false;
                     }
+                    let current_document = win.nav.get(&id).map_or(0, |meta| meta.document);
                     let clean = win.strip.get_mut(id).is_some_and(|tab| {
-                        lifecycle::finish_input_check(tab, since_ms, now_ms(), holds_input)
+                        finish_document_input_check(
+                            tab,
+                            document,
+                            current_document,
+                            since_ms,
+                            now_ms(),
+                            holds_input,
+                        )
                     });
                     // A call or download may have started while waiting.
                     clean
@@ -2033,16 +2047,8 @@ impl BrowserWindow {
                 "show_bookmarks_bar": core.settings.show_bookmarks_bar,
                 "show_home_button": core.settings.show_home_button,
             },
-            "proxy": core.proxy_summary(active),
             "privacy": { "protection": protection },
-            "downloads": core.downloads_summary(self.private),
             "profile": { "name": core.profile.name, "color": core.profile.color },
-            "extensions": crate::extensions::toolbar::toolbar(
-                &core.extensions_installed,
-                &core.extension_problems,
-                core.extension_state(),
-                self.private,
-            ),
             "infobars": self
                 .infobars
                 .iter()
@@ -2057,8 +2063,16 @@ impl BrowserWindow {
             },
             "overlay": self.overlay_open.as_ref().map(|o| o.kind.clone()),
         });
-        // Move the existing navigation tree without reserializing it.
+        // Move existing JSON trees instead of reserializing them.
         snapshot["nav"] = nav;
+        snapshot["proxy"] = core.proxy_summary(active);
+        snapshot["downloads"] = core.downloads_summary(self.private);
+        snapshot["extensions"] = crate::extensions::toolbar::toolbar(
+            &core.extensions_installed,
+            &core.extension_problems,
+            core.extension_state(),
+            self.private,
+        );
         snapshot
     }
 
@@ -2897,10 +2911,53 @@ fn position_is_visible(window: &Window) -> bool {
     })
 }
 
+// A renderer can deliver the previous document's probe after the same
+// view started a new one. The timestamp is for the timeout, not a document
+// identity, and two probes may start in the same clock tick.
+fn finish_document_input_check(
+    tab: &mut Tab,
+    document: u64,
+    current_document: u64,
+    since_ms: i64,
+    now_ms: i64,
+    holds_input: bool,
+) -> bool {
+    document == current_document
+        && lifecycle::finish_input_check(tab, since_ms, now_ms, holds_input)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{held_back, page_protected, toolbar_wants_state, ChromeHeight};
-    use crate::{privacy::FilterShared, tabs::DEFAULT_CONTEXT};
+    use super::{
+        finish_document_input_check, held_back, page_protected, toolbar_wants_state, ChromeHeight,
+    };
+    use crate::{
+        privacy::FilterShared,
+        tabs::{InputCheck, InsertAt, Tab, TabStrip, DEFAULT_CONTEXT},
+    };
+
+    #[test]
+    fn old_document_reply_cannot_unload_one_of_many_background_tabs() {
+        let mut strip = TabStrip::new();
+        for id in 1..=128 {
+            strip.insert(
+                Tab::new(id, format!("https://example.invalid/{id}")),
+                InsertAt::End,
+                id == 1,
+            );
+        }
+        let pending = InputCheck::Pending { since_ms: 500 };
+        strip.get_mut(120).unwrap().input_check = pending;
+        strip.get_mut(121).unwrap().input_check = pending;
+
+        let tab = strip.get_mut(120).unwrap();
+        assert!(!finish_document_input_check(tab, 3, 4, 500, 501, false));
+        assert_eq!(tab.input_check, pending);
+        assert!(finish_document_input_check(tab, 4, 4, 500, 501, false));
+        assert_eq!(tab.input_check, InputCheck::Clean);
+        assert_eq!(strip.get(121).unwrap().input_check, pending);
+        assert_eq!(strip.active_id(), Some(1));
+    }
 
     #[test]
     fn held_back_only_holds_a_web_url_in_the_default_context_while_paused() {

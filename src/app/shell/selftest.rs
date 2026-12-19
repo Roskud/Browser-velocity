@@ -2054,6 +2054,25 @@ fn main_window_id(
 fn step_chrome_ready(_test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
     match window(app) {
         Some(win) if win.chrome_ready() => {
+            #[cfg(feature = "cef-engine")]
+            {
+                let metrics = &app.core.metrics;
+                let marks = (
+                    metrics.mark_ms("storage_ready"),
+                    metrics.mark_ms("cef_runtime_start"),
+                    metrics.mark_ms("cef_runtime_ready"),
+                    metrics.mark_ms("startup_windows_open"),
+                );
+                if !matches!(
+                    marks,
+                    (Some(storage), Some(start), Some(ready), Some(windows))
+                        if storage <= start && start <= ready && ready <= windows
+                ) {
+                    return Poll::Fail(format!(
+                        "missing or out-of-order CEF startup marks: {marks:?}"
+                    ));
+                }
+            }
             Poll::Pass("toolbar document loaded and connected".into())
         }
         Some(_) => Poll::Pending,

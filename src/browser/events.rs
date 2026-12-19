@@ -2218,10 +2218,12 @@ impl BrowserWindow {
         });
     }
 
-    /// Does a tab of this window show a translated page? (Only then is
-    /// what follows a translation asked for.)
+    /// Is there a translated page in the active tab that the follow-up
+    /// poll can reach? Background tabs resume polling when activated.
     pub fn shows_translation(&self) -> bool {
-        self.nav.values().any(|meta| meta.translated)
+        self.strip.active_id().is_some_and(|id| {
+            self.nav.get(&id).is_some_and(|meta| meta.translated) && self.views.contains_key(&id)
+        })
     }
 
     /// Is `job` still the translation of what `id` shows (see
@@ -2358,7 +2360,7 @@ impl BrowserWindow {
                             // came from this address, not a translation.
                             tracing::warn!(
                                 bytes = bytes.len(),
-                                start = %String::from_utf8_lossy(&bytes[..bytes.len().min(80)]),
+                                expected_texts = count,
                                 "the translator's answer could not be read"
                             );
                         }

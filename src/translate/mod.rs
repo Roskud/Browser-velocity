@@ -270,9 +270,15 @@ pub const COLLECT_SCRIPT: &str = r#"(() => {
       if (record.type === 'characterData') {
         const entry = state.byNode.get(record.target);
         const now = record.target.nodeValue;
-        if (!entry || now === entry.applied || now === entry.original) continue;
-        state.byNode.delete(record.target);
-        entry.node = document.createTextNode('');
+        if (entry) {
+          if (now === entry.applied || now === entry.original) continue;
+          state.byNode.delete(record.target);
+          entry.node = document.createTextNode('');
+        } else {
+          // A number or placeholder may become translatable without any
+          // change to the collection of DOM nodes.
+          if (!now || !LETTER.test(now) || isBad(record.target.parentElement)) continue;
+        }
       }
       state.dirty = true;
     }
@@ -449,19 +455,18 @@ pub fn batches(texts: &[String]) -> Vec<std::ops::Range<usize>> {
     let mut count = 0usize;
     let mut bytes = 0usize;
     for (i, text) in texts.iter().enumerate() {
-        let added = encoded_query_len(text) + if count > 0 { sep_len } else { 0 };
-        if count > 0 && (count >= MAX_BATCH_TEXTS || bytes + added > MAX_BATCH_BYTES) {
+        let text_len = encoded_query_len(text);
+        if count > 0 && (count >= MAX_BATCH_TEXTS || bytes + sep_len + text_len > MAX_BATCH_BYTES) {
             out.push(start..i);
             start = i;
             count = 0;
             bytes = 0;
         }
+        if count > 0 {
+            bytes += sep_len;
+        }
+        bytes += text_len;
         count += 1;
-        bytes += if count == 1 {
-            encoded_query_len(text)
-        } else {
-            added
-        };
     }
     if count > 0 {
         out.push(start..texts.len());
@@ -527,10 +532,9 @@ fn parse_segments(answer: &[u8]) -> Option<Vec<(String, String)>> {
 /// asked for. A text of more than one sentence can come back as more than
 /// one segment - rejoined here up to the next [`SPLIT_MARKER`] segment the
 /// translator echoed back untouched. `None` if the answer could not be
-/// read, or did not come back to exactly `count` texts once split: the
-/// translator merging texts together, or dropping one, is not guessed at -
-/// the caller leaves that batch untranslated instead of risking a
-/// translation under the wrong text.
+/// read, did not come back to exactly `count` texts once split, or has a
+/// blank translation. The caller leaves that batch untranslated instead
+/// of risking a translation under the wrong text or erasing an original.
 pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>> {
     if count == 0 {
         return None;
@@ -538,7 +542,18 @@ pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>
     let segments = parse_segments(answer)?;
     if count == 1 {
         let joined: String = segments.iter().map(|(t, _)| t.as_str()).collect();
-        return Some(vec![joined.trim().to_string()]);
+        let text = joined.trim();
+        return (!text.is_empty()).then(|| vec![text.to_string()]);
+    }
+    // Count markers even for the usual standalone-segment path. A reply
+    // can contain the right number of standalone separators and still
+    // carry an extra one inside a text segment.
+    let orig_markers: usize = segments
+        .iter()
+        .map(|(_, original)| original.matches(SPLIT_MARKER).count())
+        .sum();
+    if orig_markers != count - 1 {
+        return None;
     }
     let mut out = Vec::with_capacity(count);
     let mut current = String::new();
@@ -551,24 +566,20 @@ pub fn split_translated_batch(answer: &[u8], count: usize) -> Option<Vec<String>
     }
     out.push(current.trim().to_string());
     if out.len() == count {
-        return Some(out);
+        return out
+            .iter()
+            .all(|text| !text.is_empty() && !text.contains(SPLIT_MARKER))
+            .then_some(out);
     }
     // Google sometimes merges a short text and the adjacent SPLIT_MARKER into
     // one segment. Only recover when both the echoed originals and the
     // translations carry the exact `count - 1` untouched markers.
-    let orig_markers: usize = segments
-        .iter()
-        .map(|(_, o)| o.matches(SPLIT_MARKER).count())
-        .sum();
-    if orig_markers != count - 1 {
-        return None;
-    }
     let full_translated: String = segments.iter().map(|(t, _)| t.as_str()).collect();
     let pieces: Vec<String> = full_translated
         .split(SPLIT_MARKER)
         .map(|part| part.trim().to_string())
         .collect();
-    (pieces.len() == count).then_some(pieces)
+    (pieces.len() == count && pieces.iter().all(|text| !text.is_empty())).then_some(pieces)
 }
 
 #[cfg(test)]
@@ -797,6 +808,33 @@ mod tests {
         assert_eq!(split_translated_batch(answer, 2), None);
         assert_eq!(split_translated_batch(b"not json", 1), None);
         assert_eq!(split_translated_batch(b"{}", 1), None);
+    }
+
+    #[test]
+    fn an_extra_marker_does_not_slip_through_the_standalone_separator_path() {
+        let extra_echo = r#"[[["Привет","Hello\u0001VELOCITY-SPLIT\u0001extra"],["separator","\u0001VELOCITY-SPLIT\u0001"],["Мир","World"]]]"#;
+        let extra_translation = r#"[[["Привет\u0001VELOCITY-SPLIT\u0001","Hello"],["separator","\u0001VELOCITY-SPLIT\u0001"],["Мир","World"]]]"#;
+        for answer in [extra_echo, extra_translation] {
+            assert_eq!(split_translated_batch(answer.as_bytes(), 2), None);
+        }
+    }
+
+    #[test]
+    fn a_blank_translation_does_not_replace_the_original() {
+        // The provider may echo the original but supply no translated text.
+        // Selection then shows the existing error instead of a blank success.
+        let selection = r#"[[[" \n\t","Selected text"]]]"#;
+        assert_eq!(split_translated_batch(selection.as_bytes(), 1), None);
+
+        // A missing second translation in a page batch leaves the source
+        // text alone, including when the marker was merged into a segment.
+        let separate =
+            r#"[[["Привет","Hello"],["marker","\u0001VELOCITY-SPLIT\u0001"],[" ","World"]]]"#;
+        let merged =
+            r#"[[["Привет\u0001VELOCITY-SPLIT\u0001 ","Hello\u0001VELOCITY-SPLIT\u0001World"]]]"#;
+        for answer in [separate, merged] {
+            assert_eq!(split_translated_batch(answer.as_bytes(), 2), None);
+        }
     }
 
     #[test]
