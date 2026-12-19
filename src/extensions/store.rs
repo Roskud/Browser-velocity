@@ -167,7 +167,7 @@ pub fn any_enabled(conn: &Connection) -> storage::Result<bool> {
 /// What the engine should have: every installed extension whose files are
 /// where they should be.
 pub fn wanted(conn: &Connection, root: &Path) -> storage::Result<Vec<Wanted>> {
-    Ok(wanted_of(list(conn)?, root))
+    Ok(wanted_of(&list(conn)?, root))
 }
 
 /// The installed extensions as listed, with those the engine should have
@@ -178,24 +178,28 @@ pub fn installed_and_wanted(
     root: &Path,
 ) -> storage::Result<(Vec<Installed>, Vec<Wanted>)> {
     let installed = list(conn)?;
-    let wanted = wanted_of(installed.clone(), root);
+    let wanted = wanted_of(&installed, root);
     Ok((installed, wanted))
 }
 
-fn wanted_of(installed: Vec<Installed>, root: &Path) -> Vec<Wanted> {
+// Keep the full records in the UI list. The engine does not need another
+// copy of icon data, descriptions or parsed permission assessments.
+fn wanted_of(installed: &[Installed], root: &Path) -> Vec<Wanted> {
     installed
-        .into_iter()
+        .iter()
         .filter(|extension| is_valid_id(&extension.id) && is_directory_name(&extension.directory))
-        .map(|extension| Wanted {
-            path: root.join(&extension.id).join(&extension.directory),
-            options_page: extension.options_page,
-            popup_page: extension.popup_page,
-            id: extension.id,
-            directory: extension.directory,
-            enabled: extension.enabled,
-            sites: extension.sites,
+        .filter_map(|extension| {
+            let path = root.join(&extension.id).join(&extension.directory);
+            path.join("manifest.json").is_file().then(|| Wanted {
+                path,
+                options_page: extension.options_page.clone(),
+                popup_page: extension.popup_page.clone(),
+                id: extension.id.clone(),
+                directory: extension.directory.clone(),
+                enabled: extension.enabled,
+                sites: extension.sites.clone(),
+            })
         })
-        .filter(|wanted| wanted.path.join("manifest.json").is_file())
         .collect()
 }
 

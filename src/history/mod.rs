@@ -896,6 +896,21 @@ pub fn favicon_hosts_match(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix("www.").unwrap_or(a) == b.strip_prefix("www.").unwrap_or(b)
 }
 
+/// Select the most recent keys before fetching any image data. Keeping
+/// blobs out of the top-N sort matters when the profile has thousands of
+/// icons. Order the final rows explicitly for least-recent-first insertion.
+pub fn startup_favicons(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "WITH recent AS MATERIALIZED (
+            SELECT host, updated_at FROM favicons ORDER BY updated_at DESC, host LIMIT 400
+         )
+         SELECT r.host, f.data FROM recent r JOIN favicons f ON r.host = f.host
+         ORDER BY r.updated_at DESC, r.host",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The stored icons of these hosts. The New Tab and Bookmarks pages ask for
 /// their sites' icons here: the browser keeps only the most recent ones in
 /// memory, and a bookmark or shortcut to a site last visited long ago must
@@ -2138,6 +2153,29 @@ mod tests {
         assert!(move_newtab_site(&mut conn, again.id, 1).unwrap());
         assert_eq!(order(&conn), ["b", "c", "a", "d"]);
         assert!(!move_newtab_site(&mut conn, 9_999, 0).unwrap());
+    }
+
+    #[test]
+    fn startup_cache_is_bounded_and_stable_across_tied_timestamps() {
+        let conn = conn();
+        assert!(startup_favicons(&conn).unwrap().is_empty());
+        for i in (0..503).rev() {
+            conn.execute(
+                "INSERT INTO favicons VALUES(?1,?2,?3)",
+                params![format!("s{i:04}.test"), format!("icon-{i}"), (i * 43) % 70],
+            )
+            .unwrap();
+        }
+        let mut stmt = conn
+            .prepare("SELECT host, data FROM favicons ORDER BY updated_at DESC, host LIMIT 400")
+            .unwrap();
+        let expected = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()
+            .unwrap();
+        assert_eq!(expected.len(), 400);
+        assert_eq!(startup_favicons(&conn).unwrap(), expected);
     }
 
     #[test]

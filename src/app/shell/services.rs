@@ -154,17 +154,7 @@ impl Core {
             tracing::warn!(%err, "extension cleanup could not start");
         }
         self.db_then(
-            move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT host, data FROM favicons ORDER BY updated_at DESC LIMIT 400",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            },
+            |conn| crate::history::startup_favicons(conn),
             |app, result| {
                 if let Ok(rows) = result {
                     // Oldest first, so the most recently updated of these
