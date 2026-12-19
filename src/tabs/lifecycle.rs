@@ -67,7 +67,8 @@ pub struct TabActivity {
 /// An explicit request bypasses idle timers and pinning, but must still
 /// check for user input and ongoing work. A frozen page cannot be probed.
 pub fn manual_discard(tab: &Tab, activity: TabActivity) -> LifecycleAction {
-    if activity.is_active
+    if tab.sleep_pending
+        || activity.is_active
         || activity.has_active_download
         || activity.is_capturing
         || tab.audible
@@ -98,14 +99,42 @@ pub fn finish_input_check(tab: &mut Tab, since_ms: i64, now_ms: i64, holds_input
     tab.input_check == InputCheck::Clean
 }
 
+/// A freeze command is asynchronous. A stale reply cannot confirm a later
+/// attempt, and a refusal leaves scripts running, invalidating a clean probe.
+pub fn finish_sleep(tab: &mut Tab, asked_ms: i64, suspended: bool) -> bool {
+    if tab.state != TabState::Sleeping || !tab.sleep_pending || tab.sleep_asked_ms != asked_ms {
+        return false;
+    }
+    tab.sleep_pending = false;
+    if !suspended {
+        resume_for_activity(tab);
+    }
+    true
+}
+
+/// Activity may start between the input check and the freeze callback.
+/// Preserve a known draft. Only activation or a new document clears it.
+pub fn resume_for_activity(tab: &mut Tab) -> bool {
+    if tab.state != TabState::Sleeping {
+        return false;
+    }
+    tab.sleep_pending = false;
+    tab.state = TabState::Live;
+    if tab.input_check == InputCheck::Clean {
+        tab.input_check = InputCheck::Unchecked;
+    }
+    true
+}
+
 /// Reasons to skip a tab using only its model state. Window activity is
 /// checked separately, only for tabs that would need work.
 fn protected_by_model(tab: &Tab, now_ms: i64) -> bool {
     // Sound a few minutes ago: music between two tracks, a call gone quiet.
     const RECENTLY_AUDIBLE_MS: i64 = 5 * 60_000;
     let recently_audible = tab.last_audible_ms > 0
-        && (0..RECENTLY_AUDIBLE_MS).contains(&(now_ms - tab.last_audible_ms));
-    recently_audible
+        && (0..RECENTLY_AUDIBLE_MS).contains(&(now_ms.saturating_sub(tab.last_audible_ms)));
+    tab.sleep_pending
+        || recently_audible
         || tab.loading
         || tab.audible
         || tab.pinned
@@ -353,7 +382,7 @@ fn mind_typed_input(wanted: LifecycleAction, tab: &Tab, now_ms: i64) -> Lifecycl
         InputCheck::Pending { since_ms } => {
             // A clock that went backwards ends the wait rather than
             // stretching it.
-            let waited = now_ms - since_ms;
+            let waited = now_ms.saturating_sub(since_ms);
             if (0..INPUT_CHECK_TIMEOUT_MS).contains(&waited) {
                 return LifecycleAction::Keep;
             }
@@ -552,6 +581,75 @@ mod tests {
             decide(POLICY, &live_tab(), activity, 600 * MIN),
             LifecycleAction::Keep
         );
+    }
+
+    #[test]
+    fn awaiting_freeze_never_authorizes_unloading() {
+        let mut tab = live_tab();
+        tab.state = TabState::Sleeping;
+        tab.sleep_pending = true;
+        tab.sleep_asked_ms = 119 * MIN;
+        let now = 121 * MIN;
+        assert_eq!(
+            [
+                decide(POLICY, &tab, idle(), now),
+                under_pressure(POLICY, &tab, idle(), now),
+                manual_discard(&tab, idle())
+            ],
+            [LifecycleAction::Keep; 3]
+        );
+    }
+
+    #[test]
+    fn only_a_current_successful_freeze_allows_discard() {
+        let mut tab = live_tab();
+        tab.state = TabState::Sleeping;
+        tab.sleep_pending = true;
+        tab.sleep_asked_ms = 9;
+        assert!(!finish_sleep(&mut tab, 8, true));
+        assert!(tab.sleep_pending);
+        assert!(finish_sleep(&mut tab, 9, false));
+        assert_eq!(tab.state, TabState::Live);
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 121 * MIN),
+            LifecycleAction::CheckInput
+        );
+        assert!(!finish_sleep(&mut tab, 9, true));
+        tab = live_tab();
+        tab.state = TabState::Sleeping;
+        tab.sleep_pending = true;
+        tab.sleep_asked_ms = 11;
+        assert!(finish_sleep(&mut tab, 11, true));
+        assert!(!finish_sleep(&mut tab, 11, false));
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 121 * MIN),
+            LifecycleAction::Discard
+        );
+    }
+
+    #[test]
+    fn new_work_cancels_even_an_unconfirmed_freeze_without_losing_a_draft() {
+        for pending in [false, true] {
+            for input in [InputCheck::Clean, InputCheck::Unsaved] {
+                let mut tab = live_tab();
+                tab.input_check = input;
+                tab.state = TabState::Sleeping;
+                tab.sleep_pending = pending;
+                assert!(resume_for_activity(&mut tab));
+                assert!(!resume_for_activity(&mut tab));
+                assert!(!finish_sleep(&mut tab, 0, true));
+                assert!(!tab.sleep_pending);
+                assert_eq!(tab.state, TabState::Live);
+                assert_eq!(
+                    tab.input_check,
+                    if input == InputCheck::Clean {
+                        InputCheck::Unchecked
+                    } else {
+                        input
+                    }
+                );
+            }
+        }
     }
 
     #[test]

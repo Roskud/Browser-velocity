@@ -1030,6 +1030,8 @@ impl BrowserWindow {
         meta.pending_url = Some(display_url.to_string());
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Live;
+            tab.sleep_pending = false;
+            tab.input_check = InputCheck::Unchecked;
             tab.loading = !display_url.is_empty();
         }
         // A popup opened earlier must stay above the new WebView.
@@ -1462,7 +1464,7 @@ impl BrowserWindow {
             }
             if was_sleeping {
                 if let Some(tab) = self.strip.get_mut(id) {
-                    tab.state = TabState::Live;
+                    lifecycle::resume_for_activity(tab);
                 }
             }
         }
@@ -1658,12 +1660,30 @@ impl BrowserWindow {
         }
     }
 
+    /// Resume without selecting the tab if playback, a call or a download
+    /// starts while Chromium is freezing a background document.
+    pub(super) fn wake_for_work(&mut self, id: TabId) {
+        if self
+            .strip
+            .get_mut(id)
+            .is_some_and(lifecycle::resume_for_activity)
+        {
+            if let Some(view) = self.views.get(&id) {
+                view.resume();
+                view.set_low_memory(false);
+            }
+            self.mark_dirty();
+        }
+    }
+
     /// Unloads a background tab's WebView; it reloads when activated.
     pub fn discard_tab(&mut self, core: &mut Core, id: TabId) -> bool {
         if core.memory_short {
             self.drop_spare_view();
         }
-        if self.strip.active_id() == Some(id) || self.views.get(&id).is_none_or(view_has_downloads)
+        if self.strip.active_id() == Some(id)
+            || self.strip.get(id).is_none_or(|tab| tab.sleep_pending)
+            || self.views.get(&id).is_none_or(view_has_downloads)
         {
             return false;
         }
@@ -1744,6 +1764,7 @@ impl BrowserWindow {
             return false;
         };
         let window = self.id();
+        let view_id = view.id;
         let asked_ms = now_ms();
         let events = core.events.clone();
         // The request fails outright on an older WebView2 runtime that lacks
@@ -1752,7 +1773,9 @@ impl BrowserWindow {
         let asked = view.suspend(move |suspended| {
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                 if let Some(win) = app.windows.get_mut(&window) {
-                    win.sleep_answered(&mut app.core, id, asked_ms, suspended);
+                    if win.view(id).map(|view| view.id) == Some(view_id) {
+                        win.sleep_answered(&mut app.core, id, asked_ms, suspended);
+                    }
                 }
             })));
         });
@@ -1762,6 +1785,7 @@ impl BrowserWindow {
         if let Some(tab) = self.strip.get_mut(id) {
             tab.state = TabState::Sleeping;
             tab.sleep_asked_ms = asked_ms;
+            tab.sleep_pending = true;
         }
         self.dirty = true;
         true
@@ -1777,7 +1801,7 @@ impl BrowserWindow {
         let Some(tab) = self.strip.get_mut(id) else {
             return;
         };
-        if tab.state != TabState::Sleeping || tab.sleep_asked_ms != asked_ms {
+        if !lifecycle::finish_sleep(tab, asked_ms, suspended) {
             return;
         }
         if suspended {
@@ -1786,7 +1810,6 @@ impl BrowserWindow {
             }
             core.metrics.count_tab_slept();
         } else {
-            tab.state = TabState::Live;
             core.metrics.count_tab_sleep_refused();
             tracing::debug!(tab = id, "the engine did not suspend the page: it runs on");
             self.dirty = true;

@@ -253,6 +253,7 @@ impl BrowserWindow {
                 }
             }
             ViewEvent::NavStarting { url } => {
+                self.wake_for_work(id);
                 let display = core.to_display_url(&url);
                 let meta = self.nav.entry(id).or_default();
                 if internal::is_internal_platform_url(core.flavor, &url) {
@@ -564,6 +565,9 @@ impl BrowserWindow {
                 fetch_fallback_tab_icon(core, self.id(), id, context, request, urls);
             }
             ViewEvent::Audio { audible } => {
+                if audible {
+                    self.wake_for_work(id);
+                }
                 if let Some(tab) = self.strip.get_mut(id) {
                     tab.audible = audible;
                     tab.last_audible_ms = now_ms();
@@ -598,6 +602,9 @@ impl BrowserWindow {
             #[cfg(windows)]
             ViewEvent::MediaCapture { active } => {
                 self.nav.entry(id).or_default().media_capture = active;
+                if active {
+                    self.wake_for_work(id);
+                }
             }
             ViewEvent::Fullscreen { on } => {
                 if is_active {
@@ -1213,6 +1220,7 @@ impl BrowserWindow {
                 // on the engine's timing it has either just been reported as
                 // aborted, or is still in flight.
                 if let Some(tab) = self.view_tabs.get(&view).copied() {
+                    self.wake_for_work(tab);
                     let meta = self.nav.entry(tab).or_default();
                     if meta.aborted.is_some() {
                         self.settle_download_navigation(core, tab);

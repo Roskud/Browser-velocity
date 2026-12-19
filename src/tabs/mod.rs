@@ -91,6 +91,10 @@ pub struct Tab {
     /// its answer counts only for that request.
     #[serde(skip)]
     pub sleep_asked_ms: i64,
+    /// The view must still be resumed on activation, but cannot be safely
+    /// unloaded until the renderer confirms that scripts have stopped.
+    #[serde(skip)]
+    pub sleep_pending: bool,
     pub security: Security,
     /// Error code when the tab shows the error page.
     pub error: Option<String>,
@@ -123,6 +127,7 @@ impl Tab {
             last_audible_ms: 0,
             input_check: InputCheck::Unchecked,
             sleep_asked_ms: 0,
+            sleep_pending: false,
             error: None,
             opener: None,
         }
