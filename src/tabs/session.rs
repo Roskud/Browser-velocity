@@ -94,6 +94,27 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Hand borrowed windows to the shell in saved focus order. Only failed
+    /// windows remain for recovery, without duplicating successful ones.
+    pub fn restore_windows<T>(
+        &mut self,
+        mut open: impl FnMut(&SessionWindow) -> Option<T>,
+    ) -> Vec<T> {
+        let mut opened = Vec::with_capacity(self.windows.len());
+        self.windows.retain(|window| {
+            if window.tabs.is_empty() {
+                return false;
+            }
+            if let Some(id) = open(window) {
+                opened.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        opened
+    }
+
     pub fn tab_count(&self) -> usize {
         self.windows.iter().map(|w| w.tabs.len()).sum()
     }
@@ -199,6 +220,7 @@ pub(crate) fn append_saved_tabs(
     mut favicon_for_url: impl FnMut(&str) -> Option<String>,
 ) -> Option<super::TabId> {
     let mut active_id = None;
+    strip.tabs.reserve(window.tabs.len());
     // Pinned tabs first, preserving relative order (older files or manual
     // edits might not have them in front).
     let saved = window.tabs.iter().enumerate();
@@ -216,9 +238,14 @@ pub(crate) fn append_saved_tabs(
         if !saved.title.is_empty() {
             tab.title = saved.title.clone();
         }
-        if crate::navigation::is_web_url(&saved.url) {
-            let host = crate::navigation::host_of(&saved.url);
-            tab.volume = crate::browser::volume::volume_for_site(volumes.get(&host).copied());
+        if !volumes.is_empty() {
+            if let Some(parsed) = crate::navigation::parse_web_url(&saved.url) {
+                let level = parsed
+                    .host_str()
+                    .and_then(|host| volumes.get(host))
+                    .copied();
+                tab.volume = crate::browser::volume::volume_for_site(level);
+            }
         }
         tab.pinned = saved.pinned;
         tab.context = if saved.context.is_empty() {
@@ -430,6 +457,25 @@ mod tests {
         assert_eq!(restored.tabs()[1].volume, 175);
         assert_eq!(restored.tabs()[2].volume, 100);
         assert_eq!(restore_window(&window).active().unwrap().volume, 100);
+    }
+
+    #[test]
+    fn partial_window_restore_keeps_only_failed_windows_in_original_order() {
+        let mut session = Session::default();
+        for n in 0..5 {
+            let mut window = snapshot_window(&sample_strip(), None);
+            window.tabs[0].title = n.to_string();
+            session.windows.push(window);
+        }
+        session.windows.insert(2, SessionWindow::default());
+        let opened = session.restore_windows(|window| {
+            let n = window.tabs[0].title.parse::<usize>().unwrap();
+            (n % 2 == 0).then_some(n)
+        });
+        assert_eq!(opened, [0, 2, 4]);
+        let retried = session.restore_windows(|window| Some(window.tabs[0].title.clone()));
+        assert_eq!(retried, ["1", "3"]);
+        assert!(session.windows.is_empty());
     }
 
     #[test]

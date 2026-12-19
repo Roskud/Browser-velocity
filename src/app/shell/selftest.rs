@@ -13476,7 +13476,7 @@ fn step_append_saved_session(test: &mut SelfTest, app: &mut App, _first: bool) -
         ],
         ..Default::default()
     };
-    win.append_saved_session(&mut app.core, &window);
+    win.append_saved_session(&mut app.core, &window, true);
     let active = win.strip.active_id();
     let added: Vec<_> = win
         .strip

@@ -270,6 +270,20 @@ pub fn is_internal_platform_url(flavor: UrlFlavor, url: &str) -> bool {
 /// there), so every one of them counts. Both flavors are covered whatever the
 /// platform is; an address of the other flavor is nothing a tab should load.
 pub fn targets_reserved_origin(url: &str) -> bool {
+    match url::Url::parse(url.trim()) {
+        Ok(parsed) => is_reserved_origin(&parsed),
+        // Not something this parser accepts. The engine may be more lenient,
+        // so a mention of a reserved name is enough to say yes.
+        Err(_) => {
+            let lower = url.to_ascii_lowercase();
+            [INTERNAL_PROTOCOL, UI_PROTOCOL]
+                .iter()
+                .any(|protocol| lower.contains(protocol))
+        }
+    }
+}
+
+pub(super) fn is_reserved_origin(parsed: &url::Url) -> bool {
     let reserved_host = |host: &str| {
         let host = host.trim_end_matches('.');
         [INTERNAL_PROTOCOL, UI_PROTOCOL].iter().any(|protocol| {
@@ -282,19 +296,7 @@ pub fn targets_reserved_origin(url: &str) -> bool {
             .iter()
             .any(|protocol| scheme.eq_ignore_ascii_case(protocol))
     };
-    match url::Url::parse(url.trim()) {
-        Ok(parsed) => {
-            reserved_scheme(parsed.scheme()) || parsed.host_str().is_some_and(reserved_host)
-        }
-        // Not something this parser accepts. The engine may be more lenient,
-        // so a mention of a reserved name is enough to say yes.
-        Err(_) => {
-            let lower = url.to_ascii_lowercase();
-            [INTERNAL_PROTOCOL, UI_PROTOCOL]
-                .iter()
-                .any(|protocol| lower.contains(protocol))
-        }
-    }
+    reserved_scheme(parsed.scheme()) || parsed.host_str().is_some_and(reserved_host)
 }
 
 /// Asset path (inside the UI bundle) requested by a custom-protocol URL, e.g.

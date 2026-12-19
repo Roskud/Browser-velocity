@@ -272,7 +272,7 @@ impl App {
     pub fn open_window(
         &mut self,
         target: &EventLoopWindowTarget<UserEvent>,
-        options: WindowOptions,
+        options: WindowOptions<'_>,
     ) -> Option<WindowId> {
         match BrowserWindow::open(&mut self.core, target, options) {
             Ok(window) => {
@@ -568,44 +568,36 @@ impl App {
         let restore_requested = args.restart_of.is_some()
             || supervisor_restored
             || self.core.settings.startup_mode == StartupMode::RestoreSession;
-        let last = self.previous_session.clone();
-        let crashed = last
-            .as_ref()
-            .map(|s| !s.clean_exit && !s.is_empty())
-            .unwrap_or(false);
+        let last = self.previous_session.as_ref();
+        let crashed = last.is_some_and(|s| !s.clean_exit && !s.is_empty());
         let placement = last
-            .as_ref()
             .and_then(|s| s.windows.first())
             .and_then(|w| w.placement);
         self.clear_after_unclean_exit(should_clear_after_unclean_exit(
-            last.as_ref().is_some_and(|s| !s.clean_exit),
+            last.is_some_and(|s| !s.clean_exit),
             supervisor_restored,
         ));
 
         let mut opened = Vec::new();
-        if restore_requested && (!args.private || crate::app::supervisor::restored()) {
-            if let Some(session) = &last {
-                for window in session.windows.iter().filter(|w| !w.tabs.is_empty()) {
-                    let id = self.open_window(
+        if restore_requested && (!args.private || supervisor_restored) {
+            if let Some(mut session) = self.previous_session.take() {
+                opened = session.restore_windows(|window| {
+                    self.open_window(
                         target,
                         WindowOptions {
                             private: false,
                             placement: window.placement,
-                            tabs: InitialTabs::Restore(window.clone()),
+                            tabs: InitialTabs::Restore(window),
                         },
-                    );
-                    opened.extend(id);
+                    )
+                });
+                // focus_order runs from least recent to most recent. Restore
+                // the entire order, including the second and third windows.
+                for &id in opened.iter().rev() {
+                    self.touch_focus(id);
                 }
-                // `session.windows` is most-recently-focused first (how
-                // session_snapshot saves it) and `opened.first()` below
-                // relies on staying in that same order, so the loop above
-                // cannot simply run in reverse - but open_window's own
-                // touch_focus call means the *last* window opened (the one
-                // that was focused *least* recently) ends up at the tail of
-                // focus_order, which current_window_id() reads as "most
-                // recent". Undo that inversion explicitly.
-                if let Some(&most_recent) = opened.first() {
-                    self.touch_focus(most_recent);
+                if !session.is_empty() {
+                    self.previous_session = Some(session);
                 }
             }
         }
@@ -626,7 +618,7 @@ impl App {
                 },
             );
             opened.extend(id);
-            if crashed && !args.private {
+            if crashed && !args.private && !restore_requested {
                 if let Some(win) = id.and_then(|id| self.windows.get_mut(&id)) {
                     win.add_infobar(
                         "info",
@@ -653,6 +645,21 @@ impl App {
                             None,
                             DEFAULT_CONTEXT,
                         );
+                    }
+                }
+            }
+        }
+        // If a native window could not be created, keep its tabs lazy in
+        // the first available normal window, preserving the active selection.
+        if restore_requested {
+            if let Some(win) = opened
+                .first()
+                .and_then(|id| self.windows.get_mut(id))
+                .filter(|win| !win.private)
+            {
+                if let Some(failed) = self.previous_session.take() {
+                    for saved in &failed.windows {
+                        win.append_saved_session(&mut self.core, saved, false);
                     }
                 }
             }
@@ -1071,30 +1078,38 @@ impl App {
         target: &EventLoopWindowTarget<UserEvent>,
         id: WindowId,
     ) {
+        if self.windows.get(&id).is_none_or(|win| win.private) {
+            return;
+        }
         let Some(session) = self.previous_session.take() else {
             return;
         };
-        let mut saved = session.windows.iter();
+        let mut saved = session.windows.iter().filter(|w| !w.tabs.is_empty());
         // The window that asked to restore takes the first saved window's
         // tabs; it already exists and has to keep whatever it was showing
         // folded in alongside them.
         if let Some(first) = saved.next() {
             if let Some(win) = self.windows.get_mut(&id) {
-                win.append_saved_session(&mut self.core, first);
+                win.append_saved_session(&mut self.core, first, true);
             }
         }
         // Every other saved window gets a window of its own, the same way
         // the automatic restore at startup already does - instead of
         // folding its tabs into the one window that asked to restore.
         for window in saved {
-            self.open_window(
+            let opened = self.open_window(
                 target,
                 WindowOptions {
                     private: false,
                     placement: window.placement,
-                    tabs: InitialTabs::Restore(window.clone()),
+                    tabs: InitialTabs::Restore(window),
                 },
             );
+            if opened.is_none() {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.append_saved_session(&mut self.core, window, false);
+                }
+            }
         }
         // Each open_window call above just pushed its new window to the
         // tail of focus_order, which current_window_id() reads as "most

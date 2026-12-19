@@ -290,13 +290,16 @@ pub fn origin_of(url: &str) -> Option<String> {
 /// Is `url` an ordinary web address: `http` or `https`, with a host, and not
 /// one of the hosts reserved for the browser's own documents?
 pub fn is_web_url(url: &str) -> bool {
-    if internal::targets_reserved_origin(url) {
-        return false;
-    }
-    url::Url::parse(url).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            && parsed.host_str().is_some_and(|host| !host.is_empty())
-    })
+    parse_web_url(url).is_some()
+}
+
+/// Return the same parsed address used for the reserved-origin check.
+pub(crate) fn parse_web_url(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && !internal::is_reserved_origin(&parsed))
+    .then_some(parsed)
 }
 
 /// Is `url` a `file:` URL naming a file on this computer?
@@ -413,6 +416,29 @@ pub fn fallback_title(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_url_classification_matches_the_reserved_origin_policy() {
+        for url in [
+            "https://velocity-ui.localhost./",
+            "https://user@velocity-internal.localhost:8000/path",
+            "https://velocity%2Dinternal.localhost/",
+            "https://velocity-ui.localhost.evil/",
+            "https://пример.рф/",
+            "https://[::1]:8000",
+            "file:///test",
+            "  HTTP://EXAMPLE.COM/",
+            "invalid",
+            "velocity://history",
+        ] {
+            let previous = !internal::targets_reserved_origin(url)
+                && url::Url::parse(url).is_ok_and(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.host_str().is_some_and(|host| !host.is_empty())
+                });
+            assert_eq!(is_web_url(url), previous, "{url}");
+        }
+    }
 
     #[test]
     fn web_addresses() {

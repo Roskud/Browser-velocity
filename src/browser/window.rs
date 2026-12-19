@@ -104,21 +104,21 @@ fn toolbar_wants_state(dirty: bool, bar_shown: bool, bar_sent: Option<u64>, bar_
 }
 
 /// What to open in a new window.
-pub enum InitialTabs {
+pub enum InitialTabs<'a> {
     /// One new tab page.
     NewTab,
     /// These addresses (anything the address bar accepts).
     Urls(Vec<String>),
     /// A saved window; tabs other than the active one stay unloaded.
-    Restore(SessionWindow),
+    Restore(&'a SessionWindow),
     /// Stay hidden until the native tab transfer succeeds.
     AwaitingMove,
 }
 
-pub struct WindowOptions {
+pub struct WindowOptions<'a> {
     pub private: bool,
     pub placement: Option<WindowPlacement>,
-    pub tabs: InitialTabs,
+    pub tabs: InitialTabs<'a>,
 }
 
 /// What the page context menu on screen can do besides the engine's own
@@ -407,7 +407,7 @@ impl BrowserWindow {
     pub fn open(
         core: &mut Core,
         target: &EventLoopWindowTarget<UserEvent>,
-        options: WindowOptions,
+        options: WindowOptions<'_>,
     ) -> Result<BrowserWindow, String> {
         let native_frame = core.native_frame();
         let appearance = core.appearance();
@@ -616,7 +616,7 @@ impl BrowserWindow {
             }
             InitialTabs::Restore(saved) => {
                 this.strip =
-                    crate::tabs::session::restore_window_with_volumes(&saved, &core.site_volume);
+                    crate::tabs::session::restore_window_with_volumes(saved, &core.site_volume);
                 match this.strip.active_id() {
                     Some(active) => this.activate_tab(core, active),
                     None => {
@@ -1268,12 +1268,10 @@ impl BrowserWindow {
 
     fn tab_for_site(&mut self, core: &Core, display_url: &str) -> Tab {
         let mut tab = Tab::new(self.strip.allocate_id(), display_url);
-        if let Some(icon) = core.favicon_for_url(display_url) {
-            tab.favicon = Some(icon.clone());
-        }
+        let host = navigation::host_of(display_url);
+        tab.favicon = core.favicon_for_host(&host).cloned();
         // A site opens at the zoom and the volume chosen for it - set here:
         // the tab starts with its address, so no change of site follows.
-        let host = navigation::host_of(display_url);
         if let Some(zoom) = core.site_zoom.get(&host) {
             tab.zoom = *zoom;
         }
@@ -1287,6 +1285,7 @@ impl BrowserWindow {
         &mut self,
         core: &mut Core,
         saved: &crate::tabs::session::SessionWindow,
+        activate: bool,
     ) {
         let count = self.strip.len();
         let selected = crate::tabs::session::append_saved_tabs(
@@ -1295,7 +1294,7 @@ impl BrowserWindow {
             &core.site_volume,
             |url| core.favicon_for_url(url).cloned(),
         );
-        if let Some(id) = selected {
+        if let Some(id) = selected.filter(|_| activate) {
             self.activate_tab(core, id);
         } else if self.strip.len() != count {
             self.tab_changed();
