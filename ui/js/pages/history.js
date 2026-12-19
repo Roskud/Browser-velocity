@@ -16,6 +16,23 @@ let stats = { urls: 0, visits: 0 };
 // Several specific, unrelated visits ticked to be removed together - the
 // same pattern the Proxies page uses for its own bulk actions.
 const selected = new Set();
+let anchor = null;
+
+// Use stable visit IDs so removing a row cannot move the range anchor.
+function setRange(visit, checked, extend) {
+  const end = visits.indexOf(visit);
+  if (end < 0) return;
+  const start = extend && anchor !== null ? visits.findIndex(v => v.visit_id === anchor) : -1;
+  const boxes = start >= 0 ? list.querySelectorAll(".check") : null;
+  const from = start < 0 ? end : Math.min(start, end);
+  for (let i = from; i <= Math.max(start, end); i++) {
+    if (boxes) boxes[i].checked = checked;
+    if (checked) selected.add(visits[i].visit_id);
+    else selected.delete(visits[i].visit_id);
+  }
+  anchor = visit.visit_id;
+  renderBulkBar();
+}
 
 const list = h("div.history-list");
 const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () => load(false) });
@@ -56,10 +73,11 @@ function visitRow(visit) {
     checked: selected.has(visit.visit_id),
     attrs: { "aria-label": (visit.title || visit.url) + " · " + formatTime(visit.visit_time) },
   });
+  let extend = false;
+  check.addEventListener("click", event => { extend = event.shiftKey; });
   check.addEventListener("change", () => {
-    if (check.checked) selected.add(visit.visit_id);
-    else selected.delete(visit.visit_id);
-    renderBulkBar();
+    setRange(visit, check.checked, extend);
+    extend = false;
   });
   const row = h(
     "div.list-item",
@@ -133,7 +151,9 @@ function renderBulkBar() {
       text: t("hist.clear_selection"),
       onclick: () => {
         selected.clear();
-        render();
+        anchor = null;
+        for (const box of list.querySelectorAll(".check:checked")) box.checked = false;
+        renderBulkBar();
       },
     })
   );
@@ -172,8 +192,8 @@ function afterRemoval() {
   if (loading || (!visits.length && !exhausted)) load(true);
 }
 
-function render() {
-  renderBulkBar();
+function render(start = 0) {
+  if (!start) renderBulkBar();
   if (visits.length === 0) {
     const state = query
       ? emptySearch(t("hist.no_match"), search, () => load(true))
@@ -181,9 +201,12 @@ function render() {
     mount(list, state);
   } else {
     const nodes = [];
-    let day = null;
-    let group = null;
-    for (const visit of visits) {
+    // Continue the existing last day instead of recreating every earlier
+    // checkbox, icon, event listener and link on every page of results.
+    let day = start ? dayKey(visits[start - 1].visit_time) : null;
+    let group = start ? list.lastElementChild : null;
+    for (let i = start; i < visits.length; i++) {
+      const visit = visits[i];
       const key = dayKey(visit.visit_time);
       if (key !== day) {
         day = key;
@@ -193,7 +216,8 @@ function render() {
       }
       group.appendChild(visitRow(visit));
     }
-    mount(list, nodes);
+    if (start) list.append(...nodes);
+    else mount(list, nodes);
   }
   more.hidden = exhausted;
   showStats();
@@ -228,11 +252,17 @@ async function load(reset) {
       limit: PAGE,
     });
     if (!isCurrent()) return;
-    if (reset) selected.clear();
+    const start = reset ? 0 : visits.length;
+    if (reset) {
+      selected.clear();
+      anchor = null;
+      visits = page;
+    } else {
+      visits.push(...page);
+    }
     query = requested;
-    visits = reset ? page : visits.concat(page);
     exhausted = page.length < PAGE;
-    render();
+    render(start);
   } catch (error) {
     if (isCurrent()) showError(error);
   } finally {
@@ -288,11 +318,11 @@ async function clearDialog() {
   // Do not keep cleared history on screen if the follow-up read fails.
   visits = [];
   selected.clear();
+  anchor = null;
   stats = { urls: 0, visits: 0 };
   exhausted = false;
   render();
   await Promise.all([load(true), refreshStats()]);
 }
 
-await refreshStats();
-await load(true);
+await Promise.all([load(true), refreshStats()]);

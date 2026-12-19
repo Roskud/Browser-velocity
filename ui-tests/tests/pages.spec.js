@@ -1631,3 +1631,35 @@ test("performance: unchanged timeline keeps rows until history is cleared", asyn
   await expect(page.locator(".mark")).toHaveCount(5);
   expect(errors).toEqual([]);
 });
+
+test("history pagination preserves existing rows, selection and the last day group", async ({ page }) => {
+  const visit = i => ({ ...defaults["history.query"][0], visit_id: 500 - i, visit_time: 1700000000000 - i });
+  await open(page, "history", { "history.query": Array.from({ length: 150 }, (_, i) => visit(i)) });
+  const rows = page.locator(".list-item");
+  await expect(rows).toHaveCount(150);
+  const original = await rows.first().elementHandle();
+  await rows.first().locator(".check").check();
+  await page.evaluate(data => { window.__mock.fixtures["history.query"] = data; }, [visit(150), visit(151)]);
+  await page.getByRole("button", { name: "Show earlier" }).click();
+  await expect(rows).toHaveCount(152);
+  expect(await original.evaluate(el => el.isConnected)).toBe(true);
+  await expect(page.locator(".day-heading")).toHaveCount(1);
+  await expect(rows.first().locator(".check")).toBeChecked();
+  await page.getByRole("button", { name: "Clear selection" }).click();
+  expect(await original.evaluate(el => el.isConnected)).toBe(true);
+  await expect(rows.first().locator(".check")).not.toBeChecked();
+});
+
+test("history shift click selects and clears ranges across days and resets after search", async ({ page }) => {
+  await open(page, "history");
+  const boxes = page.locator(".history-list .check");
+  await boxes.first().click();
+  await boxes.last().click({ modifiers: ["Shift"] });
+  expect(await page.locator(".check:checked").count()).toBe(3);
+  await boxes.nth(1).click({ modifiers: ["Shift"] });
+  await expect(page.locator(".check:checked")).toHaveCount(1);
+  await page.getByPlaceholder("Search history").fill("new");
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  await boxes.last().click({ modifiers: ["Shift"] });
+  await expect(page.locator(".check:checked")).toHaveCount(1);
+});
