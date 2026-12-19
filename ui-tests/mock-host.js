@@ -454,6 +454,11 @@ async function installMockHost(page, overrides = {}) {
         mock.token = message.t;
         mock.calls.push({ cmd: message.cmd, args: message.args });
         let stored = mock.fixtures[message.cmd];
+        if (message.cmd === "bookmarks.children" && Array.isArray(stored) && message.args.offset != null) {
+          const from = message.args.offset;
+          const end = from + 64;
+          stored = { items: stored.slice(from, end), next_offset: end < stored.length ? end : null, icons: {} };
+        }
         if (message.cmd === "proxy.state" && message.args.quick && stored?.proxies) {
           const s = stored;
           const all = s.proxies.map(p => ({ ...p, selected: s.mode === "fixed" && s.active_id === p.id,

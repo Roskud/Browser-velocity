@@ -32,13 +32,85 @@ pub struct Page {
 impl Page {
     /// One lookup per host, including sites without a stored icon.
     pub fn hosts(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
-        self.items
-            .iter()
-            .filter(|row| !row.host.is_empty() && seen.insert(row.host.as_str()))
-            .map(|row| row.host.clone())
-            .collect()
+        unique_hosts(self.items.iter().map(|row| row.host.as_str()))
     }
+}
+
+/// The toolbar's maximum resident button count. The overflow menu asks for
+/// its first row using the *actual* number of buttons that fit on screen.
+pub const BAR_BUTTONS: usize = 120;
+const MENU_BATCH: usize = 64;
+
+#[derive(Debug, Serialize)]
+pub struct MenuItem {
+    pub id: i64,
+    pub title: String,
+    pub url: Option<String>,
+    pub is_folder: bool,
+    pub host: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Menu {
+    pub items: Vec<MenuItem>,
+    pub next_offset: Option<u32>,
+}
+
+impl Menu {
+    pub fn hosts(&self) -> Vec<String> {
+        unique_hosts(self.items.iter().map(|item| item.host.as_str()))
+    }
+}
+
+fn unique_hosts<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    hosts
+        .filter(|host| !host.is_empty() && seen.insert(*host))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn menu(conn: &Connection, folder: i64, offset: u32, limit: usize) -> Result<Menu> {
+    // One extra row tells us whether to offer another page. Avoid loading
+    // either the rest of the folder or the icon blobs for those rows.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, title, url, is_folder FROM bookmarks WHERE parent_id = ?1
+         ORDER BY position, id LIMIT ?2 OFFSET ?3",
+    )?;
+    let mut items = stmt
+        .query_map(rusqlite::params![folder, limit as i64 + 1, offset], |row| {
+            let url: Option<String> = row.get(2)?;
+            let host = url
+                .as_deref()
+                .map(crate::navigation::host_of)
+                .unwrap_or_default();
+            Ok(MenuItem {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                url,
+                is_folder: row.get(3)?,
+                host,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_offset = if items.len() > limit {
+        items.pop();
+        offset.checked_add(limit as u32)
+    } else {
+        None
+    };
+    Ok(Menu { items, next_offset })
+}
+
+pub fn toolbar(conn: &Connection) -> Result<(Menu, bool)> {
+    let other = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE parent_id = ?1)")?
+        .query_row([OTHER_ID], |row| row.get(0))?;
+    Ok((menu(conn, BAR_ID, 0, BAR_BUTTONS)?, other))
+}
+
+pub fn menu_page(conn: &Connection, folder: i64, offset: u32) -> Result<Menu> {
+    menu(conn, folder, offset, MENU_BATCH)
 }
 
 fn ancestors(conn: &Connection, id: i64) -> Result<Vec<Folder>> {
@@ -166,6 +238,39 @@ mod tests {
     use super::*;
     use crate::bookmarks::{add, append, remove, tree, NewBookmark};
     use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    #[test]
+    fn toolbar_and_overflow_page_through_a_large_folder_in_order() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        assert!(!toolbar(&db).unwrap().1);
+        let rows = vec![
+            NewBookmark {
+                title: "Test",
+                url: Some("https://docs.example/index")
+            };
+            1000
+        ];
+        let ids = append(&db, BAR_ID, &rows).unwrap();
+        add(&db, OTHER_ID, "Other", None, None).unwrap();
+        let (bar, other) = toolbar(&db).unwrap();
+        assert!(other);
+        assert_eq!(bar.items.len(), BAR_BUTTONS);
+        assert_eq!(bar.hosts(), ["docs.example"]);
+        assert_eq!(bar.next_offset, Some(BAR_BUTTONS as u32));
+        for visible in [0, 3, 40, BAR_BUTTONS] {
+            let mut shown: Vec<_> = bar.items.iter().take(visible).map(|row| row.id).collect();
+            let mut offset = Some(visible as u32);
+            while let Some(from) = offset {
+                let part = menu_page(&db, BAR_ID, from).unwrap();
+                assert!(part.items.len() <= MENU_BATCH);
+                shown.extend(part.items.iter().map(|row| row.id));
+                offset = part.next_offset;
+            }
+            assert_eq!(shown, ids);
+        }
+        let end = menu_page(&db, BAR_ID, u32::MAX).unwrap();
+        assert!(end.items.is_empty() && end.next_offset.is_none());
+    }
 
     #[test]
     fn one_folder_counts_and_recovery_after_deletion() {

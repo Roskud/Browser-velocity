@@ -878,7 +878,14 @@ pub fn handle(
         }),
 
         // ---- bookmarks ---------------------------------------------------
-        "bookmarks.bar" => Some(Ok(Value::Array(core.bookmarks_bar.clone()))),
+        // Preserve the legacy full-list command. Only the toolbar's live
+        // snapshot is capped.
+        "bookmarks.bar" => db(core, responder, |conn| {
+            let items = bookmarks::children(conn, bookmarks::BAR_ID).map_err(bookmark_error)?;
+            Ok(Value::Array(items.into_iter().map(|item| json!({
+                "id": item.id, "title": item.title, "url": item.url, "is_folder": item.is_folder
+            })).collect()))
+        }),
         "bookmarks.view" => {
             #[derive(Deserialize)]
             struct Folder {
@@ -965,8 +972,43 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Id {
                 id: i64,
+                offset: Option<u32>,
             }
             let id: Id = parse!(raw);
+            if let Some(offset) = id.offset {
+                core.db_then(
+                    move |conn| {
+                        let menu = match bookmarks::view::menu_page(conn, id.id, offset) {
+                            Ok(menu) => menu,
+                            Err(err) => return Ok(Err(bookmark_error(err))),
+                        };
+                        let hosts = menu.hosts();
+                        let icons = history::favicons_of(conn, &hosts)?;
+                        Ok(Ok((menu, hosts, icons)))
+                    },
+                    move |app, result| {
+                        let reply = match result {
+                            Ok(Ok((menu, hosts, mut icons))) => {
+                                for host in hosts {
+                                    if let Some(icon) = app.core.favicon_for_host(&host) {
+                                        icons.insert(host, icon.clone());
+                                    }
+                                }
+                                if prefetch_icons {
+                                    app.core.prefetch_missing_favicons(menu.items.iter()
+                                        .filter(|row| !icons.contains_key(&row.host))
+                                        .filter_map(|row| row.url.clone()));
+                                }
+                                Ok(json!({"items": menu.items, "next_offset":menu.next_offset, "icons":icons}))
+                            }
+                            Ok(Err(err)) => Err(err),
+                            Err(err) => Err(err.into()),
+                        };
+                        responder.send(reply);
+                    }
+                );
+                return None;
+            }
             // With the icons of the sites, as the bookmarks bar has them.
             core.db_then(
                 move |conn| {

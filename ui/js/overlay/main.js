@@ -1247,17 +1247,37 @@ const views = {
       });
       return button;
     };
-    const show = async (id, skip, nextTrail) => {
+    const show = async (id, offset, nextTrail, more = null) => {
       if (loading || current !== mine) return;
       loading = true;
       box.setAttribute("aria-busy", "true");
       try {
-        const children = (await call("bookmarks.children", { id })).slice(skip);
+        const batch = await call("bookmarks.children", { id, offset });
         if (current !== mine) return;
+        const buttons = batch.items.map((item) =>
+          row({ ...item, favicon: batch.icons?.[item.host] ?? item.favicon })
+        );
+        box.querySelector(".bm-navigation-error")?.remove();
+        if (batch.next_offset != null) {
+          const next = h("button.menu-item.bm-next", {}, icon("more"),
+            h("span.label", { text: t("bookmarks.more") }));
+          next.addEventListener("click", () => show(id, batch.next_offset, nextTrail, next));
+          buttons.push(next);
+        }
+        if (more) {
+          const selected = more.classList.contains("selected");
+          const focused = document.activeElement === more;
+          more.replaceWith(...buttons);
+          if (selected) buttons[0]?.classList.add("selected");
+          if (focused) buttons[0]?.focus({ preventScroll: true });
+          if (selected || focused) buttons[0]?.scrollIntoView({ block: "nearest" });
+          reportSize();
+          return;
+        }
         // A rapid second Enter still addresses the old rows. Commit the
         // new path only when its folder and rows are ready together.
         trail = nextTrail;
-        draw(children);
+        draw(buttons);
       } catch (error) {
         if (current !== mine) return;
         if (!shown) throw error;
@@ -1286,7 +1306,7 @@ const views = {
         rows.push(back, h("div.menu-sep"));
       }
       if (children.length === 0) rows.push(h("div.empty", { text: t("bookmarks.folder_empty") }));
-      else rows.push(...children.map(row));
+      else rows.push(...children);
       mount(box, rows);
       if (shown) reportSize();
     };

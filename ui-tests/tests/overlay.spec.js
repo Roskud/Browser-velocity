@@ -813,17 +813,17 @@ test("a folder of bookmarks opens the folders inside it in place", async ({ page
   await expect(page.locator(".menu-item")).toHaveCount(3);
   await expect(page.locator(".menu-item img.favicon")).toHaveCount(1);
   await expect(page.locator(".menu-item .favicon.letter")).toHaveCount(1);
-  expect(await last("bookmarks.children")).toEqual({ id: 11 });
+  expect(await last("bookmarks.children")).toEqual({ id: 11, offset: 0 });
 
   // Into the folder and back.
   const sizes = await page.evaluate(() => window.__mock.count("overlay.resize"));
   await page.locator(".menu-item", { hasText: "Projects" }).click();
   await expect(page.locator(".bm-back")).toHaveText("Projects");
-  expect(await last("bookmarks.children")).toEqual({ id: 30 });
+  expect(await last("bookmarks.children")).toEqual({ id: 30, offset: 0 });
   await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
   await page.locator(".bm-back").click();
   await expect(page.locator(".bm-back")).toHaveCount(0);
-  expect(await last("bookmarks.children")).toEqual({ id: 11 });
+  expect(await last("bookmarks.children")).toEqual({ id: 11, offset: 0 });
   expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
 
   await page.locator(".menu-item", { hasText: "Tracker" }).click();
@@ -856,7 +856,7 @@ test("a folder of bookmarks can be driven with the keyboard, also once a folder 
   await expect(selected).toHaveText("Projects");
   // Into the folder: its rows are new, and the arrows start from the top.
   await page.keyboard.press("Enter");
-  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 30 });
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 30, offset: 0 });
   await expect(page.locator(".bm-back")).toHaveText("Projects");
   await expect(selected).toHaveCount(0);
   await page.keyboard.press("ArrowDown");
@@ -884,7 +884,7 @@ test("repeated Enter while loading a bookmark folder still leaves one step back"
       const message = JSON.parse(text);
       if (message.cmd !== "bookmarks.children" || message.args.id !== 30) return post(text);
       window.__folderReplies.push(() => window["__vb_" + message.t]({
-        id: message.id, ok: true, data: folderRows,
+        id: message.id, ok: true, data: { items: folderRows, next_offset: null, icons: {} },
       }));
     };
   }, folderRows);
@@ -905,7 +905,7 @@ test("repeated Enter while loading a bookmark folder still leaves one step back"
   await page.keyboard.press("Enter");
   await expect(page.locator(".bm-back")).toHaveCount(0);
   await expect(page.getByText("Projects", { exact: true })).toBeVisible();
-  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 11 });
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 11, offset: 0 });
   expect(errors).toEqual([]);
 });
 
@@ -2992,5 +2992,26 @@ test("country routes from different subscriptions have separate quick actions", 
   await expect(rows.first()).toContainText("26 ms");
   await rows.last().click();
   expect(await page.evaluate(()=>window.__mock.last("proxy.activate"))).toEqual({id:8,country:[2,"DE",101]});
+  expect(errors).toEqual([]);
+});
+
+test("bookmark menu loads the next batch without rebuilding visible rows", async ({ page }) => {
+  const items = Array.from({ length: 142 }, (_, i) => ({
+    id: i + 10, title: "Link " + i, url: "https://test.example/" + i, is_folder: false
+  }));
+  const errors = await openPopup(page, "bookmark_folder", { id: 1, skip: 5 }, { "bookmarks.children": items });
+  const links = page.locator(".bm-menu .menu-item:not(.bm-next)");
+  const more = page.locator(".bm-menu .bm-next");
+  await expect(links).toHaveCount(64);
+  await expect(links.first().locator(".label")).toHaveText("Link 5");
+  await links.first().evaluate((el) => { window.__firstLink = el; });
+  await more.click();
+  await expect(links).toHaveCount(128);
+  expect(await links.first().evaluate((el) => el === window.__firstLink)).toBe(true);
+  await more.click();
+  await expect(links).toHaveCount(137);
+  await expect(links.last().locator(".label")).toHaveText("Link 141");
+  await expect(more).toHaveCount(0);
+  expect(await page.evaluate(() => window.__mock.last("bookmarks.children"))).toEqual({ id: 1, offset: 133 });
   expect(errors).toEqual([]);
 });

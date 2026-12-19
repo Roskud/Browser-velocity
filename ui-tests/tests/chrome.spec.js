@@ -2632,3 +2632,19 @@ test("route chip distinguishes a server change from a cookie store change", asyn
   await expect(chip).not.toHaveAttribute("title", /changed/);
   expect(errors).toEqual([]);
 });
+
+test("the bounded toolbar snapshot keeps unseen bookmarks accessible", async ({ page }) => {
+  const errors = await open(page);
+  const state = structuredClone(snapshot);
+  state.bookmarks_bar = [{ id: 11, title: "First", url: "https://first.example/", host: "first.example", is_folder: false }];
+  state.bookmarks_rev = 812;
+  state.bookmarks_more = true;
+  await page.evaluate((value) => window.__mock.emit("state", value), state);
+  const more = page.locator("#bookmarks-bar .bm-more");
+  await expect(more).toBeVisible();
+  await more.click();
+  expect(await page.evaluate(() => window.__mock.last("overlay.open"))).toMatchObject({
+    kind: "bookmark_folder", data: { id: 1, skip: 1 }
+  });
+  expect(errors).toEqual([]);
+});

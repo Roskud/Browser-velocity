@@ -1233,19 +1233,12 @@ impl App {
             |conn| {
                 let invalid =
                     |e: bookmarks::BookmarkError| crate::storage::Error::Invalid(e.to_string());
-                let bar = bookmarks::children(conn, bookmarks::BAR_ID).map_err(invalid)?;
-                let other = bookmarks::children(conn, bookmarks::OTHER_ID).map_err(invalid)?;
-                let hosts: Vec<String> = bar
-                    .iter()
-                    .filter_map(|item| item.url.as_deref())
-                    .map(crate::navigation::host_of)
-                    .filter(|host| !host.is_empty())
-                    .collect();
-                let icons = crate::history::favicons_of(conn, &hosts)?;
-                Ok((bar, !other.is_empty(), icons))
+                let (bar, other) = bookmarks::view::toolbar(conn).map_err(invalid)?;
+                let icons = crate::history::favicons_of(conn, &bar.hosts())?;
+                Ok((bar, other, icons))
             },
             |app, result| {
-                let Ok((items, other, icons)) = result else {
+                let Ok((bar, other, icons)) = result else {
                     return;
                 };
                 for (host, data) in icons {
@@ -1253,11 +1246,11 @@ impl App {
                 }
                 let private_only = !app.windows.values().any(|win| !win.private);
                 if app.core.settings.may_prefetch_site_icons(private_only) {
-                    let missing_urls = items
+                    let missing_urls = bar
+                        .items
                         .iter()
-                        .filter_map(|item| item.url.as_ref())
-                        .filter(|url| app.core.favicon_for_url(url).is_none())
-                        .cloned()
+                        .filter(|item| app.core.favicon_for_host(&item.host).is_none())
+                        .filter_map(|item| item.url.clone())
                         .collect::<Vec<_>>();
                     app.core.prefetch_missing_favicons(missing_urls);
                 }
@@ -1265,15 +1258,8 @@ impl App {
                 app.core.bookmarks_loaded = true;
                 // The sites' icons go apart from the items (see
                 // `Core::bookmark_icons`).
-                app.core.bookmarks_bar = items
-                    .into_iter()
-                    .map(|item| {
-                        json!({
-                            "id": item.id, "title": item.title, "url": item.url,
-                            "is_folder": item.is_folder,
-                        })
-                    })
-                    .collect();
+                app.core.bookmarks_more = bar.next_offset.is_some();
+                app.core.bookmarks_bar = bar.items;
                 app.core.bookmarks_rev += 1;
                 let ids: Vec<WindowId> = app.windows.keys().copied().collect();
                 for id in ids {

@@ -210,7 +210,8 @@ pub struct Core {
     /// (bounded so each missing bookmark/shortcut host is tried at most once).
     favicon_probed: std::collections::HashSet<String>,
     /// Cached children of the bookmarks bar.
-    pub bookmarks_bar: Vec<Value>,
+    pub bookmarks_bar: Vec<crate::bookmarks::view::MenuItem>,
+    pub bookmarks_more: bool,
     /// Counts changes of the bookmarks bar - its items or their sites'
     /// icons: the toolbar is sent the bar (and the icons, apart from the
     /// items) only when it changed, not with every state.
@@ -431,6 +432,7 @@ impl Core {
             favicon_order: VecDeque::new(),
             favicon_probed: std::collections::HashSet::new(),
             bookmarks_bar: Vec::new(),
+            bookmarks_more: false,
             bookmarks_rev: 0,
             bookmarks_loaded: false,
             bookmarks_other: false,
@@ -885,11 +887,10 @@ impl Core {
         // A site on the bookmarks bar has a new icon: the bar is sent again,
         // by every window that shows it (see `BrowserWindow::flush`).
         let bar_changed = changed
-            && self.bookmarks_bar.iter().any(|item| {
-                item["url"].as_str().is_some_and(|url| {
-                    crate::history::favicon_hosts_match(&crate::navigation::host_of(url), host)
-                })
-            });
+            && self
+                .bookmarks_bar
+                .iter()
+                .any(|item| crate::history::favicon_hosts_match(&item.host, host));
         if bar_changed {
             self.bookmarks_rev += 1;
         }
@@ -930,16 +931,14 @@ impl Core {
 
     /// The icons of the sites on the bookmarks bar, by host.
     pub fn bookmark_icons(&self) -> Value {
-        let icons: serde_json::Map<String, Value> = self
-            .bookmarks_bar
-            .iter()
-            .filter_map(|item| item["url"].as_str())
-            .filter_map(|url| {
-                let host = crate::navigation::host_of(url);
-                let icon = self.favicon_for_host(&host)?.clone();
-                Some((host, Value::String(icon)))
-            })
-            .collect();
+        let mut icons = serde_json::Map::new();
+        for item in &self.bookmarks_bar {
+            if !icons.contains_key(&item.host) {
+                if let Some(icon) = self.favicon_for_host(&item.host) {
+                    icons.insert(item.host.clone(), Value::String(icon.clone()));
+                }
+            }
+        }
         Value::Object(icons)
     }
 

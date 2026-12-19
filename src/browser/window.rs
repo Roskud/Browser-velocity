@@ -859,6 +859,7 @@ impl BrowserWindow {
         if self.chrome_bookmarks_rev != Some(core.bookmarks_rev) {
             self.chrome_bookmarks_rev = Some(core.bookmarks_rev);
             snapshot["bookmarks_bar"] = json!(core.bookmarks_bar);
+            snapshot["bookmarks_more"] = json!(core.bookmarks_more);
             snapshot["bookmarks_other"] = json!(core.bookmarks_other);
             snapshot["bookmark_icons"] = core.bookmark_icons();
             snapshot["bookmarks_rev"] = json!(core.bookmarks_rev);

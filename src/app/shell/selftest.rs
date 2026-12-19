@@ -2105,9 +2105,9 @@ fn step_upgrade_bookmark(test: &mut SelfTest, app: &mut App, _first: bool) -> Po
         return Poll::Pending;
     }
     if !bar.iter().any(|item| {
-        item["title"] == "Imported bar"
-            && item["url"] == "https://import-bar.velocity-selftest.invalid/"
-            && item["is_folder"] == false
+        item.title == "Imported bar"
+            && item.url.as_deref() == Some("https://import-bar.velocity-selftest.invalid/")
+            && !item.is_folder
     }) {
         return Poll::Fail("previous release's bookmark missing or changed".into());
     }
@@ -4087,8 +4087,8 @@ fn step_bookmark_bar(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     let on_bar = core
         .bookmarks_bar
         .iter()
-        .find(|item| item["url"] == url.as_str())
-        .and_then(|item| item["id"].as_i64());
+        .find(|item| item.url.as_deref() == Some(url.as_str()))
+        .map(|item| item.id);
     let shown = win.chrome_bookmarks();
     test.progress = Some(format!(
         "phase {}: bookmark of {url} on the bar: {}; the toolbar shows {shown} bookmark(s); popup: {:?}, asked {} time(s)",
@@ -4275,8 +4275,11 @@ fn step_import(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             Err(err) => Poll::Fail(format!("the search could not start: {}", err.message)),
         };
     }
-    let on_bar =
-        |core: &super::Core, url: &str| core.bookmarks_bar.iter().any(|item| item["url"] == url);
+    let on_bar = |core: &super::Core, url: &str| {
+        core.bookmarks_bar
+            .iter()
+            .any(|item| item.url.as_deref() == Some(url))
+    };
     let shown = win.chrome_bookmarks();
     test.progress = Some(format!(
         "phase {}; bookmarks on the bar: {}, shown by the toolbar: {shown}; an import is running: {}",

@@ -1139,11 +1139,12 @@ const OTHER_FOLDER = 2;
 // The bookmarks bar as the host last sent it: it comes with a state only
 // when it changed, and its sites' icons come apart from its items, by host
 // (most of a state's weight was the bar with an icon in every item).
-const bar = { items: [], other: false, icons: {}, rev: -1 };
+const bar = { items: [], more: false, other: false, icons: {}, rev: -1 };
 
 function takeBookmarks(snapshot) {
   if (!snapshot || !("bookmarks_bar" in snapshot)) return;
   bar.items = Array.isArray(snapshot.bookmarks_bar) ? snapshot.bookmarks_bar : [];
+  bar.more = !!snapshot.bookmarks_more;
   bar.other = !!snapshot.bookmarks_other;
   const icons = snapshot.bookmark_icons;
   bar.icons = icons && typeof icons === "object" ? icons : {};
@@ -1166,7 +1167,7 @@ function bookmarkButton(item) {
   const button = h(
     "button.bm-item",
     { title: item.url ? `${item.title}\n${item.url}` : item.title },
-    item.is_folder ? icon("folder") : favicon(item.url ? bar.icons[hostOf(item.url)] : null, item.title || item.url),
+    item.is_folder ? icon("folder") : favicon(item.url ? bar.icons[item.host ?? hostOf(item.url)] : null, item.title || item.url),
     h("span.label", { text: item.title || item.url || "" })
   );
   button.addEventListener("click", (event) => {
@@ -1215,7 +1216,7 @@ function renderBookmarks() {
     : null;
   if (rest) rest.addEventListener("click", () => openPopup("bookmark_folder", rest, "end", { id: OTHER_FOLDER }));
   const list = h("div.bm-list", items.slice(0, BAR_BUTTONS).map(bookmarkButton));
-  list.dataset.total = String(items.length);
+  list.dataset.beyond = String(bar.more || items.length > BAR_BUTTONS);
   mount(els.bookmarks, list, more, rest);
   fitBookmarks();
 }
@@ -1228,7 +1229,7 @@ function fitBookmarks() {
   if (!list || !more) return;
   const items = Array.from(list.children);
   // Bookmarks beyond those given a button are behind the chevron in any case.
-  const beyond = (Number(list.dataset.total) || items.length) > items.length;
+  const beyond = list.dataset.beyond === "true";
   for (const item of items) item.classList.remove("hidden");
   more.classList.add("hidden");
   if (!beyond && list.scrollWidth <= list.clientWidth) return;
