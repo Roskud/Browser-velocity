@@ -1844,6 +1844,15 @@ function receiveState(snapshot, baseline = false) {
       return;
     }
     const { tab_changes: changes, tab_order: order } = snapshot;
+    // Rust addresses flag-only patches against the preceding revision. Validate
+    // identity before using cached text, including when tab_order is changing.
+    for (let i = 0; i < changes.length; i++) {
+      const edit = changes[i];
+      if (!edit.flags) continue;
+      const previous = state.tabs[edit.at];
+      if (!previous || previous.id !== edit.id) return requestSnapshot();
+      changes[i] = { ...previous, ...edit.flags };
+    }
     const shellChanged = snapshot.active !== state.active ||
       snapshot.window.fullscreen !== state.window.fullscreen ||
       snapshot.window.maximized !== state.window.maximized;

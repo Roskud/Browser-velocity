@@ -49,13 +49,6 @@ impl Row {
             flags: tab.into(),
         }
     }
-
-    fn matches(&self, tab: &Tab) -> bool {
-        self.flags == Flags::from(tab)
-            && self.title == tab.title
-            && self.url == tab.url
-            && self.context == tab.context
-    }
 }
 
 #[derive(Default, Debug)]
@@ -83,11 +76,21 @@ impl ToolbarTabs {
 
         let mut reordered = rows.len() != tabs.len();
         let mut changes = Vec::new();
+        let mut partial = false;
         for (position, tab) in tabs.iter().enumerate() {
             if let Some(row) = rows.get_mut(&tab.id) {
-                reordered |= row.position != position;
+                let at = row.position;
+                reordered |= at != position;
                 row.position = position;
-                if row.matches(tab) {
+                if row.title == tab.title && row.url == tab.url && row.context == tab.context {
+                    let flags = Flags::from(tab);
+                    if row.flags != flags {
+                        // Index the previous revision, even if this message also reorders tabs.
+                        // Keep the text allocations in the cache and off the IPC channel.
+                        row.flags = flags;
+                        changes.push(json!({"id":tab.id, "at":at, "flags":row.flags}));
+                        partial = true;
+                    }
                     continue;
                 }
             } else {
@@ -102,7 +105,7 @@ impl ToolbarTabs {
         }
         // If every tab changed (often a single open tab), the original
         // array already carries the order and is smaller than a patch.
-        if changes.len() == tabs.len() {
+        if !partial && changes.len() == tabs.len() {
             snapshot["tabs"] = Value::Array(changes);
         } else {
             if reordered {
@@ -130,7 +133,7 @@ mod tests {
         let mut tabs = [Tab::new(1, "https://example.com/"), Tab::new(2, "b")];
         tabs[0].favicon = Some("large image".into());
         let first = update(&mut cache, &tabs);
-        let row = &first["tabs"][0];
+        let mut row = first["tabs"][0].clone();
         assert_eq!(row.as_object().unwrap().len(), 9);
         assert!(row.get("favicon").is_none());
         tabs[0].blocked += 1;
@@ -141,7 +144,15 @@ mod tests {
                 tabs[0].$field = $value;
                 let delta = update(&mut cache, &tabs);
                 let full = update(&mut ToolbarTabs::default(), &tabs);
-                assert_eq!(delta, json!({"tab_changes":[full["tabs"][0]]}));
+
+                if let Some(flags) = delta["tab_changes"][0].get("flags") {
+                    assert_eq!(delta, json!({"tab_changes":[{"id":1, "at":0, "flags":Flags::from(&tabs[0])}]}));
+                    row.as_object_mut().unwrap().extend(flags.as_object().unwrap().clone());
+                } else {
+                    assert_eq!(delta, json!({"tab_changes":[full["tabs"][0]]}));
+                    row = delta["tab_changes"][0].clone();
+                }
+                assert_eq!(row, full["tabs"][0]);
             }};
         }
         edit!(title, "Title".into());
@@ -152,6 +163,30 @@ mod tests {
         edit!(audible, true);
         edit!(muted, true);
         edit!(state, TabState::Sleeping);
+    }
+
+    #[test]
+    fn flag_changes_use_previous_positions_without_resending_text() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs = [Tab::new(1, "https://example.com/"), Tab::new(2, "b")];
+        tabs[0].title = "x".repeat(4096);
+        update(&mut cache, &tabs);
+        tabs.swap(0, 1);
+        tabs[1].loading = true;
+        tabs[0].muted = true;
+        let delta = update(&mut cache, &tabs);
+        assert_eq!(delta["tab_order"], json!([2, 1]));
+        assert_eq!(
+            delta["tab_changes"][1],
+            json!({"id":1,"at":0,"flags":Flags::from(&tabs[1])})
+        );
+        assert_eq!(
+            delta["tab_changes"][0],
+            json!({"id":2,"at":1,"flags":Flags::from(&tabs[0])})
+        );
+        assert_eq!(update(&mut cache, &tabs), json!({"tab_changes":[]}));
+        tabs[1].loading = false;
+        assert_eq!(update(&mut cache, &tabs)["tab_changes"][0]["at"], 1);
     }
 
     #[test]

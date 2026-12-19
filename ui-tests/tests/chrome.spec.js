@@ -2472,6 +2472,26 @@ test("the toolbar applies incremental tab updates, selection and order without r
   expect(errors).toEqual([]);
 });
 
+test("compact toolbar flags preserve titles and identity across reorder and resume", async ({ page }) => {
+  const errors = await open(page, { "chrome.ready": { ...snapshot, rev: 1 } });
+  const { tabs, ...base } = snapshot;
+  const flags = { loading: true, audible: true, muted: false, state: "live", pinned: false };
+  const push = (change) => page.evaluate(s => window.__mock.emit("state", s), { ...base, ...change });
+  await push({ rev: 2, tab_changes: [{ id: 1, at: 0, flags }], tab_order: [2, 1, 3, 4] });
+  const second = page.locator(".tab").nth(1);
+  await expect(second).toHaveAttribute("aria-label", tabs[0].title);
+  await expect(second.locator(".spinner")).toHaveCount(1);
+  await expect(second.locator(".tab-audio")).toBeVisible();
+  await push({ rev: 3, tab_changes: [{ id: 1, at: 1, flags: { ...flags, loading: false, state: "sleeping" } }] });
+  await expect(second).toHaveClass(/sleeping/);
+  await expect(second.locator(".spinner")).toHaveCount(0);
+  await expect(second).toHaveAttribute("aria-label", tabs[0].title);
+  expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(1);
+  await push({ rev: 4, tab_changes: [{ id: 1, at: 0, flags }] });
+  expect(await page.evaluate(() => window.__mock.count("chrome.ready"))).toBe(2);
+  expect(errors).toEqual([]);
+});
+
 test("metadata-only deltas do not read 128 tab bounds, but pin changes still do", async ({ page }) => {
   const errors = collectErrors(page);
   await page.emulateMedia({ reducedMotion: "reduce" });
