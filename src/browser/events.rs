@@ -2745,7 +2745,11 @@ impl BrowserWindow {
         if !self.find.open {
             return;
         }
-        self.find.text = text.to_string();
+        if self.find.text != text {
+            self.find.counted = false;
+            self.find.text = text.to_string();
+            self.mark_dirty();
+        }
         let Some(view) = self.active_view() else {
             return;
         };

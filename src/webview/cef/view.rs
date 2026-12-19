@@ -559,6 +559,7 @@ struct Shared {
     devtools_observer: RefCell<Option<Registration>>,
     next_waiting: Cell<u64>,
     next_eval: Cell<i32>,
+    find_serial: Cell<u64>,
     browser: RefCell<Option<Browser>>,
     /// CEF still uses its platform delegate after OnAfterCreated returns.
     /// Commands that can tear it down wait for the next UI task.
@@ -800,6 +801,9 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
+            if frame.as_deref().is_some_and(|frame| frame.is_main() == 1) {
+                self.shared.find_serial.set(self.shared.find_serial.get().wrapping_add(1));
+            }
             // What the filter lists hide of this site's pages, in every
             // frame, as its document starts.
             if let Some(frame) = frame.as_deref().filter(|_| self.shared.owner.net.filter_enabled()) {
@@ -2125,6 +2129,7 @@ impl ContentView {
             owner,
             evals: RefCell::default(),
             next_eval: Cell::new(1),
+            find_serial: Cell::new(0),
             waiting: RefCell::default(),
             downloads: RefCell::default(),
             download_targets: RefCell::default(),
@@ -2650,7 +2655,13 @@ impl ContentView {
     fn run_find(&self, command: serde_json::Value) {
         let script = format!("({})({command})", include_str!("find.js").trim_end());
         let shared = self.shared.clone();
+        let serial = shared.find_serial.get().wrapping_add(1);
+        shared.find_serial.set(serial);
+        let stopping = command["stop"] == true;
         self.eval_with_result(&script, move |json| {
+            if stopping || shared.find_serial.get() != serial {
+                return;
+            }
             let answer: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
             let number = |key: &str| answer[key].as_i64().unwrap_or(0) as i32;
             shared.send(ViewEvent::FindResult {

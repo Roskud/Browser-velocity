@@ -1268,8 +1268,11 @@ function cancelFind() {
   findTimer = undefined;
 }
 
-function queueFind() {
+function queueFind(event) {
   cancelFind();
+  els.findCount.textContent = "";
+  els.findCount.classList.remove("none");
+  if (event?.isComposing) return;
   findTimer = setTimeout(() => {
     findTimer = undefined;
     if (findOpen) send("find.start", { text: els.findInput.value });
@@ -1301,7 +1304,7 @@ function renderFind() {
     cancelFind();
     return;
   }
-  const hasText = els.findInput.value.length > 0;
+  const hasText = els.findInput.value.length > 0 && els.findInput.value === find.text;
   els.findCount.classList.toggle("none", hasText && find.matches === 0 && find.counted);
   els.findCount.textContent = !hasText || !find.counted ? "" : `${find.active}/${find.matches}`;
 }
@@ -1796,7 +1799,10 @@ function wire() {
 
   // Find bar.
   els.findInput.addEventListener("input", queueFind);
+  els.findInput.addEventListener("compositionstart", cancelFind);
+  els.findInput.addEventListener("compositionend", queueFind);
   els.findInput.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
     if (event.key === "Enter") {
       event.preventDefault();
       findCommand(event.shiftKey ? "find.prev" : "find.next");

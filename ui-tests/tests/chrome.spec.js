@@ -2715,3 +2715,17 @@ test("rapid extension clicks produce one pending action and recover with the men
   expect(await page.evaluate(() => window.__mock.count("overlay.open"))).toBe(1);
   expect(errors).toEqual([]);
 });
+
+test("find hides obsolete counts and ignores IME confirmation keys", async ({ page }) => {
+  await open(page);
+  const old = { ...snapshot, find: { open: true, text: "rust", matches: 4, active: 3, counted: true } };
+  await page.evaluate(state => window.__mock.emit("state", state), old);
+  const input = page.locator("#find-input");
+  await expect(page.locator("#find-count")).toHaveText("3/4");
+  await input.fill("new");
+  await page.evaluate(state => window.__mock.emit("state", state), old);
+  await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+  await input.dispatchEvent("keydown", { key: "Escape", isComposing: true });
+  expect(await page.evaluate(() => window.__mock.count("find.next") + window.__mock.count("find.stop"))).toBe(0);
+  expect(await page.locator("#find-count").textContent()).toBe("");
+});

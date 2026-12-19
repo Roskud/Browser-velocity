@@ -8,6 +8,7 @@
   const supported = typeof CSS !== "undefined" && CSS.highlights && typeof Highlight === "function";
 
   function clear() {
+    state.observer?.disconnect();
     if (supported) {
       CSS.highlights.delete("velocity-find");
       CSS.highlights.delete("velocity-find-active");
@@ -31,60 +32,97 @@
     host.appendChild(sheet);
   }
 
-  function visible(node) {
-    const element = node.parentElement;
-    if (!element) return false;
-    const tag = element.tagName;
-    if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") return false;
-    return element.getClientRects().length > 0;
-  }
+  // Search a run of inline text as one string. Keep DOM offsets, including
+  // when case-insensitive matching follows a character such as İ. Never
+  // lowercase a copy and use the expanded string's indices in the original.
+  function searchRoot(root, pattern, roots) {
+    roots.push(root);
+    let parts = [];
+    let length = 0;
+    function flush() {
+      if (!parts.length) return;
+      const data = parts.map(p => p.node.data).join("");
+      pattern.lastIndex = 0;
+      let first = 0;
+      for (let match; (match = pattern.exec(data)) && state.ranges.length < 10000;) {
+        const at = match.index;
+        const start = Math.min(at, data.length);
+        const end = Math.min(start + match[0].length, data.length);
+        while (parts[first].end <= start) first++;
+        let last = first;
+        while (parts[last].end < end) last++;
+        const range = document.createRange();
+        range.setStart(parts[first].node, start - parts[first].start);
+        range.setEnd(parts[last].node, end - parts[last].start);
+        state.ranges.push(range);
+        first = last;
+      }
+      parts = [];
+      length = 0;
+    }
 
-  function searchRoot(root, needle, rawLen) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.nodeType === Node.ELEMENT_NODE) {
-        if (node.shadowRoot) {
-          if (searchRoot(node.shadowRoot, needle, rawLen)) return true;
+    // Visit elements in document order, flushing both on entry and exit
+    // of a block. An explicit stack also handles deeply nested pages.
+    const stack = [{ node: root.firstChild, boundary: false, visible: true }];
+    while (stack.length && state.ranges.length < 10000) {
+      const frame = stack[stack.length - 1];
+      const node = frame.node;
+      if (!node) {
+        if (frame.boundary) flush();
+        stack.pop();
+        continue;
+      }
+      frame.node = node.nextSibling;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (node.length && frame.visible) {
+          parts.push({ node, start: length, end: length + node.length });
+          length += node.length;
         }
         continue;
       }
-      if (!visible(node)) continue;
-      const data = node.data;
-      const haystack = data.toLocaleLowerCase();
-      let at = haystack.indexOf(needle);
-      while (at !== -1) {
-        // Locale case-folding (e.g. Turkish İ) can shift indices past data.length.
-        const start = Math.min(at, data.length);
-        const end = Math.min(start + rawLen, data.length);
-        if (end > start) {
-          try {
-            const range = document.createRange();
-            range.setStart(node, start);
-            range.setEnd(node, end);
-            state.ranges.push(range);
-            if (root !== document.body && root.nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-              ensureStyle(root);
-            }
-          } catch (_) {}
-        }
-        if (state.ranges.length >= 10000) return true;
-        at = haystack.indexOf(needle, at + Math.max(needle.length, 1));
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(node.tagName)) continue;
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.contentVisibility === "hidden") continue;
+      const visible = style.visibility === "visible";
+      const shadow = node.shadowRoot;
+      const boundary = !!shadow || !visible || ["BR", "HR", "IMG", "INPUT", "IFRAME"].includes(node.tagName)
+        || (style.display !== "inline" && style.display !== "contents");
+      if (boundary) flush();
+      if (shadow) {
+        roots.push(shadow);
+        stack.push({ node: shadow.firstChild, boundary: true, visible });
       }
+      if (node.firstChild) stack.push({ node: node.firstChild, boundary, visible });
     }
-    return false;
+    flush();
   }
 
   function search(text) {
     clear();
     state.text = text;
+    state.stale = false;
     if (!text || !document.body) return;
-    const needle = text.toLocaleLowerCase();
-    searchRoot(document.body, needle, text.length);
+    const roots = [];
+    const pattern = new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+    searchRoot(document.body, pattern, roots);
+    if (supported && state.ranges.length) {
+      for (const root of new Set(state.ranges.map(r => r.startContainer.getRootNode()))) ensureStyle(root);
+    }
+    // SPA results can arrive after a zero-match search. Invalidate once
+    // and defer the next scan to the user's next command, never on a timer.
+    state.observer = new MutationObserver(() => {
+      state.stale = true;
+      state.observer.disconnect();
+    });
+    for (const root of roots) state.observer.observe(root, {
+      subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ["hidden", "style", "class"],
+    });
   }
 
   function show() {
     if (!supported || state.ranges.length === 0) return;
-    ensureStyle(document);
     const others = state.ranges.filter((_, i) => i !== state.active);
     CSS.highlights.set("velocity-find", new Highlight(...others));
     const active = state.ranges[state.active];
@@ -99,16 +137,18 @@
     clear();
     return { matches: 0, active: 0 };
   }
-  const stale =
-    state.ranges.length > 0 &&
-    state.active >= 0 &&
-    state.ranges[state.active] &&
-    state.ranges[state.active].startContainer &&
-    !state.ranges[state.active].startContainer.isConnected;
-  const fresh = command.text !== state.text || !command.next || stale;
-  if (fresh) {
+  const previous = state.ranges[state.active];
+  const advance = command.text === state.text && command.next;
+  if (!advance || (previous && !previous.startContainer.isConnected) || state.stale
+      || state.observer?.takeRecords().length) {
     search(command.text);
-    state.active = state.ranges.length ? (command.backwards ? state.ranges.length - 1 : 0) : -1;
+    // Preserve Next/Previous when unrelated content (e.g. a clock) changed.
+    state.active = advance && previous ? state.ranges.findIndex(range =>
+      range.startContainer === previous.startContainer && range.startOffset === previous.startOffset
+    ) : -1;
+  }
+  if (state.ranges.length && state.active < 0) {
+    state.active = command.backwards ? state.ranges.length - 1 : 0;
   } else if (state.ranges.length) {
     const step = command.backwards ? -1 : 1;
     state.active = (state.active + step + state.ranges.length) % state.ranges.length;
