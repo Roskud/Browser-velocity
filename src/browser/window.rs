@@ -617,6 +617,7 @@ impl BrowserWindow {
             InitialTabs::Restore(saved) => {
                 this.strip =
                     crate::tabs::session::restore_window_with_volumes(saved, &core.site_volume);
+                this.fill_cached_tab_icons(core);
                 match this.strip.active_id() {
                     Some(active) => this.activate_tab(core, active),
                     None => {
@@ -865,6 +866,18 @@ impl BrowserWindow {
             snapshot["bookmarks_rev"] = json!(core.bookmarks_rev);
         }
         snapshot
+    }
+
+    pub(crate) fn fill_cached_tab_icons(&mut self, core: &Core) {
+        if !self.private
+            && !core.favicons.is_empty()
+            && self
+                .strip
+                .fill_missing_favicons(|url| core.favicon_for_url(url).cloned())
+        {
+            // Rebuild once on warmup so existing rows also receive the images.
+            self.chrome_tabs = ToolbarTabs::default();
+        }
     }
 
     /// A new or recovering toolbar needs a complete baseline for both lists.

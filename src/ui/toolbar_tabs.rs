@@ -56,19 +56,46 @@ pub struct ToolbarTabs {
     rows: Option<HashMap<TabId, Row>>,
 }
 
+// Group only the images needed for initial or newly inserted rows. A
+// hundred restored tabs on one site need just one image on the wire.
+#[derive(Default)]
+struct Icons<'a>(HashMap<&'a str, Vec<TabId>>);
+
+impl<'a> Icons<'a> {
+    fn add(&mut self, tab: &'a Tab) {
+        if let Some(data) = tab.favicon.as_deref() {
+            self.0.entry(data).or_default().push(tab.id);
+        }
+    }
+
+    fn write(self, snapshot: &mut Value) {
+        if !self.0.is_empty() {
+            snapshot["tab_icons"] = Value::Array(
+                self.0
+                    .into_iter()
+                    .map(|(data, ids)| json!({"data":data, "ids":ids}))
+                    .collect(),
+            );
+        }
+    }
+}
+
 impl ToolbarTabs {
     /// A new document (or one recovering a missed revision) always starts
     /// with a complete array. Later revisions carry edits and, only when
     /// membership or order changed, the definitive sequence of IDs.
     pub fn write(&mut self, tabs: &[Tab], snapshot: &mut Value) {
+        let mut icons = Icons::default();
         let Some(rows) = self.rows.as_mut() else {
             let mut rows = HashMap::with_capacity(tabs.len());
             let mut full = Vec::with_capacity(tabs.len());
             for (position, tab) in tabs.iter().enumerate() {
                 let row = Row::new(position, tab);
+                icons.add(tab);
                 full.push(json!(row));
                 rows.insert(tab.id, row);
             }
+            icons.write(snapshot);
             self.rows = Some(rows);
             snapshot["tabs"] = Value::Array(full);
             return;
@@ -94,12 +121,14 @@ impl ToolbarTabs {
                     continue;
                 }
             } else {
+                icons.add(tab);
                 reordered = true;
             }
             let row = Row::new(position, tab);
             changes.push(json!(row));
             rows.insert(tab.id, row);
         }
+        icons.write(snapshot);
         if reordered {
             rows.retain(|id, row| tabs.get(row.position).is_some_and(|tab| tab.id == *id));
         }
@@ -125,6 +154,34 @@ mod tests {
         let mut state = json!({});
         cache.write(tabs, &mut state);
         state
+    }
+
+    #[test]
+    fn cached_icons_follow_new_tabs_once_per_image() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs: Vec<_> = (1..=100)
+            .map(|id| {
+                let mut tab = Tab::new(id, "https://example.com");
+                tab.favicon = Some("shared image".into());
+                tab
+            })
+            .collect();
+        let first = update(&mut cache, &tabs);
+        assert_eq!(
+            first["tab_icons"][0]["ids"],
+            json!((1..=100).collect::<Vec<_>>())
+        );
+        assert_eq!(first.to_string().matches("shared image").count(), 1);
+        tabs.swap(0, 3);
+        tabs[0].loading = true;
+        assert!(update(&mut cache, &tabs).get("tab_icons").is_none());
+        let mut added = Tab::new(101, "https://example.com");
+        added.favicon = Some("shared image".into());
+        tabs.push(added);
+        assert_eq!(
+            update(&mut cache, &tabs)["tab_icons"],
+            json!([{"ids":[101], "data":"shared image"}])
+        );
     }
 
     #[test]

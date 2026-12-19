@@ -176,6 +176,7 @@ impl Core {
                     // The bookmarks bar shows them too.
                     app.core.bookmarks_rev += 1;
                     for win in app.windows.values_mut() {
+                        win.fill_cached_tab_icons(&app.core);
                         win.mark_dirty();
                     }
                 }

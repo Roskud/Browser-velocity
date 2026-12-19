@@ -216,6 +216,24 @@ impl TabStrip {
         self.tabs.is_empty()
     }
 
+    /// The disk cache may arrive after session restore. Never replace an
+    /// image that the live page has already supplied.
+    pub fn fill_missing_favicons(
+        &mut self,
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.favicon.is_none()
+                && (tab.url.starts_with("https://") || tab.url.starts_with("http://"))
+            {
+                tab.favicon = lookup(&tab.url);
+                changed |= tab.favicon.is_some();
+            }
+        }
+        changed
+    }
+
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
@@ -545,6 +563,30 @@ pub fn is_restorable(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_cache_only_fills_missing_web_icons() {
+        let mut strip = TabStrip::new();
+        for url in [
+            "https://first.example",
+            "https://second.example",
+            "velocity://newtab",
+        ] {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, url);
+            if url.contains("first") {
+                tab.favicon = Some("live".into());
+            }
+            strip.insert(tab, InsertAt::End, false);
+        }
+        assert!(strip.fill_missing_favicons(|url| {
+            assert_eq!(url, "https://second.example");
+            Some("disk".into())
+        }));
+        assert!(!strip.fill_missing_favicons(|_| unreachable!()));
+        assert_eq!(strip.tabs()[0].favicon.as_deref(), Some("live"));
+        assert_eq!(strip.tabs()[1].favicon.as_deref(), Some("disk"));
+        assert_eq!(strip.tabs()[2].favicon, None);
+    }
 
     #[test]
     fn duplicates_are_the_repeats_of_a_page_the_tab_in_front_and_pinned_ones_stay() {

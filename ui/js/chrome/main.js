@@ -1927,6 +1927,11 @@ function receiveState(snapshot, baseline = false) {
       updateStrip = shellChanged;
     }
   }
+  // Accept images only after validating the revision and the tab patch.
+  for (const { ids, data } of snapshot.tab_icons || []) {
+    for (const id of ids) favicons.set(id, data);
+  }
+  delete snapshot.tab_icons;
   takeBookmarks(snapshot);
   state = snapshot;
   render(updateStrip, changedTabs);

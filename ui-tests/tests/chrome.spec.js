@@ -705,6 +705,24 @@ test("with a native window frame, that same empty space is left to the OS: no dr
   expect(errors).toEqual([]);
 });
 
+test("restored and newly inserted tabs share cached icons and ignore stale revisions", async ({ page }) => {
+  const data = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  const errors = await open(page, { "chrome.ready": { ...snapshot, rev: 1, tab_icons: [{ ids: [1, 2], data }] } });
+  const image = i => page.locator(".tab").nth(i).locator("img.favicon");
+  await expect(image(0)).toHaveAttribute("src", data);
+  await expect(image(1)).toHaveAttribute("src", data);
+  const { tabs, ...base } = snapshot;
+  const push = change => page.evaluate(s => window.__mock.emit("state", s), { ...base, ...change });
+  await push({ rev: 2, tab_changes: [{ ...tabs[1], id: 8 }], tab_order: [8, 1, 2, 3, 4], tab_icons: [{ ids: [8], data }] });
+  await expect(image(0)).toHaveAttribute("src", data);
+  await push({ rev: 2, tabs, tab_icons: [{ ids: [8], data: "wrong" }] });
+  await push({ rev: 3, tab_changes: [{ ...tabs[1], id: 8, title: "Changed" }] });
+  await expect(image(0)).toHaveAttribute("src", data);
+  await push({ rev: 4, tabs, tab_icons: [{ ids: [1], data: "https://tracker.example/icon" }] });
+  await expect(image(0)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("favicons arrive separately and are shown as data images only", async ({ page }) => {
   await open(page);
   const pixel =

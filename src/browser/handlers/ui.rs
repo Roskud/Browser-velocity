@@ -89,17 +89,6 @@ pub fn handle(
             core.metrics.mark("chrome_ready");
             win.forget_toolbar_state();
             let mut snapshot = win.next_snapshot(core);
-            let favicons: serde_json::Map<String, Value> = win
-                .strip
-                .tabs()
-                .iter()
-                .filter_map(|tab| {
-                    tab.favicon
-                        .clone()
-                        .map(|data| (tab.id.to_string(), Value::String(data)))
-                })
-                .collect();
-            snapshot["favicons"] = Value::Object(favicons);
             // The icons of the extensions on the toolbar travel apart from
             // the state, which is sent often.
             snapshot["extension_icons"] =
