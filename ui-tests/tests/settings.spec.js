@@ -914,3 +914,24 @@ for (const [code, reason] of [
     await expect.poll(() => count(page, "update.install")).toBe(2);
   });
 }
+
+test("a delayed startup update status cannot erase a newer manual check", async ({ page }) => {
+  const stale = { current: "0.1.10", newer: false, error: "update_network" };
+  const newer = { current: "0.1.10", latest: "0.1.11", newer: true, installable: true };
+  await open(page, { "update.state": stale, "update.check": newer }, { section: "about" });
+  await page.evaluate(() => {
+    const post = window.ipc.postMessage;
+    window.ipc.postMessage = (text) => {
+      if (JSON.parse(text).cmd === "update.state") window.releaseOld = () => post(text);
+      else post(text);
+    };
+    window.__mock.emit("update.changed", null);
+  });
+  await page.locator('[data-action="check-update"]').click();
+  const install = page.locator('[data-action="install-update"]');
+  await expect(install).toBeVisible();
+  await page.evaluate(() => window.releaseOld());
+  await expect.poll(() => count(page, "update.state")).toBe(2);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(install).toBeVisible();
+});

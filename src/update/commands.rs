@@ -9,7 +9,7 @@ use super::{
     UpdateError, UpdateStatus,
 };
 use crate::{
-    app::shell::{state::Responder, App, Core, UserEvent},
+    app::shell::{state::Responder, Core, UserEvent},
     browser::{handlers::Handled, window::BrowserWindow},
     downloads,
     ui::ipc::CmdError,
@@ -22,9 +22,12 @@ fn error(code: &str, message: impl std::fmt::Display) -> CmdError {
 // Shared by every settings page in this process, independent of profile or window.
 static INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Starts a check for a newer version. `then` runs on the UI thread with the
-/// result, after it has been stored on the core.
-pub fn begin_check(core: &mut Core, then: impl FnOnce(&mut App, UpdateStatus) + Send + 'static) {
+/// A manual check joins an ongoing download, including the startup check.
+pub fn begin_check(core: &mut Core, reply: Option<Responder>) {
+    let automatic = reply.is_none();
+    if !super::start_check(&mut core.update_waiters, reply) {
+        return;
+    }
     let events = core.events.clone();
     core.proxy.download(
         super::latest_release_url(),
@@ -42,7 +45,15 @@ pub fn begin_check(core: &mut Core, then: impl FnOnce(&mut App, UpdateStatus) + 
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                 app.core.update_last = Some(status.clone());
                 app.core.update_checked = true;
-                then(app, status);
+                if automatic && status.newer && app.core.settings.update_notifications_enabled {
+                    app.raise_update_notice(&status);
+                }
+                for win in app.windows.values() {
+                    win.broadcast_page_event("update.changed", &Value::Null);
+                }
+                for reply in app.core.update_waiters.take().unwrap_or_default() {
+                    reply.send(Ok(serde_json::to_value(&status).unwrap_or(Value::Null)));
+                }
             })));
         },
     );
@@ -67,9 +78,7 @@ pub fn handle(
         }
         // Ask GitHub now; the answer goes back when it arrives.
         "update.check" => {
-            begin_check(core, move |_app, status| {
-                responder.send(Ok(serde_json::to_value(status).unwrap_or(Value::Null)));
-            });
+            begin_check(core, Some(responder));
             None
         }
         // Fetch only the files that changed (see `update::delta`) and

@@ -2009,16 +2009,20 @@ async function refreshDefaultBrowser() {
 const updater = { status: null, checking: false, installing: false, failure: null, failed: "" };
 let appInfo = null;
 
+let updateRead = 0;
 async function loadUpdate() {
+  const read = ++updateRead;
   try {
-    updater.status = await call("update.state");
+    const status = await call("update.state");
+    if (read === updateRead) updater.status = status;
   } catch {
-    updater.status = null;
+    // Keep the last known result when a refresh fails.
   }
 }
 
 async function checkUpdate() {
   if (updater.checking || updater.installing) return;
+  ++updateRead; // Ignore an older snapshot still in transit.
   updater.checking = true;
   updater.failure = null;
   render();
@@ -3134,6 +3138,7 @@ on("migration.progress", (data) => {
 
 on("settings.changed", () => reload());
 on("update.changed", async () => {
+  if (updater.checking) return;
   await loadUpdate();
   render();
 });

@@ -21,6 +21,14 @@ pub mod commands;
 pub mod delta;
 mod install;
 
+/// Only the first caller starts a download. A startup check has no IPC reply.
+#[cfg(any(shell, test))]
+fn start_check<T>(pending: &mut Option<Vec<T>>, reply: Option<T>) -> bool {
+    let first = pending.is_none();
+    pending.get_or_insert_with(Vec::new).extend(reply);
+    first
+}
+
 /// The repository releases are published to.
 pub const REPO: &str = "Roskud/Browser-velocity";
 
@@ -606,6 +614,18 @@ impl UpdateStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_update_checks_share_one_fetch_until_completion() {
+        let mut pending = None;
+        assert!(start_check(&mut pending, None));
+        assert!(!start_check(&mut pending, Some(1)));
+        assert!(!start_check(&mut pending, Some(2)));
+        assert_eq!(pending.take().unwrap(), [1, 2]);
+        assert!(start_check(&mut pending, Some(3)));
+        assert!(!start_check(&mut pending, None));
+        assert_eq!(pending.take().unwrap(), [3]);
+    }
 
     #[test]
     fn newer_versions_are_recognized() {

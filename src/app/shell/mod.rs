@@ -1338,20 +1338,6 @@ impl App {
         }
     }
 
-    /// Asks GitHub whether a newer version was published; a newer one raises
-    /// a notice in every window. The settings page shows the same result.
-    fn start_update_check(&mut self) {
-        crate::update::commands::begin_check(&mut self.core, |app, status| {
-            app.core.update_checked = true;
-            if status.newer && app.core.settings.update_notifications_enabled {
-                app.raise_update_notice(&status);
-            }
-            for win in app.windows.values() {
-                win.broadcast_page_event("update.changed", &serde_json::Value::Null);
-            }
-        });
-    }
-
     /// The previous run did not end as it should: a bar in the window in use
     /// (an ordinary one) offers to look at the error report and send it,
     /// with a box not to be asked again. Closing the bar sends nothing.
@@ -1427,7 +1413,7 @@ impl App {
 
     /// Puts a dismissible "a newer version is available" bar at the top of
     /// every window, with a button that opens Settings.
-    fn raise_update_notice(&mut self, status: &crate::update::UpdateStatus) {
+    pub(crate) fn raise_update_notice(&mut self, status: &crate::update::UpdateStatus) {
         let version = status.latest.clone().unwrap_or_default();
         for win in self.windows.values_mut() {
             win.add_infobar(
@@ -2013,7 +1999,7 @@ impl App {
                     && !self.core.update_checked
                     && !self.core.args.cef_recovery_probe
                 {
-                    self.start_update_check();
+                    crate::update::commands::begin_check(&mut self.core, None);
                 }
                 // After a run that did not end as it should, an error report is
                 // offered - not during the self-test either.

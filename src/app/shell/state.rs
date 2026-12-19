@@ -319,6 +319,8 @@ pub struct Core {
     pub update_last: Option<crate::update::UpdateStatus>,
     /// Whether a check for a newer version has already been made this run.
     pub update_checked: bool,
+    /// Some while one request serves the startup check and all settings windows.
+    pub update_waiters: Option<Vec<Responder>>,
     /// The engine's GPU process ended: when last, how many times this run,
     /// and whether the user was offered to turn hardware acceleration off.
     pub gpu_failed_at: Option<std::time::Instant>,
@@ -471,6 +473,7 @@ impl Core {
             extension_pending: crate::extensions::commands::offers(),
             update_last: None,
             update_checked: false,
+            update_waiters: None,
             gpu_failed_at: None,
             gpu_failures: 0,
             gpu_notice_shown: false,
