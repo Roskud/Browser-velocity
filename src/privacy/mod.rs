@@ -203,6 +203,9 @@ impl FilterShared {
         let Ok(sites) = self.sites_off.read() else {
             return true;
         };
+        if sites.is_empty() {
+            return true;
+        }
         // As with the filter's own lookups: a suffix longer than any host
         // (and so than any entry) is skipped, not hashed.
         let mut candidate = page_host;

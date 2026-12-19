@@ -17,7 +17,7 @@
 
 use std::{borrow::Cow, collections::HashSet};
 
-use crate::proxy::rules::site_key;
+use crate::privacy::netrules::third_party;
 
 /// Hosts known for cross-site tracking and advertising, with all their
 /// subdomains. A short, hand-maintained list of the most widespread ones; the
@@ -452,19 +452,15 @@ impl FilterSet {
         }
     }
 
-    fn should_block_normalized(&self, request_host: &str, page_host: &str) -> bool {
-        // First-party requests are never blocked.
-        if !page_host.is_empty() && site_key(request_host) == site_key(page_host) {
-            return false;
-        }
-        Self::listed(&self.blocked, request_host) && !Self::listed(&self.allowed, request_host)
+    fn listed_normalized(&self, host: &str) -> bool {
+        Self::listed(&self.blocked, host) && !Self::listed(&self.allowed, host)
     }
 
     /// Is the host on the block list (regardless of where it is requested
     /// from)?
     pub fn is_listed(&self, host: &str) -> bool {
         let host = Self::normalize_host(host);
-        Self::listed(&self.blocked, &host) && !Self::listed(&self.allowed, &host)
+        self.listed_normalized(&host)
     }
 
     /// Should this request be blocked, by its whole address: the hosts of
@@ -485,8 +481,10 @@ impl FilterSet {
         }
         let request_host = Self::normalize_host(request_host);
         let page_host = Self::normalize_host(page_host);
-        let by_host = self.should_block_normalized(&request_host, &page_host);
-        let by_rule = !by_host && self.net.blocks(url, &request_host, &page_host, kind);
+        // The host list, URL rules and exceptions all use the same site boundary.
+        let external = third_party(&request_host, &page_host);
+        let by_host = external && self.listed_normalized(&request_host);
+        let by_rule = !by_host && self.net.blocks_classified(url, external, &page_host, kind);
         if !(by_host || by_rule) {
             return false;
         }
@@ -495,7 +493,7 @@ impl FilterSet {
         }
         // A rule's own exceptions were weighed in `blocks`; a host of a
         // list may still be let through by an exception of an address.
-        !(by_host && self.net.excepts(url, &request_host, &page_host, kind))
+        !(by_host && self.net.excepts_classified(url, external, &page_host, kind))
     }
 
     /// Should a request from a page on `page_host` to `request_host` be
@@ -506,7 +504,7 @@ impl FilterSet {
         }
         let request_host = Self::normalize_host(request_host);
         let page_host = Self::normalize_host(page_host);
-        self.should_block_normalized(&request_host, &page_host)
+        third_party(&request_host, &page_host) && self.listed_normalized(&request_host)
     }
 }
 
@@ -570,6 +568,29 @@ mod tests {
         ] {
             assert!(!filter.should_block(host, "news.example", SUB), "{host}");
         }
+    }
+
+    #[test]
+    fn host_rules_and_network_exceptions_use_the_same_site_boundary() {
+        use crate::privacy::netrules::Kind::Script;
+        let mut filter = FilterSet::builtin();
+        filter.add_list("/site-only.js$script,first-party\n/remote.js$script,third-party\n@@||doubleclick.net/ok.js$script,third-party");
+        let blocked = |host, page, path| {
+            filter.should_block_url(&format!("https://{host}/{path}"), host, "", page, Script)
+        };
+        for (host, page, external) in [
+            ("example.com", "EXAMPLE.COM.", false),
+            ("cdn.example.co.uk", "store.example.co.uk", false),
+            ("cdn.other.co.uk", "store.example.co.uk", true),
+            ("192.0.2.1", "192.0.2.2", true),
+            ("192.0.2.1", "192.0.2.1", false),
+            ("example.com", "", true),
+        ] {
+            assert_eq!(blocked(host, page, "site-only.js"), !external);
+            assert_eq!(blocked(host, page, "remote.js"), external);
+        }
+        assert!(!blocked("doubleclick.net", "example.com", "ok.js"));
+        assert!(blocked("doubleclick.net", "example.com", "other.js"));
     }
 
     #[test]

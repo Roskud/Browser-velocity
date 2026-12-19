@@ -30,6 +30,13 @@ use std::{borrow::Cow, collections::HashMap};
 
 use crate::proxy::rules::site_key;
 
+/// Hosts have already been normalized. The common same-host case needs
+/// neither IP parsing nor a registrable-domain lookup.
+pub(super) fn third_party(request_host: &str, page_host: &str) -> bool {
+    page_host.is_empty()
+        || (request_host != page_host && site_key(request_host) != site_key(page_host))
+}
+
 /// The kinds of request a rule can be narrowed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -630,11 +637,20 @@ impl NetRules {
     /// Does a rule block this request (and no exception let it through)?
     /// `url` as requested, `page_host` the site of the page it is for.
     pub fn blocks(&self, url: &str, request_host: &str, page_host: &str, kind: Kind) -> bool {
+        self.blocks_classified(url, third_party(request_host, page_host), page_host, kind)
+    }
+
+    pub(super) fn blocks_classified(
+        &self,
+        url: &str,
+        third_party: bool,
+        page_host: &str,
+        kind: Kind,
+    ) -> bool {
         if self.rules.is_empty() {
             return false;
         }
         let url = lower_cow(url);
-        let third_party = page_host.is_empty() || site_key(request_host) != site_key(page_host);
         let applies =
             |rule: &Rule| rule.applies(kind, third_party, page_host) && rule.matches_url(&url);
         let Some(rule) =
@@ -666,11 +682,20 @@ impl NetRules {
     /// Does an exception let this request through, whatever blocks it
     /// (the hosts of the lists included)?
     pub fn excepts(&self, url: &str, request_host: &str, page_host: &str, kind: Kind) -> bool {
+        self.excepts_classified(url, third_party(request_host, page_host), page_host, kind)
+    }
+
+    pub(super) fn excepts_classified(
+        &self,
+        url: &str,
+        third_party: bool,
+        page_host: &str,
+        kind: Kind,
+    ) -> bool {
         if self.exceptions.is_empty() {
             return false;
         }
         let url = lower_cow(url);
-        let third_party = page_host.is_empty() || site_key(request_host) != site_key(page_host);
         Self::first_match(
             &self.exceptions,
             &self.exception_index,
