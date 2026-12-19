@@ -61,17 +61,14 @@ fn startup_extension_gc_fixture() {
                 })
                 .unwrap();
             }
-            // Two scans currently occur: one on the startup path and another
-            // after warmup. Time the same DB call, with and without leftovers.
+            // The browser now does just one deferred scan. Repeat here
+            // only to measure the no-leftovers case and verify idempotence.
             for (series, expected) in [
                 (&mut first_ms, installed * stale_versions),
                 (&mut second_ms, 0),
             ] {
-                let root = root.clone();
                 let start = Instant::now();
-                let removed = db
-                    .call(move |conn| store::collect_garbage(conn, &root))
-                    .unwrap();
+                let removed = store::collect_garbage(&db, &root).unwrap();
                 series.push(start.elapsed().as_secs_f64() * 1000.0);
                 assert_eq!(removed, expected);
                 assert!(active.iter().all(|manifest| manifest.is_file()));

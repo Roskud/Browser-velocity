@@ -2452,7 +2452,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     // remove (a crash, the power) does not stay.
     crate::migration::remove_leftover_copies(profile_paths.dir());
     let extensions_root = crate::extensions::store::root_of(profile_paths.dir());
-    let startup_marks = metrics.clone();
     let startup = db.call(move |conn| {
         let mut settings = Settings::load(conn)?;
         // "Connect at start" off: this run starts without the proxy or VPN.
@@ -2471,11 +2470,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // what was downloaded in them (the files stay).
         downloads::forget_private(conn, true)?;
         let closed = session::load_closed_tabs(conn)?;
-        // Versions of extensions that were replaced, and extensions that
-        // were removed while the engine still held their files.
-        startup_marks.mark("extension_gc_start");
-        crate::extensions::store::collect_garbage(conn, &extensions_root)?;
-        startup_marks.mark("extension_gc_end");
         // Extensions installed before Velocity gave extensions windows of
         // their own get them now, once (each in a copy of its own).
         match crate::extensions::store::equip_installed(conn, &extensions_root) {

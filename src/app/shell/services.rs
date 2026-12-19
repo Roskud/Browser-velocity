@@ -138,6 +138,21 @@ impl Core {
     /// needed for the first paint.
     pub fn load_startup_caches(&mut self) {
         let extensions_root = crate::extensions::store::root_of(self.profile_paths.dir());
+        let db = self.db.clone();
+        let metrics = self.metrics.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("velocity-extension-cleanup".into())
+            .spawn(move || {
+                metrics.mark("extension_gc_start");
+                match crate::extensions::store::collect_garbage(&db, &extensions_root) {
+                    Ok(removed) => tracing::debug!(removed, "extension cleanup finished"),
+                    Err(err) => tracing::warn!(%err, "extension cleanup failed"),
+                }
+                metrics.mark("extension_gc_end");
+            })
+        {
+            tracing::warn!(%err, "extension cleanup could not start");
+        }
         self.db_then(
             move |conn| {
                 let mut stmt = conn.prepare(
@@ -148,30 +163,14 @@ impl Core {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let maintenance =
-                    crate::extensions::store::run_deferred_maintenance(conn, &extensions_root)
-                        .unwrap_or_else(|err| {
-                            tracing::warn!(%err, "deferred extension maintenance failed");
-                            Default::default()
-                        });
-                Ok((rows, maintenance))
+                Ok(rows)
             },
             |app, result| {
-                if let Ok((rows, maintenance)) = result {
+                if let Ok(rows) = result {
                     // Oldest first, so the most recently updated of these
                     // ends up least likely to be evicted first.
                     for (host, data) in rows.into_iter().rev() {
                         app.core.remember_loaded_favicon(host, data);
-                    }
-                    if maintenance.removed_dirs > 0 {
-                        tracing::debug!(
-                            removed = maintenance.removed_dirs,
-                            "deferred extension garbage collected"
-                        );
-                    }
-                    if let Some((installed, wanted)) = maintenance.refreshed {
-                        app.core.extensions_installed = installed;
-                        app.core.extensions_wanted = wanted;
                     }
                     // The bookmarks bar shows them too.
                     app.core.bookmarks_rev += 1;

@@ -388,12 +388,12 @@ const WINDOWS_CHECKED: &str = ".windows-checked";
 /// its own, since the directory an engine has is never changed under it:
 /// the engines are given the new one as they are given a new version, and
 /// keep the extension's data. Done once for a profile; returns the
-/// identifiers given a new directory.
+/// identifiers given a new directory. Called only during exclusive profile
+/// initialization, before installers or the cleanup worker can start.
 pub fn equip_installed(conn: &Connection, root: &Path) -> storage::Result<Vec<String>> {
     if !root.is_dir() || root.join(WINDOWS_CHECKED).exists() {
         return Ok(Vec::new());
     }
-    let _one = one_change_at_a_time();
     let mut moved = Vec::new();
     for extension in list(conn)? {
         if !is_valid_id(&extension.id) || !is_directory_name(&extension.directory) {
@@ -797,8 +797,27 @@ pub fn synced_after(
 /// replaced versions and removed extensions whose files were in use. Only
 /// directories of the two shapes this module creates are touched. Returns
 /// how many were removed.
-pub fn collect_garbage(conn: &Connection, root: &Path) -> storage::Result<usize> {
-    let installed = list(conn)?;
+/// Run on a separate worker, never on the database thread. Acquire the
+/// installer lock *before* reading the current directories. A staged version
+/// has no row yet, and the installer itself is waiting on the database.
+pub fn collect_garbage(db: &storage::Db, root: &Path) -> storage::Result<usize> {
+    if !root.is_dir() {
+        return Ok(0);
+    }
+    let _one = one_change_at_a_time();
+    let installed = db.call(|conn| installed_directories(conn))?;
+    Ok(remove_unused(root, &installed))
+}
+
+fn installed_directories(
+    conn: &Connection,
+) -> storage::Result<std::collections::HashMap<String, String>> {
+    let mut statement = conn.prepare("SELECT id, directory FROM extensions")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn remove_unused(root: &Path, installed: &std::collections::HashMap<String, String>) -> usize {
     let mut removed = 0;
     let children = |dir: &Path| -> Vec<(String, PathBuf)> {
         fs::read_dir(dir)
@@ -817,15 +836,15 @@ pub fn collect_garbage(conn: &Connection, root: &Path) -> storage::Result<usize>
         if !is_valid_id(&id) {
             continue;
         }
-        match installed.iter().find(|extension| extension.id == id) {
+        match installed.get(&id) {
             None => {
                 if fs::remove_dir_all(&path).is_ok() {
                     removed += 1;
                 }
             }
-            Some(extension) => {
+            Some(current) => {
                 for (directory, path) in children(&path) {
-                    if directory != extension.directory
+                    if &directory != current
                         && is_directory_name(&directory)
                         && fs::remove_dir_all(&path).is_ok()
                     {
@@ -835,36 +854,7 @@ pub fn collect_garbage(conn: &Connection, root: &Path) -> storage::Result<usize>
             }
         }
     }
-    Ok(removed)
-}
-
-/// Outcome of deferred post-paint extension maintenance.
-#[derive(Debug, Default)]
-pub struct DeferredMaintenance {
-    pub removed_dirs: usize,
-    pub equipped: Vec<String>,
-    pub refreshed: Option<(Vec<Installed>, Vec<Wanted>)>,
-}
-
-/// Runs extension store cleanup (`collect_garbage` + `equip_installed`) off the
-/// critical startup path; if any installed extension was newly equipped, returns
-/// the refreshed `(installed, wanted)` lists so the running shell stays in sync.
-pub fn run_deferred_maintenance(
-    conn: &Connection,
-    root: &Path,
-) -> storage::Result<DeferredMaintenance> {
-    let removed_dirs = collect_garbage(conn, root)?;
-    let equipped = equip_installed(conn, root)?;
-    let refreshed = if equipped.is_empty() {
-        None
-    } else {
-        Some(installed_and_wanted(conn, root)?)
-    };
-    Ok(DeferredMaintenance {
-        removed_dirs,
-        equipped,
-        refreshed,
-    })
+    removed
 }
 
 #[cfg(test)]
@@ -878,6 +868,10 @@ mod tests {
         },
         storage::{open_memory_connection, PROFILE_SCHEMA},
     };
+
+    fn cleanup_fixture(conn: &Connection, root: &Path) -> storage::Result<usize> {
+        Ok(remove_unused(root, &installed_directories(conn)?))
+    }
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
@@ -1006,7 +1000,7 @@ mod tests {
         fs::write(new.join("velocity").join("bridge.html"), "").unwrap();
         assert!(equip_installed(&conn, &root).unwrap().is_empty());
         // The old directory goes at the next start.
-        assert_eq!(collect_garbage(&conn, &root).unwrap(), 1);
+        assert_eq!(cleanup_fixture(&conn, &root).unwrap(), 1);
         assert!(!old.exists() && new.exists());
     }
 
@@ -1120,6 +1114,59 @@ mod tests {
             record(&mut conn, &newer).unwrap().replaced,
             Some(staged.directory.clone())
         );
+    }
+
+    #[test]
+    fn startup_cleanup_does_not_remove_an_install_waiting_to_be_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root_of(dir.path());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(WINDOWS_CHECKED), b"").unwrap();
+        let db = storage::Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (released, proceed) = std::sync::mpsc::channel();
+        let installing = {
+            let (db, root) = (db.clone(), root.clone());
+            std::thread::spawn(move || {
+                install_with(
+                    &root,
+                    &package(MANIFEST),
+                    "local",
+                    NewState::default(),
+                    |staged| {
+                        let manifest = root
+                            .join(&staged.id)
+                            .join(&staged.directory)
+                            .join("manifest.json");
+                        started.send(manifest).unwrap();
+                        proceed.recv().unwrap();
+                        db.call(move |conn| Ok(record(conn, &staged)))?
+                    },
+                )
+                .unwrap()
+            })
+        };
+        let manifest = waiting.recv().unwrap();
+        assert!(manifest.is_file());
+        let (done, finished) = std::sync::mpsc::channel();
+        let cleanup = {
+            let (db, root) = (db.clone(), root.clone());
+            std::thread::spawn(move || {
+                let removed = collect_garbage(&db, &root).unwrap();
+                done.send(removed).unwrap();
+            })
+        };
+        // Release the writer even if cleanup correctly waits for it.
+        let early = finished
+            .recv_timeout(std::time::Duration::from_millis(150))
+            .ok();
+        released.send(()).unwrap();
+        let installed = installing.join().unwrap();
+        cleanup.join().unwrap();
+        assert!(manifest.is_file(), "the extension lost its staged manifest");
+        assert_eq!(early.unwrap_or_else(|| finished.recv().unwrap()), 0);
+        let wanted = db.call(move |conn| wanted(conn, &root)).unwrap();
+        assert_eq!(wanted[0].id, installed.id);
     }
 
     /// While the database's thread is busy with something else, the files
@@ -1404,7 +1451,7 @@ mod tests {
             fs::write(path.join("file.txt"), b"x").unwrap();
         }
         fs::write(root.join("readme.txt"), b"x").unwrap();
-        assert_eq!(collect_garbage(&conn, &root).unwrap(), 2);
+        assert_eq!(cleanup_fixture(&conn, &root).unwrap(), 2);
         assert!(!stale_version.exists());
         assert!(!root.join("a".repeat(32)).exists());
         assert!(foreign.is_dir() && odd.is_dir());
@@ -1414,25 +1461,36 @@ mod tests {
             .join(&installed.directory)
             .join("manifest.json")
             .is_file());
-        assert_eq!(collect_garbage(&conn, &root).unwrap(), 0);
+        assert_eq!(cleanup_fixture(&conn, &root).unwrap(), 0);
         // A root that is not there is nothing to collect.
-        assert_eq!(collect_garbage(&conn, &dir.path().join("none")).unwrap(), 0);
+        assert_eq!(cleanup_fixture(&conn, &dir.path().join("none")).unwrap(), 0);
     }
 
     #[test]
-    fn deferred_maintenance_cleans_garbage_and_returns_refreshed_state() {
-        let mut conn = conn();
+    fn deferred_cleanup_keeps_the_current_version_after_startup_migration() {
+        let db = storage::Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("extensions");
         let pkg = package(
             r#"{"manifest_version":3,"name":"E","version":"1.0","background":{"service_worker":"bg.js"}}"#,
         );
         let staged = stage(&root, &pkg, "local", NewState::default()).unwrap();
-        let installed = record(&mut conn, &staged).unwrap().installed;
+        let startup_root = root.clone();
+        let installed = db
+            .call(move |conn| {
+                let installed = record(conn, &staged).unwrap().installed;
+                equip_installed(conn, &startup_root)?;
+                Ok(installed)
+            })
+            .unwrap();
         let stale = root.join(&installed.id).join("0.1-11111111");
         fs::create_dir_all(&stale).unwrap();
-        let outcome = run_deferred_maintenance(&conn, &root).unwrap();
-        assert_eq!(outcome.removed_dirs, 1);
+        assert_eq!(collect_garbage(&db, &root).unwrap(), 1);
+        assert!(root
+            .join(&installed.id)
+            .join(&installed.directory)
+            .join("manifest.json")
+            .is_file());
         assert!(!stale.exists());
         assert!(root.join(WINDOWS_CHECKED).is_file());
     }
