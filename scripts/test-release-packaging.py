@@ -45,6 +45,28 @@ class MediaConfiguration(unittest.TestCase):
                         verify(other + "\n" + replacement)
 
 
+class CookieProbe(unittest.TestCase):
+    def test_cookie_probe_detects_loss_and_never_reseeds_on_restore(self):
+        import http.cookiejar
+        import urllib.request
+        probe = runpy.run_path(str(ROOT / "scripts/test-windows-upgrade.py"))["cookie_probe"]
+        jar = http.cookiejar.CookieJar()
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+        with probe() as (server, results):
+            def get(path):
+                with client.open(f"http://127.0.0.1:{server.server_port}/{path}", timeout=5) as response:
+                    response.read()
+            for phase in ("seed", "upgrade", "restart"):
+                server.phase = phase
+                get(phase)
+                get("confirm/" + phase)
+                self.assertEqual(results.get(timeout=5), (phase, True))
+            jar.clear()
+            get("seed")
+            get("confirm/restart")
+            self.assertEqual(results.get(timeout=5), ("restart", False))
+
+
 @unittest.skipUnless(sys.platform == "win32", "Windows directory notifications")
 class UpgradeCapture(unittest.TestCase):
     def test_committed_bookmark_survives_cleanup(self):

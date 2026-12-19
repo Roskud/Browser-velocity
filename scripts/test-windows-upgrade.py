@@ -143,6 +143,72 @@ def exercise(exe, root, report, version, capture=None):
         raise RuntimeError(f"{version} did not confirm {step}")
 
 
+@contextmanager
+def cookie_probe():
+    """Only a random, synthetic first-party cookie on a disposable loopback origin."""
+    import secrets
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from queue import Queue
+    from threading import Thread
+
+    marker = "velocity_upgrade=" + secrets.token_hex(16)
+    results = Queue()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            path = self.path
+            present = marker in self.headers.get("Cookie", "").split("; ")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            if path == "/seed" and self.server.phase == "seed":
+                self.send_header("Set-Cookie", marker + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600")
+            self.end_headers()
+            if path == "/" + self.server.phase:
+                self.wfile.write(b"<title>Velocity cookie check</title><img src='/confirm" + path.encode() + b"'>")
+            elif path == "/confirm/" + self.server.phase:
+                results.put((self.server.phase, present))
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.phase = "idle"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server, results
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_cookie(exe, directory, probe, phase):
+    server, results = probe
+    server.phase = phase
+    url = f"http://127.0.0.1:{server.server_port}/{phase}"
+    with subprocess.Popen([exe, "--user-data-dir", directory, url]) as proc:
+        try:
+            if results.get(timeout=60) != (phase, True):
+                raise RuntimeError(f"first-party cookie missing at {phase}")
+            # Close only this supervisor's browser worker, through normal WM_CLOSE.
+            subprocess.run(["pwsh", "-NoProfile", "-Command", f"""
+                $ErrorActionPreference = 'Stop'
+                $workers = Get-CimInstance Win32_Process -Filter "ParentProcessId = {proc.pid} AND Name = 'velocity.exe'"
+                foreach ($worker in $workers) {{
+                    $browser = Get-Process -Id $worker.ProcessId
+                    if ($browser.CloseMainWindow()) {{ exit 0 }}
+                }}
+                exit 1
+            """], check=True, timeout=30)
+            if proc.wait(timeout=60) != 0:
+                raise RuntimeError(f"browser failed to close at {phase}")
+        finally:
+            if proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], check=False)
+    print(f"Persistent first-party cookie verified at {phase}")
+
+
 def profile_hashes(root):
     """The installer must leave both databases intact until the first launch."""
     hashes = {}
@@ -199,8 +265,14 @@ def main(version):
     profile.mkdir()
     exercise(exe, work / "original", Path("dist/upgrade-before.json").resolve(), old, profile)
     current = Path(f"dist/VelocityBrowser-{version}-setup.exe").resolve()
-    install_over_profile(current, profile)
-    verify_runtime(Path("target/release"), exe.parent)
+    cookie_profile = work / "cookie-profile"
+    cookie_profile.mkdir()
+    with cookie_probe() as probe:
+        check_cookie(exe, cookie_profile, probe, "seed")
+        install_over_profile(current, profile)
+        verify_runtime(Path("target/release"), exe.parent)
+        check_cookie(exe, cookie_profile, probe, "upgrade")
+        check_cookie(exe, cookie_profile, probe, "restart")
     exercise(exe, profile, Path("dist/upgrade-after.json").resolve(), version)
     print(f"Upgrade {old} -> {version}: bookmark visible in the original profile")
 
