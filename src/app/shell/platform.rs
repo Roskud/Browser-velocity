@@ -2,16 +2,19 @@
 
 use std::{io, path::Path, process::Command, time::Duration};
 
-/// Opens a file or a folder with its default application, and tells `done`
-/// whether the system did - from the shell's own thread, once it has
-/// answered (see [`on_shell_thread`]): the caller does not wait.
-///
-/// Only called for finished downloads after the download open policy has
-/// approved the file (see `downloads::open_decision`), and for the folder
-/// downloads are saved to.
-pub fn open_path(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static) {
+/// A configured download directory can disappear or be replaced by a file.
+/// Do not invoke the default handler for a file when opening a folder.
+pub fn open_download_dir(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static) {
     let path = path.to_path_buf();
-    on_shell_thread(move || open_now(&path), done);
+    on_shell_thread(
+        move || {
+            if !path.is_dir() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            open_now(&path)
+        },
+        done,
+    );
 }
 
 /// How long the browser waits, before it exits, for the shell to start the
@@ -20,11 +23,13 @@ pub fn open_path(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static
 /// process without a window alive for long. A limit chosen, not measured.
 const EXTERNAL_OPEN_LIMIT: Duration = Duration::from_secs(10);
 
-/// Ask the shell to reveal the completed download. Parsing a shell item may
-/// touch a network drive, so use the same COM thread as opening a download.
-pub fn show_in_folder(path: &Path, done: impl FnOnce(io::Result<()>) + Send + 'static) {
-    let path = path.to_path_buf();
-    on_shell_thread(move || show_now(&path), done);
+/// Called on the shell thread after checking the download open policy.
+pub(crate) fn open_download_now(path: &Path, reveal: bool) -> io::Result<()> {
+    if reveal {
+        show_now(path)
+    } else {
+        open_now(path)
+    }
 }
 
 #[cfg(windows)]
@@ -286,17 +291,9 @@ pub fn make_default_browser(done: impl FnOnce(io::Result<()>) + Send + 'static) 
 /// for COM as the shell's association functions want, and hands the answer
 /// to `done` there. `None` when that cannot be told.
 pub fn ask_default_browser(done: impl FnOnce(Option<bool>) + Send + 'static) {
-    let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let found = answer.clone();
     on_shell_thread(
-        move || {
-            let is_default = crate::app::default_browser::is_default();
-            if let Ok(mut slot) = found.lock() {
-                *slot = is_default;
-            }
-            Ok(())
-        },
-        move |_| done(answer.lock().ok().and_then(|slot| *slot)),
+        || Ok(crate::app::default_browser::is_default()),
+        move |result| done(result.ok().flatten()),
     );
 }
 
@@ -306,9 +303,9 @@ pub fn ask_default_browser(done: impl FnOnce(Option<bool>) + Send + 'static) {
 /// answered, so no thread anything else waits for may be the one to call
 /// it; on Windows the thread is prepared for COM, as the shell wants. When
 /// no thread can be started, `done` is told so at once.
-fn on_shell_thread(
-    work: impl FnOnce() -> io::Result<()> + Send + 'static,
-    done: impl FnOnce(io::Result<()>) + Send + 'static,
+pub(crate) fn on_shell_thread<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    done: impl FnOnce(io::Result<T>) + Send + 'static,
 ) {
     // The thread is given its work once it runs: if it cannot be started,
     // `done` is still here to be told.
@@ -1039,6 +1036,23 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_download_folder_never_launches_a_replacement_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("Downloads");
+        std::fs::write(&file, b"test").unwrap();
+        let (send, receive) = mpsc::channel();
+        open_download_dir(&file, move |result| send.send(result).unwrap());
+        assert_eq!(
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
     fn the_shell_answers_from_a_thread_of_its_own_and_what_went_wrong_comes_back() {
         let (release, released) = mpsc::channel::<()>();
         let (tell, told) = mpsc::channel();
@@ -1046,7 +1060,7 @@ mod tests {
             move || {
                 // Still at work when the caller has gone on.
                 released.recv().unwrap();
-                Err(io::Error::new(io::ErrorKind::NotFound, "nothing there"))
+                Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, "nothing there"))
             },
             move |outcome| {
                 let thread = std::thread::current().name().map(str::to_string);

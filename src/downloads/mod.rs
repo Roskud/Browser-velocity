@@ -561,6 +561,20 @@ pub fn finish_with_bytes(
     Ok(())
 }
 
+/// A slow drive can answer after the user cleared the list. Only enrich the
+/// same completed row. Never insert or change the lifecycle of a transfer.
+pub fn record_file_size(conn: &Connection, id: i64, path: &str, size: i64) -> Result<bool> {
+    if size <= 0 {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "UPDATE downloads SET total_bytes=?3, received_bytes=?3
+          WHERE id=?1 AND path=?2 AND state='completed'
+          AND (total_bytes<>?3 OR received_bytes<>?3)",
+        params![id, path, size],
+    )? != 0)
+}
+
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
     conn.prepare_cached(&format!("SELECT {COLUMNS} FROM downloads WHERE id = ?1"))?
         .query_row([id], row_to_download)
@@ -1636,6 +1650,22 @@ mod tests {
             rows.iter().map(|d| d.id).collect::<Vec<_>>(),
             [3, 1, 11, 10, 9, 8, 7, 6]
         );
+    }
+
+    #[test]
+    fn late_size_checks_cannot_recreate_or_retarget_a_download() {
+        let db = conn();
+        let id = insert(&db, "https://a.example", "a.pdf", "", -1, false).unwrap();
+        assert!(!record_file_size(&db, id, "a.pdf", 900).unwrap());
+        finish(&db, id, DownloadState::Completed, Some("a (1).pdf"), None).unwrap();
+        assert!(!record_file_size(&db, id, "a.pdf", 900).unwrap());
+        assert!(record_file_size(&db, id, "a (1).pdf", 300).unwrap());
+        assert!(!record_file_size(&db, id, "a (1).pdf", 300).unwrap());
+        let item = get(&db, id).unwrap().unwrap();
+        assert_eq!((item.received_bytes, item.total_bytes), (300, 300));
+        clear_finished(&db).unwrap();
+        assert!(!record_file_size(&db, id, "a (1).pdf", 400).unwrap());
+        assert!(get(&db, id).unwrap().is_none());
     }
 
     #[test]

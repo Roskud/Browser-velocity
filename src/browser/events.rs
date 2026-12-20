@@ -52,6 +52,43 @@ fn should_persist_download_progress(
         .is_none_or(|at| now.saturating_duration_since(at) >= DOWNLOAD_PROGRESS_PERSIST_INTERVAL)
 }
 
+fn check_download_size(core: &Core, id: i64, path: String, private: bool) {
+    if !std::path::Path::new(&path).is_absolute() {
+        return;
+    }
+    let db = core.db.clone();
+    let events = core.events.clone();
+    crate::app::shell::platform::on_shell_thread(
+        move || {
+            let metadata = std::fs::metadata(&path)?;
+            Ok((path, metadata))
+        },
+        move |result| {
+            let Ok((path, metadata)) = result else { return };
+            let Ok(size) = i64::try_from(metadata.len()) else {
+                return;
+            };
+            if !metadata.is_file() || size == 0 {
+                return;
+            }
+            db.spawn(
+                move |conn| downloads::record_file_size(conn, id, &path, size),
+                move |changed| match changed {
+                    Ok(true) => {
+                        let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
+                            move |app| {
+                                app.core.queue(AppAction::DownloadsChanged { private });
+                            },
+                        )));
+                    }
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "could not save download size"),
+                },
+            );
+        },
+    );
+}
+
 /// How long an aborted navigation waits for a download to claim it before
 /// it is treated as a failed page load.
 const ABORT_GRACE: Duration = Duration::from_millis(400);
@@ -1413,17 +1450,10 @@ impl BrowserWindow {
                 };
                 // A failed transfer may still have a temporary path.
                 let path = path.filter(|_| success);
-                let (final_received, final_total) =
-                    if success && received_bytes <= 0 && total_bytes <= 0 {
-                        let size = path
-                            .as_deref()
-                            .and_then(|p| std::fs::metadata(p).ok())
-                            .and_then(|m| i64::try_from(m.len()).ok())
-                            .unwrap_or(0);
-                        (size, size)
-                    } else {
-                        (received_bytes, total_bytes)
-                    };
+                let check_size = path
+                    .as_ref()
+                    .filter(|_| received_bytes <= 0 && total_bytes <= 0)
+                    .cloned();
                 if let Some(path) = &path {
                     self.toast(
                         "ok",
@@ -1446,10 +1476,15 @@ impl BrowserWindow {
                         state,
                         path.as_deref(),
                         error.as_deref(),
-                        final_received,
-                        final_total,
+                        received_bytes,
+                        total_bytes,
                     )
                 });
+                // A missing size must not hold up the finish event or the
+                // profile database while waiting for a network drive.
+                if let Some(path) = check_size {
+                    check_download_size(core, row, path, self.private);
+                }
                 self.release_detached(view);
                 core.queue(AppAction::DownloadsChanged {
                     private: self.private,

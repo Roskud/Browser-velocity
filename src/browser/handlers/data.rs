@@ -1296,31 +1296,34 @@ pub fn handle(
             let open: Open = parse!(raw);
             let show = command == "downloads.show";
             let private = win.private;
-            // Looked up and checked against the open policy on the
-            // database's thread; the shell's answer is the reply. The window
-            // waits for neither.
+            // Reading file metadata on a disconnected drive can block. Only
+            // retrieve the database record here. The shell thread validates
+            // it, checks the file and performs the requested operation.
             core.db.spawn(
-                move |conn| {
-                    Ok(download_to_open(
-                        conn,
-                        open.id,
-                        open.confirmed,
-                        show,
-                        private,
-                    ))
-                },
+                move |conn| downloads::get(conn, open.id),
                 move |found| {
-                    let path = match found {
-                        Ok(Ok(path)) => path,
-                        Ok(Err(err)) => return responder.send(Err(err)),
+                    let download = match found {
+                        Ok(item) => item,
                         Err(err) => return responder.send(Err(err.into())),
                     };
-                    let reply = move |result| responder.send(shell_reply(result, "file_missing"));
-                    if show {
-                        crate::app::shell::platform::show_in_folder(&path, reply);
-                    } else {
-                        crate::app::shell::platform::open_path(&path, reply);
-                    }
+                    use crate::app::shell::platform;
+                    platform::on_shell_thread(
+                        move || {
+                            let path =
+                                match download_to_open(download, open.confirmed, show, private) {
+                                    Ok(path) => path,
+                                    Err(err) => return Ok(Err(err)),
+                                };
+                            Ok(shell_reply(
+                                platform::open_download_now(&path, show),
+                                "file_missing",
+                            ))
+                        },
+                        move |result| {
+                            responder
+                                .send(result.unwrap_or_else(|err| Err(CmdError::internal(err))))
+                        },
+                    );
                 },
             );
             None
@@ -1330,7 +1333,7 @@ pub fn handle(
             // it nor for a look at the folder: one on a drive that is gone
             // can keep whoever looks waiting for long.
             let dir = core.download_dir();
-            crate::app::shell::platform::open_path(&dir, move |opened| {
+            crate::app::shell::platform::open_download_dir(&dir, move |opened| {
                 responder.send(shell_reply(opened, "folder_missing"))
             });
             None
@@ -1480,32 +1483,33 @@ where
 /// The file of a finished download, to be opened - when the open policy
 /// lets it be - or, with `show_in_folder`, shown in its folder.
 fn download_to_open(
-    conn: &rusqlite::Connection,
-    id: i64,
+    download: Option<downloads::Download>,
     confirmed: bool,
     show_in_folder: bool,
     private: bool,
 ) -> Result<std::path::PathBuf, CmdError> {
-    let download =
-        downloads::get(conn, id)?.ok_or_else(|| CmdError::not_found("download not found"))?;
+    let download = download.ok_or_else(|| CmdError::not_found("download not found"))?;
     if download.private != private {
         return Err(CmdError::not_found("download not found"));
     }
     let path = std::path::PathBuf::from(&download.path);
-    if !path.is_absolute() || !path.exists() {
+    let decision = downloads::open_decision(&download);
+    if decision == OpenDecision::Refuse {
+        return Err(CmdError::invalid("the download is not complete"));
+    }
+    if !path.is_absolute() || !path.is_file() {
         return Err(CmdError::new("file_missing", "the file is no longer there"));
     }
     if show_in_folder {
         return Ok(path);
     }
-    match downloads::open_decision(&download) {
-        OpenDecision::Refuse => Err(CmdError::invalid("the download is not complete")),
-        OpenDecision::Confirm if !confirmed => Err(CmdError::new(
+    if !confirmed && decision == OpenDecision::Confirm {
+        return Err(CmdError::new(
             "confirm_required",
             "this file type can run programs; confirm before opening",
-        )),
-        OpenDecision::Confirm | OpenDecision::Open => Ok(path),
+        ));
     }
+    Ok(path)
 }
 
 /// Retrying is navigation, not a transfer yet: the server may return a login
@@ -1623,25 +1627,35 @@ mod download_tests {
         let setup = record("setup.exe", DownloadState::Completed);
         let broken = record("broken.zip", DownloadState::Interrupted);
         let code = |id, confirmed, show| {
-            download_to_open(&conn, id, confirmed, show, false)
+            download_to_open(downloads::get(&conn, id).unwrap(), confirmed, show, false)
                 .unwrap_err()
                 .code
         };
 
-        assert!(download_to_open(&conn, report, false, false, false)
-            .unwrap()
-            .ends_with("report.pdf"));
+        assert!(
+            download_to_open(downloads::get(&conn, report).unwrap(), false, false, false)
+                .unwrap()
+                .ends_with("report.pdf")
+        );
         // A program: only once the user said yes - but it may always be
         // shown in its folder.
         assert_eq!(code(setup, false, false), "confirm_required");
-        assert!(download_to_open(&conn, setup, true, false, false)
-            .unwrap()
-            .ends_with("setup.exe"));
-        assert!(download_to_open(&conn, setup, false, true, false).is_ok());
+        assert!(
+            download_to_open(downloads::get(&conn, setup).unwrap(), true, false, false)
+                .unwrap()
+                .ends_with("setup.exe")
+        );
+        assert!(
+            download_to_open(downloads::get(&conn, setup).unwrap(), false, true, false).is_ok()
+        );
         assert_eq!(code(broken, true, false), "invalid_argument");
+        assert_eq!(code(broken, true, true), "invalid_argument");
         assert_eq!(code(9999, true, false), "not_found");
         // A file that is gone is said so before the shell is asked.
         std::fs::remove_file(dir.path().join("report.pdf")).unwrap();
+        assert_eq!(code(report, false, false), "file_missing");
+        assert_eq!(code(report, false, true), "file_missing");
+        std::fs::create_dir(dir.path().join("report.pdf")).unwrap();
         assert_eq!(code(report, false, false), "file_missing");
         assert_eq!(code(report, false, true), "file_missing");
     }
@@ -1700,21 +1714,36 @@ mod download_tests {
 
         // Cross-mode open, show-in-folder, and remove are all rejected as not_found.
         assert_eq!(
-            download_to_open(&conn, private_done, false, false, false)
-                .unwrap_err()
-                .code,
+            download_to_open(
+                downloads::get(&conn, private_done).unwrap(),
+                false,
+                false,
+                false
+            )
+            .unwrap_err()
+            .code,
             "not_found"
         );
         assert_eq!(
-            download_to_open(&conn, private_done, false, true, false)
-                .unwrap_err()
-                .code,
+            download_to_open(
+                downloads::get(&conn, private_done).unwrap(),
+                false,
+                true,
+                false
+            )
+            .unwrap_err()
+            .code,
             "not_found"
         );
         assert_eq!(
-            download_to_open(&conn, normal_done, false, false, true)
-                .unwrap_err()
-                .code,
+            download_to_open(
+                downloads::get(&conn, normal_done).unwrap(),
+                false,
+                false,
+                true
+            )
+            .unwrap_err()
+            .code,
             "not_found"
         );
         assert_eq!(
