@@ -167,6 +167,20 @@ export function appendDomains(text, domains) {
   return { text: (kept ? kept + "\n" : "") + added.join("\n"), added: added.length };
 }
 
+// Shared services require explicit opt-in. Some older presets already
+// list individual hosts. Only offer the remaining exact destinations.
+const GEMINI_SHARED = [
+  "www.google.com", "accounts.google.com", "www.gstatic.com", "ssl.gstatic.com",
+  "waa-pa.clients6.google.com", "ogads-pa.clients6.google.com",
+  "push.clients6.google.com", "content.googleapis.com",
+];
+
+export function geminiSharedHosts(text) {
+  const sites = new Set(text.split(/[\s,;]+/).map(siteKey));
+  if (!sites.has("gemini.google.com")) return null;
+  return GEMINI_SHARED.filter((host) => !sites.has(host) && !sites.has("=" + host)).map((host) => "=" + host);
+}
+
 /** The sites of several presets together, without repeats. */
 export function mergePresets(presets) {
   return uniqueDomains(presets.flatMap((preset) => preset.domains));

@@ -31,7 +31,7 @@ import {
 } from "../lib/page.js";
 import { countryRows } from "../lib/route.js";
 import { parseProxyLine } from "../lib/proxy-line.js";
-import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, rulesForPresets, mergePresets } from "../lib/presets.js";
+import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, geminiSharedHosts, rulesForPresets, mergePresets } from "../lib/presets.js";
 
 const info = await initPage("page.proxy");
 
@@ -2504,7 +2504,7 @@ function ruleChoice({ label, action, groups, value, onPick }) {
 }
 
 /** The action and route chosen in the rule editor and preset dialog. */
-function routeFields(rule) {
+function routeFields(rule, proxyExtra = null) {
   const pools = providerRulePools();
   let action = rule?.action ?? (state.proxies.length || pools.length ? "proxy" : "direct");
   const { ranked } = replacements();
@@ -2529,7 +2529,7 @@ function routeFields(rule) {
     value: selected,
     onPick: (value) => { selected = value; },
   });
-  const proxyField = h("div.field", h("span.field-label", { text: label }), picker);
+  const proxyField = h("div.field", h("span.field-label", { text: label }), picker, proxyExtra);
   const sync = () => (proxyField.hidden = action !== "proxy");
   sync();
   const actionField = h(
@@ -2580,12 +2580,34 @@ async function editRule(rule, opts = {}) {
     spellcheck: false,
   });
   const note = h("input.input", { type: "text", maxLength: 200, value: rule ? rule.note : "" });
-  const route = routeFields(rule);
+  const addShared = h("button.btn.small", {
+    type: "button", dataset: { action: "gemini-shared" }, text: t("pm.rule.gemini_add"),
+    onclick: () => {
+      pattern.value = appendDomains(pattern.value, geminiSharedHosts(pattern.value) || []).text;
+      syncGemini();
+      pattern.focus();
+      pattern.setSelectionRange(pattern.value.length, pattern.value.length);
+      pattern.scrollTop = pattern.scrollHeight;
+    },
+  });
+  const sharedHint = h("div.hint");
+  const gemini = h("div.field", h("div.hint", { text: t("pm.rule.gemini_auto") }), sharedHint, addShared);
+  function syncGemini() {
+    const hosts = geminiSharedHosts(pattern.value);
+    gemini.hidden = !hosts;
+    addShared.hidden = !hosts?.length;
+    addShared.title = hosts?.join("\n") || "";
+    sharedHint.textContent = t(hosts?.length ? "pm.rule.gemini_offer" : "pm.rule.gemini_shared");
+  }
+  pattern.addEventListener("input", syncGemini);
+  syncGemini();
+  const route = routeFields(rule, gemini);
   // A preset's sites go after those written, without repeats; an empty
   // note takes the preset's name.
   const picker = presetPicker((preset) => {
     const { text, added } = appendDomains(pattern.value, preset.domains);
     pattern.value = text;
+    syncGemini();
     if (!note.value.trim()) note.value = presetName(preset, t);
     toast(added ? tn("pm.preset.inserted", added, { name: presetName(preset, t) }) : t("pm.preset.nothing_new"));
     pattern.focus();

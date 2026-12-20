@@ -267,3 +267,55 @@ test("filtering templates by domain never submits the parent rule", async ({ pag
   await expect(search).toHaveValue("");
   await expect(dialog.locator('[data-value="discord"]')).toBeVisible();
 });
+
+test("Gemini can add shared Google hosts explicitly without changing the route or other sites", async ({ page }) => {
+  const errors = await openRules(page);
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.getByRole("dialog");
+  const sites = dialog.locator("textarea");
+  const add = dialog.locator('[data-action="gemini-shared"]');
+  await sites.fill("fakegemini.google.com");
+  await expect(add).toBeHidden();
+  await sites.fill("mine.example");
+  await dialog.locator('[data-action="preset-insert"]').click();
+  await dialog.locator('[data-value="gemini"]').click();
+  await expect(add).toBeVisible();
+  await expect(dialog).toContainText("Google Search");
+  await expect(sites).not.toHaveValue(/www\.google\.com/);
+  await dialog.getByText("Directly", { exact: true }).click();
+  await expect(add).toBeHidden();
+  await dialog.getByText("Through a proxy", { exact: true }).click();
+  await dialog.locator('[data-action="rule-proxy"]').click();
+  await dialog.locator('[data-value="8"]').click();
+  await add.click();
+  await expect(add).toBeHidden();
+  expect(await calls(page, "proxy.rule_add")).toEqual([]);
+  await dialog.getByRole("button", { name: "Save" }).click();
+  const [{ rule }] = await calls(page, "proxy.rule_add");
+  expect(rule).toMatchObject({ proxy_id: 8, note: "Gemini", action: "proxy" });
+  const lines = rule.pattern.split("\n");
+  expect(lines).toEqual(expect.arrayContaining(["mine.example", "gemini.google.com", "=www.google.com", "=accounts.google.com", "=www.gstatic.com"]));
+  expect(lines.filter((line) => line.endsWith("waa-pa.clients6.google.com"))).toHaveLength(1);
+  expect(lines).not.toContain("google.com");
+  expect(lines).not.toContain("mail.google.com");
+  expect(errors).toEqual([]);
+});
+
+test("Gemini exact-only and unrelated entries stay untouched when typing a quick rule", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 600 });
+  await openRules(page);
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.getByRole("dialog");
+  const sites = dialog.locator("textarea");
+  const add = dialog.locator('[data-action="gemini-shared"]');
+  await sites.fill("=gemini.google.com");
+  await expect(add).toBeHidden();
+  await sites.fill("Gemini.Google.com.");
+  await expect(add).toBeVisible();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await add.click();
+  await expect(sites).toHaveValue(/^Gemini\.Google\.com\.\n/);
+  await expect(sites).toHaveValue(/=waa-pa\.clients6\.google\.com/);
+  await sites.fill("unrelated.org");
+  await expect(add).toBeHidden();
+});
