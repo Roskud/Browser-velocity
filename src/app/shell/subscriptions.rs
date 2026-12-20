@@ -148,9 +148,9 @@ impl App {
                                 &source.group,
                                 now,
                                 if read.truncated {
-                                    None
+                                    subscriptions::Feed::Truncated
                                 } else {
-                                    fetched.pools.as_deref()
+                                    subscriptions::Feed::Complete(fetched.pools.as_deref())
                                 },
                             )?
                         }

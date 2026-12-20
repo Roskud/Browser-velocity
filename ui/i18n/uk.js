@@ -2295,6 +2295,7 @@ export default {
   "pm.sub.no_expiry": "Без терміну закінчення",
   "pm.sub.from": "З підписки «{name}», оновлюється автоматично",
   "pm.sub.refreshed_changes": "Підписку оновлено: нових {added}, змінено {updated}, зникло зі списку {missing}",
+  "pm.sub.partial": "Через обмеження кількості ключів прочитано лише частину списку. Решту профілів збережено.",
   "pm.sub.refreshed_same": "Підписку оновлено: ключі актуальні",
   "pm.sub.refresh_failed": "Не вдалося оновити підписку: {reason}",
   "pm.sub.delete_title": "Видалити підписку?",

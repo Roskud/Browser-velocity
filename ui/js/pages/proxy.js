@@ -682,7 +682,8 @@ async function refreshSubscription(subscription) {
   try {
     const result = await call("proxy.subscription_refresh", { id: subscription.id });
     const changes = result.added + result.updated;
-    toast(
+    if (result.truncated) toast(t("pm.sub.partial"), "warn");
+    else toast(
       changes || result.missing
         ? t("pm.sub.refreshed_changes", { added: result.added, updated: result.updated, missing: result.missing })
         : t("pm.sub.refreshed_same"),

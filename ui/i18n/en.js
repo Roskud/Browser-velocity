@@ -2289,6 +2289,7 @@ export default {
   "pm.sub.no_expiry": "No expiry date",
   "pm.sub.from": "From the subscription \"{name}\", updated by itself",
   "pm.sub.refreshed_changes": "Subscription updated: {added} new, {updated} changed, {missing} no longer listed",
+  "pm.sub.partial": "Only part of the list was read due to the key limit. Remaining profiles were kept.",
   "pm.sub.refreshed_same": "Subscription updated: the keys are current",
   "pm.sub.refresh_failed": "The subscription could not be updated: {reason}",
   "pm.sub.delete_title": "Forget the subscription?",

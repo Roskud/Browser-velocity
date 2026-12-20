@@ -101,6 +101,8 @@ pub struct NewSubscription<'a> {
 /// What applying a fetched list did.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
+    /// The parser reached its key limit before the end of the list.
+    pub truncated: bool,
     pub added: usize,
     pub updated: usize,
     pub existing: usize,
@@ -444,7 +446,24 @@ pub fn apply(
     group: &str,
     now: i64,
 ) -> Result<std::result::Result<Applied, &'static str>> {
-    apply_with_pools(conn, vault, id, keys, rejected, meta, group, now, None)
+    apply_with_pools(
+        conn,
+        vault,
+        id,
+        keys,
+        rejected,
+        meta,
+        group,
+        now,
+        Feed::Complete(None),
+    )
+}
+
+/// A prefix is useful for updates, but cannot prove a profile is absent or
+/// describe the complete membership of a provider pool.
+pub enum Feed<'a> {
+    Complete(Option<&'a [ObservedXrayPool]>),
+    Truncated,
 }
 
 /// Refreshes profile rows and resolves provider groups to this subscription's
@@ -459,7 +478,7 @@ pub fn apply_with_pools(
     meta: &SubscriptionMeta,
     group: &str,
     now: i64,
-    pools: Option<&[ObservedXrayPool]>,
+    feed: Feed<'_>,
 ) -> Result<std::result::Result<Applied, &'static str>> {
     if keys.is_empty() {
         record_failure(conn, id, "no_keys", now)?;
@@ -517,6 +536,11 @@ pub fn apply_with_pools(
                 ))
         })
         .collect();
+    let truncated = matches!(feed, Feed::Truncated);
+    let pools = match feed {
+        Feed::Complete(pools) => pools,
+        Feed::Truncated => None,
+    };
     let mut pool_routes = HashMap::new();
     let outcome = store::save_keys_in(
         &tx,
@@ -540,14 +564,18 @@ pub fn apply_with_pools(
             [id],
         )?;
     }
-    let missing = tx.execute(
-        &format!(
-            "UPDATE proxies SET subscription_missing = 1
+    let missing = if truncated {
+        0
+    } else {
+        tx.execute(
+            &format!(
+                "UPDATE proxies SET subscription_missing = 1
              WHERE subscription_id = ?1 AND id NOT IN ({})",
-            if list.is_empty() { "-1" } else { &list }
-        ),
-        [id],
-    )? as u32;
+                if list.is_empty() { "-1" } else { &list }
+            ),
+            [id],
+        )? as u32
+    };
     if let Some(pools) = pools {
         // Provider pools may include endpoints outside a country selection.
         // Never import a partial auto pool under its original label.
@@ -558,6 +586,7 @@ pub fn apply_with_pools(
     record_success(&tx, id, meta, now)?;
     tx.commit()?;
     Ok(Ok(Applied {
+        truncated,
         added: outcome.added,
         updated: outcome.updated,
         existing: outcome.existing,
@@ -1147,7 +1176,7 @@ mod tests {
             &meta(100),
             "VPN",
             15,
-            Some(&pools),
+            Feed::Complete(Some(&pools)),
         )
         .unwrap()
         .unwrap();
@@ -1186,5 +1215,51 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].subscription_id, None);
         assert!(!delete(&conn, &vault, id).unwrap());
+    }
+
+    #[test]
+    fn feed_cut_at_the_key_limit_does_not_retire_unseen_profiles() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let last = vless("tail.example", 443, UUID_B, "Last");
+        apply(&mut conn, &vault, id, &read(&last), 0, &meta(100), "VPN", 2)
+            .unwrap()
+            .unwrap();
+        let first = vless("first.example", 443, UUID_A, "First");
+        let text = format!(
+            "{first}\n{}{last}",
+            "unsupported://node\n".repeat(keys::MAX_KEYS - 1)
+        );
+        let parsed = keys::read_limited(&text, false);
+        assert!(parsed.truncated);
+        let accepted: Vec<_> = parsed
+            .keys
+            .into_iter()
+            .filter_map(|k| k.outcome.ok())
+            .collect();
+        let report = apply_with_pools(
+            &mut conn,
+            &vault,
+            id,
+            &accepted,
+            keys::MAX_KEYS - 1,
+            &meta(101),
+            "VPN",
+            3,
+            Feed::Truncated,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.truncated);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.missing, 0);
+        let profiles = store::list(&conn).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().all(|p| !p.subscription_missing));
+        let full = apply(&mut conn, &vault, id, &accepted, 0, &meta(102), "VPN", 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.missing, 1);
     }
 }

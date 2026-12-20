@@ -1815,3 +1815,13 @@ test("plain transfer files open without a password or a visible secret preview",
   expect(await count(page, "proxy.import_preview")).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("partial subscription refresh warns instead of claiming all keys are current", async ({ page }) => {
+  const errors = await open(page, {
+    "proxy.state": subscriptionState(),
+    "proxy.subscription_refresh": { added: 0, updated: 0, missing: 0, truncated: true },
+  });
+  await page.locator('.sub-card [data-action="sub-refresh"]').click();
+  await expect(page.locator(".page-toast")).toContainText("Only part of the list was read");
+  expect(errors).toEqual([]);
+});

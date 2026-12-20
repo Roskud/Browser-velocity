@@ -2299,6 +2299,7 @@ export default {
   "pm.sub.no_expiry": "Без срока окончания",
   "pm.sub.from": "Из подписки «{name}», обновляется автоматически",
   "pm.sub.refreshed_changes": "Подписка обновлена: новых {added}, изменено {updated}, пропало из списка {missing}",
+  "pm.sub.partial": "Прочитана только часть списка из-за лимита ключей. Остальные профили сохранены.",
   "pm.sub.refreshed_same": "Подписка обновлена: ключи актуальны",
   "pm.sub.refresh_failed": "Не удалось обновить подписку: {reason}",
   "pm.sub.delete_title": "Удалить подписку?",

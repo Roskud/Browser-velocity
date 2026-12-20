@@ -904,8 +904,20 @@ pub fn handle(
                         },
                         now,
                     )?;
-                    let applied = super::subscriptions::apply(
-                        conn, vault, id, &accepted, rejected, &meta, &group, now,
+                    let applied = super::subscriptions::apply_with_pools(
+                        conn,
+                        vault,
+                        id,
+                        &accepted,
+                        rejected,
+                        &meta,
+                        &group,
+                        now,
+                        if truncated {
+                            super::subscriptions::Feed::Truncated
+                        } else {
+                            super::subscriptions::Feed::Complete(None)
+                        },
                     )?
                     .map_err(|code| invalid(code, "the text holds no key that can be used"))?;
                     Ok(json!({
