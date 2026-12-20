@@ -1023,6 +1023,18 @@ function batchPanel() {
       h("span.unreachable", { text: t("pm.batch.unreachable", { count: counts.unreachable }) }),
       h("span.failed", { text: t("pm.batch.failed", { count: counts.failed }) })
     ),
+    finished && failing.some(id => ["timeout", "target_unreachable", "target_blocked", "bad_response"].includes(batch.results.get(id).status))
+      ? h("button.btn.small", {
+          text: t("pm.safe.change_service"),
+          attrs: { "data-action": "change-check-service" },
+          onclick: () => {
+            current = "safety";
+            nav.select("safety");
+            render();
+            main.querySelector('[data-keep="check-url"]')?.focus();
+          },
+        })
+      : null,
     finished && failing.length
       ? h("button.btn", { attrs: { "data-action": "batch-retry" }, onclick: () => testAll(failing) }, t("pm.batch.retry", { count: failing.length }))
       : null
@@ -3210,6 +3222,13 @@ function safetyView() {
   const failover = state.failover;
   const updateFailover = (patch) => setSetting("proxy_failover", { ...failover, ...patch });
   const checkUrl = h("input.input.wide", { type: "url", value: state.check_url, spellcheck: false, dataset: { keep: "check-url" } });
+  // Presets only populate the field. No third-party requests, route changes
+  // or settings writes until the user explicitly saves and runs a check.
+  const preset = (name, url) => h("button.btn.small", {
+    text: name,
+    title: url,
+    onclick: () => { checkUrl.value = url; checkUrl.focus(); },
+  });
   const pacUrl = h("input.input.wide", {
     type: "url",
     value: state.pac_url,
@@ -3284,6 +3303,11 @@ function safetyView() {
         h(
           "div.row.stack",
           h("div.text", h("div.label", { text: t("pm.safe.check_url") }), h("div.desc", { text: t("pm.safe.check_url.desc") })),
+          h(
+            "div.tools",
+            preset("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
+            preset("ipify", "https://api64.ipify.org?format=json")
+          ),
           h("div.tools", checkUrl, h("button.btn", { text: t("common.save"), onclick: () => setSetting("proxy_check_url", checkUrl.value.trim()) }))
         ),
         h(

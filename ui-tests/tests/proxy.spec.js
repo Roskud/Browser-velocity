@@ -1825,3 +1825,36 @@ test("partial subscription refresh warns instead of claiming all keys are curren
   await expect(page.locator(".page-toast")).toContainText("Only part of the list was read");
   expect(errors).toEqual([]);
 });
+
+test("IP check presets are opt-in and do not probe directly or overwrite a custom endpoint on open", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.check_url = "https://check.example/ip";
+  const errors = await open(page, { "proxy.state": state, "settings.set": { restart_required: false } });
+  await page.locator(".nav-item", { hasText: "Failover & safety" }).click();
+  const field = page.locator('[data-keep="check-url"]');
+  await expect(field).toHaveValue(state.check_url);
+  await page.getByRole("button", { name: "ipify", exact: true }).click();
+  await expect(field).toHaveValue("https://api64.ipify.org?format=json");
+  await page.getByRole("button", { name: "Cloudflare", exact: true }).click();
+  await expect(field).toHaveValue("https://www.cloudflare.com/cdn-cgi/trace");
+  expect(await count(page,"settings.set")).toBe(0);
+  await page.getByRole("button", { name: "ipify", exact: true }).click();
+  await page.locator(".row.stack").filter({has:field}).getByRole("button", {name:"Save",exact:true}).click();
+  expect(await last(page,"settings.set")).toEqual({key:"proxy_check_url",value:"https://api64.ipify.org?format=json"});
+  expect(await count(page,"proxy.check_direct")).toBe(0);
+  expect(await count(page,"proxy.test")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("failed IP service offers settings without switching to a direct connection", async ({ page }) => {
+  const errors = await open(page, { "proxy.test": { started: [7] } });
+  await page.locator('.page-header [data-action="test-all"]').click();
+  await page.evaluate(() => window.__mock.emit("proxy.checked", {
+    id: 7, result: { ok: false, status: "bad_response", checked_at: Date.now() },
+  }));
+  await page.locator('[data-action="change-check-service"]').click();
+  await expect(page.locator('[data-keep="check-url"]')).toBeFocused();
+  expect(await count(page, "settings.set")).toBe(0);
+  expect(await count(page, "proxy.check_direct")).toBe(0);
+  expect(errors).toEqual([]);
+});
