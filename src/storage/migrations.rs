@@ -549,6 +549,11 @@ BEGIN
 END;
 "#,
     },
+    Migration {
+        version: 20,
+        name: "optional VLESS countries for transferred subscriptions",
+        sql: "ALTER TABLE proxy_subscriptions ADD COLUMN vless_countries TEXT;",
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -728,7 +733,15 @@ mod tests {
              VALUES(11, 12, 'safe.example', 'block', 1, 'keep');",
         )
         .unwrap();
-        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 1);
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 2);
+        let filter: Option<String> = conn
+            .query_row(
+                "SELECT vless_countries FROM proxy_subscriptions WHERE id=17",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(filter, None);
         let rule = crate::proxy::store::list_rules(&conn)
             .unwrap()
             .pop()

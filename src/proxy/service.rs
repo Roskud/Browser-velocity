@@ -7,6 +7,7 @@
 //! talks to the network itself.
 
 mod countries;
+pub(super) use countries::region;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -2168,6 +2169,7 @@ mod tests {
                 last_error: None,
                 created_at: 37 + id,
                 keys: 0,
+                vless_countries: None,
                 missing: 0,
             })
             .collect();
@@ -2305,6 +2307,7 @@ mod tests {
                 last_error: None,
                 created_at: 1,
                 keys: 0,
+                vless_countries: None,
                 missing: 0,
             })
             .collect();

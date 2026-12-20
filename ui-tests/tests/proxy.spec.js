@@ -1679,7 +1679,7 @@ test("protected export requires opt-in, confirmation and never requests cached V
   await fields.last().fill("example passphrase");
   await save.click();
   expect(await last(page, "proxy.archive_export")).toEqual({
-    ids: state.proxies.slice(0, 3).map((p) => p.id), subscriptions: [1], password: "example passphrase",
+    ids: state.proxies.slice(0, 3).map((p) => p.id), subscriptions: [{ id: 1, countries: null }], password: "example passphrase",
   });
   expect(await count(page, "proxy.export")).toBe(0);
   await expect(page.locator(".page-toast")).toContainText("Confirm the export");
@@ -1714,7 +1714,7 @@ test("protected export supports a paused subscription without any proxies", asyn
   await dialog.getByRole("checkbox").check();
   for (const field of await dialog.locator('input[type="password"]').all()) await field.fill("example passphrase");
   await dialog.getByRole("button", { name: "Save to file" }).click();
-  expect(await last(page, "proxy.archive_export")).toMatchObject({ ids: [], subscriptions: [1] });
+  expect(await last(page, "proxy.archive_export")).toMatchObject({ ids: [], subscriptions: [{ id: 1, countries: null }] });
 });
 
 test("protected import allows a password retry and never previews the ciphertext", async ({ page }) => {
@@ -1739,5 +1739,60 @@ test("protected import allows a password retry and never previews the ciphertext
   await expect(dialog).toHaveCount(0);
   expect(await last(page, "proxy.archive_import")).toMatchObject({ local_device: false });
   expect(await count(page, "proxy.import_preview")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+function regionalState() {
+  const state = subscriptionState();
+  state.subscriptions.push({ ...state.subscriptions[0], id: 2, title: "Another VPN", host: "other.example", key_ids: [14,15] });
+  state.proxies.push({ ...state.proxies.at(-1), id: 14, name: "DE-2", subscription_id: 2 },
+    { ...state.proxies.at(-1), id: 15, name: "Japan", kind: "hysteria2", subscription_id: 2 });
+  state.countries = [[1, "DE", 12], [1, "NL", 13], [2, "DE", 14], [2, "JP", 15]].map(([sub, code, id]) => ({
+    country: [sub, code, 1], ids: [id], id, count: 1, title: "Test", ms: 14,
+  }));
+  state.countries.push({ ...state.countries[0], country: [1, "pool:auto", 1], provider_pool: true, pool_name: "Auto" });
+  return state;
+}
+
+for (const theme of ["light", "dark"]) test("VLESS country transfer keeps providers separate in a narrow " + theme + " window", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 670 });
+  const errors = await open(page, { "proxy.state": regionalState(), "proxy.archive_export": { confirm: true } }, "theme=" + theme + "&lang=en");
+  await fromMenu(page, "export");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator("select")).toHaveValue("protected");
+  const first = dialog.locator('[data-source="1"]');
+  const second = dialog.locator('[data-source="2"]');
+  await expect(first.locator(".transfer-region")).toHaveCount(2);
+  await expect(second.locator(".transfer-region")).toHaveCount(1);
+  await first.locator('[data-region="DE"]').check();
+  await first.getByRole("searchbox").fill("nether");
+  await expect(first.locator('[data-region="DE"]')).toBeHidden();
+  await first.locator('[data-region="NL"]').check();
+  await expect(first).toContainText("Countries 2 · servers 2");
+  await expect(second.locator('[data-region="DE"]')).not.toBeChecked();
+  await second.locator('[data-entire]').check();
+  await second.locator('[data-region="DE"]').check();
+  await expect(second.locator('[data-entire]')).not.toBeChecked();
+  await second.locator('[data-region="DE"]').uncheck();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  for (const field of await dialog.locator('input[type="password"]').all()) await field.fill("test file password");
+  await dialog.getByRole("button", { name: "Save to file" }).click();
+  expect(await last(page, "proxy.archive_export")).toEqual({
+    ids: [], subscriptions: [{ id: 1, countries: ["DE", "NL"] }], password: "test file password",
+  });
+  expect(errors).toEqual([]);
+});
+
+test("filtering the manager's country grid does not switch the active server", async ({ page }) => {
+  const state = regionalState();
+  state.countries.push(...["BR", "AU", "PL"].map((code) => ({ ...state.countries[0], country: [1, code, 1] })));
+  const errors = await open(page, { "proxy.state": state });
+  const query = page.locator(".country-picker input[type=search]");
+  await query.fill("Poland");
+  await expect(page.locator(".country-row:visible")).toHaveCount(1);
+  await expect(page.locator(".country-row:visible")).toHaveAttribute("data-country", "PL");
+  await query.fill("");
+  await expect(page.locator(".country-row:visible")).toHaveCount(8);
+  expect(await count(page, "proxy.activate")).toBe(0);
   expect(errors).toEqual([]);
 });

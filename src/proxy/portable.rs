@@ -20,7 +20,7 @@ use ring::{
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
@@ -36,13 +36,30 @@ fn invalid() -> Error {
     Error::Invalid("invalid or unavailable protected proxy file".into())
 }
 
-pub fn check_selection(ids: &[i64], subscriptions: &[i64]) -> bool {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub id: i64,
+    pub countries: Option<BTreeSet<String>>,
+}
+
+fn valid_codes(codes: &BTreeSet<String>) -> bool {
+    !codes.is_empty()
+        && codes.len() <= 250
+        && codes
+            .iter()
+            .all(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+pub fn check_selection(ids: &[i64], subscriptions: &[Selection]) -> bool {
+    let mut seen = HashSet::new();
+    let mut sources = HashSet::new();
     !(ids.is_empty() && subscriptions.is_empty())
         && ids.len() <= MAX_PROXIES
         && subscriptions.len() <= subscriptions::MAX_SUBSCRIPTIONS as usize
-        && [ids, subscriptions].iter().all(|list| {
-            let mut seen = HashSet::new();
-            list.iter().all(|id| *id > 0 && seen.insert(*id))
+        && ids.iter().all(|id| *id > 0 && seen.insert(*id))
+        && subscriptions.iter().all(|s| {
+            s.id > 0 && sources.insert(s.id) && s.countries.as_ref().is_none_or(valid_codes)
         })
 }
 
@@ -87,6 +104,8 @@ struct Link {
     #[serde(with = "sensitive")]
     url: Secret,
     group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    countries: Option<BTreeSet<String>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -100,7 +119,7 @@ pub fn collect(
     conn: &Connection,
     vault: &dyn SecretVault,
     ids: &[i64],
-    links: &[i64],
+    links: &[Selection],
 ) -> Result<Archive> {
     if !check_selection(ids, links) {
         return Err(invalid());
@@ -122,11 +141,25 @@ pub fn collect(
             favorite: p.favorite,
         });
     }
-    for &id in links {
+    for selection in links {
+        let id = selection.id;
+        let stored: Option<String> = conn.query_row(
+            "SELECT vless_countries FROM proxy_subscriptions WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let previous = stored.map(|s| s.split(',').map(str::to_owned).collect::<BTreeSet<_>>());
+        let countries = selection.countries.clone().or_else(|| previous.clone());
+        if let Some(codes) = &countries {
+            if !valid_codes(codes) || previous.is_some_and(|old| !codes.is_subset(&old)) {
+                return Err(invalid());
+            }
+        }
         let source = subscriptions::source(conn, vault, id)?.ok_or_else(invalid)?;
         archive.subscriptions.push(Link {
             url: source.url,
             group: source.group,
+            countries,
         });
     }
     Ok(archive)
@@ -257,6 +290,16 @@ impl Archive {
                 },
                 storage::now_ms(),
             )?;
+            if let Some(codes) = link.countries {
+                if !valid_codes(&codes) {
+                    return Err(invalid());
+                }
+                let value = codes.into_iter().collect::<Vec<_>>().join(",");
+                tx.execute(
+                    "UPDATE proxy_subscriptions SET vless_countries=?1 WHERE id=?2",
+                    rusqlite::params![value, id],
+                )?;
+            }
             subscriptions::set_auto_update(&tx, id, false)?;
             result.subscriptions += 1;
         }
@@ -308,6 +351,13 @@ mod tests {
         storage::{open_memory_connection, PROFILE_SCHEMA},
     };
 
+    fn all(id: i64) -> Selection {
+        Selection {
+            id,
+            countries: None,
+        }
+    }
+
     fn db() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
     }
@@ -352,7 +402,7 @@ mod tests {
     #[test]
     fn protected_round_trip_to_another_vault_requires_local_activation() {
         let (c, v, p, s) = sample();
-        let a = collect(&c, &v, &[p], &[s]).unwrap();
+        let a = collect(&c, &v, &[p], &[all(s)]).unwrap();
         let contents = serde_json::to_value(&a).unwrap();
         assert_eq!(
             contents["subscriptions"][0],
@@ -422,7 +472,7 @@ mod tests {
     #[test]
     fn links_only_uses_local_opt_in_and_does_not_restore_server_credentials() {
         let (c, v, _, s) = sample();
-        let a = collect(&c, &v, &[], &[s]).unwrap();
+        let a = collect(&c, &v, &[], &[all(s)]).unwrap();
         let mut dest = db();
         let local = MemoryVault::new();
         a.restore(&mut dest, &local, true).unwrap();
@@ -438,7 +488,7 @@ mod tests {
     #[test]
     fn malformed_entry_rolls_back_proxies_and_unreadable_secrets_abort_export() {
         let (c, v, p, s) = sample();
-        let mut a = collect(&c, &v, &[p], &[s]).unwrap();
+        let mut a = collect(&c, &v, &[p], &[all(s)]).unwrap();
         a.subscriptions[0].url = Secret::new("file:///bad");
         let mut dest = db();
         assert!(a.restore(&mut dest, &v, false).is_err());
@@ -446,9 +496,94 @@ mod tests {
         assert!(collect(&c, &MemoryVault::new(), &[p], &[]).is_err());
         assert!(collect(&c, &v, &[], &[]).is_err());
         assert!(collect(&c, &v, &[p, p], &[]).is_err());
-        assert!(collect(&c, &v, &[], &[s + 1]).is_err());
+        assert!(collect(&c, &v, &[], &[all(s + 1)]).is_err());
         assert!(!valid_password("    short    "));
         assert!(Archive::open(MAGIC, &Secret::new("a long test phrase")).is_err());
         assert!(Archive::open(&"a".repeat(MAX_FILE + 1), &Secret::default()).is_err());
+    }
+    #[test]
+    fn vless_selection_survives_transfer_and_refresh_without_expanding() {
+        let (c, v, _, id) = sample();
+        let wanted = BTreeSet::from(["DE".into(), "NL".into()]);
+        let selection = Selection {
+            id,
+            countries: Some(wanted.clone()),
+        };
+        let archive = collect(&c, &v, &[], &[selection]).unwrap();
+        let password = Secret::new("temporary file password");
+        let text = archive.seal(&password).unwrap();
+        let mut dest = db();
+        let local = MemoryVault::new();
+        Archive::open(&text, &password)
+            .unwrap()
+            .restore(&mut dest, &local, false)
+            .unwrap();
+        let sub = subscriptions::list(&dest).unwrap().pop().unwrap();
+        assert_eq!(sub.vless_countries.unwrap(), ["DE", "NL"]);
+        let copied = collect(&dest, &local, &[], &[all(sub.id)]).unwrap();
+        assert_eq!(copied.subscriptions[0].countries, Some(wanted));
+        let bad = Selection {
+            id: sub.id,
+            countries: Some(BTreeSet::from(["US".into()])),
+        };
+        assert!(collect(&dest, &local, &[], &[bad]).is_err());
+        let keys = |names: &[&str]| {
+            let mut lines=names.iter().enumerate().map(|(i,name)|format!("vless://b831381d-6324-4d53-ad4f-8cda48b30811@edge{i}.example:443?encryption=none&security=tls&sni=edge{i}.example&type=tcp#{name}")).collect::<Vec<_>>();
+            lines.push("hy2://pass@hy.example:443#Germany".into());
+            let keys = keys::read(&lines.join("\n"), false)
+                .into_iter()
+                .map(|k| k.outcome.unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(keys.len(), names.len() + 1);
+            keys
+        };
+        let apply = |conn: &mut Connection, names: &[&str]| {
+            subscriptions::apply(
+                conn,
+                &local,
+                sub.id,
+                &keys(names),
+                0,
+                &Default::default(),
+                "",
+                123,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            apply(
+                &mut dest,
+                &["Germany", "🇳🇱NL", "Japan", "🇩🇪LTE%201", "Special"]
+            )
+            .unwrap()
+            .added,
+            2
+        );
+        assert_eq!(apply(&mut dest, &["Japan"]).unwrap_err(), "no_countries");
+        let saved = store::list(&dest).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(saved
+            .iter()
+            .all(|p| !p.subscription_missing && p.kind == ProxyKind::Vless));
+        assert_eq!(
+            apply(&mut dest, &["Germany", "🇳🇱NL", "USA", "[DE]-2", "France"])
+                .unwrap()
+                .added,
+            1
+        );
+        assert_eq!(store::count(&dest).unwrap(), 3);
+        assert!(subscriptions::list(&dest).unwrap()[0].last_error.is_none());
+    }
+
+    #[test]
+    fn invalid_country_selection_never_means_every_host() {
+        for codes in [vec![], vec!["*"], vec!["DE,US"], vec!["ru"]] {
+            let item = Selection {
+                id: 1,
+                countries: Some(codes.into_iter().map(str::to_string).collect()),
+            };
+            assert!(!check_selection(&[], &[item]));
+        }
+        assert!(!check_selection(&[], &[all(1), all(1)]));
     }
 }

@@ -415,12 +415,16 @@ function modeControl() {
 // --------------------------------------------------------------- proxies --
 
 let showServers = false;
+let regionSearch = "";
 let groupedIds = new Set();
 
 function countryPicker() {
   const regions = countryRows(state.countries);
   if (!regions.length) return null;
-  return h("section.country-picker",
+  const canSearch = !showServers && regions.length > 6;
+  const search = h("input.input", { type: "search", placeholder: t("pm.countries.search"),
+    value: regionSearch, dataset: { keep: "region-search" }, attrs: { "aria-label": t("pm.countries.search") } });
+  const picker = h("section.country-picker",
     h("div.mode-head",
       h("div", h("div.mode-title", { text: t(regions.some(region => region.provider_pool) ? "pm.countries_and_profiles" : "pm.countries") }), h("div.mode-desc", { text: t("pm.countries.hint") })),
       h("button.btn.small", {
@@ -428,6 +432,7 @@ function countryPicker() {
         onclick: () => { showServers = !showServers; render(); },
       }, icon(showServers ? "globe" : "proxy"), t(showServers ? "pm.countries" : "pm.countries.manual"))
     ),
+    canSearch ? h("div.search-box.country-search", icon("search"), search) : null,
     showServers ? null : h("div.country-grid", regions.map(region => h("button.country-row", {
       attrs: { "aria-pressed": String(region.selected), "data-country": region.code, "data-provider-pool": region.provider_pool ? "" : null },
       title: region.title || region.name,
@@ -441,6 +446,22 @@ function countryPicker() {
       region.checking ? h("span.spinner") : h("span.country-time", { text: region.ms == null ? "—" : formatMs(region.ms) })
     )))
   );
+  if (canSearch) {
+    const rows = [...picker.querySelectorAll(".country-row")];
+    const empty = h("div.hint", { text: t("pm.no_match") });
+    picker.append(empty);
+    search.oninput = () => {
+      regionSearch = search.value;
+      const needle = regionSearch.trim().toLowerCase();
+      rows.forEach((row, i) => {
+        const region = regions[i];
+        row.hidden = ![region.name, region.code, region.title].join(" ").toLowerCase().includes(needle);
+      });
+      empty.hidden = rows.some((row) => !row.hidden);
+    };
+    search.oninput();
+  }
+  return picker;
 }
 
 function visibleProxies() {
@@ -698,6 +719,7 @@ function subscriptionCard(subscription) {
   const left = timeLeft(subscription);
   const traffic = trafficText(subscription);
   const facts = [left ? left.text : t("pm.sub.no_expiry"), traffic, tn("pm.sub.keys", subscription.keys)].filter(Boolean);
+  if (subscription.vless_countries?.length) facts.push("VLESS · " + subscription.vless_countries.join(", "));
   const updated = subscription.updated_at
     ? t("pm.sub.updated", { when: relativeTime(subscription.updated_at) })
     : t("pm.sub.never_updated");
@@ -1922,31 +1944,92 @@ const archivePassword = (repeat = false, opening = false) => h("input.input", {
   attrs: { "aria-label": t(repeat ? "pm.archive.repeat" : "pm.archive.password") },
 });
 
+/** Keep each provider's country selection independent, including identical names. */
+function archivePicker(links, scoped) {
+  const regions = countryRows((state.countries || []).filter((group) => !group.provider_pool));
+  const live = new Set(scoped.filter((p) => p.kind === "vless" && !p.subscription_missing).map((p) => p.id));
+  const summaries = [];
+  const nodes = links.map((sub) => {
+    const whole = h("input.check", { type: "checkbox", dataset: { entire: sub.id } });
+    const allText = t(sub.vless_countries ? "pm.archive.kept" : "pm.archive.all");
+    const status = h("span.hint", { attrs: { "aria-live": "polite" } });
+    const items = [];
+    const update = () => {
+      const picked = items.filter((item) => item.box.checked);
+      status.textContent = whole.checked ? allText : t("pm.archive.count", {
+        countries: picked.length, servers: picked.reduce((sum, item) => sum + item.count, 0),
+      });
+    };
+    const byCode = new Map(regions.filter((r) => r.country[0] === sub.id).map((r) => [r.code, r.ids]));
+    // Re-exporting a filtered subscription must also work before the first refresh.
+    for (const code of sub.vless_countries || []) if (!byCode.has(code)) byCode.set(code, []);
+    const places = countryRows([...byCode].map(([code, ids]) => ({ country: [sub.id, code], ids })));
+    for (const place of places) {
+      const count = place.ids.filter((id) => live.has(id)).length;
+      if (!count && !sub.vless_countries?.includes(place.code)) continue;
+      const box = h("input.check", { type: "checkbox", dataset: { region: place.code } });
+      box.onchange = () => { whole.checked = false; update(); };
+      const row = h("label.transfer-region", box,
+        h("span.country-emblem", { text: place.code, dataset: { code: place.code } }),
+        h("span.country-name", { text: place.name }),
+        h("span.country-count", { text: String(count) })
+      );
+      items.push({ code: place.code, name: place.name, row, count, box });
+    }
+    whole.onchange = () => {
+      for (const item of items) item.box.checked = false;
+      update();
+    };
+    const title = sub.title ? sub.title + " · " + sub.host : sub.host;
+    const search = h("input.input", { type: "search", placeholder: t("pm.countries.search"),
+      attrs: { "aria-label": t("pm.countries.search") + " · " + title } });
+    const empty = h("div.hint", { hidden: true, text: t("pm.no_match") });
+    search.oninput = () => {
+      const q = search.value.trim().toLowerCase();
+      for (const item of items) item.row.hidden = !(item.name + " " + item.code).toLowerCase().includes(q);
+      empty.hidden = items.some((item) => !item.row.hidden);
+    };
+    summaries.push(() => {
+      if (whole.checked) return { id: sub.id, countries: null };
+      const countries = items.filter((item) => item.box.checked).map((item) => item.code);
+      return countries.length ? { id: sub.id, countries } : null;
+    });
+    update();
+    return h("div.transfer-source", { dataset: { source: sub.id } },
+      h("label.check-row", whole, h("span.grow", { text: title }), h("span.muted", { text: allText })),
+      items.length ? h("div.transfer-list",
+        h("div.transfer-heading", h("strong", { text: "VLESS" }), status),
+        search, h("div.transfer-grid", items.map((item) => item.row)), empty
+      ) : null
+    );
+  });
+  return { nodes, selected: () => summaries.map((read) => read()).filter(Boolean) };
+}
+
+
 function archiveOptions(ids) {
   const selectedIds = new Set(ids);
   const scope = state.proxies.filter((p) => !ids.length || selectedIds.has(p.id));
   const manual = scope.filter((p) => p.subscription_id == null && Object.hasOwn(editor, p.kind)).map((p) => p.id);
   const links = (state.subscriptions || []).filter((s) => !ids.length || scope.some((p) => p.subscription_id === s.id));
   const include = h("input.check", { type: "checkbox", checked: !!ids.length });
-  const choices = links.map((sub) => ({ sub, check: h("input.check", { type: "checkbox" }) }));
+  const picker = archivePicker(links, scope);
   const password = archivePassword();
   const repeat = archivePassword(true);
   const problem = h("div.hint.warn", { attrs: { role: "alert" } });
   const node = h("div.field",
     h("div.hint", { text: t("pm.archive.hint") }),
     manual.length ? h("label.check-row", include, h("span", { text: t("pm.archive.manual", { count: manual.length }) })) : null,
-    choices.length ? h("div.field-label", { text: t("pm.archive.links") }) : null,
-    choices.map(({ sub, check }) => h("label.check-row", check, h("span", {
-      text: sub.title ? sub.title + " · " + sub.host : sub.host, style: { overflowWrap: "anywhere" },
-    }))),
+    links.length ? h("div.field-label", { text: t("pm.archive.links") }) : null,
+    picker.nodes,
     password, repeat, problem
   );
   return {
-    node, available: !!(manual.length || choices.length), onlyLinks: !manual.length && choices.length > 0,
+    node, available: !!(manual.length || links.length), withLinks: links.length > 0,
     clear() { password.value = repeat.value = problem.textContent = ""; },
     async save() {
       const proxies = include.checked ? manual : [];
-      const subscriptions = choices.filter((c) => c.check.checked).map((c) => c.sub.id);
+      const subscriptions = picker.selected();
       if (!proxies.length && !subscriptions.length) problem.textContent = t("pm.archive.empty");
       else if (proxies.length > 2000) problem.textContent = t("pm.archive.limit");
       else if ([...password.value.trim()].length < 12) problem.textContent = t("pm.archive.password");
@@ -2145,7 +2228,7 @@ function importReport(report, format) {
 
 async function exportDialog(ids) {
   const archive = archiveOptions(ids);
-  let formatValue = archive.onlyLinks ? "protected" : "host_port";
+  let formatValue = archive.withLinks ? "protected" : "host_port";
   const formats = [
     ["host_port", "host:port"],
     ["host_port_user_pass", "host:port:user:password"],
@@ -2168,7 +2251,7 @@ async function exportDialog(ids) {
   }
   passwords.addEventListener("change", sync);
   sync();
-  if (archive.onlyLinks) queueMicrotask(sync);
+  if (archive.withLinks) queueMicrotask(sync);
   const fetchText = async () =>
     call("proxy.export", { ids, format: formatValue, include_passwords: passwords.checked });
   await dialog({
@@ -2177,7 +2260,7 @@ async function exportDialog(ids) {
     build: () =>
       h(
         "div.form",
-        h("label.field", h("span.field-label", { text: t("pm.import.format") }), select(formats, formatValue, (value) => { formatValue = value; sync(); })),
+        h("label.field", h("span.field-label", { text: t("pm.export.format") }), select(formats, formatValue, (value) => { formatValue = value; sync(); })),
         archive.node, row,
         warning
       ),

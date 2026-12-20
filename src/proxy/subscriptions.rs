@@ -71,6 +71,7 @@ pub struct Subscription {
     /// Profiles that came from it, and how many of those its last list
     /// no longer had.
     pub keys: u32,
+    pub vless_countries: Option<Vec<String>>,
     pub missing: u32,
 }
 
@@ -262,7 +263,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
                 s.last_error, s.created_at,
                 (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id),
                 (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id
-                                                  AND p.subscription_missing = 1)
+                                                  AND p.subscription_missing = 1), s.vless_countries
          FROM proxy_subscriptions s ORDER BY s.created_at, s.id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -285,6 +286,9 @@ pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
             last_error: row.get(12)?,
             created_at: row.get(13)?,
             keys: row.get::<_, i64>(14)?.max(0) as u32,
+            vless_countries: row
+                .get::<_, Option<String>>(16)?
+                .map(|codes| codes.split(',').map(str::to_owned).collect()),
             missing: row.get::<_, i64>(15)?.max(0) as u32,
         })
     })?;
@@ -464,16 +468,40 @@ pub fn apply_with_pools(
     // A refresh may finish after the user has deleted the subscription.
     // Key writes and membership changes must commit together.
     let tx = conn.transaction()?;
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM proxy_subscriptions WHERE id=?1)",
-        [id],
-        |row| row.get::<_, bool>(0),
-    )? {
+    let Some(selection) = tx
+        .query_row(
+            "SELECT vless_countries FROM proxy_subscriptions WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+    else {
         return Ok(Err("not_found"));
-    }
-    let dropped = dropped(&tx, id)?;
-    let wanted: Vec<_> = keys
+    };
+    // Match the same provider label as the picker, before storing any
+    // credentials. A missing country must never expand to the full feed.
+    let countries = selection
+        .as_ref()
+        .map(|list| list.split(',').collect::<HashSet<_>>());
+    let matching: Vec<_> = keys
         .iter()
+        .filter(|key| {
+            countries.as_ref().is_none_or(|codes| {
+                matches!(key, ServerKey::Vless(_))
+                    && super::service::region(&store::key_name(key))
+                        .is_some_and(|code| codes.contains(code.as_str()))
+            })
+        })
+        .collect();
+    if matching.is_empty() {
+        record_failure(&tx, id, "no_countries", now)?;
+        tx.commit()?;
+        return Ok(Err("no_countries"));
+    }
+    let count = matching.len();
+    let dropped = dropped(&tx, id)?;
+    let wanted: Vec<_> = matching
+        .into_iter()
         .filter(|key| {
             if dropped.is_empty() {
                 return true;
@@ -521,7 +549,11 @@ pub fn apply_with_pools(
         [id],
     )? as u32;
     if let Some(pools) = pools {
-        replace_pools(&tx, id, pools, &pool_routes)?;
+        // Provider pools may include endpoints outside a country selection.
+        // Never import a partial auto pool under its original label.
+        if countries.is_none() {
+            replace_pools(&tx, id, pools, &pool_routes)?;
+        }
     }
     record_success(&tx, id, meta, now)?;
     tx.commit()?;
@@ -531,7 +563,7 @@ pub fn apply_with_pools(
         existing: outcome.existing,
         missing,
         rejected,
-        dropped: keys.len() - wanted.len(),
+        dropped: count - wanted.len(),
         ids: outcome.ids,
     }))
 }

@@ -3,7 +3,7 @@
 use super::*;
 use crate::proxy::config::CountryKey;
 
-fn region(name: &str) -> Option<String> {
+pub(crate) fn region(name: &str) -> Option<String> {
     // JSON labels may contain URL-encoded flags even after parsing the link.
     let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
     let name = decoded.trim_start_matches(|c: char| {
@@ -115,6 +115,20 @@ fn region(name: &str) -> Option<String> {
         "австрия" | "австрія" | "austria" => "AT",
         "украина" | "україна" | "ukraine" => "UA",
         "чехия" | "чехія" | "czechia" => "CZ",
+        "латвия" | "латвія" | "latvia" => "LV",
+        "литва" | "lithuania" => "LT",
+        "израиль" | "ізраїль" | "israel" => "IL",
+        "норвегия" | "норвегія" | "norway" => "NO",
+        "дания" | "данія" | "denmark" => "DK",
+        "бразилия" | "бразилія" | "brazil" => "BR",
+        "австралия" | "австралія" | "australia" => "AU",
+        "румыния" | "румунія" | "romania" => "RO",
+        "португалия" | "португалія" | "portugal" => "PT",
+        "тайвань" | "taiwan" => "TW",
+        "гонконг" => "HK",
+        "hong" if lower.starts_with("hong kong") => "HK",
+        "south" if lower.starts_with("south korea") => "KR",
+        "південна" if lower.starts_with("південна корея") => "KR",
         "южная" if lower.starts_with("южная корея") => "KR",
         "united" if lower.starts_with("united states") => "US",
         "united" if lower.starts_with("united kingdom") => "GB",

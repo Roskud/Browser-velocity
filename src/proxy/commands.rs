@@ -99,7 +99,7 @@ fn explain_host(raw: &str) -> String {
 #[serde(deny_unknown_fields)]
 struct ArchiveRequest {
     ids: Vec<i64>,
-    subscriptions: Vec<i64>,
+    subscriptions: Vec<portable::Selection>,
     password: String,
 }
 
@@ -119,7 +119,7 @@ pub enum PendingExport {
     },
     Protected {
         ids: Vec<i64>,
-        links: Vec<i64>,
+        links: Vec<portable::Selection>,
         password: Secret,
         folder: std::path::PathBuf,
     },
@@ -153,7 +153,7 @@ pub fn save_archive(
     core: &Core,
     win: &BrowserWindow,
     ids: Vec<i64>,
-    links: Vec<i64>,
+    links: Vec<portable::Selection>,
     password: Secret,
     folder: std::path::PathBuf,
 ) {
@@ -1018,7 +1018,7 @@ pub fn handle(
                 || request
                     .subscriptions
                     .iter()
-                    .any(|id| !core.proxy.subscriptions().iter().any(|s| s.id == *id))
+                    .any(|choice| !core.proxy.subscriptions().iter().any(|s| s.id == choice.id))
             {
                 return Some(Err(invalid(
                     "archive_invalid",
