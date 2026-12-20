@@ -48,6 +48,7 @@ test.describe("picking a connection mode fades its description in", () => {
     const errors = await openProxy(page);
     await watchModeFades(page);
     await expect(page.locator(".mode-desc")).toHaveText(/Everything goes through the proxy/);
+    await page.locator('[data-action="mode-options"]').click();
     await page.locator(".mode-card .segmented button", { hasText: "Rotation" }).click();
     await expect(page.locator(".mode-desc")).toHaveText(/automatically among a pool/);
     await expect.poll(() => modeFades(page)).toBe(1);
@@ -70,6 +71,7 @@ test.describe("picking a connection mode fades its description in", () => {
     await frames(page);
     expect(await modeFades(page)).toBe(0);
     // After a change, a redraw in the new mode does not fade it again.
+    await page.locator('[data-action="mode-options"]').click();
     await page.locator(".mode-card .segmented button", { hasText: "Rotation" }).click();
     await expect.poll(() => modeFades(page)).toBe(1);
     const after = await count(page, "proxy.state");

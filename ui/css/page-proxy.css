@@ -8,8 +8,31 @@
   padding: 16px 18px;
   box-shadow: var(--shadow-1);
   border-radius: var(--radius-l);
-  background: linear-gradient(180deg, var(--bg-2), var(--bg-1));
+  background: linear-gradient(110deg, var(--accent-softer), transparent 70%), var(--bg-1);
+  border: 1px solid var(--line);
 }
+/* The selected route stays legible alongside the everyday controls. */
+.mode-identity, .mode-switch {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+  align-items: center;
+}
+.mode-identity { flex: 1 1 270px; }
+.mode-switch { flex-wrap: wrap; }
+.mode-copy { min-width: 0; overflow-wrap: anywhere; }
+.mode-current { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mode-symbol {
+  border-radius: var(--radius-m);
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mode-options[aria-expanded="true"] svg { transform: rotate(180deg); }
 .mode-head {
   display: flex;
   flex-wrap: wrap;

@@ -59,6 +59,7 @@ test("switching proxy and mode goes through the host", async ({ page }) => {
   await open(page, { "proxy.activate": { restart: false }, "proxy.set_mode": { restart: false } });
   await page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" }).getByRole("button", { name: "Use" }).click();
   expect(await last(page, "proxy.activate")).toEqual({ id: 8 });
+  await page.locator('[data-action="mode-options"]').click();
   await page.locator(".mode-card .segmented button", { hasText: "Rotation" }).click();
   expect(await last(page, "proxy.set_mode")).toEqual({ mode: "rotation" });
   // PAC needs an address first: the mode is not switched blindly.
@@ -1857,4 +1858,38 @@ test("failed IP service offers settings without switching to a direct connection
   expect(await count(page, "settings.set")).toBe(0);
   expect(await count(page, "proxy.check_direct")).toBe(0);
   expect(errors).toEqual([]);
+});
+
+test("everyday mode shows the current proxy and reveals advanced routing without changing it", async ({ page }) => {
+  const errors = await open(page, {}, "theme=light&lang=ru");
+  const card = page.locator(".mode-card");
+  await expect(card.locator(".mode-current")).toHaveText("Frankfurt 1");
+  await expect(card.locator(".segmented button")).toHaveCount(2);
+  const more = card.locator('[data-action="mode-options"]');
+  await more.click();
+  await expect(card.locator(".segmented button")).toHaveCount(5);
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  await more.click();
+  await expect(card.locator(".segmented button")).toHaveCount(2);
+  expect(await count(page, "proxy.set_mode")).toBe(0);
+  expect(await count(page, "proxy.activate")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("advanced mode stays visible and restart or fallback never advertises an active server", async ({ page }) => {
+  const state = structuredClone(defaults["proxy.state"]);
+  state.mode = "system";
+  await open(page, { "proxy.state": state });
+  const card = page.locator(".mode-card");
+  await expect(card.locator(".segmented button.active")).toContainText("System");
+  await expect(card.locator(".mode-current")).toHaveCount(0);
+  for (const patch of [{ restart_pending:true }, { direct_fallback:true }, { blocked:true }]) {
+    const next = { ...defaults["proxy.state"], ...patch };
+    await page.evaluate(next => {
+      window.__mock.fixtures["proxy.state"] = next;
+      window.__mock.emit("proxy.changed", null);
+    }, next);
+    await expect(card.locator(".notice")).toBeVisible();
+    await expect(card.locator(".mode-current")).toHaveCount(0);
+  }
 });

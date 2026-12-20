@@ -370,6 +370,7 @@ function statusNotices() {
 
 /** The mode the description was last drawn for. */
 let shownMode = null;
+let showAdvancedModes = false;
 
 function modeControl() {
   const modes = [
@@ -383,30 +384,51 @@ function modeControl() {
   // on the first draw, nor on a redraw that leaves the mode as it was.
   const changed = shownMode !== null && shownMode !== state.mode;
   shownMode = state.mode;
+  const everyday = state.mode === "direct" || state.mode === "fixed";
+  const expanded = !everyday || showAdvancedModes;
+  const choices = expanded ? modes : modes.filter(([id]) => id === "direct" || id === "fixed");
+  const route = state.mode === "fixed" && !state.paused && !state.blocked && !state.direct_fallback &&
+    !state.restart_pending && !state.restart_needed && (!state.gateway.wanted || state.gateway.running)
+    ? proxyById(state.current_id) : null;
+  const name = route && !route.down && route.enabled !== false && !route.password_unreadable ? route.name : "";
+  const changeMode = async (mode) => {
+    if (mode === "pac" && !state.pac_url) {
+      toast(t("pm.pac_needs_url"), "danger");
+      current = "safety";
+      nav.select("safety");
+      render();
+      return;
+    }
+    try {
+      await call("proxy.set_mode", { mode });
+    } catch (error) {
+      showError(error);
+    }
+    await reload();
+  };
   return h(
     "div.mode-card",
     h(
       "div.mode-head",
-      h(
-        "div",
-        h("div.mode-title", { text: t("pm.mode.title") }),
-        h(changed ? "div.mode-desc.mode-enter" : "div.mode-desc", { text: t(`pm.mode.desc.${state.mode}`) })
+      h("div.mode-identity",
+        h("span.mode-symbol", icon(state.mode === "direct" ? "globe" : "proxy")),
+        h("div.mode-copy",
+          h(name ? "div.mode-title.mode-current" : "div.mode-title", { text: name || t("pm.mode.title"), title: name }),
+          state.mode === "fixed" && !name ? null :
+            h(changed ? "div.mode-desc.mode-enter" : "div.mode-desc", { text: t(`pm.mode.desc.${state.mode}`) })
+        )
       ),
-      segmented(modes, state.mode, async (mode) => {
-        if (mode === "pac" && !state.pac_url) {
-          toast(t("pm.pac_needs_url"), "danger");
-          current = "safety";
-          nav.select("safety");
-          render();
-          return;
-        }
-        try {
-          await call("proxy.set_mode", { mode });
-        } catch (error) {
-          showError(error);
-        }
-        await reload();
-      })
+      h("div.mode-switch",
+        segmented(choices, state.mode, changeMode),
+        everyday ? h("button.btn.small.mode-options", {
+          attrs: { "data-action": "mode-options", "aria-expanded": String(expanded) },
+          onclick: () => {
+            showAdvancedModes = !showAdvancedModes;
+            render();
+            main.querySelector('[data-action="mode-options"]')?.focus({ preventScroll: true });
+          },
+        }, t(expanded ? "pm.mode.less" : "pm.mode.more"), icon("chevron-down")) : null
+      )
     ),
     statusNotices()
   );
@@ -889,7 +911,7 @@ function proxiesView() {
     modeControl(),
     subscriptionsSection(),
     countryPicker(),
-    h(
+    !showServers && groupedIds.size && !visible.length && !filter.text && !filter.group && !filter.favorites ? null : h(
       "div.tools",
       h("div.search-box", icon("search"), search),
       state.groups.length
