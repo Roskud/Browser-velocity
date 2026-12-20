@@ -466,7 +466,7 @@ async fn open_route(
                         // For a forwarded request the proxy has only been
                         // reached, not yet used; its answer is judged later.
                         if !(forward && upstream.kind.forwards_http()) {
-                            router.report(upstream.id, Ok(()));
+                            router.report_connection(upstream.as_ref(), Ok(()));
                         }
                         return Opened::Stream {
                             stream,
@@ -475,7 +475,7 @@ async fn open_route(
                         };
                     }
                     Err(error) => {
-                        router.report(upstream.id, Err(&error));
+                        router.report_connection(upstream.as_ref(), Err(&error));
                         router.count_failure(Via::Proxy(upstream.id));
                         if !error.is_proxy_fault() {
                             router.note_problem(
@@ -926,7 +926,9 @@ async fn handle_plain(
                 Stage::Proxy,
                 "the proxy closed the connection without answering",
             );
-            context.router.report(upstream.id, Err(&error));
+            context
+                .router
+                .report_connection(upstream.as_ref(), Err(&error));
             context.router.count_failure(via);
             if replayable && attempt < FORWARD_ATTEMPTS {
                 failed_proxies.push(upstream.id);
@@ -1006,7 +1008,7 @@ async fn handle_plain(
                                 Stage::Proxy,
                                 "the proxy closed the connection without answering",
                             );
-                            router.report(upstream.id, Err(&error));
+                            router.report_connection(upstream.as_ref(), Err(&error));
                         }
                         let _ = client_write
                             .write_all(&error_response(502, "bad_response", Audience::Page))
@@ -1045,7 +1047,7 @@ async fn handle_plain(
                         "the proxy requires a user name and password"
                     },
                 );
-                router.report(upstream.id, Err(&error));
+                router.report_connection(upstream.as_ref(), Err(&error));
                 router.note_problem(
                     &target_host,
                     HostProblem {
@@ -1062,7 +1064,7 @@ async fn handle_plain(
                 return;
             }
             if let Some(upstream) = &via_http_proxy {
-                router.report(upstream.id, Ok(()));
+                router.report_connection(upstream.as_ref(), Ok(()));
             }
             router.clear_problem(&target_host);
             let interim = matches!(status, Some(100..=199)) && status != Some(101);
@@ -1100,7 +1102,7 @@ async fn handle_plain(
                         Stage::Proxy,
                         "the proxy sent a response that could not be understood",
                     );
-                    router.report(upstream.id, Err(&error));
+                    router.report_connection(upstream.as_ref(), Err(&error));
                 }
                 let _ = client_write
                     .write_all(&error_response(502, "bad_response", Audience::Page))
@@ -1742,6 +1744,56 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         assert_eq!(read_all(stream, rest).await, b"direct fallback");
         assert!(router.status().direct_fallback);
+    }
+
+    #[tokio::test]
+    async fn stale_gateway_auth_failure_cannot_disable_a_renewed_proxy() {
+        for forward in [false, true] {
+            let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let new = MockProxy::http(ProxyBehavior::default()).await;
+            let router = Router::new();
+            let install = |port| {
+                router.configure(config(
+                    ProxyMode::Fixed,
+                    vec![upstream(1, ProxyKind::Http, port, None)],
+                ))
+            };
+            install(old.local_addr().unwrap().port());
+            let gateway = start(&router, Scope::Default);
+            let renew = async {
+                let (mut client, _) = old.accept().await.unwrap();
+                read_head(&mut client, MAX_HEAD_BYTES).await.unwrap();
+                // Keep the profile ID (as a subscription update does) but
+                // replace the connection before its old request completes.
+                install(new.port());
+                client
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            };
+            let echo = testkit::echo_server().await;
+            let target = format!("127.0.0.1:{}", echo.port());
+            let raw = if forward {
+                "GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n".to_string()
+            } else {
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
+            };
+            let (_, (_, head, _)) = tokio::join!(renew, request(&gateway, &raw));
+            let status = router.status();
+            assert!(
+                status.down.is_empty(),
+                "old response blocked new endpoint, forward={forward}"
+            );
+            assert_eq!(status.current, Some(1));
+            assert!(!status.direct_fallback);
+            assert_eq!(head.starts_with("HTTP/1.1 200 "), !forward, "{head}");
+            let (mut conn, head) = connect(&gateway, &target).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+            echo_ok(&mut conn, b"renewed").await;
+            assert_eq!(new.requests().len(), if forward { 1 } else { 2 });
+        }
     }
 
     #[tokio::test]

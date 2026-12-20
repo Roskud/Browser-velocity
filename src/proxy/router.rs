@@ -594,34 +594,22 @@ impl Router {
                                 Some(selected)
                             } else {
                                 match before {
-                                    // Keep a failover replacement while the
-                                    // selected proxy is still down.
+                                    // Keep a healthy replacement until the user
+                                    // opts back in to automatic return, or removes it.
                                     Some(current)
                                         if current != selected
-                                            && Self::is_down(&dynamic, selected)
+                                            && (Self::is_down(&dynamic, selected)
+                                                || !config.failover.return_to_primary)
                                             && compiled.backups.contains(&current)
                                             && !Self::is_down(&dynamic, current) =>
                                     {
                                         Some(current)
                                     }
-                                    // Any other change (a config edit, not
-                                    // a failure): re-run the same search
-                                    // `replace_current` does on a failure -
-                                    // the selected proxy first if healthy,
-                                    // else the first healthy backup - so
-                                    // this can never revert to a selected
-                                    // proxy that is still down just because
-                                    // the current stand-in is no longer
-                                    // backup-list-eligible (e.g. its group
-                                    // changed), while a healthy, eligible
-                                    // one exists.
-                                    Some(_) => std::iter::once(selected)
+                                    // An exhausted route can gain an eligible
+                                    // backup from this very configuration edit.
+                                    _ => std::iter::once(selected)
                                         .chain(compiled.backups.iter().copied())
                                         .find(|id| !Self::is_down(&dynamic, *id)),
-                                    // Exhausted: stays so until something
-                                    // recovers (or the selection changes).
-                                    None if Self::is_down(&dynamic, selected) => None,
-                                    None => Some(selected),
                                 }
                             }
                         }
@@ -1041,9 +1029,29 @@ impl Router {
 
     /// Reports the outcome of connecting through a proxy.
     pub fn report(&self, proxy: i64, outcome: Result<(), &ConnectError>) {
+        self.apply_report(proxy, None, outcome);
+    }
+
+    /// The gateway can finish a handshake after a subscription replaced
+    /// its endpoint under the same ID. Check identity under the health lock.
+    pub(super) fn report_connection(&self, used: &Upstream, outcome: Result<(), &ConnectError>) {
+        self.apply_report(used.id, Some(used), outcome);
+    }
+
+    fn apply_report(
+        &self,
+        proxy: i64,
+        used: Option<&Upstream>,
+        outcome: Result<(), &ConnectError>,
+    ) {
         let events = {
             let (compiled, mut dynamic) = self.snapshot();
-            if !compiled.config.proxies.contains_key(&proxy) {
+            let Some(current) = compiled.config.proxies.get(&proxy) else {
+                return;
+            };
+            if used.is_some_and(|old| {
+                !std::ptr::eq(old, current.as_ref()) && !old.same_connection(current)
+            }) {
                 return;
             }
             match outcome {
@@ -1568,6 +1576,37 @@ mod tests {
         router.configure(cfg);
         router.mark_probed(&old, false, "late");
         assert!(router.status().down.is_empty());
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(1)));
+    }
+
+    #[test]
+    fn newly_added_backup_recovers_an_exhausted_route_without_direct_fallback() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
+        router.configure(cfg.clone());
+        fail(&router, 1, 2);
+        assert_eq!(via(&router, "example.org"), None);
+        cfg.failover.backups = vec![2];
+        router.configure(cfg);
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(2)));
+        assert_eq!(router.status().down, [1]);
+    }
+
+    #[test]
+    fn unrelated_edits_do_not_force_return_to_primary_when_disabled() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
+        cfg.failover.backups = vec![2];
+        cfg.failover.return_to_primary = false;
+        router.configure(cfg.clone());
+        fail(&router, 1, 2);
+        router.mark_checked(1, true, "");
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(2)));
+        cfg.failover.retest_secs += 1;
+        router.configure(cfg.clone());
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(2)));
+        cfg.failover.backups.clear();
+        router.configure(cfg);
         assert_eq!(via(&router, "example.org"), Some(Via::Proxy(1)));
     }
 
