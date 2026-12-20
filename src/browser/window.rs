@@ -1234,8 +1234,17 @@ impl BrowserWindow {
                 "infobar.export_passwords",
                 json!({"count":count,"folder":core.download_dir().to_string_lossy()}),
             ),
-            PendingExport::Protected { links, folder, .. } => (
-                "infobar.export_archive",
+            PendingExport::Transfer {
+                links,
+                folder,
+                password,
+                ..
+            } => (
+                if password.is_some() {
+                    "infobar.export_archive"
+                } else {
+                    "infobar.export_plain_archive"
+                },
                 json!({"count":count,"links":links.len(),"folder":folder.to_string_lossy()}),
             ),
         };
@@ -1264,7 +1273,7 @@ impl BrowserWindow {
         }
         use crate::proxy::commands::{self, PendingExport};
         let (ids, format) = match pending {
-            PendingExport::Protected {
+            PendingExport::Transfer {
                 ids,
                 links,
                 password,

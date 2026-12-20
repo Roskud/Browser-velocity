@@ -2017,8 +2017,9 @@ function archiveOptions(ids) {
   const password = archivePassword();
   const repeat = archivePassword(true);
   const problem = h("div.hint.warn", { attrs: { role: "alert" } });
+  const hint = h("div.hint");
   const node = h("div.field",
-    h("div.hint", { text: t("pm.archive.hint") }),
+    hint,
     manual.length ? h("label.check-row", include, h("span", { text: t("pm.archive.manual", { count: manual.length }) })) : null,
     links.length ? h("div.field-label", { text: t("pm.archive.links") }) : null,
     picker.nodes,
@@ -2027,15 +2028,22 @@ function archiveOptions(ids) {
   return {
     node, available: !!(manual.length || links.length), withLinks: links.length > 0,
     clear() { password.value = repeat.value = problem.textContent = ""; },
-    async save() {
+    setFormat(format) {
+      this.clear();
+      password.hidden = repeat.hidden = format !== "protected";
+      hint.classList.toggle("warn", format === "plain");
+      hint.textContent = t(format === "plain" ? "pm.archive.plain_hint" : "pm.archive.hint");
+    },
+    async save(format) {
+      const protectedFile = format === "protected";
       const proxies = include.checked ? manual : [];
       const subscriptions = picker.selected();
       if (!proxies.length && !subscriptions.length) problem.textContent = t("pm.archive.empty");
       else if (proxies.length > 2000) problem.textContent = t("pm.archive.limit");
-      else if ([...password.value.trim()].length < 12) problem.textContent = t("pm.archive.password");
-      else if (password.value !== repeat.value) problem.textContent = t("pm.archive.mismatch");
+      else if (protectedFile && [...password.value.trim()].length < 12) problem.textContent = t("pm.archive.password");
+      else if (protectedFile && password.value !== repeat.value) problem.textContent = t("pm.archive.mismatch");
       else {
-        await call("proxy.archive_export", { ids: proxies, subscriptions, password: password.value });
+        await call("proxy.archive_export", { ids: proxies, subscriptions, password: protectedFile ? password.value : null });
         this.clear();
         toast(t("pm.export.confirm_in_bar"), "ok");
         return true;
@@ -2054,7 +2062,8 @@ async function importDialog() {
   const password = archivePassword(false, true);
   const device = h("input.check", { type: "checkbox" });
   const problem = h("div.hint.warn", { attrs: { role: "alert" } });
-  const encrypted = h("div.field", { hidden: true }, filename, password,
+  const plainWarning = h("div.hint.warn", { text: t("pm.archive.plain_hint"), hidden: true });
+  const transfer = h("div.field", { hidden: true }, filename, password, plainWarning,
     h("div.hint", { text: t("pm.archive.restore") }),
     h("label.check-row", device, h("span", { text: t("pm.archive.local") })), problem);
   let formatValue = "host_port";
@@ -2097,7 +2106,7 @@ async function importDialog() {
     large: true,
     build: () =>
       h(
-        "div.form", plain, encrypted,
+        "div.form", plain, transfer,
         h(
           "div.tools",
           h(
@@ -2109,17 +2118,19 @@ async function importDialog() {
                 archive = null;
                 text.value = password.value = problem.textContent = "";
                 device.checked = false;
-                encrypted.hidden = true;
+                transfer.hidden = true;
                 plain.hidden = preview.hidden = false;
                 mount(preview, null);
                 if (file.error) return toast(t("pm.import.too_large"), "danger");
                 if (/\.vproxy$/i.test(file.name) || file.text.startsWith("VELOCITY-PROXY-")) {
                   if (file.text.length > 1500000) return toast(t("pm.import.too_large"), "danger");
                   archive = file;
+                  password.hidden = file.text.startsWith("VELOCITY-PROXY-PLAIN-1:");
+                  plainWarning.hidden = !password.hidden;
                   filename.textContent = file.name;
                   plain.hidden = preview.hidden = true;
-                  encrypted.hidden = false;
-                  password.focus();
+                  transfer.hidden = false;
+                  if (!password.hidden) password.focus();
                   return;
                 }
                 text.value = file.text;
@@ -2145,15 +2156,18 @@ async function importDialog() {
         onclick: async () => {
           if (archive) {
             try {
-              const result = await call("proxy.archive_import", { text: archive.text, password: password.value, local_device: device.checked });
+              const result = await call("proxy.archive_import", { text: archive.text, password: password.hidden ? null : password.value, local_device: device.checked });
               password.value = "";
               toast(t("pm.archive.done", result), "ok");
               return true;
             } catch (error) {
               problem.textContent = t(error.code === "archive_busy" ? "pm.archive.busy" :
-                error.code === "archive_restore" ? "pm.archive.failed" : "pm.archive.invalid");
-              password.focus();
-              password.select();
+                error.code === "archive_restore" ? "pm.archive.failed" :
+                password.hidden ? "pm.archive.corrupt" : "pm.archive.invalid");
+              if (!password.hidden) {
+                password.focus();
+                password.select();
+              }
               return false;
             }
           }
@@ -2228,26 +2242,26 @@ function importReport(report, format) {
 
 async function exportDialog(ids) {
   const archive = archiveOptions(ids);
-  let formatValue = archive.withLinks ? "protected" : "host_port";
+  let formatValue = archive.withLinks ? "plain" : "host_port";
   const formats = [
     ["host_port", "host:port"],
     ["host_port_user_pass", "host:port:user:password"],
     ["url", "scheme://user:password@host:port"],
     ["json", "Velocity JSON"],
   ];
-  if (archive.available) formats.unshift(["protected", t("pm.archive.format")]);
+  if (archive.available) formats.unshift(["plain", t("pm.archive.plain")], ["protected", t("pm.archive.format")]);
   const passwords = h("input.check", { type: "checkbox" });
   const row = h("label.check-row", passwords, h("span", { text: t("pm.export.include_passwords") }));
   const warning = h("div.export-warning");
+  const isArchive = () => formatValue === "protected" || formatValue === "plain";
   function sync() {
-    const locked = formatValue === "protected";
-    archive.node.hidden = !locked;
-    row.hidden = locked;
-    if (locked) passwords.checked = false;
-    else archive.clear();
+    archive.node.hidden = !isArchive();
+    row.hidden = isArchive();
+    if (isArchive()) passwords.checked = false;
+    archive.setFormat(formatValue);
     mount(warning, passwords.checked ? notice("danger", t("pm.export.password_warning")) : null);
     const copy = document.querySelector(".dialog [data-action='copy-export']");
-    if (copy) copy.disabled = locked || passwords.checked;
+    if (copy) copy.disabled = isArchive() || passwords.checked;
   }
   passwords.addEventListener("change", sync);
   sync();
@@ -2271,7 +2285,7 @@ async function exportDialog(ids) {
         kind: "ghost",
         action: "copy-export",
         onclick: async () => {
-          if (formatValue === "protected" || passwords.checked) return;
+          if (isArchive() || passwords.checked) return;
           const result = await fetchText();
           await navigator.clipboard.writeText(result.text);
           toast(t("common.copied"), "ok");
@@ -2281,7 +2295,7 @@ async function exportDialog(ids) {
         label: t("pm.export.save"),
         kind: "primary",
         onclick: async () => {
-          if (formatValue === "protected") return archive.save();
+          if (isArchive()) return archive.save(formatValue);
           const result = await fetchText();
           if (result.confirm) {
             // The browser took it from here.

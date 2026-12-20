@@ -1,4 +1,4 @@
-//! Password-protected transfer between independent installations.
+//! Plain or password-protected transfer between independent installations.
 //! This is an allow-list, not a copy of the database. Subscription entries
 //! contain only the original URL and group. The receiving installation must
 //! obtain its own profiles, with local consent and normal provider checks.
@@ -26,6 +26,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const PLAIN: &str = "VELOCITY-PROXY-PLAIN-1:";
 const MAGIC: &str = "VELOCITY-PROXY-1:";
 pub const MAX_FILE: usize = 1_500_000; // Below the 2 MiB IPC frame even with JSON overhead.
 const MAX_PROXIES: usize = 2000;
@@ -33,7 +34,7 @@ const SALT: usize = 16;
 const PREFIX: usize = SALT + aead::NONCE_LEN;
 
 fn invalid() -> Error {
-    Error::Invalid("invalid or unavailable protected proxy file".into())
+    Error::Invalid("invalid or unavailable proxy file".into())
 }
 
 #[derive(Deserialize)]
@@ -68,7 +69,7 @@ pub fn valid_password(password: &str) -> bool {
 }
 
 // Only fields explicitly marked with this adapter may put a Secret in the
-// encrypted payload. Do not make Secret serializable globally.
+// transfer file. Do not make Secret serializable globally.
 mod sensitive {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -185,6 +186,33 @@ fn key(password: &Secret, salt: &[u8]) -> Result<aead::LessSafeKey> {
 }
 
 impl Archive {
+    /// Plain transfer is an explicit choice, never a decryption fallback.
+    pub fn encode(&self, password: Option<&Secret>) -> Result<Zeroizing<String>> {
+        if let Some(password) = password {
+            return self.seal(password).map(Zeroizing::new);
+        }
+        let mut text = Zeroizing::new(String::from(PLAIN));
+        let body = Zeroizing::new(serde_json::to_string(self).map_err(|_| invalid())?);
+        text.push_str(&body);
+        // Allow room for JSON escaping when the file is returned over IPC.
+        if text.len() > MAX_FILE
+            || text.len() + text.bytes().filter(|b| matches!(*b, b'"' | b'\\')).count() > 2_000_000
+        {
+            return Err(invalid());
+        }
+        Ok(text)
+    }
+
+    pub fn decode(text: &str, password: Option<&Secret>) -> Result<Self> {
+        if let Some(password) = password {
+            return Self::open(text, password);
+        }
+        if text.len() > MAX_FILE {
+            return Err(invalid());
+        }
+        Self::parse(text.strip_prefix(PLAIN).ok_or_else(invalid)?.as_bytes())
+    }
+
     pub fn seal(&self, password: &Secret) -> Result<String> {
         let mut prefix = [0; PREFIX];
         SystemRandom::new()
@@ -226,6 +254,10 @@ impl Archive {
         let plain = key(password, &prefix[..SALT])?
             .open_in_place(nonce, aead::Aad::from(MAGIC.as_bytes()), body)
             .map_err(|_| invalid())?;
+        Self::parse(plain)
+    }
+
+    fn parse(plain: &[u8]) -> Result<Self> {
         let archive: Self = serde_json::from_slice(plain).map_err(|_| invalid())?;
         if archive.proxies.len() > MAX_PROXIES
             || archive.subscriptions.len() > subscriptions::MAX_SUBSCRIPTIONS as usize
@@ -321,11 +353,14 @@ pub fn save(folder: &Path, text: &str) -> std::io::Result<PathBuf> {
     let stamp = storage::now_ms();
     for n in 0..20 {
         let path = folder.join(format!("velocity-{stamp}-{n}.vproxy"));
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -585,5 +620,34 @@ mod tests {
             assert!(!check_selection(&[], &[item]));
         }
         assert!(!check_selection(&[], &[all(1), all(1)]));
+    }
+    #[test]
+    fn plain_file_keeps_selection_without_password_or_encrypted_fallback() {
+        let (c, v, p, id) = sample();
+        let selection = Selection {
+            id,
+            countries: Some(BTreeSet::from(["DE".into(), "FR".into()])),
+        };
+        let archive = collect(&c, &v, &[p], &[selection]).unwrap();
+        let text = archive.encode(None).unwrap();
+        assert!(text.starts_with(PLAIN) && text.contains("test-only-secret"));
+        let pass = Secret::new("temporary test phrase");
+        assert!(Archive::decode(&text, Some(&pass)).is_err());
+        assert!(Archive::decode(&archive.seal(&pass).unwrap(), None).is_err());
+        assert!(archive.encode(Some(&Secret::default())).is_err());
+        let mut dest = db();
+        let local = MemoryVault::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(dir.path(), &text).unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        Archive::decode(&contents, None)
+            .unwrap()
+            .restore(&mut dest, &local, false)
+            .unwrap();
+        let sub = subscriptions::list(&dest).unwrap().pop().unwrap();
+        assert_eq!(sub.vless_countries.unwrap(), ["DE", "FR"]);
+        assert!(!sub.auto_update);
+        let proxy = store::list(&dest).unwrap().pop().unwrap();
+        assert!(proxy.has_password && !proxy.enabled);
     }
 }

@@ -1711,6 +1711,7 @@ test("protected export supports a paused subscription without any proxies", asyn
   await fromMenu(page, "export");
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("button", { name: "Copy" })).toBeDisabled();
+  await dialog.locator("select").selectOption("protected");
   await dialog.getByRole("checkbox").check();
   for (const field of await dialog.locator('input[type="password"]').all()) await field.fill("example passphrase");
   await dialog.getByRole("button", { name: "Save to file" }).click();
@@ -1759,7 +1760,9 @@ for (const theme of ["light", "dark"]) test("VLESS country transfer keeps provid
   const errors = await open(page, { "proxy.state": regionalState(), "proxy.archive_export": { confirm: true } }, "theme=" + theme + "&lang=en");
   await fromMenu(page, "export");
   const dialog = page.getByRole("dialog");
-  await expect(dialog.locator("select")).toHaveValue("protected");
+  await expect(dialog.locator("select")).toHaveValue("plain");
+  await expect(dialog.locator('input[type="password"]:visible')).toHaveCount(0);
+  await expect(dialog).toContainText("Unencrypted");
   const first = dialog.locator('[data-source="1"]');
   const second = dialog.locator('[data-source="2"]');
   await expect(first.locator(".transfer-region")).toHaveCount(2);
@@ -1775,10 +1778,9 @@ for (const theme of ["light", "dark"]) test("VLESS country transfer keeps provid
   await expect(second.locator('[data-entire]')).not.toBeChecked();
   await second.locator('[data-region="DE"]').uncheck();
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
-  for (const field of await dialog.locator('input[type="password"]').all()) await field.fill("test file password");
   await dialog.getByRole("button", { name: "Save to file" }).click();
   expect(await last(page, "proxy.archive_export")).toEqual({
-    ids: [], subscriptions: [{ id: 1, countries: ["DE", "NL"] }], password: "test file password",
+    ids: [], subscriptions: [{ id: 1, countries: ["DE", "NL"] }], password: null,
   });
   expect(errors).toEqual([]);
 });
@@ -1794,5 +1796,22 @@ test("filtering the manager's country grid does not switch the active server", a
   await query.fill("");
   await expect(page.locator(".country-row:visible")).toHaveCount(8);
   expect(await count(page, "proxy.activate")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("plain transfer files open without a password or a visible secret preview", async ({ page }) => {
+  const errors = await open(page, { "proxy.archive_import": { proxies: 0, subscriptions: 1, existing: 0 } });
+  await fromMenu(page, "import");
+  const dialog = page.getByRole("dialog");
+  const picker = page.waitForEvent("filechooser");
+  await dialog.getByText("Load from file…").click();
+  const text = 'VELOCITY-PROXY-PLAIN-1:{"proxies":[],"subscriptions":[{"url":"https://vpn.example/private-token","group":"work"}]}';
+  await (await picker).setFiles({ name: "shared.vproxy", mimeType: "text/plain", buffer: Buffer.from(text) });
+  await expect(dialog).toContainText("Unencrypted");
+  await expect(dialog).not.toContainText("private-token");
+  await expect(dialog.locator('input[type="password"]:visible')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Import", exact: true }).click();
+  expect(await last(page, "proxy.archive_import")).toEqual({ text, password: null, local_device: false });
+  expect(await count(page, "proxy.import_preview")).toBe(0);
   expect(errors).toEqual([]);
 });

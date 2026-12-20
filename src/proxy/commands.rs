@@ -100,14 +100,16 @@ fn explain_host(raw: &str) -> String {
 struct ArchiveRequest {
     ids: Vec<i64>,
     subscriptions: Vec<portable::Selection>,
-    password: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    password: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreRequest {
     text: String,
-    password: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    password: Option<String>,
     #[serde(default)]
     local_device: bool,
 }
@@ -117,10 +119,10 @@ pub enum PendingExport {
         ids: Vec<i64>,
         format: ExportFormat,
     },
-    Protected {
+    Transfer {
         ids: Vec<i64>,
         links: Vec<portable::Selection>,
-        password: Secret,
+        password: Option<Secret>,
         folder: std::path::PathBuf,
     },
 }
@@ -154,7 +156,7 @@ pub fn save_archive(
     win: &BrowserWindow,
     ids: Vec<i64>,
     links: Vec<portable::Selection>,
-    password: Secret,
+    password: Option<Secret>,
     folder: std::path::PathBuf,
 ) {
     let events = core.events.clone();
@@ -164,7 +166,7 @@ pub fn save_archive(
     if !transfer_worker(move || {
         let saved = db
             .call(move |conn| portable::collect(conn, vault.as_ref(), &ids, &links))
-            .and_then(|a| a.seal(&password))
+            .and_then(|a| a.encode(password.as_ref()))
             .and_then(|text| portable::save(&folder, &text).map_err(Into::into));
         let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
             if let Some(win) = app.windows.get(&window) {
@@ -185,19 +187,17 @@ pub fn save_archive(
 
 fn restore_archive(core: &Core, responder: Responder, request: RestoreRequest) -> Handled {
     let events = core.events.clone();
-    let password = Secret::new(request.password);
-    if request.text.len() > portable::MAX_FILE || !portable::valid_password(password.expose()) {
-        return Some(Err(invalid(
-            "archive_invalid",
-            "invalid protected proxy file",
-        )));
+    let password = request.password.map(Secret::new);
+    if request.text.len() > portable::MAX_FILE
+        || password
+            .as_ref()
+            .is_some_and(|p| !portable::valid_password(p.expose()))
+    {
+        return Some(Err(invalid("archive_invalid", "invalid proxy file")));
     }
     if !transfer_worker(move || {
-        let Ok(archive) = portable::Archive::open(&request.text, &password) else {
-            responder.send(Err(invalid(
-                "archive_invalid",
-                "cannot open protected proxy file",
-            )));
+        let Ok(archive) = portable::Archive::decode(&request.text, password.as_ref()) else {
+            responder.send(Err(invalid("archive_invalid", "cannot open proxy file")));
             return;
         };
         let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
@@ -1012,8 +1012,10 @@ pub fn handle(
         }
         "proxy.archive_export" => {
             let request = parse!(ArchiveRequest);
-            let password = Secret::new(request.password);
-            if !portable::valid_password(password.expose())
+            let password = request.password.map(Secret::new);
+            if password
+                .as_ref()
+                .is_some_and(|p| !portable::valid_password(p.expose()))
                 || !portable::check_selection(&request.ids, &request.subscriptions)
                 || request
                     .subscriptions
@@ -1040,7 +1042,7 @@ pub fn handle(
 
             win.ask_export_with_passwords(
                 core,
-                PendingExport::Protected {
+                PendingExport::Transfer {
                     ids: request.ids,
                     links: request.subscriptions,
                     password,
