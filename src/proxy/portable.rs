@@ -107,14 +107,7 @@ pub fn collect(
     }
     let mut archive = Archive::default();
     for &id in ids {
-        let p = store::get(conn, id)?.ok_or_else(invalid)?;
-        if !p.kind.has_form() || p.subscription_id.is_some() {
-            return Err(invalid());
-        }
-        let upstream = store::upstream(conn, vault, id)?
-            .and_then(|u| u.ok())
-            .ok_or_else(invalid)?;
-        let password = upstream.credentials.map(|c| c.password).unwrap_or_default();
+        let (p, password) = store::portable_profile(conn, vault, id)?;
         if p.has_password && password.is_empty() {
             return Err(invalid());
         }

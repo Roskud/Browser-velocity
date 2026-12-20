@@ -1228,13 +1228,24 @@ impl BrowserWindow {
         pending: crate::proxy::commands::PendingExport,
         count: usize,
     ) {
+        use crate::proxy::commands::PendingExport;
+        let (key, params) = match &pending {
+            PendingExport::List { .. } => (
+                "infobar.export_passwords",
+                json!({"count":count,"folder":core.download_dir().to_string_lossy()}),
+            ),
+            PendingExport::Protected { links, folder, .. } => (
+                "infobar.export_archive",
+                json!({"count":count,"links":links.len(),"folder":folder.to_string_lossy()}),
+            ),
+        };
         self.proxy_export = Some(pending);
         self.remove_infobars_tagged("export-passwords");
         self.add_infobar(
             "danger",
             "export-passwords",
-            "infobar.export_passwords",
-            json!({ "count": count, "folder": core.download_dir().to_string_lossy() }),
+            key,
+            params,
             vec![InfobarAction {
                 id: "export".into(),
                 label_key: "infobar.export_save".into(),
@@ -1251,7 +1262,17 @@ impl BrowserWindow {
         if !confirmed {
             return;
         }
-        match crate::proxy::commands::write_confirmed_export(core, &pending) {
+        use crate::proxy::commands::{self, PendingExport};
+        let (ids, format) = match pending {
+            PendingExport::Protected {
+                ids,
+                links,
+                password,
+                folder,
+            } => return commands::save_archive(core, self, ids, links, password, folder),
+            PendingExport::List { ids, format } => (ids, format),
+        };
+        match commands::write_confirmed_export(core, &ids, format) {
             // The folder was named when the user was asked; the notice
             // names the file.
             Ok((path, count)) => self.toast(

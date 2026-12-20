@@ -747,6 +747,33 @@ fn upstream_from(
     })
 }
 
+/// Read just the requested manual profile and its password, without
+/// computing reliability over the full checks table for each selection.
+pub(super) fn portable_profile(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    id: i64,
+) -> Result<(ProxyProfile, Secret)> {
+    let (profile, blob) = conn
+        .prepare_cached(&format!(
+            "SELECT {COLUMNS}, secret AS export_secret FROM proxies
+         WHERE id = ?1 AND subscription_id IS NULL AND scheme IN ('http','https','socks5')"
+        ))?
+        .query_row([id], |row| {
+            Ok((
+                profile_from(row)?,
+                row.get::<_, Option<Vec<u8>>>("export_secret")?,
+            ))
+        })?;
+    let password = blob
+        .as_deref()
+        .map(|bytes| vault.unprotect(bytes))
+        .transpose()
+        .map_err(vault_error)?
+        .unwrap_or_default();
+    Ok((profile, password))
+}
+
 /// Everything needed to connect through proxy `id`, including its password.
 pub fn upstream(
     conn: &Connection,

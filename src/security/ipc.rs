@@ -836,6 +836,18 @@ mod tests {
     }
 
     #[test]
+    fn protected_transfers_are_exclusive_to_the_proxy_manager() {
+        for command in ["proxy.archive_export", "proxy.archive_import"] {
+            for principal in [Principal::Web, Principal::Chrome, Principal::Overlay] {
+                assert!(!is_allowed(principal, command));
+            }
+            for page in InternalPage::ALL {
+                assert_eq!(is_allowed(Principal::Page(page), command), page == P::Proxy);
+            }
+        }
+    }
+
+    #[test]
     fn only_the_proxy_manager_can_bulk_delete_site_rules() {
         let command = "proxy.rules_delete";
         for principal in [Principal::Web, Principal::Chrome, Principal::Overlay] {

@@ -18,12 +18,12 @@ use super::keys;
 use super::{
     import::{self, ExportEntry, ExportFormat, ImportOptions, ImportReport, ListFormat},
     model::{ProxyInput, ProxyKind},
-    pac, rules, service, store,
+    pac, portable, rules, service, store,
     upstream::{Credentials, Upstream},
     vless::subscription,
 };
 use crate::{
-    app::shell::{state::Responder, Core},
+    app::shell::{state::Responder, Core, UserEvent},
     browser::{
         handlers::{set_setting, Caller, Handled},
         window::BrowserWindow,
@@ -95,12 +95,123 @@ fn explain_host(raw: &str) -> String {
     }
 }
 
-/// An export with passwords that waits for the user's confirmation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingExport {
-    /// Proxies to export; empty for all.
-    pub ids: Vec<i64>,
-    pub format: ExportFormat,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveRequest {
+    ids: Vec<i64>,
+    subscriptions: Vec<i64>,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreRequest {
+    text: String,
+    password: String,
+    #[serde(default)]
+    local_device: bool,
+}
+
+pub enum PendingExport {
+    List {
+        ids: Vec<i64>,
+        format: ExportFormat,
+    },
+    Protected {
+        ids: Vec<i64>,
+        links: Vec<i64>,
+        password: Secret,
+        folder: std::path::PathBuf,
+    },
+}
+
+// Keep both disk I/O and password derivation off the UI and SQLite
+// threads. Bound CPU work across all proxy manager windows.
+fn transfer_worker(work: impl FnOnce() + Send + 'static) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let guard = Guard;
+    std::thread::Builder::new()
+        .name("proxy-transfer".into())
+        .spawn(move || {
+            let _guard = guard;
+            work();
+        })
+        .is_ok()
+}
+
+pub fn save_archive(
+    core: &Core,
+    win: &BrowserWindow,
+    ids: Vec<i64>,
+    links: Vec<i64>,
+    password: Secret,
+    folder: std::path::PathBuf,
+) {
+    let events = core.events.clone();
+    let window = win.id();
+    let db = core.db.clone();
+    let vault = core.vault.clone();
+    if !transfer_worker(move || {
+        let saved = db
+            .call(move |conn| portable::collect(conn, vault.as_ref(), &ids, &links))
+            .and_then(|a| a.seal(&password))
+            .and_then(|text| portable::save(&folder, &text).map_err(Into::into));
+        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+            if let Some(win) = app.windows.get(&window) {
+                match saved {
+                    Ok(path) => win.toast(
+                        "ok",
+                        "toast.archive_saved",
+                        json!({"file":path.file_name().map(|n|n.to_string_lossy())}),
+                    ),
+                    Err(_) => win.toast("danger", "toast.export_failed", json!({})),
+                }
+            }
+        })));
+    }) {
+        win.toast("danger", "pm.archive.busy", json!({}));
+    }
+}
+
+fn restore_archive(core: &Core, responder: Responder, request: RestoreRequest) -> Handled {
+    let events = core.events.clone();
+    let password = Secret::new(request.password);
+    if request.text.len() > portable::MAX_FILE || !portable::valid_password(password.expose()) {
+        return Some(Err(invalid(
+            "archive_invalid",
+            "invalid protected proxy file",
+        )));
+    }
+    if !transfer_worker(move || {
+        let Ok(archive) = portable::Archive::open(&request.text, &password) else {
+            responder.send(Err(invalid(
+                "archive_invalid",
+                "cannot open protected proxy file",
+            )));
+            return;
+        };
+        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+            let _ = mutate(&app.core, responder, move |conn, vault| {
+                let report = archive
+                    .restore(conn, vault, request.local_device)
+                    .map_err(|_| invalid("archive_restore", "cannot restore proxy settings"))?;
+                Ok(json!(report))
+            });
+        })));
+    }) {
+        return Some(Err(invalid("archive_busy", "transfer busy")));
+    }
+    None
 }
 
 /// Renders the proxy list. Returns the text, the number of entries and the
@@ -157,9 +268,10 @@ fn export_text(
 /// entries. The text never leaves the browser's own code.
 pub fn write_confirmed_export(
     core: &Core,
-    pending: &PendingExport,
+    ids: &[i64],
+    format: ExportFormat,
 ) -> std::io::Result<(std::path::PathBuf, usize)> {
-    let (mut text, count, extension) = export_text(core, &pending.ids, pending.format, true);
+    let (mut text, count, extension) = export_text(core, ids, format, true);
     let folder = core.download_dir();
     std::fs::create_dir_all(&folder)?;
     let stamp = crate::storage::now_ms() / 1000;
@@ -898,6 +1010,47 @@ pub fn handle(
                 });
             None
         }
+        "proxy.archive_export" => {
+            let request = parse!(ArchiveRequest);
+            let password = Secret::new(request.password);
+            if !portable::valid_password(password.expose())
+                || !portable::check_selection(&request.ids, &request.subscriptions)
+                || request
+                    .subscriptions
+                    .iter()
+                    .any(|id| !core.proxy.subscriptions().iter().any(|s| s.id == *id))
+            {
+                return Some(Err(invalid(
+                    "archive_invalid",
+                    "check the selected entries and password",
+                )));
+            }
+            let selected: std::collections::HashSet<_> = request.ids.iter().copied().collect();
+            let count = core
+                .proxy
+                .profiles()
+                .iter()
+                .filter(|p| {
+                    p.kind.has_form() && p.subscription_id.is_none() && selected.contains(&p.id)
+                })
+                .count();
+            if count != request.ids.len() {
+                return Some(Err(invalid("archive_invalid", "selection changed")));
+            }
+
+            win.ask_export_with_passwords(
+                core,
+                PendingExport::Protected {
+                    ids: request.ids,
+                    links: request.subscriptions,
+                    password,
+                    folder: core.download_dir(),
+                },
+                count,
+            );
+            Some(Ok(json!({"confirm":true})))
+        }
+        "proxy.archive_import" => restore_archive(core, responder, parse!(RestoreRequest)),
         "proxy.export" => {
             #[derive(Deserialize)]
             struct Export {
@@ -918,7 +1071,7 @@ pub fn handle(
                 }
                 win.ask_export_with_passwords(
                     core,
-                    PendingExport {
+                    PendingExport::List {
                         ids: export.ids,
                         format: export.format,
                     },

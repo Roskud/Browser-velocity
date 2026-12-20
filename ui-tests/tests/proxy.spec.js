@@ -1656,3 +1656,88 @@ test("Escape dismisses the themed replacement list before the delete dialog", as
   await expect(choice).toBeHidden();
   expect(await count(page, "proxy.delete")).toBe(0);
 });
+
+test("protected export requires opt-in, confirmation and never requests cached VPN profiles", async ({ page }) => {
+  const state = subscriptionState();
+  const errors = await open(page, { "proxy.state": state, "proxy.archive_export": { confirm: true } });
+  await fromMenu(page, "export");
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("select").selectOption("protected");
+  await expect(dialog.getByRole("button", { name: "Copy" })).toBeDisabled();
+  await expect(dialog.getByText("Include passwords")).toBeHidden();
+  const save = dialog.getByRole("button", { name: "Save to file" });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("Select proxies");
+  await dialog.getByText("3ALUPA VPN", { exact: false }).click();
+  await dialog.getByText("Proxies with usernames").click();
+  const fields = dialog.locator('input[type="password"]');
+  await fields.first().fill("example passphrase");
+  await fields.last().fill("different passphrase");
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("do not match");
+  expect(await count(page, "proxy.archive_export")).toBe(0);
+  await fields.last().fill("example passphrase");
+  await save.click();
+  expect(await last(page, "proxy.archive_export")).toEqual({
+    ids: state.proxies.slice(0, 3).map((p) => p.id), subscriptions: [1], password: "example passphrase",
+  });
+  expect(await count(page, "proxy.export")).toBe(0);
+  await expect(page.locator(".page-toast")).toContainText("Confirm the export");
+  expect(errors).toEqual([]);
+});
+
+test("protected files skip plain preview and use local device consent only on explicit import", async ({ page }) => {
+  const errors = await open(page, { "proxy.archive_import": { proxies: 0, subscriptions: 1, existing: 0 } });
+  await fromMenu(page, "import");
+  const dialog = page.getByRole("dialog");
+  const picker = page.waitForEvent("filechooser");
+  await dialog.getByText("Load from file…").click();
+  await (await picker).setFiles({ name: "new.vproxy", mimeType: "text/plain", buffer: Buffer.from("VELOCITY-PROXY-1:example") });
+  await expect(dialog.locator("textarea")).toBeHidden();
+  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+  await dialog.locator('input[type="password"]').fill("example passphrase");
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "Import", exact: true }).click();
+  expect(await last(page, "proxy.archive_import")).toEqual({ text: "VELOCITY-PROXY-1:example", password: "example passphrase", local_device: true });
+  for (const cmd of ["proxy.import_preview", "proxy.import", "proxy.subscription_refresh"]) expect(await count(page, cmd)).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("protected export supports a paused subscription without any proxies", async ({ page }) => {
+  const state = subscriptionState();
+  state.proxies = [];
+  Object.assign(state.subscriptions[0], { keys: 0, key_ids: [], updated_at: null, auto_update: false });
+  await open(page, { "proxy.state": state, "proxy.archive_export": { confirm: true } });
+  await fromMenu(page, "export");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Copy" })).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  for (const field of await dialog.locator('input[type="password"]').all()) await field.fill("example passphrase");
+  await dialog.getByRole("button", { name: "Save to file" }).click();
+  expect(await last(page, "proxy.archive_export")).toMatchObject({ ids: [], subscriptions: [1] });
+});
+
+test("protected import allows a password retry and never previews the ciphertext", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 640 });
+  const errors = await open(page, { "proxy.archive_import": { __error: { code: "archive_invalid", message: "do not echo private details" } } });
+  await fromMenu(page, "import");
+  const dialog = page.getByRole("dialog");
+  const picker = page.waitForEvent("filechooser");
+  await dialog.getByText("Load from file…").click();
+  await (await picker).setFiles({ name: "renamed.txt", mimeType: "text/plain", buffer: Buffer.from("VELOCITY-PROXY-1:example") });
+  const password = dialog.locator('input[type="password"]');
+  await password.fill("wrong test password");
+  const submit = dialog.getByRole("button", { name: "Import", exact: true });
+  await submit.click();
+  await expect(dialog.getByRole("alert")).toContainText("Check the password");
+  await expect(dialog).not.toContainText("do not echo");
+  await expect(submit).toBeEnabled();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.evaluate(() => { window.__mock.fixtures["proxy.archive_import"] = { proxies: 1, subscriptions: 0, existing: 0 }; });
+  await password.fill("correct test password");
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  expect(await last(page, "proxy.archive_import")).toMatchObject({ local_device: false });
+  expect(await count(page, "proxy.import_preview")).toBe(0);
+  expect(errors).toEqual([]);
+});
