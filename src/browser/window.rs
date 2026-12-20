@@ -2138,6 +2138,24 @@ impl BrowserWindow {
         }
     }
 
+    /// Download updates only concern the toolbar and the two download lists.
+    pub fn download_event(&mut self, event: &str, data: &Value) {
+        self.mark_dirty();
+        if self.overlay_kind() == Some("downloads") {
+            self.overlay_event(event, data);
+        }
+        for &tab in self.page_tokens.keys() {
+            if self.strip.get(tab).is_some_and(|t| {
+                matches!(
+                    internal::parse_display(&t.url),
+                    Some((navigation::InternalPage::Downloads, _))
+                )
+            }) {
+                self.page_event(tab, event, data);
+            }
+        }
+    }
+
     /// Sends an event to every internal page of this window.
     pub fn broadcast_page_event(&self, event: &str, data: &Value) {
         for tab in self.page_tokens.keys() {

@@ -1694,3 +1694,53 @@ test("history: a stale selection is refreshed without retrying deletion", async 
   await expect(page.locator(".bulk-bar")).toBeHidden();
   expect(await count(page, "history.delete_selected")).toBe(1);
 });
+
+test("downloads: older files stay reachable and keep the first row intact", async ({ page }) => {
+  const rows = Array.from({ length: 101 }, (_, i) => ({ ...defaults["downloads.list"][1], id: 400-i, started_at: 5 }));
+  await open(page, "downloads", { "downloads.list": rows });
+  await expect(page.locator(".download")).toHaveCount(100);
+  await page.evaluate(() => {
+    window.firstRow = document.querySelector(".download");
+    window.__mock.fixtures["downloads.list"] = window.__mock.fixtures["downloads.list"].slice(-1);
+  });
+  await page.getByRole("button", { name: "Show earlier" }).click();
+  expect(await last(page, "downloads.list")).toMatchObject({ before: [5,301], limit: 101 });
+  await expect(page.locator(".download")).toHaveCount(101);
+  expect(await page.evaluate(() => window.firstRow === document.querySelector(".download"))).toBe(true);
+  await expect(page.getByRole("button", { name: "Show earlier" })).toBeHidden();
+});
+
+test("downloads: progress patches a single row without polling the database", async ({ page }) => {
+  await page.clock.install();
+  await open(page, "downloads");
+  await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+  await page.evaluate(() => {
+    window.fixed = document.querySelector(".download.completed");
+    window.fixedChanges = 0;
+    new MutationObserver(() => window.fixedChanges++).observe(window.fixed, {childList:true, attributes:true, subtree:true});
+  });
+  for (let n = 1; n <= 12; n++) {
+    await page.evaluate(n => window.__mock.emit("downloads.progress", { id: 1, total_bytes: 120, received_bytes: 60 + n * 5 }), n);
+    await page.clock.runFor(250);
+  }
+  expect(await count(page, "downloads.list")).toBe(1);
+  await expect(page.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
+  await expect(page.locator(".download.in_progress")).toContainText("Finishing");
+  expect(await page.evaluate(() => window.fixedChanges)).toBe(0);
+});
+
+for (const name of ["downloads", "history"]) {
+  test(name + ": failed search hides previous results and offers a working retry", async ({ page }) => {
+    const cmd = name === "history" ? "history.query" : "downloads.list";
+    await open(page, name);
+    await expect(page.locator(".list-item").first()).toBeVisible();
+    await page.evaluate(cmd => { window.__mock.fixtures[cmd] = { __error: {code: "storage"} }; }, cmd);
+    await page.locator("input[type=search]").fill("other");
+    await expect.poll(() => count(page, cmd)).toBeGreaterThan(1);
+    await expect(page.locator(".list-item")).toHaveCount(0);
+    await page.evaluate(cmd => { window.__mock.fixtures[cmd] = []; }, cmd);
+    await page.locator('[data-action="retry-list"]').click();
+    await expect(page.locator('[data-action="retry-list"]')).toHaveCount(0);
+    expect(await last(page,cmd)).toMatchObject({text:"other"});
+  });
+}

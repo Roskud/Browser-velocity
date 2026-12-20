@@ -1239,19 +1239,33 @@ pub fn handle(
                 text: String,
                 limit: u32,
                 offset: u32,
+                before: Option<(i64, i64)>,
+                recent: bool,
             }
             let list: List = parse!(raw);
             let limit = if list.limit == 0 { 200 } else { list.limit };
             // A window lists the downloads of its own kind: what was
             // downloaded in a private window is not shown in an ordinary one.
             let private = win.private;
+            if list.recent {
+                let live: Vec<_> = core
+                    .downloads_live
+                    .iter()
+                    .filter(|(_, row)| row.private == private)
+                    .map(|(&id, _)| id)
+                    .collect();
+                return db(core, responder, move |conn| {
+                    to_value(downloads::recent(conn, private, &live)?)
+                });
+            }
             db(core, responder, move |conn| {
-                to_value(downloads::list(
+                to_value(downloads::list_before(
                     conn,
                     &list.text,
                     limit,
                     list.offset,
                     private,
+                    list.before,
                 )?)
             })
         }
@@ -1398,7 +1412,7 @@ pub fn handle(
                 move |conn| Ok(remove_download(conn, id.id, private)),
                 move |app, result| match result {
                     Ok(Ok(())) => {
-                        app.core.queue(AppAction::DownloadsChanged);
+                        app.core.queue(AppAction::DownloadsChanged { private });
                         responder.send(Ok(Value::Null));
                     }
                     Ok(Err(err)) => responder.send(Err(err)),
@@ -1414,7 +1428,7 @@ pub fn handle(
                 move |app, result| match result {
                     Ok(removed) => {
                         if removed > 0 {
-                            app.core.queue(AppAction::DownloadsChanged);
+                            app.core.queue(AppAction::DownloadsChanged { private });
                         }
                         responder.send(Ok(json!({ "removed": removed })));
                     }

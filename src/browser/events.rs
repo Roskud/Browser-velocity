@@ -45,7 +45,7 @@ fn should_persist_download_progress(
     if interrupted || prev.last_state != Some(state) {
         return true;
     }
-    if prev.total <= 0 && total_bytes > 0 {
+    if total_bytes > 0 && prev.total != total_bytes {
         return true;
     }
     prev.last_persisted
@@ -1278,7 +1278,9 @@ impl BrowserWindow {
                     self.toast("info", "toast.download_started", json!({ "name": name }));
                 }
                 self.downloads.insert((view, key), (row, name));
-                core.queue(AppAction::DownloadsChanged);
+                core.queue(AppAction::DownloadsChanged {
+                    private: self.private,
+                });
             }
             DownloadEvent::ChoosePath { request, suggested } => {
                 // The navigation that became this download ends here, as
@@ -1334,6 +1336,14 @@ impl BrowserWindow {
                 };
                 let now = Instant::now();
                 let prev = core.downloads_live.get(&row).copied();
+                // CEF can temporarily omit a previously reported total.
+                // Keep it just as the persisted row does.
+                let total_bytes = if total_bytes > 0 {
+                    total_bytes
+                } else {
+                    prev.filter(|p| p.total > 0)
+                        .map_or(total_bytes, |p| p.total)
+                };
                 let persist = should_persist_download_progress(
                     prev.as_ref(),
                     total_bytes,
@@ -1370,8 +1380,16 @@ impl BrowserWindow {
                             interrupted.as_deref(),
                         )
                     });
+                    if state == DownloadState::InProgress
+                        && prev.is_some_and(|p| p.last_state == Some(state))
+                    {
+                        core.queue(AppAction::DownloadProgress(row));
+                    } else {
+                        core.queue(AppAction::DownloadsChanged {
+                            private: self.private,
+                        });
+                    }
                 }
-                core.queue(AppAction::DownloadsChanged);
             }
             DownloadEvent::Finished {
                 key,
@@ -1433,7 +1451,9 @@ impl BrowserWindow {
                     )
                 });
                 self.release_detached(view);
-                core.queue(AppAction::DownloadsChanged);
+                core.queue(AppAction::DownloadsChanged {
+                    private: self.private,
+                });
             }
         }
     }
@@ -1459,7 +1479,9 @@ impl BrowserWindow {
             } else {
                 self.toast("danger", "toast.download_failed", json!({ "name": name }));
             }
-            core.queue(AppAction::DownloadsChanged);
+            core.queue(AppAction::DownloadsChanged {
+                private: self.private,
+            });
         }
     }
 
@@ -1489,7 +1511,9 @@ impl BrowserWindow {
                 )
             });
         }
-        core.queue(AppAction::DownloadsChanged);
+        core.queue(AppAction::DownloadsChanged {
+            private: self.private,
+        });
     }
 
     /// A detached WebView whose process just failed: its downloads are
@@ -3158,6 +3182,17 @@ mod tests {
             DownloadState::InProgress,
             false,
             t0 + Duration::from_millis(50),
+        ));
+        let corrected = LiveDownload {
+            total: 5000,
+            ..prev
+        };
+        assert!(should_persist_download_progress(
+            Some(&corrected),
+            10000,
+            DownloadState::InProgress,
+            false,
+            t0
         ));
         // State transition (pause) or interruption: persist immediately.
         assert!(should_persist_download_progress(

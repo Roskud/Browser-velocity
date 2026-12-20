@@ -87,7 +87,8 @@ impl Core {
                         app.on_history_cleared();
                     }
                     if downloads {
-                        app.core.queue(super::state::AppAction::DownloadsChanged);
+                        app.core
+                            .queue(super::state::AppAction::DownloadsChanged { private });
                     }
                 });
                 done(app, result);

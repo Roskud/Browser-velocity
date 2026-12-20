@@ -3,7 +3,7 @@ import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, favicon, debounce } from "../lib/dom.js";
 import { t, tn } from "../lib/i18n.js";
 import { dayKey, dayLabel, formatTime } from "../lib/format.js";
-import { initPage, confirmDialog, dialog, emptyState, emptySearch, link, menuButton, select, showError, toast } from "../lib/page.js";
+import { initPage, confirmDialog, dialog, emptyState, emptySearch, retryList, link, menuButton, select, showError, toast } from "../lib/page.js";
 
 await initPage("page.history");
 
@@ -263,7 +263,17 @@ async function load(reset) {
     exhausted = page.length < PAGE;
     render(start);
   } catch (error) {
-    if (isCurrent()) showError(error);
+    if (!isCurrent()) return;
+    if (reset) {
+      selected.clear();
+      anchor = null;
+      visits = [];
+      more.hidden = true;
+      renderBulkBar();
+      mount(list, retryList(error, () => load(true)));
+    } else {
+      showError(error);
+    }
   } finally {
     if (mine === latest) loading = false;
   }

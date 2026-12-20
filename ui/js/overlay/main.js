@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText, countryRows } from "../lib/route.js";
-import { fileBadge, finalizing, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial } from "../lib/profile.js";
 import { evaluate, convert, formatNumber } from "../lib/smart.js";
@@ -1859,17 +1859,20 @@ const views = {
       h("div", { attrs: { role: "status" }, text: t("downloads.list_failed") }),
       h("div.bubble-actions", retryList)
     );
+    const inFlightBytes = new Map();
     const refresh = async (initial = false) => {
       timer = 0;
       loading = true;
       if (retryList.isConnected) retryList.setAttribute("aria-disabled", "true");
       lastLoad = performance.now();
       try {
-        const answer = await call("downloads.list", { limit: 8 });
+        const answer = await call("downloads.list", { limit: 8, recent: true });
         if (current !== mine) return;
         const focusAfterRetry = document.activeElement === retryList;
         loaded = true;
         items = answer;
+        for (const item of items) patchBytes(item, inFlightBytes.get(item.id));
+        if (asking !== null && !items.some(item => item.id === asking)) asking = null;
         if (initial) draw();
         else redraw();
         if (focusAfterRetry) showAll.focus({ preventScroll: true });
@@ -1884,6 +1887,7 @@ const views = {
           console.warn("Could not refresh downloads", error?.code);
         }
       } finally {
+        inFlightBytes.clear();
         loading = false;
         retryList.removeAttribute("aria-disabled");
         if (again && current === mine) {
@@ -1899,6 +1903,15 @@ const views = {
       }
       if (!timer) timer = setTimeout(refresh, Math.max(0, lastLoad + REFRESH_GAP - performance.now()));
     };
+    current.cleanup.push(on("downloads.progress", progress => {
+      if (current !== mine) return;
+      if (loading) inFlightBytes.set(progress.id, progress);
+      const item = items.find(row => row.id === progress.id);
+      if (!patchBytes(item, progress)) return;
+      const known = rows.get(progress.id);
+      if (known && known.shape === shapeOf(item)) update(known.node, item);
+      else redraw();
+    }));
     current.cleanup.push(on("downloads.changed", requestRefresh));
     current.cleanup.push(() => clearTimeout(timer));
     await refresh(true);

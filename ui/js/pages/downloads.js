@@ -2,14 +2,18 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { fileBadge, finalizing, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
-import { initPage, confirmDialog, emptyState, emptySearch, showError, toast } from "../lib/page.js";
+import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
 
 let items = [];
 let query = "";
-let timer = 0;
+const PAGE = 100;
+let depth = 1;
+let exhausted = true;
+const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () => load(true) });
+const inFlightBytes = new Map();
 
 const list = h("div.list.downloads");
 // Clears what has finished; there is nothing to clear while only running
@@ -47,14 +51,15 @@ const search = h("input.input", {
   attrs: { "aria-label": t("dl.search") },
   oninput: () => {
     clear.hidden = true;
+    more.hidden = true;
     delayedSearch();
   },
 });
 const delayedSearch = debounce(applySearch, 180);
 
 function applySearch() {
-  query = search.value.trim();
-  load();
+  depth = 1;
+  return load();
 }
 
 mount(
@@ -78,7 +83,8 @@ mount(
         )
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search)),
-      list
+      list,
+      h("div.tools.center", more)
     )
   )
 );
@@ -95,7 +101,7 @@ async function act(command, id, extra) {
     showError(error);
     outcome = "failed";
   }
-  await load();
+  if (command !== "downloads.open" && command !== "downloads.show") await load();
   return outcome;
 }
 
@@ -214,6 +220,7 @@ function rowFor(item, focus) {
   const known = rows.get(item.id);
   if (known && known.shape === shape) {
     // The same row: only the bar and the line under it change.
+    known.item = item;
     updateProgress(known.bar, item);
     const line = known.line;
     const text = stateLine(item) + (item.danger === "executable" && item.state === "completed" ? ` · ${t("dl.executable")}` : "");
@@ -225,7 +232,7 @@ function rowFor(item, focus) {
     focus.after = node.querySelector('[data-action="pause-resume"]');
   }
   rows.set(item.id, {
-    shape, node,
+    shape, node, item,
     bar: node.querySelector(".bar"),
     line: node.querySelector(".grow > .sub:last-child"),
   });
@@ -254,13 +261,10 @@ function render() {
   }
   // A search shows part of the list; what "clear" would clear is all of it.
   clear.hidden = !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
-  // Progress is polled only while something is running.
-  clearTimeout(timer);
-  if (!document.hidden && items.some((item) => item.state === "in_progress")) timer = setTimeout(requestLoad, 1000);
+  more.hidden = exhausted || search.value.trim() !== query;
 }
 
-// One request at a time, and not more often than every LOAD_GAP: every
-// running download reports its progress several times a second.
+// Coalesce structural changes. Byte updates use the existing row directly.
 const LOAD_GAP = 150;
 let loading = false;
 let again = false;
@@ -281,32 +285,74 @@ function requestLoad() {
 // already running: only the answer to the latest is shown.
 let latest = 0;
 
-async function load() {
+async function load(append = false) {
+  const text = search.value.trim();
+  if (append && (loading || exhausted || text !== query)) return;
   clearTimeout(pending);
   pending = 0;
   loading = true;
+  more.disabled = true;
   again = false;
   lastLoad = performance.now();
   const mine = ++latest;
+  const current = () => mine === latest && text === search.value.trim();
+  inFlightBytes.clear();
   try {
-    const answer = await call("downloads.list", { text: query, limit: 300 });
-    if (mine === latest) {
-      items = answer;
-      render();
+    // One lookahead row avoids an empty last page. Rebuild the loaded
+    // window only on structural changes, never on a byte update.
+    const next = append ? items.slice() : [];
+    const pages = append || text !== query ? 1 : depth;
+    let end = false;
+    for (let i = 0; i < pages; i++) {
+      const tail = next.at(-1);
+      const answer = await call("downloads.list", {
+        text, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
+      });
+      if (!current()) return;
+      next.push(...answer.slice(0, PAGE));
+      end = answer.length <= PAGE;
+      if (end) break;
     }
+    for (const item of next) patchBytes(item, inFlightBytes.get(item.id));
+    exhausted = end;
+    depth = Math.max(1, Math.ceil(next.length / PAGE));
+    query = text;
+    items = next;
+    render();
   } catch (error) {
-    if (mine === latest) showError(error);
+    if (!current()) return;
+    if (items.length && query === text) showError(error);
+    else {
+      items = [];
+      rows.clear();
+      clear.hidden = more.hidden = true;
+      mount(list, retryList(error, applySearch));
+    }
   } finally {
     if (mine === latest) {
+      inFlightBytes.clear();
+      more.disabled = false;
       loading = false;
       if (again) requestLoad();
     }
   }
 }
 
+on("downloads.progress", progress => {
+  if (document.hidden) return;
+  if (loading) inFlightBytes.set(progress.id, progress);
+  const known = rows.get(progress.id);
+  if (!patchBytes(known?.item, progress)) return;
+  const focus = { before: document.activeElement?.matches('[data-action="pause-resume"]') ? document.activeElement : null };
+  const node = rowFor(known.item, focus);
+  if (known.node !== node) {
+    known.node.replaceWith(node);
+    focus.after?.focus({ preventScroll: true });
+  }
+});
+
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return requestLoad();
-  clearTimeout(timer);
   clearTimeout(pending);
   pending = 0;
   again = false;

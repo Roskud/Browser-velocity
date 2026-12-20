@@ -1028,13 +1028,22 @@ impl App {
             AppAction::ForceQuit => self.begin_exit(0),
             AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
             AppAction::BookmarksChanged => self.refresh_bookmarks(),
-            AppAction::DownloadsChanged => {
-                for win in self.windows.values_mut() {
-                    win.mark_dirty();
-                    if win.overlay_kind() == Some("downloads") {
-                        win.overlay_event("downloads.changed", &json!({}));
+            AppAction::DownloadsChanged { private } => {
+                for win in self.windows.values_mut().filter(|w| w.private == private) {
+                    win.download_event("downloads.changed", &Value::Null);
+                }
+            }
+            AppAction::DownloadProgress(id) => {
+                if let Some(item) = self.core.downloads_live.get(&id) {
+                    let bytes =
+                        json!({"id":id, "received_bytes":item.received, "total_bytes":item.total});
+                    for win in self
+                        .windows
+                        .values_mut()
+                        .filter(|w| w.private == item.private)
+                    {
+                        win.download_event("downloads.progress", &bytes);
                     }
-                    win.broadcast_page_event("downloads.changed", &json!({}));
                 }
             }
             AppAction::FilterDomainsAdded(domains) => {
@@ -1633,7 +1642,8 @@ impl App {
             self.core.db.execute("forget private downloads", |conn| {
                 downloads::forget_private(conn, false).map(|_| ())
             });
-            self.core.queue(AppAction::DownloadsChanged);
+            self.core
+                .queue(AppAction::DownloadsChanged { private: true });
         }
         self.save_session(false);
     }

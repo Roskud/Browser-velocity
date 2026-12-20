@@ -584,25 +584,39 @@ pub fn list(
     offset: u32,
     private: bool,
 ) -> Result<Vec<Download>> {
+    list_before(conn, text, limit, offset, private, None)
+}
+
+/// Continue from the last displayed item even if newer rows were added or
+/// removed. The original offset API remains available for existing callers.
+pub fn list_before(
+    conn: &Connection,
+    text: &str,
+    limit: u32,
+    offset: u32,
+    private: bool,
+    before: Option<(i64, i64)>,
+) -> Result<Vec<Download>> {
+    let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
     let limit = limit.min(1000);
     let needle = crate::history::fold(text.trim());
     if needle.is_empty() {
         // The list as it is (asked for again with every progress report):
         // only the page itself is read.
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM downloads WHERE private = ?3
+            "SELECT {COLUMNS} FROM downloads WHERE private = ?3 AND (started_at, id) < (?4, ?5)
              ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
         ))?;
-        let rows = stmt.query_map(params![limit, offset, private], row_to_download)?;
+        let rows = stmt.query_map(params![limit, offset, private, time, id], row_to_download)?;
         return rows
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into);
     }
     let limit = limit as usize;
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM downloads WHERE private = ?1 ORDER BY started_at DESC, id DESC"
+        "SELECT {COLUMNS} FROM downloads WHERE private = ?1 AND (started_at, id) < (?2, ?3) ORDER BY started_at DESC, id DESC"
     ))?;
-    let mut rows = stmt.query([private])?;
+    let mut rows = stmt.query(params![private, time, id])?;
     let mut found = Vec::new();
     let mut skipped = 0;
     while found.len() < limit {
@@ -632,6 +646,31 @@ pub fn list(
         found.push(row_to_download(row)?);
     }
     Ok(found)
+}
+
+/// Keep long transfers within reach in the small toolbar menu. Use the
+/// live id set to retrieve missing rows instead of sorting the entire table.
+pub fn recent(conn: &Connection, private: bool, live: &[i64]) -> Result<Vec<Download>> {
+    const N: usize = 8;
+    let mut rows = list(conn, "", N as u32, 0, private)?;
+    if live.is_empty() {
+        return Ok(rows);
+    }
+    for &id in live {
+        if rows.iter().any(|row| row.id == id) {
+            continue;
+        }
+        if let Some(item) =
+            get(conn, id)?.filter(|row| row.private == private && row.state.is_active())
+        {
+            rows.push(item);
+        }
+    }
+    rows.sort_unstable_by_key(|row| {
+        std::cmp::Reverse((row.state.is_active(), row.started_at, row.id))
+    });
+    rows.truncate(N);
+    Ok(rows)
 }
 
 /// Can a download that stopped be started again from its address? Only one
@@ -1543,6 +1582,59 @@ mod tests {
         assert_eq!(
             std::fs::read(&partial).unwrap(),
             b"another application's data"
+        );
+    }
+
+    #[test]
+    fn download_pages_keep_ties_and_private_boundaries_after_edits() {
+        let conn = conn();
+        for n in 1..=310 {
+            insert(
+                &conn,
+                "https://example.org",
+                &format!("/Отчёт{n}.pdf"),
+                "",
+                10,
+                n % 10 == 0,
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE downloads SET started_at = 42", [])
+            .unwrap();
+        let top = list(&conn, "", 3, 0, false).unwrap();
+        assert_eq!(top[2].id, 307);
+        remove(&conn, 308).unwrap();
+        for filter in ["", "отчет"] {
+            let next = list_before(
+                &conn,
+                filter,
+                3,
+                0,
+                false,
+                Some((top[2].started_at, top[2].id)),
+            )
+            .unwrap();
+            assert_eq!(
+                next.iter().map(|d| d.id).collect::<Vec<_>>(),
+                [306, 305, 304]
+            );
+        }
+    }
+
+    #[test]
+    fn recent_downloads_keep_long_transfers_visible_in_their_mode() {
+        let conn = conn();
+        for n in 1..=11 {
+            let id = insert(&conn, "https://example.org", "foo", "", 20, n == 2).unwrap();
+            if n > 3 {
+                finish(&conn, id, DownloadState::Completed, None, None).unwrap();
+            }
+        }
+        update_progress(&conn, 3, 1, 20, DownloadState::Paused, None).unwrap();
+        let rows = recent(&conn, false, &[1, 2, 3, 11, 101]).unwrap();
+        assert_eq!(
+            rows.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [3, 1, 11, 10, 9, 8, 7, 6]
         );
     }
 

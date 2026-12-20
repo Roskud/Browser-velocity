@@ -63,6 +63,15 @@ export function reconcileDownloads(list, nodes) {
   }
 }
 
+// A progress event never changes a terminal or paused transfer back into
+// a running one. State changes always arrive as a fresh list.
+export function patchBytes(item, progress) {
+  if (item?.state !== "in_progress" || !progress) return false;
+  item.received_bytes = Math.max(0, progress.received_bytes);
+  if (progress.total_bytes > 0) item.total_bytes = progress.total_bytes;
+  return true;
+}
+
 export function stateLine(item) {
   if (item.state === "cancelled") return t("dl.state.cancelled");
   if (item.state === "completed") {

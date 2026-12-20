@@ -77,7 +77,10 @@ pub enum AppAction {
     /// Bookmarks changed: refresh bookmark state in every window.
     BookmarksChanged,
     /// Downloads changed: refresh download indicators.
-    DownloadsChanged,
+    DownloadsChanged {
+        private: bool,
+    },
+    DownloadProgress(i64),
     /// Hosts were added to the content filter: open views start watching
     /// requests to them.
     FilterDomainsAdded(Vec<String>),

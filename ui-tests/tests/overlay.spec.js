@@ -3056,3 +3056,28 @@ test("private search never offers saved sources", async ({ page }) => {
   await page.getByRole("combobox").fill("notes");
   expect(await page.evaluate(() => window.__mock.count("history.query"))).toBe(0);
 });
+
+test("downloads popup patches bytes during a pending load and never revives a finished row", async ({ page }) => {
+  const running = { ...defaults["downloads.list"][0], id: 33, total_bytes: 100, received_bytes: 5 };
+  await openPopup(page, "downloads", {}, { "downloads.list": [running] });
+  await expect(page.locator(".dl-bar span")).toHaveAttribute("style", /width: 5%/);
+  expect(await page.evaluate(() => window.__mock.last("downloads.list"))).toEqual({limit:8, recent:true});
+  await page.evaluate(() => {
+    const m = window.__mock;
+    m.fixtures["downloads.list"] = { __delay: 300, __data: m.fixtures["downloads.list"] };
+    m.emit("downloads.changed", {});
+  });
+  await expect.poll(() => page.evaluate(() => window.__mock.count("downloads.list"))).toBe(2);
+  const progress = () => page.evaluate(() => window.__mock.emit("downloads.progress", {id:33, total_bytes:100, received_bytes:85}));
+  await progress();
+  await page.waitForTimeout(380);
+  await expect(page.locator(".dl-bar span")).toHaveAttribute("style", /width: 85%/);
+  expect(await page.evaluate(() => window.__mock.count("downloads.list"))).toBe(2);
+  await page.evaluate(row => {
+    window.__mock.fixtures["downloads.list"] = [{ ...row, state:"completed" }];
+    window.__mock.emit("downloads.changed", {});
+  }, running);
+  await expect(page.locator(".dl-item.completed")).toHaveCount(1);
+  await progress();
+  await expect(page.locator(".dl-bar")).toHaveCount(0);
+});

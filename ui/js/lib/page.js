@@ -618,6 +618,22 @@ export function emptyState(iconName, headline, text) {
   return h("div.empty-state", icon(iconName), h("div.headline", { text: headline }), text ? h("div", { text }) : null);
 }
 
+/** Failed queries must not leave the previous search's actions on screen. */
+export function retryList(error, retry) {
+  const state = emptyState("alert", errorText(error));
+  state.setAttribute("role", "alert");
+  state.appendChild(h("button.btn.small", {
+    text: t("dl.retry"),
+    attrs: { "data-action": "retry-list" },
+    onclick: async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try { await retry(); } finally { button.disabled = false; }
+    },
+  }));
+  return state;
+}
+
 export function emptySearch(headline, input, refresh) {
   const state = emptyState("search", headline, "");
   state.appendChild(h("button.btn.small", {
