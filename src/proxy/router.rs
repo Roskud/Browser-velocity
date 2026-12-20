@@ -1674,6 +1674,108 @@ mod tests {
         rule
     }
 
+    #[tokio::test]
+    async fn gemini_existing_rule_moves_only_dedicated_connections_and_tracks_its_pool() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Direct, &[1, 2]);
+        router.configure(cfg.clone());
+        let rpc = "geminiweb-pa.clients6.google.com";
+        let old = router.open_tunnel(Scope::Default, rpc, Via::Direct);
+        let mail = router.open_tunnel(Scope::Default, "mail.google.com", Via::Direct);
+        old.touch();
+        mail.touch();
+        cfg.rules = compile(&[pool_rule(5, "gemini.google.com\naistudio.google.com")]);
+        cfg.rule_pools.insert(5, Arc::from([1, 2]));
+        router.configure(cfg.clone());
+        let hosts = [
+            "gemini.google.com",
+            rpc,
+            "gemini.gstatic.com",
+            "geminiweb-pa.googleapis.com",
+        ];
+        for host in hosts {
+            assert_eq!(via(&router, host), Some(Via::Proxy(1)), "{host}");
+        }
+        tokio::time::timeout(Duration::from_millis(200), old.closed())
+            .await
+            .unwrap();
+        assert!(!mail.is_stale());
+        for host in [
+            "www.google.com",
+            "accounts.google.com",
+            "mail.google.com",
+            "other.clients6.google.com",
+            "geminiweb-pa.clients6.google.com.example",
+            "other.gemini.gstatic.com",
+            "www.gstatic.com",
+        ] {
+            assert_eq!(via(&router, host), Some(Via::Direct), "{host}");
+        }
+        cfg.rule_pools.insert(5, Arc::from([2]));
+        router.configure(cfg.clone());
+        for host in hosts {
+            assert_eq!(via(&router, host), Some(Via::Proxy(2)));
+        }
+        cfg.rule_pools.clear();
+        router.configure(cfg.clone());
+        for host in hosts {
+            assert!(matches!(
+                router.decide(Scope::Default, host),
+                Decision::Block {
+                    why: BlockWhy::RuleProxyUnavailable(5)
+                }
+            ));
+        }
+        cfg.rules.clear();
+        router.configure(cfg);
+        assert_eq!(via(&router, rpc), Some(Via::Direct));
+    }
+
+    #[test]
+    fn gemini_companions_respect_explicit_routes_and_the_winning_page_rule() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Direct, &[1, 2]);
+        let mut page = rule(1, "gemini.google.com", RuleAction::Proxy, Some(1));
+        cfg.rules = compile(&[
+            page.clone(),
+            rule(
+                2,
+                "=geminiweb-pa.clients6.google.com",
+                RuleAction::Direct,
+                None,
+            ),
+            rule(3, "gstatic.com", RuleAction::Block, None),
+            rule(4, "geminiweb-pa.googleapis.com", RuleAction::Proxy, Some(2)),
+        ]);
+        router.configure(cfg.clone());
+        assert_eq!(
+            via(&router, "geminiweb-pa.clients6.google.com"),
+            Some(Via::Direct)
+        );
+        assert_eq!(via(&router, "gemini.gstatic.com"), None);
+        assert_eq!(
+            via(&router, "geminiweb-pa.googleapis.com"),
+            Some(Via::Proxy(2))
+        );
+        for action in [RuleAction::Direct, RuleAction::Block] {
+            cfg.rules = compile(&[rule(0, "gemini.google.com", action, None), page.clone()]);
+            router.configure(cfg.clone());
+            assert_eq!(via(&router, "gemini.gstatic.com"), Some(Via::Direct));
+        }
+        page.pattern = "=gemini.google.com".into();
+        cfg.rules = compile(&[page.clone()]);
+        router.configure(cfg.clone());
+        assert_eq!(
+            via(&router, "geminiweb-pa.clients6.google.com"),
+            Some(Via::Direct)
+        );
+        page.pattern = "gemini.google.com".into();
+        page.enabled = false;
+        cfg.rules = compile(&[page]);
+        router.configure(cfg);
+        assert_eq!(via(&router, "gemini.gstatic.com"), Some(Via::Direct));
+    }
+
     #[test]
     fn ranked_rule_stays_on_healthy_member_until_removed_or_down() {
         let router = Router::new();

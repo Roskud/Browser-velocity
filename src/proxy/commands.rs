@@ -45,7 +45,7 @@ fn site_of_active_tab(win: &BrowserWindow, core: &Core) -> Value {
     if host.is_empty() {
         return Value::Null;
     }
-    let site = rules::site_key(&host).to_string();
+    let site = rules::quick_rule_site(&host).to_string();
     let stored = core.proxy.rules();
     let compiled = rules::compile(stored);
     let rule = rules::first_match(&compiled, &host).map(|matched| {
@@ -1205,7 +1205,7 @@ pub fn handle(
                                     let host = rules::normalize_destination(
                                         &crate::navigation::host_of(&tab.url),
                                     );
-                                    rules::site_key(&host) == reload_site
+                                    rules::quick_rule_site(&host) == reload_site
                                 });
                                 if same_site {
                                     win.reload_tab(&mut app.core, tab, false);

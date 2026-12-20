@@ -7,6 +7,7 @@
 //! routed by the rule matching that host - not by the page that caused it.
 //! The UI says so explicitly, because "proxy for example.com" does not cover
 //! the CDN domains example.com loads its scripts from unless they are listed.
+//! The Gemini domain shortcut adds exact fallback destinations at compile time.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -409,7 +410,7 @@ pub struct CompiledRule {
 pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
     let mut ordered: Vec<&SiteRule> = rules.iter().filter(|r| r.enabled).collect();
     ordered.sort_by_key(|r| (r.position, r.id));
-    ordered
+    let mut compiled: Vec<_> = ordered
         .into_iter()
         .flat_map(|rule| {
             // One compiled rule per pattern the rule lists; they share its
@@ -424,7 +425,46 @@ pub fn compile(rules: &[SiteRule]) -> Vec<CompiledRule> {
                 })
             })
         })
-        .collect()
+        .collect();
+
+    // Existing templates and hand-written domain rules predate Gemini's
+    // separate web API. Follow the winning page rule (including its pool)
+    // only on dedicated hosts without an explicit decision. Exact-only
+    // rules, wildcards and shared Google services retain their normal scope.
+    if let Some(page) = first_match(&compiled, GEMINI_SITE)
+        .filter(|rule| {
+            rule.action == RuleAction::Proxy
+                && matches!(&rule.pattern, Pattern::Domain(domain) if domain == GEMINI_SITE)
+        })
+        .cloned()
+    {
+        for host in [
+            "geminiweb-pa.clients6.google.com",
+            "geminiweb-pa.googleapis.com",
+            "gemini.gstatic.com",
+        ] {
+            if first_match(&compiled, host).is_none() {
+                compiled.push(CompiledRule {
+                    pattern: Pattern::Exact(host.to_owned()),
+                    ..page.clone()
+                });
+            }
+        }
+    }
+    compiled
+}
+
+const GEMINI_SITE: &str = "gemini.google.com";
+
+/// A quick rule for Gemini must not also select Search, Mail and every
+/// other Google site. Keep rotation's grouping independent of this choice.
+pub fn quick_rule_site(host: &str) -> &str {
+    let host = host.trim_end_matches('.');
+    if host == GEMINI_SITE || host.ends_with(".gemini.google.com") {
+        GEMINI_SITE
+    } else {
+        site_key(host)
+    }
 }
 
 /// First matching rule, in list order.
@@ -724,6 +764,21 @@ mod tests {
     fn destinations_are_normalized() {
         assert_eq!(normalize_destination("WWW.Example.COM."), "www.example.com");
         assert_eq!(normalize_destination("[2001:DB8::1]"), "2001:db8::1");
+    }
+
+    #[test]
+    fn gemini_quick_rule_is_scoped_to_the_service() {
+        assert_eq!(quick_rule_site("gemini.google.com"), "gemini.google.com");
+        assert_eq!(
+            quick_rule_site("enterprise.gemini.google.com."),
+            "gemini.google.com"
+        );
+        assert_eq!(quick_rule_site("fakegemini.google.com"), "google.com");
+        assert_eq!(
+            quick_rule_site("gemini.google.com.example.org"),
+            "example.org"
+        );
+        assert_eq!(site_key("gemini.google.com"), "google.com");
     }
 
     #[test]

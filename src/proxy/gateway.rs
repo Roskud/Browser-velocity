@@ -1802,6 +1802,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gemini_page_and_rpc_use_the_same_connect_proxy_in_direct_mode() {
+        let echo = testkit::echo_server().await;
+        let proxy = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(echo.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Direct,
+            vec![upstream(1, ProxyKind::Http, proxy.port(), None)],
+        );
+        cfg.rules = compile(&[SiteRule {
+            id: 1,
+            position: 1,
+            pattern: "gemini.google.com".into(),
+            action: RuleAction::Proxy,
+            proxy_id: Some(1),
+            proxy_pool: None,
+            enabled: true,
+            note: String::new(),
+        }]);
+        router.configure(cfg);
+        let gateway = start(&router, Scope::Default);
+        for (i, host) in [
+            "gemini.google.com",
+            "geminiweb-pa.clients6.google.com",
+            "gemini.gstatic.com",
+        ]
+        .iter()
+        .enumerate()
+        {
+            // Keep this test local even if a future regression would route directly.
+            assert_eq!(
+                router.decide(Scope::Default, host).via(),
+                Some(Via::Proxy(1))
+            );
+            let target = format!("{host}:443");
+            let (mut stream, head) = connect(&gateway, &target).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+            echo_ok(&mut stream, b"local echo").await;
+            assert_eq!(proxy.requests()[i].target, target);
+        }
+    }
+
+    #[tokio::test]
     async fn rules_route_block_and_bypass() {
         let echo = testkit::echo_server().await;
         let proxy = MockProxy::http(ProxyBehavior {

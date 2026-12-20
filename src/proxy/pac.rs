@@ -126,9 +126,7 @@ pub fn generate(
          return i < 0 ? NaN : (i === 0 ? 0 : parseInt(h.slice(0, i), 16));\n  \
          }\n",
     );
-    let mut ordered: Vec<&SiteRule> = rules.iter().filter(|rule| rule.enabled).collect();
-    ordered.sort_by_key(|rule| (rule.position, rule.id));
-    for rule in ordered {
+    for rule in super::rules::compile(rules) {
         let result = match rule.action {
             RuleAction::Direct => "DIRECT".to_string(),
             RuleAction::Block => REFUSE.to_string(),
@@ -145,21 +143,15 @@ pub fn generate(
                 None => REFUSE.to_string(),
             },
         };
-        // A rule may list several patterns; each becomes its own test with
-        // the same result.
-        for text in super::rules::rule_patterns(&rule.pattern) {
-            let Ok(pattern) = Pattern::parse(text) else {
-                continue;
-            };
-            match condition(&pattern) {
-                Some(test) => out.push_str(&format!(
-                    "  if ({test}) return {};  // {text}\n",
-                    js_string(&result),
-                )),
-                None => out.push_str(&format!(
-                    "  // not expressible in PAC (IPv6 network): {text}\n"
-                )),
-            }
+        let text = rule.pattern.canonical();
+        match condition(&rule.pattern) {
+            Some(test) => out.push_str(&format!(
+                "  if ({test}) return {};  // {text}\n",
+                js_string(&result),
+            )),
+            None => out.push_str(&format!(
+                "  // not expressible in PAC (IPv6 network): {text}\n"
+            )),
         }
     }
     if bypass_local {
@@ -254,6 +246,30 @@ mod tests {
         assert!(line.contains("work.example") && line.contains("\"PROXY 127.0.0.1:9\""));
         assert!(!pac.contains("p1.example:8080"));
         assert!(pac.trim_end().ends_with("return \"PROXY 127.0.0.1:9\";\n}"));
+    }
+
+    #[test]
+    fn gemini_pac_agrees_with_the_gateway_and_keeps_exceptions() {
+        let rules = [
+            rule(1, "gemini.google.com", RuleAction::Proxy, Some(1)),
+            rule(2, "gemini.gstatic.com", RuleAction::Direct, None),
+        ];
+        let pac = generate(
+            &rules,
+            &[profile(1, ProxyKind::Http, "p.example", 8080)],
+            None,
+            false,
+        );
+        assert!(pac.contains(
+            r#"host === "geminiweb-pa.clients6.google.com") return "PROXY p.example:8080";"#
+        ));
+        assert_eq!(
+            pac.lines()
+                .filter(|l| l.contains("gemini.gstatic.com"))
+                .count(),
+            1
+        );
+        assert!(pac.contains(r#"return "DIRECT";  // gemini.gstatic.com"#));
     }
 
     #[test]
