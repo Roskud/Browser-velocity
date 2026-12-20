@@ -137,7 +137,9 @@ impl ChunkedDecoder {
             // The chunk and the line end after it.
             let rest = &data[line_end + 2..];
             let chunk = rest.get(..size)?;
-            rest.get(size..size + 2)?;
+            if rest.get(size..size + 2)? != b"\r\n" {
+                return None;
+            }
             self.out.extend_from_slice(chunk);
             self.pos += line_end + 2 + size + 2;
         }
@@ -157,7 +159,7 @@ struct AnswerReader {
 impl AnswerReader {
     fn poll(&mut self, data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
         if self.head.is_none() {
-            let head_end = find_head_end(data)?;
+            let head_end = find_head_end(data).filter(|&n| n <= super::upstream::MAX_HEAD_BYTES)?;
             let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
             let status = parse_status_line(data)?;
             let chunked = header(&head, "transfer-encoding")
@@ -174,7 +176,9 @@ impl AnswerReader {
                 .map(|decoded| (status, decoded));
         }
         match length {
-            Some(length) if body.len() >= length => Some((status, body[..length].to_vec())),
+            Some(length) if length <= limit && body.len() >= length => {
+                Some((status, body[..length].to_vec()))
+            }
             _ => None,
         }
     }
@@ -205,8 +209,17 @@ fn complete_body(data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
 }
 
 /// What is left when the server closed without a declared length.
-fn body_at_eof(data: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let head_end = find_head_end(data)?;
+fn body_at_eof(data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
+    let head_end = find_head_end(data).filter(|&n| n <= super::upstream::MAX_HEAD_BYTES)?;
+    let head = String::from_utf8_lossy(&data[..head_end]);
+    // Framed replies complete in AnswerReader. EOF here means a broken or
+    // invalid response, never a shorter, successful subscription.
+    if header(&head, "content-length").is_some()
+        || header(&head, "transfer-encoding").is_some()
+        || data.len() - head_end > limit
+    {
+        return None;
+    }
     Some((parse_status_line(data)?, data[head_end..].to_vec()))
 }
 
@@ -390,8 +403,8 @@ pub(super) async fn fetch(
             latency = Some(sent_at.elapsed());
         }
         if n == 0 {
-            break body_at_eof(&data).ok_or_else(|| {
-                FetchError::Exchange("the connection was closed before an answer arrived".into())
+            break body_at_eof(&data, client.limit).ok_or_else(|| {
+                FetchError::Exchange("the connection closed without a complete answer".into())
             })?;
         }
         data.extend_from_slice(&chunk[..n]);
@@ -771,7 +784,7 @@ mod tests {
             None
         );
         assert_eq!(
-            body_at_eof(b"HTTP/1.1 200 OK\r\n\r\nstream"),
+            body_at_eof(b"HTTP/1.1 200 OK\r\n\r\nstream", MAX_ANSWER),
             Some((200, b"stream".to_vec()))
         );
     }
@@ -1029,5 +1042,38 @@ mod tests {
             assert!(matches!(refused, Err(FetchError::Exchange(_))), "{name:?}");
         }
         assert!(origin.requests().is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_cut_off_or_oversized_answers() {
+        for (frame, body) in [
+            ("Content-Length: 42", "ip=1.2.3.4"),
+            ("Content-Length: bad", "ip=1.2.3.4"),
+            ("Transfer-Encoding: chunked", "a\r\nip=1.2.3.4\r\n"),
+            ("Transfer-Encoding: chunked", "a\r\nip=1.2.3.4xx0\r\n\r\n"),
+            ("Content-Length: 11", "ip=1.2.3.45"),
+            ("Connection: close", "ip=1.2.3.45"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url =
+                url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while find_head_end(&buf).is_none() {
+                    assert!(socket.read_buf(&mut buf).await.unwrap() > 0);
+                }
+                let answer = format!("HTTP/1.1 200 OK\r\n{frame}\r\n\r\n{body}");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let options = ConnectOptions {
+                connect_timeout: TIMEOUT,
+                handshake_timeout: TIMEOUT,
+            };
+            let client = Client { limit: 10, ..CHECK };
+            let outcome = fetch(None, &url, &tls(), &options, &client).await;
+            server.await.unwrap();
+            assert!(matches!(outcome, Err(FetchError::Exchange(_))), "{frame}");
+        }
     }
 }
