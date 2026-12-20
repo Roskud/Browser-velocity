@@ -578,45 +578,106 @@ function noteCard() {
   let timer;
   let revision = 0;
   let dirty = false;
-  let sending = -1;
+  let base = area.value;
+  let sending = false;
+  let deferred = null;
+  let conflict = null;
+  const retry = h("button.btn.small", {
+    hidden: true, text: t("dl.retry"), attrs: { "data-action": "retry-note" }, onclick: () => save(),
+  });
+  const alternate = h("div.nt-note-other", { attrs: { dir: "auto" } });
+  const choices = h("div.nt-note-conflict", { hidden: true },
+    h("strong", { text: t("widgets.note_conflict") }), alternate,
+    h("div.nt-note-actions",
+      h("button.btn.small", {
+        text: t("widgets.note_use_other"), attrs: { "data-action": "use-saved" },
+        onclick: () => {
+          area.value = base = conflict;
+          dirty = false;
+          revision++;
+          conflict = null;
+          choices.hidden = true;
+          state.textContent = "";
+          showCount();
+          area.focus();
+        },
+      }),
+      h("button.btn.small", {
+        text: t("widgets.note_keep"), attrs: { "data-action": "keep-draft" },
+        onclick: () => {
+          // A further edit in the other tab still has to pass the DB check.
+          base = conflict;
+          conflict = null;
+          choices.hidden = true;
+          save();
+        },
+      })
+    )
+  );
   async function save() {
     clearTimeout(timer);
-    if (!dirty || sending === revision) return;
+    if (!dirty || sending || conflict !== null) return;
     const mine = revision;
-    sending = mine;
+    sending = true;
+    retry.hidden = true;
     const text = area.value;
     try {
-      await call("newtab.set_note", { text });
+      const result = await call("newtab.set_note", { text, expected: base });
+      if (typeof result?.conflict === "string") {
+        conflict = result.conflict;
+        alternate.textContent = conflict || t("widgets.note_blank");
+        choices.hidden = false;
+        state.textContent = "";
+        return;
+      }
+      base = text;
+      widgetConfig.note = text;
       if (mine !== revision) return;
       dirty = false;
-      widgetConfig.note = text;
       state.textContent = t("widgets.note_saved");
     } catch (error) {
-      if (mine === revision) state.textContent = errorText(error);
+      if (mine === revision) {
+        state.textContent = errorText(error);
+        retry.hidden = false;
+      }
     } finally {
-      if (sending === mine) sending = -1;
+      sending = false;
+      // Preserve the order of writes even when a save outlives the debounce.
+      if (mine !== revision && dirty && conflict === null) save();
     }
   }
   area.addEventListener("input", () => {
     revision++;
     dirty = true;
+    deferred = null;
+    retry.hidden = true;
     showCount();
     state.textContent = "";
     clearTimeout(timer);
-    timer = setTimeout(save, 600);
+    if (conflict === null) timer = setTimeout(save, 600);
   });
-  area.addEventListener("blur", save);
+  area.addEventListener("blur", () => {
+    if (deferred !== null && !dirty) noteEditor.sync(deferred, revision);
+    if (retry.hidden) save();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) save();
   });
   window.addEventListener("pagehide", save);
-  mount(card, h("div.nt-widget-head", icon("edit"), h("span", { text: t("widgets.note") }), state), area, count);
+  mount(card, h("div.nt-widget-head", icon("edit"), h("span", { text: t("widgets.note") }), state), area, count, retry, choices);
   noteEditor = {
     card, save,
     snapshot: () => dirty ? null : revision,
     sync(text, snapshot) {
-      if (dirty || snapshot !== revision || document.activeElement === area || area.value === text) return;
-      area.value = text;
+      if (dirty || snapshot !== revision) return;
+      if (document.activeElement === area) {
+        deferred = text;
+        return;
+      }
+      deferred = null;
+      if (base === text) return;
+      revision++;
+      area.value = base = text;
       state.textContent = "";
       showCount();
     },
@@ -726,7 +787,20 @@ async function openWidgetsDialog() {
 }
 
 // Changed in another tab or window.
-on("newtab.widgets_changed", () => loadWidgets().catch(() => {}));
+on("newtab.widgets_changed", debounce(() => loadWidgets().catch(showError), 80));
+let noteRequest = 0;
+on("newtab.note_changed", async () => {
+  if (info.private || !noteEditor) return;
+  const snapshot = noteEditor.snapshot();
+  if (snapshot === null) return;
+  const request = ++noteRequest;
+  try {
+    const config = await call("newtab.widgets");
+    if (request === noteRequest) noteEditor.sync(config.note || "", snapshot);
+  } catch (error) {
+    if (request === noteRequest) showError(error);
+  }
+});
 
 const customize = info.private
   ? null

@@ -155,7 +155,7 @@ test("settings: a pending restart is announced and reset asks first", async ({ p
 
   await page.locator(".nav-item", { hasText: "Advanced" }).click();
   await page.getByRole("button", { name: "Reset" }).click();
-  await expect(page.locator(".dialog")).toContainText("Proxies, bookmarks and history are not affected");
+  await expect(page.locator(".dialog")).toContainText("Proxies, your note, bookmarks and history are not affected");
   await page.locator(".dialog").getByRole("button", { name: "Cancel" }).click();
   expect(await count(page, "settings.reset")).toBe(0);
 });

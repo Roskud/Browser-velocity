@@ -354,15 +354,9 @@ pub fn handle(
         "settings.reset" => {
             // Appearance and behaviour only: proxy configuration is not reset
             // from here (that would silently change the network route).
-            let defaults = Settings::default();
             let mut restart = false;
-            for key in Settings::keys() {
-                if key.starts_with("proxy_") {
-                    continue;
-                }
-                if let Some(value) = defaults.get(&key) {
-                    restart |= set_setting(win, core, &key, value).unwrap_or(false);
-                }
+            for (key, value) in core.settings.reset_values() {
+                restart |= set_setting(win, core, &key, value).unwrap_or(false);
             }
             Some(Ok(json!({ "restart_required": restart })))
         }
@@ -379,7 +373,7 @@ pub fn handle(
         "newtab.widgets" => Some(Ok(json!({
             "widgets": core.settings.newtab_widgets,
             "city": core.settings.newtab_weather_city,
-            "note": core.settings.newtab_note,
+            "note": if win.private { "" } else { core.settings.newtab_note.as_str() },
             "currency": rates_base(core),
             "currencies": crate::widgets::CURRENCIES,
         }))),
@@ -395,7 +389,6 @@ pub fn handle(
             if let Err(err) = set_setting(win, core, "newtab_currency", json!(asked.currency)) {
                 return Some(Err(err));
             }
-            win.broadcast_page_event("newtab.widgets_changed", &json!({}));
             done()
         }
         "newtab.rates" => {
@@ -433,15 +426,38 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Note {
                 text: String,
+                expected: String,
             }
-            let note: Note = match args(raw) {
-                Ok(v) => v,
-                Err(err) => return Some(Err(err)),
-            };
-            if let Err(err) = set_setting(win, core, "newtab_note", json!(note.text)) {
-                return Some(Err(err));
+            if win.private {
+                return Some(Err(CmdError::invalid(
+                    "notes are unavailable in private windows",
+                )));
             }
-            done()
+            let Note { text, expected } = parse!(raw);
+            if text.chars().count() > crate::settings::NEWTAB_NOTE_MAX_CHARS {
+                return Some(Err(CmdError::invalid("note too long")));
+            }
+            core.db_then(
+                move |conn| {
+                    let conflict = Settings::save_note(conn, &expected, &text)?;
+                    Ok((text, conflict))
+                },
+                move |app, result| {
+                    responder.send(result.map_err(CmdError::from).map(|(text, conflict)| {
+                        if let Some(current) = conflict {
+                            return json!({"conflict":current});
+                        }
+                        if app.core.settings.newtab_note != text {
+                            app.core.settings.newtab_note = text;
+                            for win in app.windows.values().filter(|w| !w.private) {
+                                win.broadcast_page_event("newtab.note_changed", &Value::Null);
+                            }
+                        }
+                        Value::Null
+                    }));
+                },
+            );
+            None
         }
         "newtab.set_widgets" => {
             #[derive(Deserialize)]
@@ -463,7 +479,6 @@ pub fn handle(
                     return Some(Err(err));
                 }
             }
-            win.broadcast_page_event("newtab.widgets_changed", &json!({}));
             done()
         }
         "newtab.system" => Some(Ok(crate::widgets::system_load())),

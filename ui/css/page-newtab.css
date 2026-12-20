@@ -1055,3 +1055,24 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
 .nt-note-count.near-limit { color: var(--accent); font-weight: 600; }
 .nt-note-text { min-width: 0; }
 .nt-note .nt-note-state { white-space: normal; overflow-wrap: anywhere; }
+
+.nt-note-conflict {
+  padding: 10px;
+  border-radius: var(--radius-m);
+  background: var(--accent-soft);
+  color: var(--text-1);
+  font-size: var(--font-size-s);
+  overflow-wrap: anywhere;
+}
+.nt-note-other {
+  margin-block: 8px;
+  white-space: pre-wrap;
+  max-height: 7em;
+  overflow: auto;
+  user-select: text;
+}
+.nt-note-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}

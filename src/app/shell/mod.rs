@@ -1171,9 +1171,11 @@ impl App {
         }
         // The content filter and the engine's tracking prevention follow
         // their settings at once; no restart is involved.
-        self.core
-            .filter
-            .set_enabled(self.core.settings.adblock_enabled);
+        if keys.iter().any(|k| k == "adblock_enabled") {
+            self.core
+                .filter
+                .set_enabled(self.core.settings.adblock_enabled);
+        }
         #[cfg(windows)]
         if keys.iter().any(|k| k == "adblock_enabled") {
             self.refresh_cosmetics();
@@ -1195,7 +1197,19 @@ impl App {
         }
         let look = self.core.appearance();
         let config = self.core.ui_config();
-        let dir = self.core.download_dir();
+        let dir = keys
+            .iter()
+            .any(|k| k == "download_dir")
+            .then(|| self.core.download_dir());
+        let file_urls = keys.iter().any(|k| k == "file_urls_enabled");
+        let ask = keys.iter().any(|k| k == "ask_download_location");
+        let widgets = keys.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "newtab_widgets" | "newtab_currency" | "newtab_weather_city"
+            )
+        });
+        let changes = json!({ "keys": keys });
         for win in self.windows.values_mut() {
             win.mark_dirty();
             if theme || keys.iter().any(|k| k == "website_theme") {
@@ -1213,11 +1227,22 @@ impl App {
                 win.overlay_event("ui.config", &config);
                 win.broadcast_page_event("ui.config", &config);
             }
-            win.broadcast_page_event("settings.changed", &json!({ "keys": keys }));
-            for (_, view) in win.views() {
-                view.set_file_urls_enabled(self.core.settings.file_urls_enabled);
-                view.set_download_dir(dir.clone());
-                view.set_ask_download_location(self.core.settings.ask_download_location);
+            win.broadcast_page_event("settings.changed", &changes);
+            if widgets && !win.private {
+                win.broadcast_page_event("newtab.widgets_changed", &Value::Null);
+            }
+            if file_urls || dir.is_some() || ask {
+                for (_, view) in win.views() {
+                    if file_urls {
+                        view.set_file_urls_enabled(self.core.settings.file_urls_enabled);
+                    }
+                    if let Some(dir) = &dir {
+                        view.set_download_dir(dir.clone());
+                    }
+                    if ask {
+                        view.set_ask_download_location(self.core.settings.ask_download_location);
+                    }
+                }
             }
         }
         if keys.iter().any(|k| k.starts_with("proxy_")) {

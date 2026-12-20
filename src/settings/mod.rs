@@ -536,6 +536,57 @@ impl Settings {
         Settings::default().to_map().keys().cloned().collect()
     }
 
+    /// Reset browser preferences only. User text and network profiles must
+    /// survive. Compare two snapshots once instead of serializing all
+    /// settings repeatedly for every untouched key.
+    pub fn reset_values(&self) -> Map<String, Value> {
+        let current = self.to_map();
+        let mut defaults = Settings::default().to_map();
+        defaults.retain(|key, value| {
+            key != "newtab_note" && !key.starts_with("proxy_") && current.get(key) != Some(value)
+        });
+        defaults
+    }
+
+    /// The note is shared by all regular windows. Compare with the text the
+    /// user actually edited on the DB thread, not a possibly older UI cache.
+    /// Return the current text on conflict without overwriting either draft.
+    pub fn save_note(
+        conn: &mut Connection,
+        expected: &str,
+        text: &str,
+    ) -> storage::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        if text.chars().count() > NEWTAB_NOTE_MAX_CHARS {
+            return Err(storage::Error::Invalid("note too long".into()));
+        }
+        let tx = conn.transaction()?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key='newtab_note'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = stored
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .filter(|s| s.chars().count() <= NEWTAB_NOTE_MAX_CHARS)
+            .unwrap_or_default();
+        if current == text {
+            return Ok(None);
+        }
+        if current != expected {
+            return Ok(Some(current));
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('newtab_note', ?1)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [Value::String(text.to_owned()).to_string()],
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
     /// Loads settings, falling back to the default for any missing or
     /// malformed key.
     pub fn load(conn: &Connection) -> storage::Result<Settings> {
@@ -855,6 +906,46 @@ mod tests {
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn resetting_preferences_preserves_notes_and_proxy_choices() {
+        let settings = Settings {
+            newtab_note: "meeting".into(),
+            proxy_connect_on_start: false,
+            theme: Theme::Light,
+            ..Settings::default()
+        };
+        let reset = settings.reset_values();
+        assert_eq!(reset.len(), 1);
+        assert_eq!(reset.get("theme"), Some(&json!("system")));
+        assert!(Settings::default().reset_values().is_empty());
+    }
+
+    #[test]
+    fn note_edits_from_two_windows_cannot_overwrite_newer_text() {
+        let mut db = conn();
+        assert_eq!(Settings::save_note(&mut db, "", "хлеб").unwrap(), None);
+        let before = db.total_changes();
+        assert_eq!(Settings::save_note(&mut db, "", "хлеб").unwrap(), None);
+        assert_eq!(
+            Settings::save_note(&mut db, "", "draft").unwrap(),
+            Some("хлеб".into())
+        );
+        assert_eq!(db.total_changes(), before);
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_note BEFORE UPDATE ON settings
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(Settings::save_note(&mut db, "хлеб", "draft").is_err());
+        assert_eq!(Settings::load(&db).unwrap().newtab_note, "хлеб");
+        db.execute_batch("DROP TRIGGER fail_note").unwrap();
+        assert_eq!(Settings::save_note(&mut db, "хлеб", "draft").unwrap(), None);
+        assert_eq!(Settings::load(&db).unwrap().newtab_note, "draft");
+        assert!(
+            Settings::save_note(&mut db, "draft", &"a".repeat(NEWTAB_NOTE_MAX_CHARS + 1)).is_err()
+        );
     }
 
     #[test]

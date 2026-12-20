@@ -114,7 +114,7 @@ test("the note keeps what is written in it, a moment after the last key", async 
   const area = page.locator(".nt-note-text");
   await expect(area).toHaveValue("milk");
   await area.fill("milk, bread");
-  await expect.poll(() => page.evaluate(() => window.__mock.last("newtab.set_note"))).toEqual({ text: "milk, bread" });
+  await expect.poll(() => page.evaluate(() => window.__mock.last("newtab.set_note"))).toEqual({ text: "milk, bread", expected: "milk" });
   await expect(page.locator(".nt-note-state")).toHaveText("Saved");
   // Typed quickly: kept once, not at every key.
   expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
@@ -147,7 +147,7 @@ test("leaving a note flushes the last keystrokes without a second delayed save",
     el.blur();
     return window.__mock.last("newtab.set_note");
   });
-  expect(saved).toEqual({ text: "Train at 18:40" });
+  expect(saved).toEqual({ text: "Train at 18:40", expected: "" });
   await expect(page.locator(".nt-note-state")).toHaveText("Saved");
   await page.waitForTimeout(700);
   expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
@@ -165,4 +165,87 @@ test("changing widgets in another tab preserves a note being edited", async ({ p
   expect(await area.inputValue()).toBe("current draft");
   await expect(area).toBeFocused();
   await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+});
+
+test("a newer note reaches idle tabs without rebuilding widgets or overwriting a draft", async ({ page }) => {
+  const errors = await open(page, { "newtab.widgets": { widgets: ["note", "rates"], note: "old" } });
+  const area = page.locator(".nt-note-text");
+  await expect(area).toHaveValue("old");
+  const notify = text => page.evaluate(text => {
+    window.__mock.fixtures["newtab.widgets"].note = text;
+    window.__mock.emit("newtab.note_changed", {});
+  }, text);
+  await notify("remote");
+  await expect(area).toHaveValue("remote");
+  expect(await page.evaluate(() => window.__mock.count("newtab.rates"))).toBe(1);
+  await area.fill("local");
+  await notify("from a second window");
+  await expect(area).toHaveValue("local");
+  await expect(area).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("note conflict keeps both versions until the user resolves it", async ({ page }) => {
+  const errors = await open(page, {
+    "newtab.widgets": { widgets: ["note"], note: "first" },
+    "newtab.set_note": { conflict: "from another tab" },
+  });
+  const area = page.locator(".nt-note-text");
+  await area.fill("my draft");
+  await area.blur();
+  await expect(page.locator(".nt-note-state")).not.toHaveText("Saved");
+  await expect(page.locator(".nt-note-conflict")).toContainText("from another tab");
+  await expect(area).toHaveValue("my draft");
+  await page.evaluate(() => {window.__mock.fixtures["newtab.set_note"] = null;});
+  await page.locator('[data-action="keep-draft"]').click();
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+  expect(await page.evaluate(() => window.__mock.last("newtab.set_note"))).toEqual({text:"my draft", expected:"from another tab"});
+  expect(errors).toEqual([]);
+});
+
+test("a failed note save keeps the draft with a retry instead of claiming success", async ({ page }) => {
+  await open(page, {
+    "newtab.widgets": { widgets: ["note"], note: "first" },
+    "newtab.set_note": { __error: {code: "storage"} },
+  });
+  const area = page.locator(".nt-note-text");
+  await area.fill("draft");
+  await area.blur();
+  const retry = page.locator('[data-action="retry-note"]');
+  await expect(retry).toBeVisible();
+  await expect(area).toHaveValue("draft");
+  await page.evaluate(() => {window.__mock.fixtures["newtab.set_note"] = null;});
+  await retry.click();
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+  await expect(retry).toBeHidden();
+});
+
+test("rapid note edits serialize against the last committed version", async ({page}) => {
+  await open(page, {
+    "newtab.widgets": { widgets: ["note"], note:"old" },
+    "newtab.set_note": { __delay: 450, __data: null },
+  });
+  const area = page.locator(".nt-note-text");
+  await area.fill("one");
+  await area.blur();
+  await area.fill("two");
+  await area.blur();
+  await expect(page.locator(".nt-note-state")).toHaveText("Saved");
+  expect(await page.evaluate(() => window.__mock.last("newtab.set_note"))).toEqual({text:"two", expected:"one"});
+  expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(2);
+});
+
+test("note conflict with an empty remote version allows taking it without another write", async ({page}) => {
+  await open(page, {
+    "newtab.widgets": { widgets: ["note"], note:"old" },
+    "newtab.set_note": { conflict: "" },
+  });
+  const area = page.locator(".nt-note-text");
+  await area.fill("pending");
+  await area.blur();
+  await page.locator('[data-action="use-saved"]').click();
+  await expect(area).toHaveValue("");
+  await expect(area).toBeFocused();
+  await area.blur();
+  expect(await page.evaluate(() => window.__mock.count("newtab.set_note"))).toBe(1);
 });
