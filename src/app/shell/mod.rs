@@ -1882,25 +1882,12 @@ impl App {
     }
 
     /// "Clear on exit" does not run when the browser is killed or crashes.
-    /// The next start makes up for it: the browser's own records at once,
-    /// the engine's data before the first tab is created.
+    /// SQLite cleanup already ran before reading closed tabs. Schedule
+    /// cleanup of the engine stores before creating the first tab.
     fn clear_after_unclean_exit(&mut self, unclean: bool) {
         let clear = self.core.settings.clear_on_exit.clone();
         if !unclean {
             return;
-        }
-        if clear.history || clear.downloads {
-            self.core
-                .db
-                .execute("clear after an unclean exit", move |conn| {
-                    if clear.history {
-                        crate::history::clear(conn)?;
-                    }
-                    if clear.downloads {
-                        downloads::clear_finished(conn)?;
-                    }
-                    Ok(())
-                });
         }
         if clear.cookies || clear.cache {
             self.core.pending_exit_clear = Some(crate::webview::host::DataKinds {
@@ -1940,13 +1927,7 @@ impl App {
         let clear = self.core.settings.clear_on_exit.clone();
         if clear.history || clear.downloads {
             self.core.db.execute("clear on exit", move |conn| {
-                if clear.history {
-                    crate::history::clear(conn)?;
-                }
-                if clear.downloads {
-                    downloads::clear_finished(conn)?;
-                }
-                Ok(())
+                crate::history::clear_on_exit(conn, &clear)
             });
         }
         self.core.before_exit(&self.windows);
@@ -2515,7 +2496,11 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // Private windows do not outlive a run; neither does the record of
         // what was downloaded in them (the files stay).
         downloads::forget_private(conn, true)?;
-        let closed = session::load_closed_tabs(conn)?;
+        let pending = should_clear_after_unclean_exit(
+            last_session.as_ref().is_some_and(|s| !s.clean_exit),
+            crate::app::supervisor::restored(),
+        );
+        let closed = session::startup_closed_tabs(conn, &settings.clear_on_exit, pending)?;
         // Extensions installed before Velocity gave extensions windows of
         // their own get them now, once (each in a copy of its own).
         match crate::extensions::store::equip_installed(conn, &extensions_root) {

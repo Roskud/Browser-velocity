@@ -399,6 +399,22 @@ fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage
     Ok(())
 }
 
+/// Read only after any pending exit cleanup. Loading first would leave a
+/// stale copy in the window, which the first session checkpoint writes back.
+pub fn startup_closed_tabs(
+    conn: &mut Connection,
+    clear: &crate::settings::ClearOnExit,
+    pending: bool,
+) -> storage::Result<Vec<ClosedTab>> {
+    if pending {
+        crate::history::clear_on_exit(conn, clear)?;
+        if clear.history {
+            return Ok(Vec::new());
+        }
+    }
+    load_closed_tabs(conn)
+}
+
 /// Loads remembered closed tabs, oldest first (push them in order).
 pub fn load_closed_tabs(conn: &Connection) -> storage::Result<Vec<ClosedTab>> {
     let mut stmt = conn.prepare_cached("SELECT data FROM closed_tabs ORDER BY id DESC LIMIT ?1")?;
@@ -884,6 +900,58 @@ mod tests {
         closed.insert(0, closed[2].clone());
         write(&mut conn, &closed);
         write(&mut conn, &[]);
+    }
+
+    #[test]
+    fn crash_cleanup_cannot_repopulate_the_closed_list_on_the_next_save() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut strip = sample_strip();
+        let first = strip.ids()[0];
+        strip.close(first, 42);
+        let closed: Vec<_> = strip.closed().cloned().collect();
+        save_closed_tabs(&mut conn, &closed).unwrap();
+        let clear = crate::settings::ClearOnExit {
+            history: true,
+            ..Default::default()
+        };
+        // At startup a snapshot must never escape from before cleanup.
+        assert_eq!(
+            startup_closed_tabs(&mut conn, &clear, false).unwrap(),
+            closed
+        );
+        assert_eq!(
+            startup_closed_tabs(&mut conn, &Default::default(), true).unwrap(),
+            closed
+        );
+        let restored = startup_closed_tabs(&mut conn, &clear, true).unwrap();
+        assert!(load_closed_tabs(&conn).unwrap().is_empty());
+        save_closed_tabs(&mut conn, &restored).unwrap();
+        assert!(load_closed_tabs(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn exit_cleanup_omits_interrupted_download_records_without_touching_files() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unfinished.zip");
+        std::fs::write(&path, "partial").unwrap();
+        let id = crate::downloads::insert(
+            &conn,
+            "https://a.example/f",
+            &path.to_string_lossy(),
+            "",
+            10,
+            false,
+        )
+        .unwrap();
+        let clear = crate::settings::ClearOnExit {
+            downloads: true,
+            ..Default::default()
+        };
+        crate::history::clear_on_exit(&mut conn, &clear).unwrap();
+        crate::downloads::mark_stale_interrupted(&conn).unwrap();
+        assert!(crate::downloads::get(&conn, id).unwrap().is_none());
+        assert_eq!(std::fs::read(path).unwrap(), b"partial");
     }
 
     #[test]

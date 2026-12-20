@@ -797,13 +797,6 @@ impl ClearEpoch {
         let history = history && !private;
         if history {
             clear_history(&tx)?;
-            tx.execute(
-                "DELETE FROM site_settings WHERE key IN (?1,?2)",
-                [
-                    crate::browser::SITE_ZOOM_KEY,
-                    crate::browser::volume::SITE_VOLUME_KEY,
-                ],
-            )?;
         }
         if downloads {
             crate::downloads::clear_finished_for_mode(&tx, private)?;
@@ -829,7 +822,32 @@ pub fn clear(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Only used between runs and after the last window has stopped. Even
+/// paused transfers will be interrupted at this point. Delete records,
+/// never files, and preserve the open session for explicit restore.
+pub fn clear_on_exit(conn: &mut Connection, clear: &crate::settings::ClearOnExit) -> Result<()> {
+    if !clear.history && !clear.downloads {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    if clear.history {
+        clear_history(&tx)?;
+    }
+    if clear.downloads {
+        tx.execute("DELETE FROM downloads", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn clear_history(tx: &Connection) -> Result<()> {
+    tx.execute(
+        "DELETE FROM site_settings WHERE key IN (?1,?2)",
+        [
+            crate::browser::SITE_ZOOM_KEY,
+            crate::browser::volume::SITE_VOLUME_KEY,
+        ],
+    )?;
     tx.execute("DELETE FROM history_visits", [])?;
     tx.execute("DELETE FROM history_urls", [])?;
     tx.execute("DELETE FROM newtab_hidden_sites", [])?;
@@ -1763,6 +1781,45 @@ mod tests {
         assert!(!epoch.stale());
         assert!(queued_snapshot.stale());
     }
+    #[test]
+    fn exit_history_and_download_cleanup_is_atomic_and_keeps_unrelated_settings() {
+        let mut db = conn();
+        let clear = crate::settings::ClearOnExit {
+            history: true,
+            downloads: true,
+            ..Default::default()
+        };
+        record_visit(&db, "https://a.example/", "A", 100, Transition::Link).unwrap();
+        let id =
+            crate::downloads::insert(&db, "https://a.example/file", "path", "", 1, false).unwrap();
+        for key in [
+            crate::browser::SITE_ZOOM_KEY,
+            crate::browser::volume::SITE_VOLUME_KEY,
+            "unrelated",
+        ] {
+            db.execute(
+                "INSERT INTO site_settings (host,key,value) VALUES ('a.example',?1,'1')",
+                [key],
+            )
+            .unwrap();
+        }
+        let count = |db: &Connection| {
+            db.query_row("SELECT COUNT(*) FROM site_settings", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        db.execute_batch("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON downloads BEGIN SELECT RAISE(ABORT, 'fixture error'); END;").unwrap();
+        assert!(clear_on_exit(&mut db, &clear).is_err());
+        assert_eq!(count(&db), 3);
+        assert_eq!(counts(&db).unwrap(), (1, 1));
+        db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+        clear_on_exit(&mut db, &clear).unwrap();
+        assert_eq!(count(&db), 1);
+        assert_eq!(counts(&db).unwrap(), (0, 0));
+        assert!(crate::downloads::get(&db, id).unwrap().is_none());
+    }
+
     #[test]
     fn clear_removes_everything() {
         let mut conn = conn();
