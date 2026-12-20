@@ -729,7 +729,7 @@ export default {
   "pm.key.placeholder": "vless://…, hysteria2://… або https://… (посилання на підписку)",
   "pm.key.hint": "Вставте посилання vless:// або hysteria2://, кілька посилань (по одному в рядку) або адресу підписки. Ключі зберігаються в зашифрованому вигляді.",
   "pm.key.hint_session": "Вставте посилання vless:// або hysteria2://, кілька посилань (по одному в рядку) або адресу підписки. Ключі зберігаються лише до закриття Velocity.",
-  "pm.key.supported": "Підтримуються ключі VLESS (TCP, gRPC та XHTTP stream-one; без шифрування, з TLS або REALITY, зокрема з Vision) та ключі Hysteria 2. Решту буде пропущено.",
+  "pm.key.supported": "VLESS і Hysteria 2 (hy2). Для VLESS доступні TCP, WebSocket, HTTPUpgrade, gRPC та XHTTP stream-one. Непідтримувані ключі буде пропущено.",
   "pm.key.subscription": "Це посилання на підписку: ключі буде завантажено з цієї адреси. Саме посилання не зберігається.",
   "pm.key.fetch": "Завантажити ключі",
   "pm.key.fetching": "Завантаження ключів…",

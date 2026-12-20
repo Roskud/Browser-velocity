@@ -729,7 +729,7 @@ export default {
   "pm.key.placeholder": "vless://…, hysteria2://… or https://… (a subscription address)",
   "pm.key.hint": "Paste a vless:// or hysteria2:// link, several links (one per line) or a subscription address. Keys are stored encrypted.",
   "pm.key.hint_session": "Paste a vless:// or hysteria2:// link, several links (one per line) or a subscription address. Keys are kept only until Velocity closes.",
-  "pm.key.supported": "VLESS keys (TCP, gRPC and XHTTP stream-one; without encryption, with TLS or REALITY, Vision included) and Hysteria 2 keys are supported. Other keys are skipped.",
+  "pm.key.supported": "VLESS and Hysteria 2 (hy2). VLESS supports TCP, WebSocket, HTTPUpgrade, gRPC and XHTTP stream-one. Unsupported keys are skipped.",
   "pm.key.subscription": "This is a subscription address: the keys will be fetched from it. The address itself is not kept.",
   "pm.key.fetch": "Fetch the keys",
   "pm.key.fetching": "Fetching the keys…",

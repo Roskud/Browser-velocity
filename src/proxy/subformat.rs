@@ -444,7 +444,7 @@ fn outbound_link(ob: &Value, name: &str, lines: &mut Vec<String>) {
         }
         match protocol.as_str() {
             "vless" => xray_servers(ob, name, true, lines),
-            "hysteria" | "hysteria2" => xray_servers(ob, name, false, lines),
+            "hysteria" | "hysteria2" | "hy2" => xray_servers(ob, name, false, lines),
             other => lines.push(unsupported(other, name)),
         }
     } else if let Some(kind) = ob.get("type").and_then(Value::as_str) {
@@ -458,7 +458,7 @@ fn outbound_link(ob: &Value, name: &str, lines: &mut Vec<String>) {
                     lines.push(line);
                 }
             }
-            "hysteria2" => {
+            "hysteria2" | "hy2" => {
                 if let Some(line) = singbox_hysteria2(ob, name) {
                     lines.push(line);
                 }
@@ -587,13 +587,7 @@ fn xray_vless(ob: &Value, name: &str, server: &Value, user: &Value) -> Option<St
     for key in ["wsSettings", "httpupgradeSettings"] {
         if let Some(ws) = stream.get(key) {
             params.push(("path", s(ws.get("path")).to_string()));
-            let host = s(ws.get("host"));
-            let host = if host.is_empty() {
-                s(ws.pointer("/headers/Host"))
-            } else {
-                host
-            };
-            params.push(("host", host.to_string()));
+            params.push(("host", transport_host(ws, true)));
         }
     }
     if let Some(mask) = stream.get("finalmask").filter(|m| !m.is_null()) {
@@ -670,11 +664,10 @@ fn singbox_vless(ob: &Value, name: &str) -> Option<String> {
     if let Some(t) = transport {
         params.push(("serviceName", s(t.get("service_name")).to_string()));
         params.push(("path", s(t.get("path")).to_string()));
-        let host = match t.get("host") {
-            Some(Value::Array(_)) => string_list(t.get("host")),
-            other => s(other).to_string(),
-        };
-        params.push(("host", host));
+        params.push((
+            "host",
+            transport_host(t, matches!(network, "ws" | "httpupgrade")),
+        ));
     }
     Some(link("vless", id, address, port, &params, name))
 }
@@ -698,6 +691,21 @@ fn singbox_hysteria2(ob: &Value, name: &str) -> Option<String> {
         params.push(("obfs-password", s(obfs.get("password")).to_string()));
     }
     Some(link("hysteria2", password, address, port, &params, name))
+}
+
+// Host for the HTTP handshake can differ from both the server and TLS SNI.
+// Xray/sing-box accept an explicit host or a case-insensitive HTTP header.
+fn transport_host(settings: &Value, allow_header: bool) -> String {
+    let host = string_list(settings.get("host"));
+    if !host.is_empty() || !allow_header {
+        return host;
+    }
+    let header = settings
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")))
+        .map(|(_, value)| value);
+    string_list(header)
 }
 
 fn string_list(value: Option<&Value>) -> String {
@@ -878,7 +886,7 @@ fn yaml_links(text: &str) -> Option<String> {
         if server.is_empty() {
             continue;
         }
-        let truthy = |key: &str| matches!(get(key), "true" | "1");
+        let truthy = |key: &str| get(key) == "1" || get(key).eq_ignore_ascii_case("true");
         match kind.as_str() {
             "vless" => {
                 let id = get("uuid");
@@ -923,7 +931,7 @@ fn yaml_links(text: &str) -> Option<String> {
                 }
                 lines.push(link("vless", id, server, port, &params, name));
             }
-            "hysteria2" => {
+            "hysteria2" | "hy2" => {
                 let password = get("password");
                 if password.is_empty() {
                     continue;
@@ -1172,5 +1180,39 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&list);
         assert_eq!(body_meta(&encoded), meta);
         assert!(links(&list).is_some());
+    }
+    #[test]
+    fn ws_headers_keep_host_separate_from_tls_name() {
+        for config in [
+            serde_json::json!({"outbounds":[{"type":"vless","tag":"DE","server":"node.example","server_port":443,"uuid":ID,"tls":{"enabled":true,"server_name":"front.example"},"transport":{"type":"ws","path":"/socket","headers":{"hOSt":["ws.example"]}}}]}),
+            serde_json::json!({"outbounds":[{"tag":"DE","protocol":"vless","settings":{"id":ID,"address":"node.example","port":443},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"front.example"},"wsSettings":{"headers":{"host":"ws.example"},"path":"/socket"}}}]}),
+        ] {
+            let text = links(&config.to_string()).unwrap();
+            assert!(text.contains("host=ws.example"), "{text}");
+            assert!(text.contains("sni=front.example"));
+            assert!(crate::proxy::keys::read(&text, false)[0].outcome.is_ok());
+        }
+    }
+
+    #[test]
+    fn short_hy2_alias_in_structured_subscriptions() {
+        for config in [
+            r#"{"outbounds":[{"type":"hy2","server":"fi.example","server_port":8443,"password":"secret"}]}"#,
+            r#"{"outbounds":[{"protocol":"hy2","settings":{"servers":[{"address":"fi.example","port":8443,"password":"secret"}]}}]}"#,
+            "proxies:\n  - {name: FI, type: hy2, server: fi.example, port: 8443, password: secret, sni: cdn.example}",
+        ] {
+            let text = links(config).unwrap();
+            assert!(text.starts_with("hysteria2://secret@fi.example:8443"), "{text}");
+            assert!(crate::proxy::keys::read(&text,false)[0].outcome.is_ok());
+        }
+    }
+
+    #[test]
+    fn yaml_boolean_case_preserves_tls_and_consent() {
+        let config = format!("proxies:\n  - {{name: FI, type: vless, server: fi.example, port: 443, uuid: {ID}, tls: True, skip-cert-verify: TRUE}}");
+        let text = links(&config).unwrap();
+        assert!(text.contains("security=tls"));
+        assert!(text.contains("allowInsecure=1"));
+        assert!(crate::proxy::keys::read(&text, false)[0].outcome.is_err());
     }
 }
