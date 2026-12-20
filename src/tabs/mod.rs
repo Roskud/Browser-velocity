@@ -548,11 +548,32 @@ impl TabStrip {
                     .filter(move |tab| Some(tab.id) != active && tab.id != keep.id),
             )
             .filter_map(move |tab| {
-                let key = tab
-                    .url
-                    .split_once('#')
-                    .map_or(tab.url.as_str(), |(url, _)| url);
-                (is_restorable(key) && !seen.insert(key) && !tab.pinned).then_some(tab.id)
+                // Ordinary anchors still share a page. Hash routers, mail
+                // folders and spreadsheet sheet ids identify separate work.
+                let key = match tab.url.split_once('#') {
+                    Some((url, fragment)) => {
+                        if !is_restorable(url) {
+                            return None;
+                        }
+                        if fragment.contains(['/', '!', '?', '=', '&', '@', ':'])
+                            || fragment.starts_with('-')
+                        {
+                            tab.url.as_str()
+                        } else {
+                            url
+                        }
+                    }
+                    None => tab.url.as_str(),
+                };
+                let protected = tab.pinned
+                    || tab.audible
+                    || tab.loading
+                    || matches!(
+                        tab.input_check,
+                        InputCheck::Unsaved | InputCheck::Pending { .. }
+                    );
+                (is_restorable(key) && !seen.insert((tab.context.as_str(), key)) && !protected)
+                    .then_some(tab.id)
             })
     }
 
@@ -715,6 +736,24 @@ mod tests {
         assert!(strip.others(ids[2]).is_empty());
         assert!(strip.right_of(ids[2]).is_empty());
         assert!(strip.duplicates(ids[2]).is_empty());
+    }
+
+    #[test]
+    fn duplicate_cleanup_preserves_distinct_work_and_network_contexts() {
+        let (mut strip, ids) = strip_with(10);
+        strip.activate(ids[0]);
+        for tab in &mut strip.tabs {
+            tab.url = "https://app.example/".into();
+        }
+        strip.get_mut(ids[1]).unwrap().context = "proxy:11".into();
+        strip.get_mut(ids[2]).unwrap().url.push_str("#/inbox");
+        strip.get_mut(ids[3]).unwrap().url.push_str("#/sent");
+        strip.get_mut(ids[4]).unwrap().url.push_str("#gid=42");
+        strip.get_mut(ids[5]).unwrap().input_check = InputCheck::Unsaved;
+        strip.get_mut(ids[6]).unwrap().audible = true;
+        strip.get_mut(ids[7]).unwrap().input_check = InputCheck::Pending { since_ms: 10 };
+        strip.get_mut(ids[8]).unwrap().url.push_str("#/inbox");
+        assert_eq!(strip.duplicates(ids[0]), [ids[8], ids[9]]);
     }
 
     #[test]
