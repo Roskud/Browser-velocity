@@ -8,7 +8,7 @@
 //! Only URLs and tab metadata are stored. WebView2 has no API to serialize a
 //! tab's back/forward list, so that part of a tab cannot survive a restart.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use super::{is_restorable, ClosedTab, Tab, TabStrip, CLOSED_TABS_LIMIT, DEFAULT_CONTEXT};
@@ -186,10 +186,12 @@ fn safe_session_url(url: &str) -> bool {
     let Some((scheme, _)) = url.split_once(':') else {
         return false;
     };
-    matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "velocity" | "file" | "chrome-extension"
-    )
+    if scheme.eq_ignore_ascii_case("file") {
+        return crate::navigation::is_local_file_url(url);
+    }
+    ["http", "https", "velocity", "chrome-extension"]
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
 /// Rebuilds unloaded tabs from a saved window. Returns the strip; the caller
@@ -280,12 +282,18 @@ pub fn save(conn: &Connection, kind: &str, session: &Session) -> storage::Result
 
 /// Loads a session. A corrupt or incompatible document is treated as absent.
 pub fn load(conn: &Connection, kind: &str) -> storage::Result<Option<Session>> {
-    let data: Option<String> = conn
-        .prepare_cached("SELECT data FROM sessions WHERE kind = ?1")?
-        .query_row([kind], |row| row.get(0))
-        .optional()?;
-    Ok(data
-        .and_then(|data| serde_json::from_str::<Session>(&data).ok())
+    let mut statement = conn.prepare_cached("SELECT data FROM sessions WHERE kind = ?1")?;
+    let mut rows = statement.query([kind])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    // Borrow the SQLite text during decoding. Invalid UTF-8 is a corrupt
+    // document too, not a reason to prevent the browser from opening.
+    Ok(row
+        .get_ref(0)?
+        .as_str()
+        .ok()
+        .and_then(|data| serde_json::from_str::<Session>(data).ok())
         .filter(|session| session.version == SESSION_VERSION))
 }
 
@@ -297,15 +305,25 @@ pub fn delete(conn: &Connection, kind: &str) -> storage::Result<()> {
 /// Start-up rotation: the last run's `current` session becomes `previous`.
 /// Returns that session (if any) so the caller can decide what to restore.
 pub fn rotate_at_startup(conn: &Connection) -> storage::Result<Option<Session>> {
+    rotate_session(conn, false)
+}
+
+fn rotate_session(conn: &Connection, keep_current: bool) -> storage::Result<Option<Session>> {
     conn.execute_batch("SAVEPOINT session_rotate")?;
     let outcome = (|| -> storage::Result<Option<Session>> {
         let last = load(conn, "current")?;
-        if let Some(session) = &last {
-            if !session.is_empty() {
-                save(conn, "previous", session)?;
-            }
+        if last.as_ref().is_some_and(|session| !session.is_empty()) {
+            // Copy the same validated row in this transaction. Re-encoding
+            // it would drop fields added by newer builds of this format.
+            conn.prepare_cached(
+                "INSERT INTO sessions(kind, data, updated_at)
+                 SELECT 'previous', data, ?1 FROM sessions WHERE kind = 'current'
+                 ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+            )?.execute([now_ms()])?;
         }
-        delete(conn, "current")?;
+        if !keep_current {
+            delete(conn, "current")?;
+        }
         Ok(last)
     })()
     .and_then(|last| {
@@ -325,13 +343,11 @@ pub fn begin_supervised_run(
     conn: &Connection,
     recovering: bool,
 ) -> storage::Result<Option<Session>> {
-    let last = load(conn, "current")?;
-    if !recovering {
-        if let Some(session) = last.as_ref().filter(|session| !session.is_empty()) {
-            save(conn, "previous", session)?;
-        }
+    if recovering {
+        load(conn, "current")
+    } else {
+        rotate_session(conn, true)
     }
-    Ok(last)
 }
 
 /// Saves the current window snapshot and recently closed tabs as one
@@ -628,6 +644,83 @@ mod tests {
             .tabs()
             .iter()
             .all(|t| t.state == crate::tabs::TabState::Unloaded));
+    }
+
+    #[test]
+    fn startup_preserves_extra_fields_of_a_supported_session() {
+        for supervised in [false, true] {
+            let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+            let raw = r#"{"version":1,"windows":[{"tabs":[{"url":"https://example.org/","extra":3}]}],"future":true}"#;
+            conn.execute(
+                "INSERT INTO sessions(kind, data, updated_at) VALUES ('current', ?1, 0)",
+                [raw],
+            )
+            .unwrap();
+            let last = if supervised {
+                begin_supervised_run(&conn, false)
+            } else {
+                rotate_at_startup(&conn)
+            }
+            .unwrap()
+            .unwrap();
+            assert_eq!(last.windows[0].tabs.len(), 1);
+            let previous: String = conn
+                .query_row(
+                    "SELECT data FROM sessions WHERE kind='previous'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(previous, raw);
+            assert_eq!(load(&conn, "current").unwrap().is_some(), supervised);
+        }
+    }
+
+    #[test]
+    fn measure_supervised_startup() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        for n in [1, 10, 20, 50, 100] {
+            let mut session = Session::default();
+            let mut window = snapshot_window(&sample_strip(), None);
+            window.tabs.resize(n, window.tabs[0].clone());
+            session.windows.push(window);
+            save(&conn, "current", &session).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..500 {
+                let last = begin_supervised_run(&conn, false).unwrap().unwrap();
+                assert_eq!(last.windows[0].tabs.len(), n);
+            }
+            eprintln!("{n} tabs: {:?} per rotation", start.elapsed() / 500);
+        }
+    }
+
+    #[test]
+    fn invalid_text_does_not_block_startup_or_replace_the_last_backup() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let backup = Session {
+            windows: vec![snapshot_window(&sample_strip(), None)],
+            ..Default::default()
+        };
+        save(&conn, "previous", &backup).unwrap();
+        conn.execute("INSERT INTO sessions(kind, data, updated_at) VALUES ('current', CAST(X'FF' AS TEXT), 0)", []).unwrap();
+        assert_eq!(begin_supervised_run(&conn, false).unwrap(), None);
+        assert_eq!(rotate_at_startup(&conn).unwrap(), None);
+        assert_eq!(load(&conn, "previous").unwrap(), Some(backup));
+    }
+
+    #[test]
+    fn restore_only_accepts_local_file_tabs() {
+        let window: SessionWindow = serde_json::from_str(
+            r#"{"tabs":[{"url":"file://server/share/test.html"},
+                        {"url":"file:////server/share"},
+                        {"url":"file:///C:/Documents/test.html"},
+                        {"url":"HTTPS://example.org/"}],"active":3}"#,
+        )
+        .unwrap();
+        let strip = restore_window(&window);
+        assert_eq!(strip.len(), 2);
+        assert_eq!(strip.tabs()[0].url, "file:///C:/Documents/test.html");
+        assert_eq!(strip.active().unwrap().url, "HTTPS://example.org/");
     }
 
     #[test]
