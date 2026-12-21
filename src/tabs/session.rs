@@ -126,7 +126,7 @@ impl Session {
 
 /// Snapshot of a window's tab strip for the session file.
 pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> SessionWindow {
-    let mut tabs = Vec::new();
+    let mut tabs = Vec::with_capacity(strip.len());
     let mut active = None;
     let mut fallback = None;
     for tab in strip.tabs() {
@@ -398,6 +398,10 @@ fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage
         }
         tail.push((data, tab.closed_at_ms));
     }
+    // No push, pop or stale rows: avoid executing DELETE on every save.
+    if tail.is_empty() && rows.next()?.is_none() {
+        return Ok(());
+    }
     drop(rows);
     if let Some(id) = keep {
         conn.prepare_cached("DELETE FROM closed_tabs WHERE id > ?1")?
@@ -434,10 +438,18 @@ pub fn startup_closed_tabs(
 /// Loads remembered closed tabs, oldest first (push them in order).
 pub fn load_closed_tabs(conn: &Connection) -> storage::Result<Vec<ClosedTab>> {
     let mut stmt = conn.prepare_cached("SELECT data FROM closed_tabs ORDER BY id DESC LIMIT ?1")?;
-    let rows = stmt.query_map([CLOSED_TABS_LIMIT as i64], |row| row.get::<_, String>(0))?;
+    let mut rows = stmt.query([CLOSED_TABS_LIMIT as i64])?;
     let mut tabs = Vec::new();
-    for row in rows {
-        if let Ok(tab) = serde_json::from_str::<ClosedTab>(&row?) {
+    while let Some(row) = rows.next()? {
+        // Skip a malformed document without discarding its valid neighbours.
+        // Query errors still propagate to the caller.
+        if let Some(tab) = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(|data| serde_json::from_str::<ClosedTab>(data).ok())
+            .filter(|tab| safe_session_url(&tab.url))
+        {
             tabs.push(tab);
         }
     }
@@ -1052,6 +1064,38 @@ mod tests {
         crate::downloads::mark_stale_interrupted(&conn).unwrap();
         assert!(crate::downloads::get(&conn, id).unwrap().is_none());
         assert_eq!(std::fs::read(path).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn one_broken_closed_tab_cannot_prevent_startup() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut strip = sample_strip();
+        strip.close(strip.ids()[0], 100);
+        let closed: Vec<_> = strip.closed().cloned().collect();
+        save_closed_tabs(&mut conn, &closed).unwrap();
+        conn.execute(
+            "INSERT INTO closed_tabs (data, closed_at) VALUES (CAST(X'FF' AS TEXT), 101)",
+            [],
+        )
+        .unwrap();
+        let mut network = closed[0].clone();
+        network.url = "file://server/share".into();
+        conn.execute(
+            "INSERT INTO closed_tabs (data, closed_at) VALUES (?1, 102)",
+            [serde_json::to_string(&network).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            startup_closed_tabs(&mut conn, &Default::default(), false).unwrap(),
+            closed
+        );
+        save_closed_tabs(&mut conn, &closed).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM closed_tabs", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
