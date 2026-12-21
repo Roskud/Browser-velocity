@@ -162,3 +162,21 @@ test("a suspended audio route resumes even after returning to 100 percent", asyn
   await page.mouse.click(10, 10);
   await expect.poll(() => page.evaluate(() => window.__velocityVolume.ctx.state), { timeout: 2000 }).toBe("running");
 });
+
+test("chat updates only inspect new subtrees, including late media in shadow roots", async ({ page }) => {
+  await page.setContent("<main></main><div id='player'></div>");
+  await page.evaluate(() => document.querySelector("#player").attachShadow({ mode: "open" }) && true);
+  await page.evaluate(script(50));
+  await page.evaluate(() => {
+    window.scans = 0;
+    const find = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (...args) => { window.scans++; return find(...args); };
+    const chat = document.querySelector("main");
+    for (let i = 0; i < 50; i++) chat.append(document.createElement("p"));
+    chat.lastChild.innerHTML = "<audio></audio>";
+    document.querySelector("#player").shadowRoot.innerHTML = "<video></video>";
+  });
+  await expect.poll(() => page.evaluate(() => document.querySelector("audio").volume)).toBe(0.5);
+  expect(await page.evaluate(() => window.scans)).toBe(0);
+  await expect.poll(() => page.evaluate(() => document.querySelector("#player").shadowRoot.querySelector("video").volume)).toBe(0.5);
+});

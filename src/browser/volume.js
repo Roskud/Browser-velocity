@@ -145,7 +145,10 @@
   };
   const collectMedia = (root, out, budget) => {
     if (!root || budget.left <= 0) return;
-    for (const el of root.querySelectorAll("video, audio")) out.push(el);
+    if (s.gain !== 1 && root instanceof ShadowRoot) s.observer.observe(root, { childList: true, subtree: true });
+    if (root instanceof HTMLMediaElement) out.add(root);
+    for (const el of root.querySelectorAll("video, audio")) out.add(el);
+    if (root.shadowRoot) collectMedia(root.shadowRoot, out, budget);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     for (let node = walker.nextNode(); node && budget.left > 0; node = walker.nextNode()) {
       budget.left -= 1;
@@ -153,9 +156,9 @@
     }
   };
   const all = () => {
-    const media = [];
+    const media = new Set();
     collectMedia(document, media, { left: 2000 });
-    return media.map(hook);
+    return Array.from(media, hook);
   };
   if (!s.watching) {
     s.watching = true;
@@ -169,19 +172,47 @@
         true
       );
     }
-    // Pages that keep changing (feeds, chats) change the document many
-    // times a second: new media is looked for at most a few times a second,
-    // not after every change.
+    // Batch added elements only. Text changes and removals in a chat need
+    // no scan. Bound the queue even when timers in hidden tabs are throttled.
+    const pending = new Set();
     let queued = false;
-    new MutationObserver(() => {
-      if (s.gain === 1 || queued) return;
+    let overflow = false;
+    s.observer = new MutationObserver((records) => {
+      if (s.gain === 1 || overflow) return;
+      outer: for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          pending.add(node);
+          if (pending.size > 256) {
+            overflow = true;
+            pending.clear();
+            break outer;
+          }
+        }
+      }
+      if (queued || (!overflow && !pending.size)) return;
       queued = true;
       setTimeout(() => {
         queued = false;
-        if (s.gain !== 1) all();
+        const full = overflow;
+        overflow = false;
+        const roots = Array.from(pending);
+        pending.clear();
+        if (s.gain === 1) return;
+        if (full) return all();
+        const media = new Set();
+        const budget = { left: 2000 };
+        for (const root of roots) {
+          if (!root.isConnected) continue;
+          if (!budget.left) return all();
+          collectMedia(root, media, budget);
+        }
+        media.forEach(hook);
       }, 200);
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    });
   }
+  if (s.gain === 1) s.observer.disconnect();
+  else s.observer.observe(document, { childList: true, subtree: true });
   const results = all();
   if (results.includes("click")) return "click";
   if (results.length && results.every((r) => r === "cross")) return "cross";
