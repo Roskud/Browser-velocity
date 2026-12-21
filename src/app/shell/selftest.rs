@@ -6033,7 +6033,7 @@ fn step_dozen_tabs(test: &mut SelfTest, app: &mut App, _first: bool) -> Poll {
         // Wait for the scheduler even if it decides against preloading
         // (e.g. under memory pressure).
         if core.spare_wanted
-            || app.spare_due.is_some()
+            || app.spare.deadline().is_some()
             || (win.has_spare_view() && !win.spare_view_is_idle())
         {
             test.progress = Some("waiting for spare view scheduling before PID baseline".into());

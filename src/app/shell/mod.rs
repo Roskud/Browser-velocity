@@ -5,6 +5,7 @@ mod diagnose;
 mod extension_windows;
 pub(crate) mod jump_list;
 pub mod platform;
+mod preload;
 #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
 mod recovery_probe;
 mod selftest;
@@ -101,9 +102,6 @@ const WARMUP_DELAY: Duration = Duration::from_millis(350);
 /// popup and the spare view start would slow the toolbar's down - but no
 /// longer than this after the start.
 const WARMUP_LATEST: Duration = Duration::from_secs(2);
-/// A spare WebView is prepared this long after the previous one was used,
-/// and this long after start-up, so that it never competes with a page that
-/// is being loaded right now.
 /// Request filters are registered with the engine in portions: this many
 /// calls (about a millisecond each) per turn, this far apart.
 const FILTER_CALLS_PER_TURN: usize = 16;
@@ -118,7 +116,6 @@ const HIDE_COVERED_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_DELAY: Duration = Duration::from_millis(1500);
 /// How long after a tab was shown it is given the keyboard focus.
 const FOCUS_SHOWN_DELAY: Duration = Duration::from_millis(4);
-const SPARE_VIEW_DELAY: Duration = Duration::from_millis(800);
 const SPARE_VIEW_STARTUP_DELAY: Duration = Duration::from_millis(2500);
 
 pub struct App {
@@ -145,7 +142,7 @@ pub struct App {
     /// moment later (each turn of the loop has its own stall to answer for).
     warmup_stage: u8,
     /// When to prepare the spare WebView of the window in use.
-    spare_due: Option<Instant>,
+    spare: preload::Preload,
     /// When to register the next portion of request filters.
     filters_due: Option<Instant>,
     /// When to ask translated pages for text added since (see
@@ -205,7 +202,7 @@ impl App {
             warmup_due: Some(Instant::now() + WARMUP_DELAY),
             warmup_latest: Instant::now() + WARMUP_LATEST,
             warmup_stage: 0,
-            spare_due: Some(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
+            spare: preload::Preload::new(Instant::now() + SPARE_VIEW_STARTUP_DELAY),
             filters_due: None,
             translate_follow_due: None,
             hide_due: None,
@@ -2011,8 +2008,9 @@ impl App {
             watchdog::note("warming up");
             if self.warmup_stage == 0 {
                 self.core.metrics.mark("warmup_started");
-                let ids: Vec<WindowId> = self.windows.keys().copied().collect();
-                for id in ids {
+                // Only the foreground window may need a popup soon. Others
+                // create theirs on demand through open_overlay.
+                if let Some(id) = self.idle_window() {
                     if let Some(win) = self.windows.get_mut(&id) {
                         win.ensure_overlay(&mut self.core);
                     }
@@ -2128,11 +2126,11 @@ impl App {
             }
         }
 
-        if std::mem::take(&mut self.core.spare_wanted) && self.spare_due.is_none() {
-            self.spare_due = Some(now + SPARE_VIEW_DELAY);
-        }
-        if self.spare_due.is_some_and(|due| now >= due) {
-            self.spare_due = None;
+        let wanted = std::mem::take(&mut self.core.spare_wanted);
+        let mut spare = self.spare;
+        let ready = spare.take_turn(now, wanted, || self.idle_window().is_some());
+        self.spare = spare;
+        if ready {
             watchdog::note("making a spare view");
             self.prepare_spare_view();
         }
@@ -2251,6 +2249,16 @@ impl App {
         self.process_actions(target);
     }
 
+    fn idle_window(&self) -> Option<WindowId> {
+        if self.in_tray.is_some() || self.exit_code.is_some() || self.core.memory_short {
+            return None;
+        }
+        let id = self.current_window_id()?;
+        let win = self.windows.get(&id)?;
+        (!win.closing && win.chrome_ready() && !win.strip.active().is_some_and(|tab| tab.loading))
+            .then_some(id)
+    }
+
     /// Keeps one spare WebView: in the window in use. Other windows give
     /// theirs up, so the cost is one idle view for the whole application.
     fn prepare_spare_view(&mut self) {
@@ -2312,7 +2320,7 @@ impl App {
                 .deadline()
                 .filter(|_| self.windows.values().any(BrowserWindow::chrome_ready)),
             self.warmup_due,
-            self.spare_due,
+            self.spare.deadline(),
             self.filters_due,
             self.translate_follow_due,
             self.hide_due,
@@ -2567,6 +2575,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     core.extensions_installed = installed;
     core.last_download_id = last_download;
     core.start_services();
+    core.metrics.mark("services_ready");
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
     let wake = app.core.events.clone();
@@ -2605,6 +2614,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     app.sync_tray();
     app.sync_jump_list();
 
+    app.core.metrics.mark("event_loop_start");
     watchdog::stage("event_loop");
     watchdog::watch_stalls(Duration::from_secs(2));
     event_loop.run(move |event, target, control_flow| {

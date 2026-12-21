@@ -1818,6 +1818,8 @@ export default {
   "perf.mark.window_visible": "Window on screen",
   "perf.mark.chrome_view_created": "Toolbar created",
   "perf.mark.first_tab_created": "First tab created",
+  "perf.mark.services_ready": "Profile services ready",
+  "perf.mark.event_loop_start": "Event loop started",
   "perf.mark.startup_windows_open": "Windows open",
   "perf.mark.chrome_ready": "Toolbar usable",
   "perf.mark.warmup_started": "Background preparation started",

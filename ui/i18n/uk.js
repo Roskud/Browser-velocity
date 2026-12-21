@@ -1825,6 +1825,8 @@ export default {
   "perf.mark.window_visible": "Вікно на екрані",
   "perf.mark.chrome_view_created": "Панель інструментів створено",
   "perf.mark.first_tab_created": "Першу вкладку створено",
+  "perf.mark.services_ready": "Служби профілю готові",
+  "perf.mark.event_loop_start": "Запущено обробку подій",
   "perf.mark.startup_windows_open": "Вікна відкрито",
   "perf.mark.chrome_ready": "Панель інструментів готова",
   "perf.mark.warmup_started": "Розпочато фонову підготовку",
