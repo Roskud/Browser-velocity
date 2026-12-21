@@ -184,7 +184,7 @@ def cookie_probe():
 
 
 def end_test_session(proc):
-    """Match the CI session-end check. WM_CLOSE only hides Velocity in the tray."""
+    """Match the CI session-end check. WM_CLOSE may hide Velocity if the tray option is enabled."""
     import ctypes
     from ctypes import wintypes as w
 

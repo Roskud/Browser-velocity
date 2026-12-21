@@ -26,8 +26,8 @@ pub enum SettingsError {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StartupMode {
-    #[default]
     NewTab,
+    #[default]
     RestoreSession,
     Homepage,
 }
@@ -276,7 +276,7 @@ pub struct Settings {
     /// Closing the last window hides it in the notification area: the
     /// browser (its tabs, downloads and proxy service) keeps running until
     /// "Exit" is chosen in the icon's menu.
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub minimize_to_tray: bool,
 
     // ---- Page tools ------------------------------------------------------
@@ -400,7 +400,7 @@ pub const DEFAULT_CHECK_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            startup_mode: StartupMode::NewTab,
+            startup_mode: StartupMode::RestoreSession,
             homepage: DEFAULT_HOMEPAGE.into(),
             show_home_button: false,
             search_engine: "duckduckgo".into(),
@@ -441,7 +441,7 @@ impl Default for Settings {
             preload_new_tab: true,
             confirm_close_multiple: false,
             new_tab_next_to_current: false,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
 
             link_peek: true,
             link_peek_key: PeekKey::Shift,
@@ -946,6 +946,27 @@ mod tests {
         assert!(
             Settings::save_note(&mut db, "draft", &"a".repeat(NEWTAB_NOTE_MAX_CHARS + 1)).is_err()
         );
+    }
+
+    #[test]
+    fn closing_exits_and_startup_restores_unless_explicitly_configured() {
+        let db = conn();
+        let initial = Settings::load(&db).unwrap();
+        assert!(!initial.minimize_to_tray);
+        assert_eq!(initial.startup_mode, StartupMode::RestoreSession);
+        assert_eq!(StartupMode::default(), initial.startup_mode);
+        let fresh = initial.with("startup_mode", json!("new_tab")).unwrap();
+        fresh.save_key(&db, "startup_mode").unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert!(!loaded.minimize_to_tray);
+        assert_eq!(loaded.startup_mode, StartupMode::NewTab);
+        let custom = fresh
+            .with("minimize_to_tray", json!(true))
+            .unwrap()
+            .with("startup_mode", json!("homepage"))
+            .unwrap();
+        custom.save_all(&db).unwrap();
+        assert_eq!(Settings::load(&db).unwrap(), custom);
     }
 
     #[test]

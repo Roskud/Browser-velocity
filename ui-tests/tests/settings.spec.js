@@ -973,3 +973,13 @@ test("background icon downloads require opt-in in privacy settings", async ({ pa
   await expect.poll(() => last(page, "settings.set")).toEqual({ key: "prefetch_site_icons", value: true });
   expect(errors).toEqual([]);
 });
+
+test("the default startup opens previous tabs and the switch selects a fresh tab", async ({page}) => {
+  const errors = await open(page, {}, { section: "tabs" });
+  const row = page.locator(".row", { hasText: "Открывать вкладки прошлого сеанса" });
+  await expect(row.locator("input")).toBeChecked();
+  await expect(row).not.toContainText("трей");
+  await row.locator(".switch").click();
+  expect(await last(page, "settings.set")).toEqual({ key: "startup_mode", value: "new_tab" });
+  expect(errors).toEqual([]);
+});

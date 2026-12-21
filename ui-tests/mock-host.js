@@ -263,7 +263,7 @@ const defaults = {
     values: {
       link_peek: true, link_peek_key: "shift", smart_selection: true,
       onboarding_completed: true, notify_proxy_issues: true, proxy_connect_on_start: true,
-      startup_mode: "new_tab", homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
+      startup_mode: "restore_session", minimize_to_tray: false, homepage: "velocity://newtab", show_home_button: false, search_engine: "duckduckgo",
       custom_search_url: "", language: "auto", theme: "dark", website_theme: "native", accent: "violet", show_bookmarks_bar: true,
       native_window_frame: false, density: "comfortable",
       ui_animations: true, tab_animations: true, popup_animations: true, page_animations: true,
