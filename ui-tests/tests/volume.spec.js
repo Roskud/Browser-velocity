@@ -180,3 +180,24 @@ test("chat updates only inspect new subtrees, including late media in shadow roo
   expect(await page.evaluate(() => window.scans)).toBe(0);
   await expect.poll(() => page.evaluate(() => document.querySelector("#player").shadowRoot.querySelector("video").volume)).toBe(0.5);
 });
+
+test("two mutation bursts share one timer without dropping the second player", async ({page}) => {
+  await page.setContent("<main></main>");
+  await page.evaluate(script(50));
+  const result = await page.evaluate(async () => {
+    const timers = [];
+    const original = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => ms === 200 ? timers.push(fn) : original(fn, ms, ...args);
+    try {
+      document.body.append(document.createElement("video"));
+      await Promise.resolve();
+      document.body.append(document.createElement("audio"));
+      await Promise.resolve();
+      for (const tick of timers) tick();
+      return [timers.length, document.querySelector("video").volume, document.querySelector("audio").volume];
+    } finally {
+      window.setTimeout = original;
+    }
+  });
+  expect(result).toEqual([1, 0.5, 0.5]);
+});

@@ -99,7 +99,8 @@ mod tests {
     #[test]
     fn new_media_is_looked_for_at_most_a_few_times_a_second() {
         let script = script(200);
-        assert!(script.contains("if (s.gain === 1 || queued) return;"));
+        assert!(script.contains("if (s.gain === 1 || overflow) return;"));
+        assert!(script.contains("if (queued || (!overflow && !pending.size)) return;"));
         assert!(script.contains("}, 200);"));
     }
 
