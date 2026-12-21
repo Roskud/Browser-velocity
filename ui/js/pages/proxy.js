@@ -3521,9 +3521,12 @@ function render() {
   if (scroll) scroll.scrollTop = top;
 }
 
+let checkRefresh = null;
 let loading = null;
 let dirty = false;
 function reload() {
+  clearTimeout(checkRefresh);
+  checkRefresh = null;
   // A notification during a request invalidates its snapshot. Coalesce
   // concurrent invalidations into one follow-up, including after a failure.
   if (loading) {
@@ -3566,7 +3569,9 @@ on("proxy.checked", ({ id, result }) => {
     proxy.checking = false;
     proxy.last_check = result;
   }
-  reload();
+  // Account for every result above, but avoid rebuilding the whole table
+  // for every server. A fixed window also makes progress during long checks.
+  if (checkRefresh === null) checkRefresh = setTimeout(reload, 120);
 });
 
 if (queryParam("section")) nav.select(current);

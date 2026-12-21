@@ -166,6 +166,8 @@ pub struct App {
     self_test: Option<selftest::SelfTest>,
     #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
     recovery_probe: Option<recovery_probe::Probe>,
+    #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+    recovery_save: session::SaveSchedule,
     /// The icon in the notification area, while "Keep running in the
     /// tray" is on (see `sync_tray`).
     tray: Option<tray::Tray>,
@@ -215,6 +217,8 @@ impl App {
             self_test: None,
             #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
             recovery_probe: None,
+            #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+            recovery_save: Default::default(),
             tray: None,
             in_tray: None,
             extension_windows: extension_windows::ExtensionWindows::default(),
@@ -1316,7 +1320,7 @@ impl App {
     pub fn proxy_configuration_changed(&mut self) {
         for win in self.windows.values_mut() {
             win.mark_dirty();
-            win.broadcast_page_event("proxy.changed", &Value::Null);
+            win.proxy_page_event("proxy.changed", &Value::Null);
         }
         self.sync_restart_notice();
     }
@@ -1479,13 +1483,13 @@ impl App {
             win.mark_dirty();
             match &event {
                 ProxyEvent::Checked { proxy_id, result } => {
-                    win.broadcast_page_event(
+                    win.proxy_page_event(
                         "proxy.checked",
                         &json!({ "id": proxy_id, "result": result }),
                     );
                     continue;
                 }
-                _ => win.broadcast_page_event("proxy.changed", &Value::Null),
+                _ => win.proxy_page_event("proxy.changed", &Value::Null),
             }
             match &event {
                 ProxyEvent::RouteChanged { reason, from, to } => {
@@ -2192,29 +2196,43 @@ impl App {
         {
             if self.exit_code.is_none()
                 && crate::app::supervisor::needs_ready()
+                && self.recovery_save.can_start_now(now)
                 && self.windows.values().any(BrowserWindow::chrome_ready)
             {
+                // Checkpoint and profile I/O share the FIFO database worker
+                // with normal saves. Never wait for SQLite on the UI thread.
+                let serial = self.recovery_save.begin();
                 let snapshot = self.session_snapshot(false);
-                if self
-                    .core
-                    .db
-                    .call(move |conn| session::save(conn, "current", &snapshot))
-                    .is_ok()
-                {
-                    if let Err(error) = crate::app::supervisor::mark_ready(&self.core.profile.id) {
-                        tracing::warn!(%error, "could not mark the browser ready for crash recovery");
-                    } else if crate::app::supervisor::restored() {
-                        for win in self.windows.values_mut() {
-                            win.add_infobar(
-                                "info",
-                                crate::browser::window::recovery::RESTARTED_TAG,
-                                "infobar.engine_restarted",
-                                json!({}),
-                                vec![],
-                            );
+                let profile = self.core.profile.id.clone();
+                self.core.db_then(
+                    move |conn| {
+                        session::save(conn, "current", &snapshot)?;
+                        crate::app::supervisor::identify_profile(&profile)?;
+                        Ok(())
+                    },
+                    move |app, result| {
+                        if app.exit_code.is_some() {
+                            return;
                         }
-                    }
-                }
+                        let ready = result.and_then(|()| {
+                            crate::app::supervisor::mark_ready().map_err(Into::into)
+                        });
+                        app.recovery_save.finish(serial, ready.is_ok(), Instant::now());
+                        if let Err(error) = ready {
+                            tracing::warn!(%error, "could not mark the browser ready for crash recovery");
+                        } else if crate::app::supervisor::restored() {
+                            for win in app.windows.values_mut() {
+                                win.add_infobar(
+                                    "info",
+                                    crate::browser::window::recovery::RESTARTED_TAG,
+                                    "infobar.engine_restarted",
+                                    json!({}),
+                                    vec![],
+                                );
+                            }
+                        }
+                    },
+                );
             }
             if let Some(mut probe) = self.recovery_probe.take() {
                 probe.poll(self);
@@ -2289,6 +2307,10 @@ impl App {
             self.extension_windows.click_due,
             state_due,
             self.session_save.deadline(),
+            #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
+            self.recovery_save
+                .deadline()
+                .filter(|_| self.windows.values().any(BrowserWindow::chrome_ready)),
             self.warmup_due,
             self.spare_due,
             self.filters_due,

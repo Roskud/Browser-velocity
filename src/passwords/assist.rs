@@ -188,12 +188,18 @@ const PAGE_SCRIPT: &str = r#"(() => {
     const targetOf = (e) => (e && typeof e.composedPath === "function" && e.composedPath()[0]) || (e && e.target) || null;
     const shown = (el) => !!el && !el.disabled && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0);
     const passwords = (root) => queryAll(root || document, "input[type=password]").filter(shown);
-    const usernames = (root) => queryAll(root || document, "input[autocomplete~=username]").filter(shown);
+    const LOGIN = "input[type=password],input[autocomplete~=username]";
     let announced = false;
-    const announce = () => {
-      if (announced || !document.documentElement) return;
-      const fastPw = Array.prototype.some.call(document.querySelectorAll("input[type=password],input[autocomplete~=username]"), shown);
-      if (fastPw || passwords(document).length || usernames(document).length) { announced = true; send({ kind: "form" }); }
+    const announce = (root, deep) => {
+      if (announced || !root || !document.documentElement) return;
+      const visible = (el) => el.matches(LOGIN) && shown(el);
+      if ((root.nodeType === 1 && visible(root)) ||
+          Array.prototype.some.call(root.querySelectorAll(LOGIN), shown) ||
+          (deep && queryAll(root, LOGIN).some(shown)) ||
+          (root.shadowRoot && queryAll(root.shadowRoot, LOGIN).some(shown))) {
+        announced = true;
+        send({ kind: "form" });
+      }
     };
     const TEXTUAL = ["text", "email", "tel", ""];
     const USER_HINT = /(user|login|email|e-mail|mail|phone|tel|account|логин|почт|телефон)/i;
@@ -265,7 +271,10 @@ const PAGE_SCRIPT: &str = r#"(() => {
       const el = targetOf(e);
       if (e.key === "Enter" && el && el.tagName === "INPUT") {
         rememberUser(el);
-        capture(el.form || document);
+        // An Enter in a search box or chat must not enumerate every
+        // element on the page looking for unrelated shadow trees.
+        const root = el.form || el.getRootNode();
+        if (el.form || root.querySelector("input[type=password]")) capture(root);
       }
     }, true);
     // A field for a new password: one the page marks so, or one of two or
@@ -279,18 +288,36 @@ const PAGE_SCRIPT: &str = r#"(() => {
     };
     let offeredNew = false;
     document.addEventListener("focusin", (e) => {
-      announce();
       const el = targetOf(e);
+      if (el && el.tagName === "INPUT") announce(el.getRootNode(), false);
       if (!offeredNew && isNew(el)) { offeredNew = true; send({ kind: "signup" }); }
     }, true);
     document.addEventListener("DOMContentLoaded", () => {
-      announce();
+      announce(document, true);
       if (announced || typeof MutationObserver !== "function") return;
       let due = 0;
-      const seen = new MutationObserver(() => {
+      const roots = new Set();
+      const seen = new MutationObserver((records) => {
         if (announced) { seen.disconnect(); return; }
-        if (due) return;
-        due = setTimeout(() => { due = 0; announce(); if (announced) seen.disconnect(); }, 400);
+        // Coalesce additions, ignoring text edits and removals. Bound
+        // retained nodes even if a background tab has throttled timers.
+        for (const record of records) {
+          if (roots.has(document)) break;
+          for (const node of record.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            roots.add(node);
+            if (roots.size > 128) { roots.clear(); roots.add(document); break; }
+          }
+        }
+        if (due || !roots.size) return;
+        due = setTimeout(() => {
+          due = 0;
+          for (const root of roots) {
+            if (root.isConnected) announce(root, true);
+            if (announced) { seen.disconnect(); break; }
+          }
+          roots.clear();
+        }, 400);
       });
       seen.observe(document.documentElement, { childList: true, subtree: true });
       setTimeout(() => seen.disconnect(), 120000);

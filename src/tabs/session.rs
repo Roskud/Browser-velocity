@@ -443,6 +443,13 @@ pub(crate) struct SaveSchedule {
 
 #[cfg(any(shell, test))]
 impl SaveSchedule {
+    // The first recovery checkpoint has no debounce, but must wait for
+    // acknowledgement and respect the same backoff as ordinary saves.
+    #[cfg(any(test, all(windows, target_arch = "x86_64", feature = "cef-engine")))]
+    pub fn can_start_now(&self, now: std::time::Instant) -> bool {
+        !self.busy && self.due.is_none_or(|due| now >= due)
+    }
+
     pub fn deadline(&self) -> Option<std::time::Instant> {
         self.due
     }
@@ -1011,4 +1018,22 @@ mod tests {
         let unique: std::collections::HashSet<_> = restored.ids().into_iter().collect();
         assert_eq!(unique.len(), 100);
     }
+}
+
+#[test]
+fn first_checkpoint_has_one_writer_and_retries_only_after_backoff() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut schedule = SaveSchedule::default();
+    assert!(schedule.can_start_now(now));
+    let first = schedule.begin();
+    assert!(!schedule.can_start_now(now + Duration::from_secs(60)));
+    schedule.finish(first, false, now);
+    assert!(!schedule.can_start_now(now + Duration::from_secs(1)));
+    assert!(schedule.can_start_now(now + Duration::from_secs(2)));
+    let second = schedule.begin();
+    schedule.finish(first, true, now);
+    assert!(!schedule.can_start_now(now + Duration::from_secs(3)));
+    schedule.finish(second, true, now);
+    assert_eq!(schedule.deadline(), None);
 }

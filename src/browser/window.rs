@@ -2186,6 +2186,20 @@ impl BrowserWindow {
         }
     }
 
+    /// Only proxy manager pages consume check results and route changes.
+    pub fn proxy_page_event(&self, event: &str, data: &Value) {
+        for &tab in self.page_tokens.keys() {
+            if self.strip.get(tab).is_some_and(|t| {
+                matches!(
+                    internal::parse_display(&t.url),
+                    Some((navigation::InternalPage::Proxy, _))
+                )
+            }) {
+                self.page_event(tab, event, data);
+            }
+        }
+    }
+
     /// Sends an event to every internal page of this window.
     pub fn broadcast_page_event(&self, event: &str, data: &Value) {
         for tab in self.page_tokens.keys() {

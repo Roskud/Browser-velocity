@@ -344,14 +344,13 @@ pub fn identify_profile(profile: &str) -> io::Result<()> {
 }
 
 /// Called only after the non-private session was saved successfully.
-pub fn mark_ready(profile: &str) -> io::Result<()> {
+pub fn mark_ready() -> io::Result<()> {
     let Some(worker) = WORKER.get() else {
         return Ok(());
     };
     if worker.marked.load(Ordering::Acquire) {
         return Ok(());
     }
-    identify_profile(profile)?;
     // SAFETY: this event handle is owned for the worker process's lifetime.
     unsafe { SetEvent(HANDLE(worker.ready as *mut _)) }.map_err(io::Error::other)?;
     worker.marked.store(true, Ordering::Release);
