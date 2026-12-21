@@ -64,7 +64,7 @@
 
 На [странице выпуска](https://github.com/Roskud/Browser-velocity/releases/latest) выберите файл с окончанием **-setup.exe**. Для запуска без установки распакуйте **-windows-x64.zip** целиком и откройте `velocity.exe`. При первом запуске можно перенести закладки и историю из другого браузера.
 
-Версия 0.4.4. [Помощь с установкой](docs/INSTALL.md) · [Горячие клавиши](docs/USAGE.md) · [Все возможности](docs/FEATURES.md) · [Сообщить об ошибке](https://github.com/Roskud/Browser-velocity/issues)
+Версия 0.4.5. [Помощь с установкой](docs/INSTALL.md) · [Горячие клавиши](docs/USAGE.md) · [Все возможности](docs/FEATURES.md) · [Сообщить об ошибке](https://github.com/Roskud/Browser-velocity/issues)
 
 <details>
 <summary>Документация проекта</summary>
