@@ -204,18 +204,29 @@ pub fn variant_of(value: &impl std::fmt::Debug) -> String {
 
 /// What the UI thread is busy with, in a few words (a command's name).
 pub fn note(what: &str) {
+    let what = bounded_label(what);
     if let Ok(mut note) = noted().lock() {
         note.clear();
-        note.extend(what.chars().take(64));
+        note.push_str(what);
     }
     if let Ok(mut tally) = tally().lock() {
-        if tally.counts.len() < 256 || tally.counts.contains_key(what) {
-            *tally
-                .counts
-                .entry(what.chars().take(64).collect())
-                .or_default() += 1;
+        if let Some(count) = tally.counts.get_mut(what) {
+            *count += 1;
+        } else if tally.counts.len() < 256 {
+            tally.counts.insert(what.to_owned(), 1);
         }
     }
+}
+
+// Most labels are short static strings. Borrow the same key for the
+// breadcrumb and the counter, including when the table is full.
+fn bounded_label(what: &str) -> &str {
+    if what.len() <= 64 {
+        return what;
+    }
+    what.char_indices()
+        .nth(64)
+        .map_or(what, |(i, _)| &what[..i])
 }
 
 // ---------------------------------------------------------------- tally --
@@ -479,5 +490,11 @@ mod tests {
         });
         disarm();
         assert!(rx.recv_timeout(Duration::from_millis(900)).is_err());
+    }
+    #[test]
+    fn watchdog_labels_keep_the_first_64_characters_without_splitting_utf8() {
+        assert_eq!(bounded_label("queued actions"), "queued actions");
+        assert_eq!(bounded_label(&"ю".repeat(45)), "ю".repeat(45));
+        assert_eq!(bounded_label(&"ю".repeat(75)), "ю".repeat(64));
     }
 }
