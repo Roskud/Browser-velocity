@@ -367,25 +367,6 @@ jobs:
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
             [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
-            [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
-            // The browser told to end as Windows tells it (the session
-            // ends): it closes in order, as from its menu's Exit - the
-            // window's close button leaves it in the notification area.
-            public static int EndSession(HashSet<uint> pids) {
-              var targets = new List<IntPtr>();
-              EnumWindows((hwnd, _) => {
-                uint pid; GetWindowThreadProcessId(hwnd, out pid);
-                var cls = new StringBuilder(256); GetClassName(hwnd, cls, 256);
-                if (pids.Contains(pid) && cls.ToString() == "Tao Thread Event Target") targets.Add(hwnd);
-                return true;
-              }, IntPtr.Zero);
-              foreach (var hwnd in targets) {
-                IntPtr answer;
-                SendMessageTimeoutW(hwnd, 0x0011, IntPtr.Zero, IntPtr.Zero, 0x0002, 10000, out answer);
-                SendMessageTimeoutW(hwnd, 0x0016, new IntPtr(1), IntPtr.Zero, 0x0002, 30000, out answer);
-              }
-              return targets.Count;
-            }
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
             // Top-level windows of these processes a user sees: shown, on a
             // screen (not put away at -32000) and larger than a dot.
@@ -493,11 +474,12 @@ jobs:
           $shown = [Shown]::Of((& $pids), $handles)
           Write-Host "first window after $first ms; shown now: $($shown.Count)"
           $shown | ForEach-Object { Write-Host "  $_" }
-          # Its window closed: the browser stays in the notification area
-          # (its default), the window gone. Then it is ended: soon, in order.
+          # WM_CLOSE alone must exit a fresh profile, without a session-end fallback.
+          $closing = [Diagnostics.Stopwatch]::StartNew()
           $closeLogFrom = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
           foreach ($hwnd in $handles) { [void][Shown]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
-          Start-Sleep -Seconds 2
+          $closed = $process.WaitForExit(30000)
+          $closing.Stop()
           $after = New-Object 'System.Collections.Generic.List[IntPtr]'
           $remaining = [Shown]::Of((& $pids), $after)
           $stillShown = $remaining.Count
@@ -509,11 +491,8 @@ jobs:
               Get-Content $log | Select-Object -Skip $closeLogFrom | ForEach-Object { Write-Host "  $_" }
             }
           }
-          $closing = [Diagnostics.Stopwatch]::StartNew()
-          $told = [Shown]::EndSession((& $pids))
-          $closed = $process.WaitForExit(30000)
           if (-not $closed) { $process.Kill() }
-          Write-Host "told $told window(s) of the end; closed in $($closing.ElapsedMilliseconds) ms, exit code $(if ($closed) { $process.ExitCode } else { 'none: killed' })"
+          Write-Host "WM_CLOSE closed in $($closing.ElapsedMilliseconds) ms, exit code $(if ($closed) { $process.ExitCode } else { 'none: killed' })"
           $lines = if (Test-Path $log) { @(Get-Content $log | Select-Object -Skip $logFrom) } else { @() }
           $stalls = @($lines | Where-Object { $_ -match 'the browser is not responding' })
           $stalls | ForEach-Object { Write-Host "  $_" }
