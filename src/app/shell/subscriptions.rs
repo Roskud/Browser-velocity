@@ -57,8 +57,11 @@ impl App {
             }
             return;
         }
-        // The page shows it as being updated.
-        self.proxy_configuration_changed();
+        // Starting a fetch changes no traffic policy. Notify only managers.
+        for win in self.windows.values() {
+            win.proxy_page_event("proxy.changed", &serde_json::Value::Null);
+        }
+        let root = self.core.paths.root().to_path_buf();
         let vault = self.core.vault.clone();
         let now = now_ms();
         self.core.db_then(
@@ -67,10 +70,18 @@ impl App {
                 if source.is_some() {
                     subscriptions::record_attempt(conn, id, now)?;
                 }
-                Ok(source)
+                // This may lock, read and sync a file. Keep it off the window thread.
+                Ok(source.map(|source| {
+                    let device = (source.device
+                        && keys::subscription_address(source.url.expose())
+                            .is_some_and(|url| url.scheme() == "https"))
+                    .then(|| DeviceHeaders::for_this_install(&root).ok())
+                    .flatten();
+                    (source, device)
+                }))
             },
             move |app, result| match result {
-                Ok(Some(source)) => app.fetch_subscription(source, reply),
+                Ok(Some((source, device))) => app.fetch_subscription(source, device, reply),
                 Ok(None) => app.subscription_failed(id, "not_found", reply, false),
                 Err(err) => {
                     // The vault could not read the address: another Windows
@@ -82,7 +93,12 @@ impl App {
         );
     }
 
-    fn fetch_subscription(&mut self, source: subscriptions::Source, reply: Option<Responder>) {
+    fn fetch_subscription(
+        &mut self,
+        source: subscriptions::Source,
+        device: Option<DeviceHeaders>,
+        reply: Option<Responder>,
+    ) {
         let id = source.id;
         let Some(address) = keys::subscription_address(source.url.expose()) else {
             self.subscription_failed(id, "bad_address", reply, true);
@@ -92,10 +108,6 @@ impl App {
             .trusted
             .as_deref()
             .and_then(subscription::parse_fingerprint);
-        // The device is named only as the user allowed, and only over https.
-        let device = (source.device && address.scheme() == "https")
-            .then(|| DeviceHeaders::for_this_install(self.core.paths.root()).ok())
-            .flatten();
         let events = self.core.events.clone();
         self.core
             .proxy

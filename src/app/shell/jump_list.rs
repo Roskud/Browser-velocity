@@ -93,7 +93,7 @@ mod platform {
     /// could not.
     pub fn write(exe: &std::path::Path, prefix: &str, labels: (&str, &str)) -> Result<(), String> {
         // SAFETY: COM calls on objects created here, on a thread where COM
-        // is initialized (the window's: tao does it).
+        // is initialized (tao in the self-test, our own STA otherwise).
         unsafe {
             let list: ICustomDestinationList =
                 CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)
@@ -156,13 +156,50 @@ mod platform {
     }
 }
 
-/// Writes the tasks (on Windows; nothing elsewhere).
+/// A slow Explorer or icon handler must not delay the first message pump.
+/// Serialize Shell commits off-thread and skip superseded language requests.
+#[cfg(windows)]
 pub fn write(language: &str, profile: Option<&str>, user_data_dir: Option<&std::path::Path>) {
-    match try_write(language, profile, user_data_dir) {
-        Ok(()) => tracing::debug!(language, "the taskbar's tasks were written"),
-        Err(err) => tracing::warn!(%err, "the taskbar's tasks could not be written"),
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    static REV: AtomicU64 = AtomicU64::new(0);
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let language = language.to_owned();
+    let profile = profile.map(str::to_owned);
+    let dir = user_data_dir.map(std::path::Path::to_path_buf);
+    let revision = REV.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let started = std::thread::Builder::new().name("velocity-jump-list".into()).spawn(move || {
+        let _guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if REV.load(Ordering::SeqCst) != revision { return; }
+        // SAFETY: fresh thread, all COM objects die here before CoUninitialize.
+        let initialized = unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        if initialized.is_err() {
+            tracing::warn!("could not initialize COM for the taskbar");
+            return;
+        }
+        let start = std::time::Instant::now();
+        let result = try_write(&language, profile.as_deref(), dir.as_deref());
+        // SAFETY: balance this thread's successful CoInitializeEx.
+        unsafe { CoUninitialize() };
+        match result {
+            Ok(()) => tracing::debug!(%language, elapsed_ms = start.elapsed().as_millis() as u64, "taskbar tasks updated"),
+            Err(err) => tracing::warn!(%err, "could not update taskbar tasks"),
+        }
+    });
+    if let Err(err) = started {
+        tracing::warn!(%err, "could not start the taskbar worker");
     }
 }
+
+#[cfg(not(windows))]
+pub fn write(_: &str, _: Option<&str>, _: Option<&std::path::Path>) {}
 
 /// Writes the tasks, and says why it could not if it could not.
 pub fn try_write(

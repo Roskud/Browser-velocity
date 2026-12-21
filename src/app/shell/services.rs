@@ -40,58 +40,45 @@ impl Core {
             .map(|p| ((p.origin, p.kind), p.allow))
             .collect();
         self.load_filter();
-        self.load_site_zoom();
-        self.load_site_volume();
+        self.load_site_preferences();
     }
 
-    /// Loads the volume chosen for each site.
-    fn load_site_volume(&mut self) {
+    /// One worker round-trip and one pass over the site preferences.
+    fn load_site_preferences(&mut self) {
+        use crate::browser::{volume::SITE_VOLUME_KEY, SITE_ZOOM_KEY};
         let loaded = self.db.call(|conn| {
-            let mut stmt = conn.prepare("SELECT host, value FROM site_settings WHERE key = ?1")?;
-            let rows = stmt
-                .query_map([crate::browser::volume::SITE_VOLUME_KEY], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
+            let mut stmt =
+                conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2)")?;
+            let mut rows = stmt.query([SITE_VOLUME_KEY, SITE_ZOOM_KEY])?;
+            let mut zoom = HashMap::new();
+            let mut volume = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(1)?;
+                let value: String = row.get(2)?;
+                if key == SITE_VOLUME_KEY {
+                    if let Some(percent) = value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|v| crate::browser::volume::valid_site_volume(*v))
+                    {
+                        volume.insert(row.get::<_, String>(0)?, percent);
+                    }
+                } else if let Some(level) = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| crate::browser::valid_site_zoom(*v))
+                {
+                    zoom.insert(row.get::<_, String>(0)?, level);
+                }
+            }
+            Ok((zoom, volume))
         });
         match loaded {
-            Ok(rows) => {
-                self.site_volume = rows
-                    .into_iter()
-                    .filter_map(|(host, value)| {
-                        let percent = value.parse::<u16>().ok()?;
-                        crate::browser::volume::valid_site_volume(percent)
-                            .then_some((host, percent))
-                    })
-                    .collect();
+            Ok((zoom, volume)) => {
+                self.site_zoom = zoom;
+                self.site_volume = volume;
             }
-            Err(err) => tracing::error!(%err, "cannot load the volume of sites"),
-        }
-    }
-
-    /// Loads the zoom chosen for each site.
-    fn load_site_zoom(&mut self) {
-        let loaded = self.db.call(|conn| {
-            let mut stmt = conn.prepare("SELECT host, value FROM site_settings WHERE key = ?1")?;
-            let rows = stmt
-                .query_map([crate::browser::SITE_ZOOM_KEY], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        });
-        match loaded {
-            Ok(rows) => {
-                self.site_zoom = rows
-                    .into_iter()
-                    .filter_map(|(host, value)| {
-                        let zoom = value.parse::<f64>().ok()?;
-                        crate::browser::valid_site_zoom(zoom).then_some((host, zoom))
-                    })
-                    .collect();
-            }
-            Err(err) => tracing::error!(%err, "cannot load the zoom of sites"),
+            Err(err) => tracing::error!(%err, "cannot load site zoom and volume"),
         }
     }
 
