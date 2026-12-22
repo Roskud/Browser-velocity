@@ -344,16 +344,14 @@ function animateCloseLayout({ rects }) {
     if (!node.isConnected || node.classList.contains("leaving")) continue;
     const rect = node.getBoundingClientRect();
     const dx = old.left - rect.left;
-    if (!rect.width || Math.abs(dx) < 0.25) continue;
-    moves.push([node, dx]);
+    if (!rect.width || (Math.abs(dx) < 0.25 && Math.abs(old.width - rect.width) < 0.25)) continue;
+    moves.push([node, dx, old.width / rect.width]);
   }
-  for (const [node, dx] of moves) {
-    // Slide tabs horizontally without non-uniform scaleX so icons, spinners,
-    // badges and titles never distort during tab close.
+  for (const [node, dx, scale] of moves) {
     const animation = node.animate([
-      { transform: `translateX(${dx}px)` },
-      { transform: "none" },
-    ], { duration: 220, easing: "cubic-bezier(.25,.1,.25,1)" });
+      { transformOrigin: "left center", transform: `translateX(${dx}px) scaleX(${scale})` },
+      { transformOrigin: "left center", transform: "none" },
+    ], { duration: 240, easing: "cubic-bezier(.25,.1,.25,1)" });
     closeMoves.set(node, animation);
     const finish = () => {
       if (closeMoves.get(node) !== animation) return;

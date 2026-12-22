@@ -199,7 +199,7 @@ test("a bookmarked page has the filled star in the accent colour, as in its bubb
   await expect(star.locator("svg.icon")).toHaveClass(/filled/);
   const accent = await page.evaluate(() => {
     const probe = document.createElement("span");
-    probe.style.color = "var(--accent)";
+    probe.style.color = "var(--accent-text)";
     document.body.appendChild(probe);
     const colour = getComputedStyle(probe).color;
     probe.remove();

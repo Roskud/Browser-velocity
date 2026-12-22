@@ -96,10 +96,10 @@ body.chrome {
   height: 100%;
   overflow: hidden;
 }
-/* Keep the strip clipped during close glide so moving tabs never draw over
-   the new-tab button or window controls. */
+/* Allow the last moving tab to finish where the strip used to end.
+   A scrolling strip always retains its normal viewport. */
 .tabs.close-glide {
-  overflow: hidden;
+  overflow: visible;
 }
 /* The buttons that scroll the tabs, one at each end, as in Edge: centred
    on the tabs like the new-tab button. (No side margins: the script counts

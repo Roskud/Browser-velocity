@@ -220,7 +220,7 @@
       }, 200);
     });
   }
-  if (s.gain <= 1) s.observer.disconnect();
+  if (s.gain === 1) s.observer.disconnect();
   else s.observer.observe(document, { childList: true, subtree: true });
   const results = all();
   if (results.includes("click")) return "click";

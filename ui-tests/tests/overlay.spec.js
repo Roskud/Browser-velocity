@@ -1038,7 +1038,7 @@ test("the bookmark bubble has the buttons of the other popups, and the star in t
   await expect(star).toHaveClass(/filled/);
   const colours = await star.evaluate((node) => {
     const probe = document.createElement("span");
-    probe.style.color = "var(--accent)";
+    probe.style.color = "var(--accent-text)";
     document.body.appendChild(probe);
     const accent = getComputedStyle(probe).color;
     probe.remove();
