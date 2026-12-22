@@ -309,7 +309,7 @@ mark.found {
   color: var(--ok);
 }
 .about-status.new .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .about-status.warn .icon {
   color: var(--warn);

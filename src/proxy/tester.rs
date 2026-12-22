@@ -295,6 +295,17 @@ pub(super) async fn fetch(
     options: &ConnectOptions,
     client: &Client<'_>,
 ) -> Result<Fetched, FetchError> {
+    fetch_tracked(upstream, url, tls, options, client, None).await
+}
+
+async fn fetch_tracked(
+    upstream: Option<&Upstream>,
+    url: &url::Url,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+    client: &Client<'_>,
+    reached_target: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Fetched, FetchError> {
     let host = url
         .host_str()
         .ok_or_else(|| FetchError::BadUrl("the check address has no host".into()))?
@@ -325,6 +336,11 @@ pub(super) async fn fetch(
         open_tunnel(upstream, &target, tls, options).await
     }
     .map_err(FetchError::Connect)?;
+    // From here on, the proxy tunnel itself is established; any subsequent
+    // timeout belongs to the check service or target TLS handshake.
+    if let Some(flag) = reached_target {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
     let mut stream: BoxIo = if secure {
         let handshake =
             tokio::time::timeout(options.handshake_timeout, tls.handshake(stream, &host))
@@ -474,17 +490,26 @@ pub(super) async fn probe(
         connect_timeout: timeout.min(Duration::from_secs(10)),
         handshake_timeout: timeout,
     };
-    let outcome = tokio::time::timeout(timeout, fetch(upstream, &url, tls, &options, &CHECK)).await;
+    let reached_target = std::sync::atomic::AtomicBool::new(false);
+    let outcome = tokio::time::timeout(
+        timeout,
+        fetch_tracked(upstream, &url, tls, &options, &CHECK, Some(&reached_target)),
+    )
+    .await;
     let total_ms = millis(started.elapsed());
     let failed =
         |status, error: String, health| (CheckResult::failed(status, error, total_ms), health);
     let fetched = match outcome {
         Err(_) => {
+            // A timeout before the proxy established the tunnel is a proxy fault;
+            // once the tunnel is open, a slow check service is inconclusive.
+            let pre_tunnel =
+                upstream.is_some() && !reached_target.load(std::sync::atomic::Ordering::Acquire);
             return failed(
                 CheckStatus::Timeout,
                 format!("no answer within {} s", timeout.as_secs().max(1)),
-                None,
-            )
+                pre_tunnel.then_some(false),
+            );
         }
         Ok(Err(FetchError::Connect(error))) => {
             let health = error.is_proxy_fault().then_some(false);
@@ -949,6 +974,12 @@ mod tests {
         let result = check(Some(&hanging), url, &tls(), Duration::from_millis(400)).await;
         assert_eq!(result.status, CheckStatus::Timeout);
         assert!(started.elapsed() < Duration::from_secs(3));
+
+        // Probe timeout before tunnel establishment counts as a proxy fault.
+        let (probed, health) =
+            probe(Some(&hanging), url, &tls(), Duration::from_millis(250)).await;
+        assert_eq!(probed.status, CheckStatus::Timeout);
+        assert_eq!(health, Some(false));
 
         let not_a_proxy = testkit::garbage_server(b"220 smtp.example ESMTP\r\n").await;
         let wrong_kind = upstream(ProxyKind::Socks5, not_a_proxy.port(), None);

@@ -10,6 +10,9 @@ pub(super) fn media(mask: u32) -> Option<&'static str> {
     if mask != 0 && mask & !desktop == 0 {
         return Some("screen");
     }
+    if mask & desktop != 0 && mask & !desktop == mic {
+        return Some("screen_and_microphone");
+    }
     devices(mask, mic, camera)
 }
 
@@ -62,12 +65,12 @@ const SINGLE: &[(Request, &str)] = &[
 ];
 
 pub(super) fn prompt(mask: u32) -> Option<&'static str> {
-    devices(
-        mask,
-        Request::MIC_STREAM.get_raw() as u32,
-        Request::CAMERA_STREAM.get_raw() as u32,
-    )
-    .or_else(|| {
+    let camera = Request::CAMERA_STREAM.get_raw() as u32;
+    let ptz = Request::CAMERA_PAN_TILT_ZOOM.get_raw() as u32;
+    if mask == (camera | ptz) {
+        return Some("camera_pan_tilt_zoom");
+    }
+    devices(mask, Request::MIC_STREAM.get_raw() as u32, camera).or_else(|| {
         SINGLE
             .iter()
             .find_map(|(flag, name)| (mask == flag.get_raw() as u32).then_some(*name))
@@ -93,11 +96,19 @@ mod tests {
     }
 
     #[test]
+    fn composite_media_and_camera_ptz_masks_are_explicitly_mapped() {
+        let ptz = Request::CAMERA_PAN_TILT_ZOOM.get_raw() as u32;
+        assert_eq!(prompt(4 | ptz), Some("camera_pan_tilt_zoom"));
+        assert_eq!(media(1 | 8), Some("screen_and_microphone"));
+        assert_eq!(media(1 | 4 | 8), Some("screen_and_microphone"));
+    }
+
+    #[test]
     fn an_unlabelled_permission_never_inherits_a_grant() {
         for mask in [0, 1 << 31, 16 | 4, 4096 | 4 | 16] {
             assert_eq!(prompt(mask), None);
         }
-        for mask in [0, 1 | 8, 2 | 4, 16, 1 << 31] {
+        for mask in [0, 2 | 4, 1 | 2 | 8, 16, 1 << 31] {
             assert_eq!(media(mask), None);
         }
         for (flag, name) in SINGLE {

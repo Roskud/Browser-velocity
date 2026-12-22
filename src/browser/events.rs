@@ -93,6 +93,60 @@ fn check_download_size(core: &Core, id: i64, path: String, private: bool) {
 /// it is treated as a failed page load.
 const ABORT_GRACE: Duration = Duration::from_millis(400);
 
+/// Deadline queue for aborted navigations waiting for a download announcement.
+/// Keeps entries sorted by deadline without spawning a sleeping OS thread per
+/// navigation abort.
+struct AbortQueue<W> {
+    items: std::collections::VecDeque<(Instant, W, TabId)>,
+}
+
+impl<W: Copy + Eq> AbortQueue<W> {
+    const fn new() -> Self {
+        Self {
+            items: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn schedule(&mut self, due: Instant, window: W, tab: TabId) {
+        self.items
+            .retain(|&(_, w, t)| !(w == window && t == tab));
+        // Insert keeping ascending order in case a caller passes an earlier
+        // deadline (normal calls all add the same ABORT_GRACE and hit the tail).
+        let pos = self.items.partition_point(|(existing, _, _)| *existing <= due);
+        if pos == self.items.len() {
+            self.items.push_back((due, window, tab));
+        } else {
+            self.items.insert(pos, (due, window, tab));
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.items.front().map(|(due, _, _)| *due)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<(W, TabId)> {
+        if self.items.front().is_none_or(|(due, _, _)| *due > now) {
+            return Vec::new();
+        }
+        let mut due_items = Vec::new();
+        while self.items.front().is_some_and(|(due, _, _)| *due <= now) {
+            if let Some((_, window, tab)) = self.items.pop_front() {
+                due_items.push((window, tab));
+            }
+        }
+        due_items
+    }
+}
+
+thread_local! {
+    static ABORT_QUEUE: std::cell::RefCell<AbortQueue<tao::window::WindowId>> =
+        const { std::cell::RefCell::new(AbortQueue::new()) };
+}
+
+fn schedule_abort_check(window: tao::window::WindowId, tab: TabId, due: Instant) {
+    ABORT_QUEUE.with(|queue| queue.borrow_mut().schedule(due, window, tab));
+}
+
 /// How long one batch of the page's own text may take to come back
 /// translated.
 const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -482,18 +536,7 @@ impl BrowserWindow {
                     // the download. Wait a moment for that announcement
                     // before calling this a failed page load.
                     self.nav.entry(id).or_default().aborted = Some((url, error_status));
-                    let events = core.events.clone();
-                    let window = self.window.id();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(ABORT_GRACE);
-                        let _ = events.send_event(crate::app::shell::UserEvent::Task(Box::new(
-                            move |app| {
-                                if let Some(win) = app.windows.get_mut(&window) {
-                                    win.resolve_aborted_navigation(&mut app.core, id);
-                                }
-                            },
-                        )));
-                    });
+                    schedule_abort_check(self.window.id(), id, Instant::now() + ABORT_GRACE);
                     return;
                 }
                 self.fail_navigation(core, id, &url, error_status);
@@ -922,6 +965,16 @@ impl BrowserWindow {
         self.settle_download_navigation(core, id);
     }
 
+    /// Next deadline for a pending aborted-navigation grace check, if any.
+    pub(crate) fn next_abort_deadline() -> Option<Instant> {
+        ABORT_QUEUE.with(|queue| queue.borrow().next_deadline())
+    }
+
+    /// Takes all aborted-navigation checks whose grace period has elapsed.
+    pub(crate) fn take_due_aborts(now: Instant) -> Vec<(tao::window::WindowId, TabId)> {
+        ABORT_QUEUE.with(|queue| queue.borrow_mut().take_due(now))
+    }
+
     /// The grace period for an aborted navigation is over and no download
     /// claimed it: it was a failed page load after all.
     pub fn resolve_aborted_navigation(&mut self, core: &mut Core, id: TabId) {
@@ -1117,14 +1170,16 @@ impl BrowserWindow {
             }
             return;
         }
-        let host_changed = navigation::host_of(&tab.url) != navigation::host_of(&display);
+        let old_host = navigation::host_of(&tab.url);
+        let new_host = navigation::host_of(&display);
+        let host_changed = old_host != new_host;
         tab.url = display.clone();
         tab.security = navigation::display_url(&display).security;
         if host_changed {
             // A site opens at the zoom chosen for it (100% if none was).
             let zoom = core
                 .site_zoom
-                .get(&navigation::host_of(&display))
+                .get(&new_host)
                 .copied()
                 .unwrap_or(1.0);
             if (zoom - tab.zoom).abs() > 0.001 {
@@ -1137,13 +1192,13 @@ impl BrowserWindow {
             // loaded, see LoadFinished).
             tab.volume = super::volume::volume_for_site(
                 core.site_volume
-                    .get(&navigation::host_of(&display))
+                    .get(&new_host)
                     .copied(),
             );
             let Some(tab) = self.strip.get_mut(id) else {
                 return;
             };
-            tab.favicon = core.favicon_for_url(&display).cloned();
+            tab.favicon = core.favicon_for_host(&new_host).cloned();
             self.chrome_event(
                 "favicon",
                 &json!({ "id": id, "data": tab_favicon(self, id) }),
@@ -3252,5 +3307,24 @@ mod tests {
             false,
             t0 + DOWNLOAD_PROGRESS_PERSIST_INTERVAL,
         ));
+    }
+
+    #[test]
+    fn abort_queue_deduplicates_orders_and_drains_due_items() {
+        let t0 = Instant::now();
+        let mut queue = AbortQueue::new();
+        assert_eq!(queue.next_deadline(), None);
+        assert!(queue.take_due(t0).is_empty());
+
+        queue.schedule(t0 + Duration::from_millis(400), 1u32, 10);
+        queue.schedule(t0 + Duration::from_millis(200), 2u32, 20);
+        queue.schedule(t0 + Duration::from_millis(600), 1u32, 10);
+        assert_eq!(queue.next_deadline(), Some(t0 + Duration::from_millis(200)));
+        assert!(queue.take_due(t0 + Duration::from_millis(199)).is_empty());
+        assert_eq!(queue.take_due(t0 + Duration::from_millis(200)), vec![(2, 20)]);
+        assert_eq!(queue.next_deadline(), Some(t0 + Duration::from_millis(600)));
+        assert!(queue.take_due(t0 + Duration::from_millis(400)).is_empty());
+        assert_eq!(queue.take_due(t0 + Duration::from_millis(600)), vec![(1, 10)]);
+        assert_eq!(queue.next_deadline(), None);
     }
 }

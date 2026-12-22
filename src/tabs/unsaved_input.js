@@ -98,11 +98,14 @@
   try {
     // Selectors cannot cross shadow boundaries. Walk hosts without allocating
     // a list of every element. Cross-origin frames expose no contentDocument.
+    const MAX_WALKED_ELEMENTS = 5000;
+    let walked = 0;
     const roots = new Set([document]);
     for (const root of roots) {
       if (holdsDraft(root)) return true;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      for (let node = walker.nextNode(); node && walked < MAX_WALKED_ELEMENTS; node = walker.nextNode()) {
+        walked += 1;
         const shadow = node.shadowRoot;
         if (shadow) roots.add(shadow);
         if (node.localName === "iframe" || node.localName === "frame") {
@@ -112,6 +115,7 @@
           } catch (_) {}
         }
       }
+      if (walked >= MAX_WALKED_ELEMENTS) break;
     }
     return false;
   } catch (_) {

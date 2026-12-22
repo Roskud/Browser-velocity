@@ -77,20 +77,6 @@ jobs:
         name: Note when the job started
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-      - &variables
-        name: Set the variables asked for
-        if: inputs.variables != ''
-        env:
-          VARIABLES: ${{ inputs.variables }}
-        run: |
-          for variable in $VARIABLES; do
-            if [[ ! "$variable" =~ ^[A-Z_][A-Z0-9_]*=[^[:space:]]*$ ]]; then
-              echo "::error::Not NAME=value: $variable"
-              exit 1
-            fi
-            echo "$variable" >> "$GITHUB_ENV"
-          done
-
       - &checkout
         uses: actions/checkout@v7
         with:
@@ -255,7 +241,6 @@ jobs:
       status: ${{ steps.build.outputs.status }}
     steps: &resume
       - *clock
-      - *variables
       - *checkout
       - *python
       - *config

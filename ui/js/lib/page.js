@@ -13,6 +13,9 @@ import { applyUi } from "./appearance.js";
 export async function initPage(titleKey) {
   if (titleKey) document.title = t(titleKey);
   document.addEventListener("keydown", focusSearchOnSlash);
+  const syncHidden = () => document.body.classList.toggle("page-hidden", document.hidden);
+  document.addEventListener("visibilitychange", syncHidden);
+  syncHidden();
   on("ui.config", applyUi);
   const info = await call("page.init");
   applyUi(info.ui);
@@ -104,7 +107,7 @@ export function toast(text, kind, action) {
     "div.page-toast",
     {
       class: kind || "",
-      attrs: { role: urgent ? "alert" : "status", "aria-live": urgent ? "assertive" : "polite", "aria-atomic": "true" },
+      attrs: { role: urgent ? "alert" : "status" },
     },
     icon(kind === "danger" ? "alert" : kind === "ok" ? "check" : "info"),
     h("span", { text }),
@@ -589,11 +592,16 @@ export function segmented(options, value, onChange) {
   node.classList.add("has-thumb");
   // Placed once it is laid out, and again whenever its size changes; it
   // moves only once it has been placed.
-  new ResizeObserver(() => {
+  const ro = new ResizeObserver(() => {
+    if (!node.isConnected) {
+      ro.disconnect();
+      return;
+    }
     node.classList.remove("thumb-ready");
     placeThumb();
     requestAnimationFrame(() => node.classList.add("thumb-ready"));
-  }).observe(node);
+  });
+  ro.observe(node);
   const choose = (optionValue, focus) => {
     active = optionValue;
     render(focus);

@@ -338,20 +338,35 @@ function captureCloseLayout() {
   return { origin, rects };
 }
 
+function contrastTextForHex(color) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || "").trim());
+  if (!m) return null;
+  let hex = m[1];
+  if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+  const lum = [0, 2, 4]
+    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+  const L = 0.2126 * lum[0] + 0.7152 * lum[1] + 0.0722 * lum[2];
+  // Compare contrast against #ffffff (L=1) vs #151515 (L=0.0075).
+  return (1.05 / (L + 0.05)) >= ((L + 0.05) / 0.0575) ? "#ffffff" : "#151515";
+}
+
 function animateCloseLayout({ rects }) {
   const moves = [];
   for (const [node, old] of rects) {
     if (!node.isConnected || node.classList.contains("leaving")) continue;
     const rect = node.getBoundingClientRect();
     const dx = old.left - rect.left;
-    if (!rect.width || (Math.abs(dx) < 0.25 && Math.abs(old.width - rect.width) < 0.25)) continue;
-    moves.push([node, dx, old.width / rect.width]);
+    if (!rect.width || Math.abs(dx) < 0.25) continue;
+    moves.push([node, dx]);
   }
-  for (const [node, dx, scale] of moves) {
+  for (const [node, dx] of moves) {
+    // Slide tabs horizontally without non-uniform scaleX so icons, spinners,
+    // badges and titles never distort during tab close.
     const animation = node.animate([
-      { transformOrigin: "left center", transform: `translateX(${dx}px) scaleX(${scale})` },
-      { transformOrigin: "left center", transform: "none" },
-    ], { duration: 240, easing: "cubic-bezier(.25,.1,.25,1)" });
+      { transform: `translateX(${dx}px)` },
+      { transform: "none" },
+    ], { duration: 220, easing: "cubic-bezier(.25,.1,.25,1)" });
     closeMoves.set(node, animation);
     const finish = () => {
       if (closeMoves.get(node) !== animation) return;
@@ -479,6 +494,7 @@ function beginTabPointer(event, node, id) {
     lastY: event.clientY,
     // Where the strip was scrolled: the rectangles below are as it was then.
     scroll: els.tabs.scrollLeft,
+    stripRect: els.tabs.getBoundingClientRect(),
     frame: 0,
     moved: false,
     siblings,
@@ -518,7 +534,7 @@ function moveTabPointer(event) {
   }
   drag.lastX = event.clientX;
   drag.lastY = event.clientY;
-  const strip = els.tabs.getBoundingClientRect();
+  const strip = drag.stripRect || els.tabs.getBoundingClientRect();
   const away =
     event.clientY > strip.bottom + DETACH_DISTANCE ||
     event.clientY < strip.top - DETACH_DISTANCE ||
@@ -979,7 +995,14 @@ function renderToolbar() {
   const profile = state.profile || {};
   els.profile.textContent = profileInitial(profile);
   els.profile.title = `${t("chrome.profile")}: ${profileName(profile)}`;
-  if (profile.color) els.profile.style.background = profile.color;
+  if (profile.color) {
+    els.profile.style.background = profile.color;
+    const fg = contrastTextForHex(profile.color);
+    if (fg) els.profile.style.color = fg;
+    else els.profile.style.removeProperty("color");
+  } else {
+    els.profile.style.removeProperty("color");
+  }
 
   renderExtensions();
 }
@@ -1110,8 +1133,22 @@ function setChipCompact(on) {
 //      keeps its button longer than the protection button.
 // Each time, everything is put back first and gives way again from the
 // start, so a wider window gets it all back.
-function fitToolbar() {
+let lastFitSig = "";
+let fitFrame = 0;
+
+function scheduleFitToolbar() {
+  if (fitFrame) return;
+  fitFrame = requestAnimationFrame(() => {
+    fitFrame = 0;
+    fitToolbar();
+  });
+}
+
+function fitToolbar(force) {
   const pins = els.extPins.hidden ? [] : Array.from(els.extPins.children);
+  const sig = `${els.chrome.clientWidth}|${pins.length}|${els.siteInfo.dataset.sig || ""}|${els.proxy.dataset.sig || ""}|${els.downloads.classList.contains("busy") ? 1 : 0}|${els.home.classList.contains("hidden") ? 1 : 0}|${els.zoom.classList.contains("hidden") ? 1 : 0}|${els.extensions.hidden ? 1 : 0}`;
+  if (!force && sig === lastFitSig) return;
+  lastFitSig = sig;
   const optional = [els.home, els.extensions, els.downloads, els.shield];
   const width = () => els.omnibox.getBoundingClientRect().width;
   const room = () => els.url.getBoundingClientRect().width;
@@ -1485,7 +1522,7 @@ function showToast(toast) {
   const text = toast.text_key ? t(toast.text_key, toast.params) : toast.text || "";
   // One line; a long name ends in an ellipsis.
   mount(els.toast, icon(iconName), h("span", { text }));
-  placeToast();
+  placeToast(true);
   toastTimer = setTimeout(() => hideToast(), toastDuration(toast));
 }
 
@@ -1523,9 +1560,26 @@ function stripEnd() {
 // first free stretch wide enough for it; else to the widest one, cut short,
 // if that is wide enough to read; else over the bookmarks bar, or without
 // one over the tabs (ending before the new-tab button).
-function placeToast() {
+let lastToastSig = "";
+let toastFrame = 0;
+
+function schedulePlaceToast() {
+  if (els.toast.classList.contains("hidden") || toastFrame) return;
+  toastFrame = requestAnimationFrame(() => {
+    toastFrame = 0;
+    placeToast();
+  });
+}
+
+function placeToast(force) {
   const toast = els.toast;
-  if (toast.classList.contains("hidden")) return;
+  if (toast.classList.contains("hidden")) {
+    lastToastSig = "";
+    return;
+  }
+  const sig = `${toast.textContent}|${els.chrome.clientWidth}|${els.url.textContent}|${shown(els.bookmarks) ? 1 : 0}|${state ? state.tabs.length : 0}`;
+  if (!force && sig === lastToastSig) return;
+  lastToastSig = sig;
   toast.style.maxWidth = "";
   toast.style.left = "0px";
   toast.style.top = "0px";
@@ -1674,9 +1728,9 @@ function render(updateStrip, changedTabs) {
   renderInfobars();
   // The route chip, a pin or a button may have changed what the address
   // bar has left.
-  fitToolbar();
+  scheduleFitToolbar();
   // A new address may have taken the room a notice was in.
-  placeToast();
+  schedulePlaceToast();
   reportLayout();
 }
 
@@ -1785,14 +1839,19 @@ function wire() {
   els.tabsRight.addEventListener("click", () => pageTabs(1));
   // Roving-tabindex navigation of the strip, like segmented() in lib/page.js.
   els.tabs.addEventListener("keydown", (event) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
     const current = event.target.closest(".tab");
-    if (!step || !current) return;
-    event.preventDefault();
+    if (!current) return;
     const tabs = Array.from(els.tabs.querySelectorAll(".tab:not(.leaving)"));
     const at = tabs.indexOf(current);
     if (at === -1) return;
-    const next = tabs[(at + step + tabs.length) % tabs.length];
+    let target = -1;
+    if (event.key === "ArrowRight") target = (at + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") target = (at - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") target = 0;
+    else if (event.key === "End") target = tabs.length - 1;
+    if (target === -1) return;
+    event.preventDefault();
+    const next = tabs[target];
     send("tabs.activate", { id: Number(next.dataset.id) });
     next.focus();
   });
@@ -1855,11 +1914,11 @@ function wire() {
       fitTabScroll();
       if (resized) revealActiveTab();
     }
-    // A narrower window leaves the address bar less room.
-    fitToolbar();
-    placeToast();
-    reportLayout();
-    reportTabBounds();
+  // A narrower window leaves the address bar less room.
+  scheduleFitToolbar();
+  schedulePlaceToast();
+  reportLayout();
+  reportTabBounds();
   }).observe(els.chrome);
   // Scroll and direct tab transforms can move drop targets. An icon or
   // accent animation cannot; opening and closing report on completion.

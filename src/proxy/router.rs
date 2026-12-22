@@ -719,6 +719,17 @@ impl Router {
         excluded: &[i64],
     ) -> Decision {
         let config = &compiled.config;
+        if scope == Scope::Default {
+            // An explicit Block rule takes precedence over the loopback bypass
+            // so users can block specific local addresses if desired.
+            if let Some(rule) = rules::first_match(&config.rules, host) {
+                if rule.action == RuleAction::Block {
+                    return Decision::Block {
+                        why: BlockWhy::Rule(rule.id),
+                    };
+                }
+            }
+        }
         if config.bypass_local && rules::is_loopback_destination(host) {
             return Decision::Direct { why: Why::Local };
         }
@@ -778,14 +789,30 @@ impl Router {
                     why: Why::DirectMode,
                 }
             }
-            ProxyMode::Fixed => (
-                dynamic.current,
-                if dynamic.current == config.selected {
-                    Why::Selected
+            ProxyMode::Fixed => {
+                let chosen = if !excluded.is_empty() && config.failover.enabled {
+                    config
+                        .selected
+                        .into_iter()
+                        .chain(compiled.backups.iter().copied())
+                        .find(|id| {
+                            config.proxies.contains_key(id)
+                                && !Self::is_down(dynamic, *id)
+                                && !excluded.contains(id)
+                        })
+                        .or(dynamic.current)
                 } else {
-                    Why::Failover
-                },
-            ),
+                    dynamic.current
+                };
+                (
+                    chosen,
+                    if chosen == config.selected {
+                        Why::Selected
+                    } else {
+                        Why::Failover
+                    },
+                )
+            }
             ProxyMode::Rotation if config.rotation.sticky_per_site => {
                 (Self::sticky_pick(compiled, dynamic, host), Why::Rotation)
             }
@@ -1557,6 +1584,49 @@ mod tests {
         for _ in 0..times {
             router.report(proxy, Err(&proxy_fault()));
         }
+    }
+
+    #[test]
+    fn explicit_block_rule_overrides_loopback_bypass() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Direct, &[]);
+        cfg.bypass_local = true;
+        cfg.rules = compile(&[rule(42, "127.0.0.1", RuleAction::Block, None)]);
+        router.configure(cfg);
+        assert!(matches!(
+            router.decide(Scope::Default, "127.0.0.1"),
+            Decision::Block {
+                why: BlockWhy::Rule(42)
+            }
+        ));
+        // Unmatched loopback addresses still bypass locally.
+        assert!(matches!(
+            router.decide(Scope::Default, "localhost"),
+            Decision::Direct { why: Why::Local }
+        ));
+    }
+
+    #[test]
+    fn fixed_retry_skips_excluded_proxy_even_before_failure_threshold() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
+        cfg.failover.enabled = true;
+        cfg.failover.backups = vec![2];
+        cfg.failover.failure_threshold = 3;
+        router.configure(cfg);
+        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(1)));
+        // Even with primary not yet marked down, retry skips it and tries backup.
+        assert_eq!(
+            router.peek_retry(Scope::Default, "example.org", &[1]).via(),
+            Some(Via::Proxy(2))
+        );
+        // If all candidates are excluded, falls back to current rather than dropping.
+        assert_eq!(
+            router
+                .peek_retry(Scope::Default, "example.org", &[1, 2])
+                .via(),
+            Some(Via::Proxy(1))
+        );
     }
 
     #[test]

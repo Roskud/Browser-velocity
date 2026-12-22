@@ -97,6 +97,12 @@ wrap_v8_handler! {
                 }
                 return 1;
             };
+            if body.len() > crate::security::ipc::MAX_MESSAGE_BYTES {
+                if let Some(exception) = exception {
+                    *exception = cef("ipc.postMessage payload too large");
+                }
+                return 1;
+            }
             let frame = v8_context_get_current_context().and_then(|context| context.frame());
             if let (Some(frame), Some(mut message)) = (frame, message(IPC, None, &body)) {
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
@@ -208,9 +214,12 @@ wrap_render_process_handler! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _source_process: ProcessId,
+            source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
+            if source_process != ProcessId::BROWSER {
+                return 0;
+            }
             let (Some(frame), Some(message)) = (frame, message) else {
                 return 0;
             };

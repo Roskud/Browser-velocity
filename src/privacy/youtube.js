@@ -140,7 +140,7 @@
       if (prevRate === null) prevRate = video.playbackRate;
       video.muted = true;
       video.playbackRate = 16;
-      if (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime < video.duration - 0.1) {
+      if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 300 && video.currentTime < video.duration - 0.1) {
         video.currentTime = video.duration;
       }
       for (const button of document.querySelectorAll(SKIP)) button.click();

@@ -31,6 +31,9 @@ use crate::proxy::{
 const MAX_HOPS: usize = 4;
 /// The whole fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-agent cap when probing fallback VPN client User-Agents so one slow
+/// response cannot exhaust the entire [`TIMEOUT`] budget before later formats.
+const FALLBACK_AGENT_TIMEOUT: Duration = Duration::from_secs(7);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FetchError {
@@ -389,15 +392,29 @@ async fn fetch_within(
     }
     let mut last_error = None;
     for agent in FALLBACK_AGENTS {
-        match fetch_with_agent(address, route, tls, trusted, device, agent).await {
+        let remaining = TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let budget = remaining.min(FALLBACK_AGENT_TIMEOUT);
+        let outcome = tokio::time::timeout(
+            budget,
+            fetch_with_agent(address, route, tls, trusted, device, agent),
+        )
+        .await
+        .unwrap_or(Err(FetchError::Timeout));
+        match outcome {
             Ok(res) if crate::proxy::keys::looks_like_subscription_payload(&res.text) => {
                 tracing::debug!(agent, "subscription answered a client agent");
                 return Ok(with_body_meta(res));
             }
             Ok(_) => {}
-            // The panel said why it gives no keys (the device limit): that
-            // answer is final, and the one to show.
-            Err(err @ (FetchError::DeviceLimit(_) | FetchError::Status(429))) => return Err(err),
+            // The panel said why it gives no keys (the device limit) or the
+            // address/credentials are invalid: that answer is final.
+            Err(
+                err @ (FetchError::DeviceLimit(_)
+                | FetchError::Status(401 | 404 | 429)),
+            ) => return Err(err),
             Err(err) => last_error = Some(err),
         }
     }
@@ -414,7 +431,7 @@ async fn fetch_within(
 fn worth_another_agent(first: &Result<FetchedSubscription, FetchError>, device: bool) -> bool {
     match first {
         Ok(res) => !crate::proxy::keys::looks_like_subscription_payload(&res.text),
-        Err(FetchError::Status(429)) => false,
+        Err(FetchError::Status(401 | 404 | 429)) => false,
         Err(FetchError::Exchange(_) | FetchError::Status(400..=599)) => true,
         // Some panels accept the device only from the clients they know.
         Err(FetchError::DeviceNotAccepted(_)) => device,
@@ -1144,6 +1161,8 @@ mod tests {
         assert_eq!(crate::proxy::keys::read(&full, false).len(), 2);
         assert_eq!(origin.requests().len(), 3);
         assert!(!worth_another_agent(&Err(FetchError::Status(429)), true));
+        assert!(!worth_another_agent(&Err(FetchError::Status(401)), true));
+        assert!(!worth_another_agent(&Err(FetchError::Status(404)), true));
     }
 
     #[tokio::test]

@@ -83,7 +83,7 @@ export function render(report) {
   let body = "Отчёт об ошибке из Velocity Browser.\n\n| | |\n| --- | --- |\n";
   body += `| Версия | ${cell(report.version)} |\n`;
   body += `| Система | ${cell(report.os)} |\n`;
-  body += `| WebView2 | ${cell(report.engine)} |\n`;
+  body += `| Движок | ${cell(report.engine)} |\n`;
   body += `| Что случилось | ${report.kind === "crash" ? "браузер в прошлый раз завершился неожиданно" : "отчёт отправлен из настроек"} |\n`;
   if (report.crash) body += `\n**Сбой**\n\n${fenced(report.crash)}`;
   if (report.comment.trim()) body += `\n**Что делал пользователь**\n\n${fenced(report.comment.trim())}`;
@@ -116,6 +116,42 @@ async function allowed(env, address) {
   return true;
 }
 
+const encoder = new TextEncoder();
+
+async function readBodyLimited(request, limit) {
+  const header = request.headers.get("content-length");
+  if (header !== null) {
+    const length = Number(header);
+    if (!Number.isFinite(length) || length < 0 || length > limit) return null;
+    if (length === 0) return "";
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(merged);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -124,14 +160,13 @@ export default {
     if (!(request.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
       return answer(415, { error: "JSON only" });
     }
-    const length = Number(request.headers.get("content-length") || "0");
-    if (!length || length > MAX_BODY) return answer(413, { error: "too large" });
     const address = request.headers.get("cf-connecting-ip") || "unknown";
     if (!(await allowed(env, address))) return answer(429, { error: "too many reports, try later" });
     let report;
     try {
-      const raw = await request.text();
-      if (raw.length > MAX_BODY) return answer(413, { error: "too large" });
+      const raw = await readBodyLimited(request, MAX_BODY);
+      if (raw === null) return answer(413, { error: "too large" });
+      if (!raw || encoder.encode(raw).byteLength > MAX_BODY) return answer(413, { error: "too large" });
       report = checked(JSON.parse(raw));
     } catch (error) {
       return answer(400, { error: String((error && error.message) || error) });

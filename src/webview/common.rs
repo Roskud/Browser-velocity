@@ -166,6 +166,7 @@ pub const AUDIO_WATCH_SCRIPT: &str = r#"(() => {
     const active = new Set();
     let reported = false;
     let observer = null;
+    let obsTimer = 0;
     const isAudible = (el) =>
       !!el &&
       el.isConnected !== false &&
@@ -174,6 +175,13 @@ pub const AUDIO_WATCH_SCRIPT: &str = r#"(() => {
       !el.ended &&
       !el.muted &&
       (typeof el.volume !== "number" || el.volume > 0);
+    const scheduleSync = () => {
+      if (obsTimer) return;
+      obsTimer = setTimeout(() => {
+        obsTimer = 0;
+        sync();
+      }, 200);
+    };
     const sync = () => {
       for (const el of active) {
         if (!isAudible(el)) active.delete(el);
@@ -184,11 +192,12 @@ pub const AUDIO_WATCH_SCRIPT: &str = r#"(() => {
         send(now);
       }
       if (now && !observer && typeof MutationObserver === "function" && document.documentElement) {
-        observer = new MutationObserver(() => sync());
+        observer = new MutationObserver(scheduleSync);
         observer.observe(document.documentElement, { childList: true, subtree: true });
       } else if (!now && observer) {
         observer.disconnect();
         observer = null;
+        if (obsTimer) { clearTimeout(obsTimer); obsTimer = 0; }
       }
     };
     const onMedia = (e) => {
@@ -203,6 +212,7 @@ pub const AUDIO_WATCH_SCRIPT: &str = r#"(() => {
     }
     window.addEventListener("pagehide", () => {
       active.clear();
+      if (obsTimer) { clearTimeout(obsTimer); obsTimer = 0; }
       if (observer) { observer.disconnect(); observer = null; }
       if (reported) { reported = false; send(false); }
     }, true);

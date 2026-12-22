@@ -29,6 +29,21 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_with_fault(io, authority, path, no_grpc_header, header, None).await
+}
+
+/// Like [`connect`], also reporting pre-response HTTP/2 failures via `on_fault`.
+pub async fn connect_with_fault<IO>(
+    io: IO,
+    authority: &str,
+    path: &str,
+    no_grpc_header: bool,
+    header: Vec<u8>,
+    on_fault: Option<h2link::FaultHook>,
+) -> Result<BoxIo, ConnectError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (route, query) = match path.split_once('?') {
         Some((route, query)) => (route, Some(query)),
         None => (path, None),
@@ -57,7 +72,7 @@ where
             format!("the XHTTP request could not be made: {err}"),
         )
     })?;
-    h2link::connect(io, request, Framing::Raw, header).await
+    h2link::connect_with_fault(io, request, Framing::Raw, header, on_fault).await
 }
 
 /// A padding length in the range the server accepts.

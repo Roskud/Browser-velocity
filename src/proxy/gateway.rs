@@ -39,9 +39,9 @@ use super::{
     router::{BlockWhy, Decision, HostProblem, Router, Scope, Tunnel, Via},
     rules::normalize_destination,
     upstream::{
-        find_head_end, open_forward, open_tunnel, parse_status_line, read_head, BoxIo,
-        ConnectError, ConnectOptions, FailureKind, Stage, Target, TlsSettings, Upstream,
-        MAX_HEAD_BYTES,
+        find_head_end, open_forward, open_tunnel, open_tunnel_with_fault, parse_status_line,
+        read_head, BoxIo, ConnectError, ConnectOptions, FailureKind, Stage, Target, TlsSettings,
+        Upstream, MAX_HEAD_BYTES,
     },
 };
 
@@ -59,11 +59,14 @@ pub struct GatewayOptions {
     pub head_timeout: Duration,
     /// Time allowed for the first answer to a forwarded plain-HTTP request
     /// that can be sent again (the wait during which another proxy could
-    /// still take over). Generous: some servers hold a request open on
-    /// purpose.
+    /// still take over). Bounded separately from streaming responses so a
+    /// hung proxy cannot stall a tab for 10 minutes.
     pub answer_timeout: Duration,
     pub peer_check: Option<PeerCheck>,
 }
+
+/// Default cap for waiting on the response head of a forwarded plain-HTTP request.
+const DEFAULT_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl GatewayOptions {
     pub fn new(scope: Scope) -> GatewayOptions {
@@ -74,7 +77,7 @@ impl GatewayOptions {
                 handshake_timeout: Duration::from_secs(30),
             },
             head_timeout: Duration::from_secs(30),
-            answer_timeout: Duration::from_secs(600),
+            answer_timeout: DEFAULT_ANSWER_TIMEOUT,
             peer_check: None,
         }
     }
@@ -453,11 +456,19 @@ async fn open_route(
                 let opened = if forward && upstream.kind.forwards_http() {
                     open_forward(&upstream, &context.tls, &context.options.connect).await
                 } else {
-                    open_tunnel(
+                    let fault_router = router.clone();
+                    let fault_upstream = upstream.clone();
+                    let on_fault: super::vless::h2link::FaultHook =
+                        Arc::new(move |err: ConnectError| {
+                            fault_router.report_connection(fault_upstream.as_ref(), Err(&err));
+                            fault_router.count_failure(Via::Proxy(fault_upstream.id));
+                        });
+                    open_tunnel_with_fault(
                         Some(&upstream),
                         target,
                         &context.tls,
                         &context.options.connect,
+                        Some(on_fault),
                     )
                     .await
                 };
@@ -858,7 +869,7 @@ async fn handle_plain(
 
     let mut attempt = 0;
     let mut failed_proxies = Vec::new();
-    let (stream, via, via_http_proxy, first_head) = loop {
+    let (stream, guard, via_http_proxy, first_head) = loop {
         let (mut stream, via, upstream) =
             match open_route(&context, &target, true, attempt > 0, &failed_proxies).await {
                 Opened::Stream {
@@ -872,6 +883,11 @@ async fn handle_plain(
                 }
             };
         attempt += 1;
+        // Register the tunnel before awaiting the first response head so
+        // route changes and shutdowns can cancel an in-flight plain-HTTP wait.
+        let guard = context
+            .router
+            .open_tunnel(context.options.scope, &target.host, via);
         // Through an HTTP(S) proxy the request keeps its absolute form and
         // gets the proxy's credentials; everywhere else it is sent in origin
         // form.
@@ -902,13 +918,40 @@ async fn handle_plain(
         // replaced before anything has reached the browser.
         let first_head = match (&sent, replayable) {
             (Ok(()), true) => {
-                match await_first_head(&mut client, &mut stream, context.options.answer_timeout)
-                    .await
-                {
+                let waited = tokio::select! {
+                    res = await_first_head(&mut client, &mut stream, context.options.answer_timeout) => res,
+                    _ = guard.closed() => FirstHead::ClientGone,
+                };
+                match waited {
                     FirstHead::Read(result) => Some(result),
                     // Nobody is waiting for the answer any more.
                     FirstHead::ClientGone => return,
                     FirstHead::TimedOut => {
+                        if let Some(upstream) = &via_http_proxy {
+                            let error = ConnectError::proxy(
+                                FailureKind::Timeout,
+                                "the proxy did not answer in time",
+                            );
+                            context
+                                .router
+                                .report_connection(upstream.as_ref(), Err(&error));
+                            context.router.count_failure(via);
+                            context.router.note_problem(
+                                &target.host,
+                                HostProblem {
+                                    code: error.code().to_string(),
+                                    message: format!(
+                                        "The proxy \"{}\" is not working: {}.",
+                                        upstream.name, error.detail
+                                    ),
+                                    proxy: Some(upstream.name.clone()),
+                                },
+                            );
+                            if replayable && attempt < FORWARD_ATTEMPTS {
+                                failed_proxies.push(upstream.id);
+                                continue;
+                            }
+                        }
                         respond(&mut client, 504, "timeout", Audience::Page).await;
                         return;
                     }
@@ -918,7 +961,12 @@ async fn handle_plain(
         };
         let dropped = sent.is_err() || matches!(first_head, Some(Err(_)));
         if !dropped {
-            break (stream, via, via_http_proxy, first_head.and_then(Result::ok));
+            break (
+                stream,
+                guard,
+                via_http_proxy,
+                first_head.and_then(Result::ok),
+            );
         }
         if let Some(upstream) = &via_http_proxy {
             let error = ConnectError::new(
@@ -954,9 +1002,6 @@ async fn handle_plain(
         return;
     };
 
-    let guard = context
-        .router
-        .open_tunnel(context.options.scope, &target.host, via);
     guard.touch();
     let (client_read, mut client_write) = client.into_split();
     let (mut upstream_read, upstream_write) = tokio::io::split(stream);
@@ -1018,6 +1063,25 @@ async fn handle_plain(
                         return;
                     }
                     Err(_) => {
+                        if let Some(upstream) = &via_http_proxy {
+                            let error = ConnectError::proxy(
+                                FailureKind::Timeout,
+                                "the proxy did not answer in time",
+                            );
+                            router.report_connection(upstream.as_ref(), Err(&error));
+                            router.count_failure(Via::Proxy(upstream.id));
+                            router.note_problem(
+                                &target_host,
+                                HostProblem {
+                                    code: error.code().to_string(),
+                                    message: format!(
+                                        "The proxy \"{}\" is not working: {}.",
+                                        upstream.name, error.detail
+                                    ),
+                                    proxy: Some(upstream.name.clone()),
+                                },
+                            );
+                        }
                         let _ = client_write
                             .write_all(&error_response(504, "timeout", Audience::Page))
                             .await;
@@ -2243,6 +2307,40 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
         // The connection to the server is not kept either.
         assert!(hung_up.await.unwrap(), "the gateway kept the connection");
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_proxy_timeout_reports_fault_and_fails_over() {
+        let (silent_port, _silent) = silent_server(Duration::from_secs(5)).await;
+        let origin = HttpOrigin::start(OriginBehavior::text("from backup")).await;
+        let backup = MockProxy::http(ProxyBehavior {
+            map_all_to: Some(origin.port()),
+            ..ProxyBehavior::default()
+        })
+        .await;
+        let router = Router::new();
+        let mut cfg = config(
+            ProxyMode::Fixed,
+            vec![
+                upstream(1, ProxyKind::Http, silent_port, None),
+                upstream(2, ProxyKind::Http, backup.port(), None),
+            ],
+        );
+        cfg.failover.backups = vec![2];
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        let mut options = GatewayOptions::new(Scope::Default);
+        options.answer_timeout = Duration::from_millis(200);
+        let gateway =
+            Gateway::serve(Gateway::bind(None).unwrap(), router.clone(), tls(), options).unwrap();
+        let (stream, head, rest) = request(
+            &gateway,
+            "GET http://site.invalid/ HTTP/1.1\r\nHost: site.invalid\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert_eq!(read_all(stream, rest).await, b"from backup");
+        assert!(router.status().down.contains(&1));
     }
 
     /// A `POST` - or anything else with a body - is not replayable, so it

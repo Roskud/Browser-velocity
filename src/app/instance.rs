@@ -15,7 +15,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -49,7 +52,17 @@ struct Envelope {
 }
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_REPLY_BYTES: u64 = 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Held by the primary instance for its whole lifetime.
 pub struct InstanceGuard {
@@ -156,28 +169,38 @@ pub fn acquire(
     write_private_file(&paths.instance_file(), &serde_json::to_vec(&info)?)?;
 
     let on_request = Arc::new(on_request);
+    let active_conns = Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("velocity-instance".into())
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     // Only loopback peers are ever served. Each connection
-                    // gets its own thread: a peer that merely opens the
-                    // port and then stalls (no token needed to do that)
-                    // must not be able to block every other one behind it
-                    // on this one accept loop for the whole read/write
-                    // timeout.
+                    // gets its own thread (capped at MAX_CONCURRENT_CONNS): a
+                    // peer that merely opens the port and then stalls (no
+                    // token needed to do that) must not be able to block
+                    // every other one behind it on this one accept loop, nor
+                    // exhaust OS threads by opening unbounded connections.
                     Ok(stream)
                         if stream
                             .peer_addr()
                             .map(|a| a.ip().is_loopback())
                             .unwrap_or(false) =>
                     {
+                        if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                            tracing::debug!("dropping instance connection: concurrency cap reached");
+                            continue;
+                        }
                         let token = token.clone();
                         let on_request = on_request.clone();
+                        let slot = ConnSlot(active_conns.clone());
+                        active_conns.fetch_add(1, Ordering::AcqRel);
                         let _ = thread::Builder::new()
                             .name("velocity-instance-conn".into())
-                            .spawn(move || handle_connection(stream, &token, &*on_request));
+                            .spawn(move || {
+                                let _slot = slot;
+                                handle_connection(stream, &token, &*on_request);
+                            });
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -196,6 +219,9 @@ pub fn acquire(
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_name);
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -204,10 +230,22 @@ fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         options.mode(0o600);
     }
     // On Windows the profile directory lives under %LOCALAPPDATA%, whose ACL
-    // already restricts access to the owning user.
-    let mut file = options.open(path)?;
-    file.write_all(contents)?;
-    file.flush()
+    // already restricts access to the owning user. Write to a sibling temp
+    // file, flush to disk, and rename atomically so a concurrent launch never
+    // reads a truncated `instance.json`.
+    let written = (|| -> io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(contents)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Hands a request to the running instance of a profile.
@@ -225,7 +263,9 @@ pub fn forward(paths: &ProfilePaths, request: &InstanceRequest) -> io::Result<()
     message.push(b'\n');
     stream.write_all(&message)?;
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply)?;
+    BufReader::new(stream)
+        .take(MAX_REPLY_BYTES)
+        .read_line(&mut reply)?;
     if reply.trim() == "ok" {
         Ok(())
     } else {
@@ -379,5 +419,37 @@ mod tests {
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
         assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn forward_bounds_oversized_reply_and_atomic_write_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = profile(dir.path());
+        fs::create_dir_all(paths.dir()).unwrap();
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let info = InstanceInfo {
+            pid: std::process::id(),
+            port,
+            token: "tok".into(),
+        };
+        write_private_file(&paths.instance_file(), &serde_json::to_vec(&info).unwrap()).unwrap();
+        assert!(paths.instance_file().is_file());
+        let leftovers: Vec<_> = fs::read_dir(paths.dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+            let _ = stream.write_all(&vec![b'x'; 64 * 1024]);
+        });
+        let err = forward(&paths, &InstanceRequest::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        server.join().unwrap();
     }
 }

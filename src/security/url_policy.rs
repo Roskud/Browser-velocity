@@ -210,6 +210,68 @@ pub fn decide_external(url: &str, _user_initiated: bool) -> ExternalDecision {
     ExternalDecision::Prompt
 }
 
+/// Per-origin sliding-window limiter for external protocol confirmation prompts.
+///
+/// Prevents a hostile page from flooding the user with repeated prompts, with
+/// a stricter cap for non-user-initiated launches.
+pub struct ExternalPromptLimiter {
+    max_prompts: usize,
+    window: std::time::Duration,
+    history: std::collections::HashMap<String, Vec<std::time::Instant>>,
+}
+
+impl ExternalPromptLimiter {
+    pub const DEFAULT_MAX_PROMPTS: usize = 3;
+    pub const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_TRACKED_ORIGINS: usize = 128;
+
+    pub fn new(max_prompts: usize, window: std::time::Duration) -> Self {
+        Self {
+            max_prompts,
+            window,
+            history: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn allow(&mut self, origin: &str, user_initiated: bool) -> bool {
+        self.allow_at(origin, user_initiated, std::time::Instant::now())
+    }
+
+    pub fn allow_at(&mut self, origin: &str, user_initiated: bool, now: std::time::Instant) -> bool {
+        let cap = if user_initiated {
+            self.max_prompts
+        } else {
+            self.max_prompts.min(1)
+        };
+        if cap == 0 {
+            return false;
+        }
+        let window = self.window;
+        if self.history.len() >= Self::MAX_TRACKED_ORIGINS && !self.history.contains_key(origin) {
+            self.history.retain(|_, times| {
+                times.retain(|&t| now.saturating_duration_since(t) < window);
+                !times.is_empty()
+            });
+            if self.history.len() >= Self::MAX_TRACKED_ORIGINS {
+                return false;
+            }
+        }
+        let entries = self.history.entry(origin.to_string()).or_default();
+        entries.retain(|&t| now.saturating_duration_since(t) < window);
+        if entries.len() >= cap {
+            return false;
+        }
+        entries.push(now);
+        true
+    }
+}
+
+impl Default for ExternalPromptLimiter {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_PROMPTS, Self::DEFAULT_WINDOW)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +598,24 @@ mod tests {
             decide_external(&format!("tel:{}", "1".repeat(20000)), true),
             ExternalDecision::Block
         );
+    }
+
+    #[test]
+    fn external_prompt_limiter_caps_bursts_and_non_gesture_prompts() {
+        use std::time::{Duration, Instant};
+
+        let mut limiter = ExternalPromptLimiter::new(3, Duration::from_secs(10));
+        let start = Instant::now();
+        // Non-user-initiated launches allow at most 1 prompt per window per origin.
+        assert!(limiter.allow_at("https://a.example", false, start));
+        assert!(!limiter.allow_at("https://a.example", false, start + Duration::from_secs(1)));
+        // User-initiated launches share the same history up to max_prompts (3).
+        assert!(limiter.allow_at("https://a.example", true, start + Duration::from_secs(2)));
+        assert!(limiter.allow_at("https://a.example", true, start + Duration::from_secs(3)));
+        assert!(!limiter.allow_at("https://a.example", true, start + Duration::from_secs(4)));
+        // Another origin has its own budget.
+        assert!(limiter.allow_at("https://b.example", false, start + Duration::from_secs(4)));
+        // After the window expires, prompts are allowed again.
+        assert!(limiter.allow_at("https://a.example", false, start + Duration::from_secs(11)));
     }
 }

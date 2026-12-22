@@ -19,6 +19,8 @@
 //! lock - and so its turn - before either process has read anything, so the
 //! one that waits reads the version the other left behind, not a stale one.
 
+use std::path::{Path, PathBuf};
+
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::{Error, Result};
@@ -606,6 +608,36 @@ pub fn schema_version(conn: &Connection) -> Result<u32> {
     Ok(version.max(0) as u32)
 }
 
+/// Writes a consistent snapshot of `conn` to `<db_path>.bak-v<version>` via
+/// `VACUUM INTO` (using a temp file + rename). Skips if the target backup
+/// already exists.
+pub fn create_pre_migration_backup(
+    conn: &Connection,
+    db_path: &Path,
+    from_version: u32,
+) -> Result<PathBuf> {
+    let mut backup_name = db_path.as_os_str().to_os_string();
+    backup_name.push(format!(".bak-v{from_version}"));
+    let backup = PathBuf::from(backup_name);
+    if backup.exists() {
+        return Ok(backup);
+    }
+    let mut tmp_name = backup.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    let escaped = tmp.to_string_lossy().replace('\'', "''");
+    if let Err(err) = conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, &backup) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(backup)
+}
+
 /// Brings `conn` up to the newest version of `schema`.
 ///
 /// Returns the number of migrations that were applied. A database written by
@@ -613,6 +645,17 @@ pub fn schema_version(conn: &Connection) -> Result<u32> {
 /// with a schema this build does not understand, and so is a database of a
 /// different kind.
 pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
+    migrate_with_backup(conn, schema, None)
+}
+
+/// Same as [`migrate`], but when `db_path` is provided and an existing
+/// non-empty database (`user_version > 0`) has pending migrations, takes a
+/// `<db_path>.bak-v<old>` snapshot before applying them.
+pub fn migrate_with_backup(
+    conn: &mut Connection,
+    schema: &Schema,
+    db_path: Option<&Path>,
+) -> Result<u32> {
     let migrations = schema.migrations;
     // Not a debug_assert!: this project's release build does not turn
     // debug-assertions on, so that would never run in the binary users
@@ -643,6 +686,28 @@ pub fn migrate(conn: &mut Connection, schema: &Schema) -> Result<u32> {
             found: current,
             supported: latest,
         });
+    }
+    if current > 0 && current < latest {
+        if let Some(path) = db_path {
+            match create_pre_migration_backup(conn, path, current) {
+                Ok(backup) => {
+                    tracing::info!(
+                        from = current,
+                        to = latest,
+                        backup = %backup.display(),
+                        "created pre-migration database backup"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        from = current,
+                        to = latest,
+                        %err,
+                        "could not create pre-migration database backup"
+                    );
+                }
+            }
+        }
     }
     let mut applied = 0;
     for migration in migrations.iter().filter(|m| m.version > current) {
@@ -1002,5 +1067,42 @@ mod tests {
         );
         assert!(pw_site.contains("saved_passwords_site"), "{pw_site}");
         assert!(!pw_site.contains("TEMP B-TREE"), "{pw_site}");
+    }
+
+    #[test]
+    fn pre_migration_backup_captures_previous_schema_version_and_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("velocity.db");
+        let v1 = Schema {
+            migrations: &PROFILE_MIGRATIONS[..1],
+            ..PROFILE_SCHEMA
+        };
+        {
+            let mut conn = crate::storage::open_connection(&db_path, &v1).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('keep', '\"yes\"')",
+                [],
+            )
+            .unwrap();
+            // Fresh DB creation must not create a backup for version 0.
+            assert!(!dir.path().join("velocity.db.bak-v0").exists());
+            let _ = &mut conn;
+        }
+        let upgraded = crate::storage::open_connection(&db_path, &PROFILE_SCHEMA).unwrap();
+        assert_eq!(
+            schema_version(&upgraded).unwrap(),
+            PROFILE_MIGRATIONS.last().unwrap().version
+        );
+        let backup = dir.path().join("velocity.db.bak-v1");
+        assert!(backup.is_file());
+        assert!(!dir.path().join("velocity.db.bak-v1.tmp").exists());
+        let backup_conn = Connection::open(&backup).unwrap();
+        assert_eq!(schema_version(&backup_conn).unwrap(), 1);
+        let value: String = backup_conn
+            .query_row("SELECT value FROM settings WHERE key = 'keep'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, "\"yes\"");
     }
 }

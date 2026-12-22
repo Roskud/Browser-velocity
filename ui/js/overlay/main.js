@@ -299,13 +299,14 @@ const ROW_KEY_KINDS = new Set([
 
 /** The bubble that renames a bookmark, moves it to a folder or removes it. */
 function bookmarkEditor(bookmark, folders, created) {
-  const name = h("input.input", { type: "text", value: bookmark.title || "", spellcheck: false });
+  const name = h("input.input", { id: "bm-edit-name", type: "text", value: bookmark.title || "", spellcheck: false });
   // The two folders every profile has are named in the language of the
   // interface; nested folders are indented with no-break spaces, which an
   // option keeps (ordinary ones collapse).
   const folderName = (f) => (f.id === 1 ? t("bm.root.bar") : f.id === 2 ? t("bm.root.other") : f.title);
   const folder = h(
     "select.select",
+    { id: "bm-edit-folder" },
     folders.map((f) =>
       h("option", {
         value: String(f.id),
@@ -330,8 +331,8 @@ function bookmarkEditor(bookmark, folders, created) {
   return h(
     "div.bubble",
     h("div.bubble-title", icon("star", "filled"), t(created ? "bookmark.added" : "bookmark.edit")),
-    h("div.field", h("label", { text: t("bookmark.name") }), name),
-    h("div.field", h("label", { text: t("bookmark.folder") }), folder),
+    h("div.field", h("label", { attrs: { for: "bm-edit-name" }, text: t("bookmark.name") }), name),
+    h("div.field", h("label", { attrs: { for: "bm-edit-folder" }, text: t("bookmark.folder") }), folder),
     h(
       "div.bubble-actions",
       h("button.btn.small", {
@@ -1938,7 +1939,12 @@ const views = {
     }
     // With blocking off everywhere, the switch of one site would change
     // nothing: it stays off, and the row below says why.
-    const toggle = h("input", { type: "checkbox", checked: !!site.protection, disabled: !site.adblock_enabled });
+    const toggle = h("input", {
+      type: "checkbox",
+      checked: !!site.protection,
+      disabled: !site.adblock_enabled,
+      attrs: { role: "switch", "aria-label": t("shield.protection") },
+    });
     const adblock = h("dd");
     const show = () => {
       title.firstChild.replaceWith(shieldOf(!!site.protection));
@@ -2407,15 +2413,32 @@ const views = {
       typed = input.value;
       query(event.inputType && event.inputType.startsWith("insert"));
     });
+    const updateSelection = (nextIndex) => {
+      const options = list.children;
+      const prev = options[selected];
+      if (prev) {
+        prev.classList.remove("selected");
+        prev.setAttribute("aria-selected", "false");
+      }
+      selected = nextIndex;
+      const next = options[selected];
+      if (next) {
+        next.classList.add("selected");
+        next.setAttribute("aria-selected", "true");
+        input.setAttribute("aria-activedescendant", next.id);
+        next.scrollIntoView({ block: "nearest" });
+      }
+    };
+
     input.addEventListener("keydown", (event) => {
       if (event.isComposing) return;
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (items.length === 0) return;
-        selected = (selected + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-        const item = items[selected];
+        const nextIndex = (selected + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        const item = items[nextIndex];
         input.value = item.type === "search" ? item.query || typed : item.url || typed;
-        renderList();
+        updateSelection(nextIndex);
       } else if (event.key === "Enter") {
         event.preventDefault();
         const text = input.value.trim();
@@ -2461,6 +2484,7 @@ const views = {
   },
 
   async omnibox_menu(data) {
+    const owner = current;
     const text = data.text || "";
     return menu([
       {
@@ -2480,11 +2504,14 @@ const views = {
           navigator.clipboard
             ?.readText()
             .then((clip) => {
+              if (current !== owner) return;
               const target = (clip || "").trim();
               if (target) send("nav.go", { input: target, disposition: "current", typed: true });
             })
             .catch(() => {})
-            .finally(() => close());
+            .finally(() => {
+              if (current === owner) close();
+            });
         },
       },
       "-",
@@ -2548,7 +2575,9 @@ on("overlay.show", async (payload) => {
   // Played once per popup shown (see .popup.entering in overlay.css), and
   // over then: rows made again while it is open (a search typed into it)
   // just appear.
-  popup.style.setProperty("--popup-origin", current.fill ? "top center" : payload.kind === "page_menu" ? "top left" : "top right");
+  const START_ALIGNED = new Set(["page_menu", "site_info", "tab_menu", "bookmark_menu", "omnibox_menu", "tab_search"]);
+  const origin = current.fill ? "top center" : START_ALIGNED.has(payload.kind) ? "top left" : "top right";
+  popup.style.setProperty("--popup-origin", origin);
   popup.classList.add("entering");
   // Only await entrance animations. Progress indicators can run indefinitely.
   const entrance = popup.getAnimations({ subtree: true })

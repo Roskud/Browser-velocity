@@ -336,22 +336,23 @@ pub fn current_process_usage() -> Option<ProcessUsage> {
     process_usage(std::process::id())
 }
 
-/// Usage of a process by id (`None` if it cannot be queried).
 #[cfg(windows)]
-pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+pub(crate) fn process_usage_with_handle(
+    handle: windows::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Option<ProcessUsage> {
     use windows::Win32::{
-        Foundation::{CloseHandle, FILETIME},
+        Foundation::FILETIME,
         System::{
             ProcessStatus::{
                 GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
             },
-            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::GetProcessTimes,
         },
     };
-    // SAFETY: the handle is opened, used and closed within this function, and
-    // the out-structures are sized as declared.
+    // SAFETY: `handle` is an open handle with PROCESS_QUERY_LIMITED_INFORMATION
+    // owned by the caller, and out-structures are sized as declared.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         let memory_ok = GetProcessMemoryInfo(
@@ -368,7 +369,6 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
         );
         let times_ok =
             GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
-        let _ = CloseHandle(handle);
         if !memory_ok {
             return None;
         }
@@ -384,6 +384,22 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
                 0
             },
         })
+    }
+}
+
+/// Usage of a process by id (`None` if it cannot be queried).
+#[cfg(windows)]
+pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: the handle is opened, used and closed within this function.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let usage = process_usage_with_handle(handle, pid);
+        let _ = CloseHandle(handle);
+        usage
     }
 }
 

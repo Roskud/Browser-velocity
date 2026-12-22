@@ -4,12 +4,13 @@
 (() => {
   const s =
     window.__velocityVolume ||
-    (window.__velocityVolume = { ctx: null, comp: null, nodes: new WeakMap(), base: new WeakMap(), gain: 1, watching: false, armed: false, waking: 0 });
+    (window.__velocityVolume = { ctx: null, comp: null, nodes: new WeakMap(), base: new WeakMap(), drm: new WeakSet(), gain: 1, watching: false, armed: false, waking: 0 });
   s.gain = __VELOCITY_GAIN__;
   const ownSource = (el) => {
     // Widevine/EME protected media outputs silence through Web Audio API;
     // never hijack its audio pipeline for a >100% boost.
     if (el.mediaKeys) return false;
+    if (s.drm.has(el)) return false;
     const src = el.currentSrc || el.src;
     if (/^(blob|data|mediastream):/.test(src)) return true;
     try {
@@ -145,7 +146,7 @@
   };
   const collectMedia = (root, out, budget) => {
     if (!root || budget.left <= 0) return;
-    if (s.gain !== 1 && root instanceof ShadowRoot) s.observer.observe(root, { childList: true, subtree: true });
+    if (s.gain > 1 && root instanceof ShadowRoot) s.observer.observe(root, { childList: true, subtree: true });
     if (root instanceof HTMLMediaElement) out.add(root);
     for (const el of root.querySelectorAll("video, audio")) out.add(el);
     if (root.shadowRoot) collectMedia(root.shadowRoot, out, budget);
@@ -162,6 +163,14 @@
   };
   if (!s.watching) {
     s.watching = true;
+    document.addEventListener(
+      "encrypted",
+      (e) => {
+        const target = (typeof e.composedPath === "function" && e.composedPath()[0]) || e.target;
+        if (target instanceof HTMLMediaElement) s.drm.add(target);
+      },
+      true
+    );
     for (const ev of ["play", "playing", "loadedmetadata", "canplay"]) {
       document.addEventListener(
         ev,
@@ -211,7 +220,7 @@
       }, 200);
     });
   }
-  if (s.gain === 1) s.observer.disconnect();
+  if (s.gain <= 1) s.observer.disconnect();
   else s.observer.observe(document, { childList: true, subtree: true });
   const results = all();
   if (results.includes("click")) return "click";

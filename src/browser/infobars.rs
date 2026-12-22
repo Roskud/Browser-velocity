@@ -146,7 +146,11 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
             .filter(|_| {
                 !origin.is_empty()
                     && !kind.is_empty()
-                    && !matches!(kind, "screen" | "camera_and_microphone")
+                    && !matches!(
+                        kind,
+                        "screen" | "camera_and_microphone" | "screen_and_microphone"
+                    )
+                    && crate::privacy::permissions::is_known_kind(kind)
             })
             .map(|_| (origin.to_string(), kind.to_string())),
     })

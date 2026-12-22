@@ -218,11 +218,12 @@ mod dpapi {
 
     pub struct DpapiVault;
 
-    fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB {
-            cbData: bytes.len() as u32,
+    fn blob(bytes: &[u8]) -> Result<CRYPT_INTEGER_BLOB, VaultError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| VaultError::Corrupt)?;
+        Ok(CRYPT_INTEGER_BLOB {
+            cbData: len,
             pbData: bytes.as_ptr() as *mut u8,
-        }
+        })
     }
 
     /// Copies an output blob allocated by DPAPI and frees the original.
@@ -245,7 +246,7 @@ mod dpapi {
         if data.is_empty() {
             return None;
         }
-        let input = blob(data);
+        let input = blob(data).ok()?;
         let mut output = CRYPT_INTEGER_BLOB::default();
         // SAFETY: the input blob points at a live buffer for the duration of
         // the call; the output blob is released by `take`.
@@ -268,7 +269,7 @@ mod dpapi {
     /// a browser of the Chromium family wraps its cookie key (the self-test
     /// makes such a key with it).
     pub fn protect_foreign(data: &[u8]) -> Option<Vec<u8>> {
-        let input = blob(data);
+        let input = blob(data).ok()?;
         let mut output = CRYPT_INTEGER_BLOB::default();
         // SAFETY: as in `unprotect_foreign`.
         unsafe {
@@ -288,8 +289,8 @@ mod dpapi {
 
     impl SecretVault for DpapiVault {
         fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError> {
-            let input = blob(secret.expose().as_bytes());
-            let entropy = blob(ENTROPY);
+            let input = blob(secret.expose().as_bytes())?;
+            let entropy = blob(ENTROPY)?;
             let mut output = CRYPT_INTEGER_BLOB::default();
             // SAFETY: the input blobs point at live buffers for the duration
             // of the call; the output blob is released by `take`.
@@ -316,8 +317,8 @@ mod dpapi {
             if data.len() <= 4 || &data[..4] != DPAPI_MAGIC {
                 return Err(VaultError::Unavailable);
             }
-            let input = blob(&data[4..]);
-            let entropy = blob(ENTROPY);
+            let input = blob(&data[4..])?;
+            let entropy = blob(ENTROPY)?;
             let mut output = CRYPT_INTEGER_BLOB::default();
             // SAFETY: as in `protect`.
             unsafe {

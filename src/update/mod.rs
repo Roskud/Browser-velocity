@@ -120,8 +120,14 @@ pub async fn fetch_and_verify_installer(
     let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
     let release = parse_latest(&json)?;
     let (installer, sums) = validate_release_for_install(&release)?;
-    let sums_url = url::Url::parse(&sums.url).map_err(|_| UpdateError::BadAnswer)?;
-    let installer_url = url::Url::parse(&installer.url).map_err(|_| UpdateError::BadAnswer)?;
+    let parse = |asset: &Asset| {
+        if !is_allowed_download_url(&asset.url) {
+            return Err(UpdateError::BadAnswer);
+        }
+        url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer)
+    };
+    let sums_url = parse(sums)?;
+    let installer_url = parse(installer)?;
     let sums_txt =
         String::from_utf8_lossy(&fetch(sums_url, MAX_METADATA_BYTES).await?).into_owned();
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
@@ -181,7 +187,12 @@ pub async fn fetch_delta(
         .iter()
         .find(|asset| asset.name == delta::MANIFEST_FILE)
         .ok_or(UpdateError::NoDelta)?;
-    let parse = |asset: &Asset| url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer);
+    let parse = |asset: &Asset| {
+        if !is_allowed_download_url(&asset.url) {
+            return Err(UpdateError::BadAnswer);
+        }
+        url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer)
+    };
     let sums_txt =
         String::from_utf8_lossy(&fetch(parse(sums)?, MAX_METADATA_BYTES).await?).into_owned();
     let manifest_bytes = fetch(parse(manifest_asset)?, MAX_METADATA_BYTES).await?;
@@ -362,6 +373,28 @@ pub fn version_of(tag: &str) -> &str {
         .unwrap_or(tag)
 }
 
+/// Allowed hosts for release assets downloaded from GitHub.
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Whether `raw` is an HTTPS GitHub release/asset URL without embedded credentials.
+pub fn is_allowed_download_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        ALLOWED_DOWNLOAD_HOSTS
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    })
+}
+
 /// Reads GitHub's answer for the latest release. Only the fields the browser
 /// needs are taken; anything else is ignored.
 pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
@@ -392,7 +425,7 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             // Only files GitHub itself serves over https count.
-            if !url.starts_with("https://") {
+            if !is_allowed_download_url(url) {
                 continue;
             }
             let size = asset
@@ -419,7 +452,7 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
         .unwrap_or(false)
         || is_prerelease_tag(&tag);
     let raw_html_url = string("html_url");
-    let html_url = if raw_html_url.starts_with("https://") {
+    let html_url = if is_allowed_download_url(&raw_html_url) {
         raw_html_url
     } else {
         String::new()
@@ -867,5 +900,43 @@ mod tests {
             checksum_matches_reader(&sums, "VelocityBrowser-99.0.0-setup.exe", &mut cursor)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn download_urls_are_restricted_to_github_https_hosts() {
+        for ok in [
+            "https://github.com/Roskud/Browser-velocity/releases/download/v0.4.7/setup.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/1/2",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+            "https://GITHUB.COM/Roskud/Browser-velocity/releases/tag/v0.4.7",
+        ] {
+            assert!(is_allowed_download_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://github.com/Roskud/Browser-velocity/releases/download/v0.4.7/setup.exe",
+            "https://evil.example/setup.exe",
+            "https://github.com.evil.example/setup.exe",
+            "https://user:pass@github.com/Roskud/Browser-velocity/releases/tag/v0.4.7",
+            "https://user@github.com/Roskud/Browser-velocity/releases/tag/v0.4.7",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(!is_allowed_download_url(bad), "{bad}");
+        }
+
+        let json = br#"{
+            "tag_name": "v99.0.0",
+            "html_url": "https://evil.example/releases/v99.0.0",
+            "assets": [
+                { "name": "VelocityBrowser-99.0.0-setup.exe", "size": 100,
+                  "browser_download_url": "https://evil.example/VelocityBrowser-99.0.0-setup.exe" },
+                { "name": "SHA256SUMS.txt", "size": 64,
+                  "browser_download_url": "https://release-assets.githubusercontent.com/SHA256SUMS.txt" }
+            ]
+        }"#;
+        let release = parse_latest(json).unwrap();
+        assert!(release.html_url.is_empty());
+        assert!(release.installer.is_none());
+        assert_eq!(release.sums.unwrap().name, "SHA256SUMS.txt");
     }
 }

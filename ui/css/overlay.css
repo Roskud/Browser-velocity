@@ -26,9 +26,7 @@ body.overlay {
 }
 html[data-surfaces="on"] .popup {
   box-shadow: var(--rim);
-  background: linear-gradient(160deg, var(--menu-glint), transparent 68px),
-    color-mix(in srgb, var(--menu-surface) 94%, transparent);
-  backdrop-filter: blur(20px);
+  background: linear-gradient(160deg, var(--menu-glint), transparent 68px), var(--menu-surface);
 }
 .popup-scroll {
   overflow-y: auto;
@@ -108,7 +106,7 @@ html[data-surfaces="on"] .popup {
 }
 .menu-item:focus-visible .icon,
 .menu-item.selected .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .menu-item:disabled {
   color: var(--text-3);
@@ -126,7 +124,7 @@ html[data-surfaces="on"] .popup {
 }
 .menu-item.danger:focus-visible .icon { color: var(--danger); }
 .menu-item .check-mark {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .main-menu .menu-item .hint {
   flex: none;
@@ -392,10 +390,10 @@ html[data-surfaces="on"] .popup {
   background: var(--accent-soft);
 }
 .suggestion.selected .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .suggestion.selected .kind {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* ---- Bubbles ------------------------------------------------------------ */
@@ -436,7 +434,7 @@ html[data-surfaces="on"] .popup {
   font-weight: 600;
 }
 .bubble-title .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .bubble-title.warn .icon {
   color: var(--warn);
@@ -625,7 +623,7 @@ html[data-surfaces="on"] .popup {
   align-items: center;
   gap: 5px;
   margin-top: 3px;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: var(--font-size-xs);
   font-weight: 600;
 }
@@ -829,7 +827,7 @@ html[data-animations="off"] .dl-bar.indeterminate > span {
 /* Pinned: a filled pin in the accent colour, as in other browsers. */
 .ext-row > .ext-pin-toggle.active {
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ext-pin-toggle.active .icon {
   fill: currentColor;
@@ -840,7 +838,7 @@ html[data-animations="off"] .dl-bar.indeterminate > span {
   color: var(--text-1);
 }
 .ext-row > .ext-pin-toggle.active:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 /* The other actions of one extension, or the question before removing it,
  * under its row and in line with its name (the row's padding, icon and
@@ -916,7 +914,7 @@ html[data-animations="off"] .dl-bar.indeterminate > span {
   width: 14px;
   height: 14px;
   margin-top: 1px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ext-note.warn {
   background: var(--warn-soft);
@@ -1069,7 +1067,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   flex: none;
 }
 .tab-card-fact.accent .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .tab-card-fact.warn .icon {
   color: var(--warn);
@@ -1107,7 +1105,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   align-items: center;
   justify-content: center;
   width: 18px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .peek-text {
   display: flex;
@@ -1185,7 +1183,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   font-weight: 600;
 }
 .sel-eq {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .sel-sep {
   width: 1px;
@@ -1301,7 +1299,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   padding: 0;
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--accent-text);
   font: inherit;
   cursor: pointer;
 }
@@ -1338,7 +1336,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   padding: 0;
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--accent-text);
   font: inherit;
   cursor: pointer;
 }
@@ -1352,7 +1350,7 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
 .sel-chip.sel-open .icon {
   width: 14px;
   height: 14px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .notes-head .notes-copy-all {
   margin-left: auto;

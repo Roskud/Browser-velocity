@@ -340,6 +340,26 @@ class ReleaseGates(unittest.TestCase):
         self.report("Chromium (CEF)", ok=False)
         self.assert_refused("self-test did not pass")
 
+    def test_licenses_asset_matches_update_manifest_bytes(self):
+        import hashlib
+        crlf_notices = b"Third-party notice line 1\r\nThird-party notice line 2\r\n"
+        zip_path = self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name in RUNTIME:
+                data = crlf_notices if name == "LICENSES-THIRD-PARTY.txt" else b"runtime fixture"
+                archive.writestr(name, data)
+            archive.writestr("velocity.exe", b"the tested executable")
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected_sha = hashlib.sha256(crlf_notices).hexdigest()
+        self.assertEqual((self.out / "LICENSES-THIRD-PARTY.txt").read_bytes(), crlf_notices)
+        manifest = json.loads((self.out / "update-manifest.json").read_text(encoding="utf-8"))
+        entry = next(f for f in manifest["files"] if f["path"] == "LICENSES-THIRD-PARTY.txt")
+        self.assertEqual(entry["size"], len(crlf_notices))
+        self.assertEqual(entry["sha256"], expected_sha)
+        sums = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        self.assertIn(f"{expected_sha}  LICENSES-THIRD-PARTY.txt", sums)
+
 
 if __name__ == "__main__":
     unittest.main()

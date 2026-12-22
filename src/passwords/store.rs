@@ -233,34 +233,73 @@ pub fn update(
     Ok(())
 }
 
-/// Deletes one entry, and has the vault forget its password first. Returns
-/// false if there was no such entry.
+/// Deletes one entry, and has the vault forget its password only after the
+/// database deletion succeeds. Returns false if there was no such entry.
 pub fn delete(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<bool> {
-    let blob: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT secret FROM saved_passwords WHERE id = ?1")?
-        .query_row([id], |row| row.get(0))
-        .optional()?;
-    let Some(blob) = blob else {
-        return Ok(false);
-    };
-    vault.forget(&blob);
-    let removed = conn
-        .prepare_cached("DELETE FROM saved_passwords WHERE id = ?1")?
-        .execute([id])?;
-    Ok(removed > 0)
+    conn.execute_batch("SAVEPOINT password_delete")?;
+    let outcome = (|| -> Result<Option<Vec<u8>>> {
+        let blob: Option<Vec<u8>> = conn
+            .prepare_cached("SELECT secret FROM saved_passwords WHERE id = ?1")?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        let Some(blob) = blob else {
+            return Ok(None);
+        };
+        let removed = conn
+            .prepare_cached("DELETE FROM saved_passwords WHERE id = ?1")?
+            .execute([id])?;
+        Ok((removed > 0).then_some(blob))
+    })();
+    match outcome {
+        Ok(removed_blob) => {
+            if let Err(err) = conn.execute_batch("RELEASE password_delete") {
+                let _ = conn.execute_batch("ROLLBACK TO password_delete; RELEASE password_delete");
+                return Err(err.into());
+            }
+            if let Some(blob) = removed_blob {
+                vault.forget(&blob);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK TO password_delete; RELEASE password_delete");
+            Err(err)
+        }
+    }
 }
 
-/// Deletes every entry, and has the vault forget their passwords first;
-/// returns how many there were.
+/// Deletes every entry, and has the vault forget their passwords only after
+/// the database deletion succeeds; returns how many there were.
 pub fn delete_all(conn: &Connection, vault: &dyn SecretVault) -> Result<usize> {
-    let blobs: Vec<Vec<u8>> = conn
-        .prepare_cached("SELECT secret FROM saved_passwords ORDER BY id")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for blob in &blobs {
-        vault.forget(blob);
+    conn.execute_batch("SAVEPOINT password_delete_all")?;
+    let outcome = (|| -> Result<(Vec<Vec<u8>>, usize)> {
+        let blobs: Vec<Vec<u8>> = conn
+            .prepare_cached("SELECT secret FROM saved_passwords ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let removed = conn.execute("DELETE FROM saved_passwords", [])?;
+        Ok((blobs, removed))
+    })();
+    match outcome {
+        Ok((blobs, removed)) => {
+            if let Err(err) = conn.execute_batch("RELEASE password_delete_all") {
+                let _ = conn
+                    .execute_batch("ROLLBACK TO password_delete_all; RELEASE password_delete_all");
+                return Err(err.into());
+            }
+            for blob in &blobs {
+                vault.forget(blob);
+            }
+            Ok(removed)
+        }
+        Err(err) => {
+            let _ = conn
+                .execute_batch("ROLLBACK TO password_delete_all; RELEASE password_delete_all");
+            Err(err)
+        }
     }
-    Ok(conn.execute("DELETE FROM saved_passwords", [])?)
 }
 
 /// The vault could not give a password back: it was saved by another run of
@@ -638,5 +677,27 @@ mod tests {
         let err = reveal(&conn, &OsRefuses, id).unwrap_err();
         assert!(matches!(err, Error::Unreadable), "{err:?}");
         assert_eq!(err.code(), "password_unreadable");
+    }
+
+    #[test]
+    fn failed_delete_and_delete_all_do_not_forget_vault_blobs() {
+        let conn = db();
+        let vault = Forgets::default();
+        add_if_new(&conn, &vault, "https://a.example", "u", &Secret::new("keep")).unwrap();
+        let id = list(&conn).unwrap()[0].id;
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_pw_delete BEFORE DELETE ON saved_passwords
+             BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;",
+        )
+        .unwrap();
+
+        assert!(delete(&conn, &vault, id).is_err());
+        assert!(delete_all(&conn, &vault).is_err());
+        assert!(vault.forgotten.lock().unwrap().is_empty());
+        assert_eq!(reveal(&conn, &vault, id).unwrap().expose(), "keep");
+
+        conn.execute_batch("DROP TRIGGER fail_pw_delete").unwrap();
+        assert!(delete(&conn, &vault, id).unwrap());
+        assert_eq!(vault.forgotten.lock().unwrap().len(), 1);
     }
 }

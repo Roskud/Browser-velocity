@@ -89,7 +89,7 @@ function show(field, x, y) {
       type: "button",
       text: t(`edit.${name}`),
       disabled,
-      attrs: { "data-edit": name },
+      attrs: { role: "menuitem", "data-edit": name },
       // The field keeps the focus and its selection while the menu is used.
       onmousedown: (event) => event.preventDefault(),
       onclick: () => {

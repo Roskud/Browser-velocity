@@ -171,6 +171,21 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_with_fault(io, scheme, authority, service, header, None).await
+}
+
+/// Like [`connect`], also reporting pre-response HTTP/2 failures via `on_fault`.
+pub async fn connect_with_fault<IO>(
+    io: IO,
+    scheme: &str,
+    authority: &str,
+    service: &str,
+    header: Vec<u8>,
+    on_fault: Option<h2link::FaultHook>,
+) -> Result<BoxIo, ConnectError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("{scheme}://{authority}/{service}/{STREAM}"))
@@ -186,7 +201,7 @@ where
                 format!("the gRPC request could not be made: {err}"),
             )
         })?;
-    h2link::connect(io, request, Framing::Grpc, header).await
+    h2link::connect_with_fault(io, request, Framing::Grpc, header, on_fault).await
 }
 
 #[cfg(test)]

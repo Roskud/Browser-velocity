@@ -300,6 +300,11 @@ impl Frames {
             }
             short => (u64::from(short), 2),
         };
+        // RFC 6455 section 5.5: control frames (opcode >= 0x8) must have
+        // payload length <= 125 bytes.
+        if (opcode & 0x08) != 0 && length > 125 {
+            return Err(TooLarge);
+        }
         if length > MAX_MESSAGE {
             return Err(TooLarge);
         }
@@ -480,6 +485,14 @@ mod tests {
         head.extend_from_slice(&(MAX_MESSAGE + 1).to_be_bytes());
         big.push(&head);
         assert_eq!(big.next_frame(), Err(TooLarge));
+        // RFC 6455: control frames (Ping/Pong/Close) cannot exceed 125 bytes.
+        for opcode in [0x88u8, 0x89u8, 0x8au8] {
+            let mut big_ctrl = Frames::default();
+            let mut head = vec![opcode, 126];
+            head.extend_from_slice(&126u16.to_be_bytes());
+            big_ctrl.push(&head);
+            assert_eq!(big_ctrl.next_frame(), Err(TooLarge));
+        }
     }
 
     #[tokio::test]

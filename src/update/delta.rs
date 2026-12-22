@@ -40,6 +40,9 @@ const PENDING_FILE: &str = "pending.json";
 /// Left behind when putting an update in place failed: the next update of
 /// that version is made with the installer instead.
 pub const FAILED_MARKER: &str = ".velocity-update-failed";
+/// Write-ahead journal recording file swaps so an interrupted apply can be
+/// rolled back cleanly on the next startup.
+const JOURNAL_FILE: &str = ".velocity-update-journal.json";
 
 /// The most files a manifest may list.
 const MAX_FILES: usize = 512;
@@ -334,6 +337,151 @@ pub struct Pending {
     pub files: Vec<FileEntry>,
 }
 
+/// Writes `bytes` to a sibling temp file, `sync_all`s it, and renames it into
+/// place so a crash never leaves a truncated metadata file.
+fn write_synced_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let written = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Writes `bytes` to `path` and flushes to stable storage.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
+}
+
+/// One step recorded in the on-disk apply journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum JournalStep {
+    MovedAside { from: String, to: String },
+    Placed { path: String },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ApplyJournal {
+    steps: Vec<JournalStep>,
+}
+
+fn safe_relative_in_dir(path: &str) -> bool {
+    if path.is_empty() || path.len() > 240 || path.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.len() <= 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        })
+}
+
+fn relative_slash(dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(dir).ok()?;
+    let mut out = String::new();
+    for (idx, comp) in rel.components().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        let s = comp.as_os_str().to_str()?;
+        out.push_str(s);
+    }
+    Some(out)
+}
+
+/// Rolls back an interrupted delta apply if a journal file was left behind.
+/// Safe to call repeatedly: missing targets or already-restored files are skipped.
+pub fn recover_interrupted(dir: &Path) -> bool {
+    let journal_path = dir.join(JOURNAL_FILE);
+    let Ok(bytes) = fs::read(&journal_path) else {
+        return false;
+    };
+    let mut rolled_back_cleanly = true;
+    if let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) {
+        for step in journal.steps.into_iter().rev() {
+            match step {
+                JournalStep::Placed { path } if safe_relative_in_dir(&path) => {
+                    let full = local_path(dir, &path);
+                    if let Err(err) = fs::remove_file(&full) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            rolled_back_cleanly = false;
+                        }
+                    }
+                }
+                JournalStep::MovedAside { from, to }
+                    if safe_relative_in_dir(&from) && safe_relative_in_dir(&to) =>
+                {
+                    let from_path = local_path(dir, &from);
+                    let to_path = local_path(dir, &to);
+                    if to_path.exists() && !from_path.exists() {
+                        if let Err(err) = fs::rename(&to_path, &from_path) {
+                            if err.kind() != io::ErrorKind::NotFound {
+                                rolled_back_cleanly = false;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if rolled_back_cleanly {
+        let _ = fs::remove_file(&journal_path);
+    }
+    true
+}
+
+/// Removes the staging directory if present (best effort).
+pub fn discard_staging(dir: &Path) {
+    let staging = dir.join(STAGING_DIR);
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+}
+
+/// Whether `err` looks like a transient file-lock / sharing violation (e.g.
+/// an exiting browser process still holding a DLL) rather than a corrupt update.
+pub fn is_transient_lock_error(err: &DeltaError) -> bool {
+    let DeltaError::Io(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("os error 32")
+        || lower.contains("os error 33")
+        || lower.contains("os error 5")
+        || lower.contains("sharing violation")
+        || lower.contains("lock violation")
+        || lower.contains("being used by another process")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+}
+
 /// Writes the fetched files into `dir`'s staging folder, with the list of
 /// them, ready for [`apply_pending`]. Anything staged before is replaced.
 pub fn stage(
@@ -358,7 +506,7 @@ pub fn stage(
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&path, bytes)?;
+            write_synced(&path, bytes)?;
             // What is on disk, not what was meant to be.
             if file_sha256(&path)? != entry.sha256 {
                 return Err(DeltaError::Mismatch(entry.path.clone()));
@@ -370,7 +518,7 @@ pub fn stage(
         };
         let json =
             serde_json::to_vec_pretty(&pending).map_err(|err| DeltaError::Io(err.to_string()))?;
-        fs::write(staging.join(PENDING_FILE), json)?;
+        write_synced_atomic(&staging.join(PENDING_FILE), &json)?;
         Ok(())
     })();
     if let Err(err) = written {
@@ -441,6 +589,7 @@ fn undo(done: Vec<Done>) {
 /// fails, all of them are undone and the error returned. The staging folder
 /// is removed either way. Returns the version put in place.
 pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
+    let _ = recover_interrupted(dir);
     let staging = dir.join(STAGING_DIR);
     let Some(pending) = pending(dir) else {
         if staging.exists() {
@@ -453,6 +602,12 @@ pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
     result.map(|()| Some(pending.version))
 }
 
+fn persist_journal(journal_path: &Path, journal: &ApplyJournal) -> io::Result<()> {
+    let json = serde_json::to_vec(journal)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    write_synced_atomic(journal_path, &json)
+}
+
 fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), DeltaError> {
     // Everything is checked before anything is touched.
     for file in &pending.files {
@@ -462,6 +617,8 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             return Err(DeltaError::Mismatch(file.path.clone()));
         }
     }
+    let journal_path = dir.join(JOURNAL_FILE);
+    let mut journal = ApplyJournal::default();
     let mut done = Vec::new();
     for file in &pending.files {
         let staged = local_path(&staging.join("files"), &file.path);
@@ -472,40 +629,63 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             }
             if target.exists() {
                 let aside = free_old_name(&target);
-                fs::rename(&target, &aside)?;
+                if let (Some(from_rel), Some(to_rel)) =
+                    (relative_slash(dir, &target), relative_slash(dir, &aside))
+                {
+                    journal.steps.push(JournalStep::MovedAside {
+                        from: from_rel,
+                        to: to_rel,
+                    });
+                    persist_journal(&journal_path, &journal)?;
+                }
+                if let Err(err) = fs::rename(&target, &aside) {
+                    // Rename never happened: drop the unapplied intent before undo.
+                    journal.steps.pop();
+                    return Err(err);
+                }
                 done.push(Done::MovedAside(target.clone(), aside));
             }
             fs::rename(&staged, &target)?;
             done.push(Done::Placed(target.clone()));
+            if let Some(path_rel) = relative_slash(dir, &target) {
+                journal.steps.push(JournalStep::Placed { path: path_rel });
+                persist_journal(&journal_path, &journal)?;
+            }
             Ok(())
         })();
         if let Err(err) = step {
             undo(done);
+            let _ = fs::remove_file(&journal_path);
             return Err(DeltaError::Io(format!("{}: {err}", file.path)));
         }
     }
+    let _ = fs::remove_file(&journal_path);
     Ok(())
 }
 
-/// Removes what earlier updates left: old files renamed aside (those still
-/// in use stay for another time) and a staging folder never completed.
+/// Removes what earlier updates left: rolls back any interrupted journal,
+/// removes old files renamed aside (up to depth 3, matching [`safe_path`]),
+/// and drops an incomplete staging folder while leaving a valid pending update
+/// untouched.
 pub fn cleanup(dir: &Path) {
-    let mut folders = vec![dir.to_path_buf()];
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && !entry.file_name().to_string_lossy().starts_with('.')
-            {
-                folders.push(entry.path());
-            }
-        }
+    let _ = recover_interrupted(dir);
+    let staging = dir.join(STAGING_DIR);
+    if staging.exists() && pending(dir).is_none() {
+        let _ = fs::remove_dir_all(&staging);
     }
-    for folder in folders {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((folder, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(OLD_SUFFIX) {
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if depth < 3 && !lossy.starts_with('.') {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if lossy.ends_with(OLD_SUFFIX) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -802,5 +982,83 @@ mod tests {
             unpack_entry(&item, &header, &want),
             Err(DeltaError::Archive(_))
         ));
+    }
+
+    #[test]
+    fn recover_interrupted_rolls_back_moved_and_placed_files() {
+        let dir = TempDir::new("journal-recover");
+        let exe_aside = dir.0.join(format!("{}{OLD_SUFFIX}", exe_name()));
+        let new_extra = dir.0.join("locales/uk.pak");
+        fs::create_dir_all(new_extra.parent().unwrap()).unwrap();
+        fs::write(&exe_aside, b"original exe").unwrap();
+        fs::write(&new_extra, b"partial new pak").unwrap();
+
+        let journal = ApplyJournal {
+            steps: vec![
+                JournalStep::MovedAside {
+                    from: exe_name().into(),
+                    to: format!("{}{OLD_SUFFIX}", exe_name()),
+                },
+                JournalStep::Placed {
+                    path: "locales/uk.pak".into(),
+                },
+            ],
+        };
+        write_synced_atomic(
+            &dir.0.join(JOURNAL_FILE),
+            &serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        assert!(recover_interrupted(&dir.0));
+        assert_eq!(fs::read(dir.0.join(exe_name())).unwrap(), b"original exe");
+        assert!(!exe_aside.exists());
+        assert!(!new_extra.exists());
+        assert!(!dir.0.join(JOURNAL_FILE).exists());
+        assert!(!recover_interrupted(&dir.0));
+    }
+
+    #[test]
+    fn cleanup_removes_deep_old_files_and_incomplete_staging_only() {
+        let dir = TempDir::new("cleanup-deep");
+        let deep = dir.0.join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        let old_deep = deep.join(format!("x.dll{OLD_SUFFIX}"));
+        fs::write(&old_deep, b"old").unwrap();
+
+        // Incomplete staging folder (no pending.json) is removed.
+        let staging = dir.0.join(STAGING_DIR);
+        fs::create_dir_all(staging.join("files")).unwrap();
+        fs::write(staging.join("pending.json.tmp"), b"{partial").unwrap();
+        cleanup(&dir.0);
+        assert!(!old_deep.exists());
+        assert!(!staging.exists());
+
+        // Valid staged pending update is preserved.
+        stage(
+            &dir.0,
+            "9.9.9",
+            &[(entry(exe_name(), b"new exe"), b"new exe".to_vec())],
+        )
+        .unwrap();
+        assert!(!staging.join("pending.json.tmp").exists());
+        cleanup(&dir.0);
+        assert!(pending(&dir.0).is_some());
+    }
+
+    #[test]
+    fn transient_lock_error_detection_matches_sharing_and_access_errors() {
+        assert!(is_transient_lock_error(&DeltaError::Io(
+            "velocity.exe: The process cannot access the file (os error 32)".into()
+        )));
+        assert!(is_transient_lock_error(&DeltaError::Io(
+            "libcef.dll: permission denied".into()
+        )));
+        assert!(!is_transient_lock_error(&DeltaError::Mismatch(
+            "velocity.exe".into()
+        )));
+        assert!(!is_transient_lock_error(&DeltaError::Io(
+            "velocity.exe: no space left on device".into()
+        )));
     }
 }

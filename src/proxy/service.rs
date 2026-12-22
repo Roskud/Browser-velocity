@@ -185,9 +185,35 @@ struct Shared {
     checks: tokio::sync::Semaphore,
     /// Proxies to verify right away (a failover just moved onto them).
     verify: Mutex<Option<mpsc::UnboundedSender<i64>>>,
+    /// Proxies with a background probe already in flight (deduplicates bursts).
+    in_flight: Mutex<HashSet<i64>>,
+}
+
+struct InFlightGuard {
+    shared: Arc<Shared>,
+    id: i64,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.shared.in_flight.lock() {
+            set.remove(&self.id);
+        }
+    }
 }
 
 impl Shared {
+    fn try_begin_probe(self: &Arc<Self>, id: i64) -> Option<InFlightGuard> {
+        let mut set = self.in_flight.lock().ok()?;
+        if set.insert(id) {
+            Some(InFlightGuard {
+                shared: self.clone(),
+                id,
+            })
+        } else {
+            None
+        }
+    }
     fn notify(&self, event: ProxyEvent) {
         let notifier = self.notifier.read().ok().and_then(|slot| slot.clone());
         if let Some(notifier) = notifier {
@@ -203,6 +229,9 @@ impl Shared {
     /// Checks one proxy, records the result everywhere it matters and
     /// reports it.
     async fn check_proxy(self: Arc<Self>, id: i64) {
+        let Some(_in_flight) = self.try_begin_probe(id) else {
+            return;
+        };
         let upstream = self
             .upstreams
             .read()
@@ -276,14 +305,29 @@ async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut fired_minute: Option<u32> = None;
+    let mut next_tick = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
-        tokio::select! {
-            _ = tick.tick() => {}
+        let run_tick = tokio::select! {
+            _ = tick.tick() => true,
             Some(id) = verify.recv() => {
-                tokio::spawn(shared.clone().check_proxy(id));
-                continue;
+                // Drain queued demand checks together without starving the 1s tick.
+                let mut batch = vec![id];
+                while batch.len() < PARALLEL_CHECKS {
+                    match verify.try_recv() {
+                        Ok(more) => batch.push(more),
+                        Err(_) => break,
+                    }
+                }
+                for proxy_id in batch {
+                    tokio::spawn(shared.clone().check_proxy(proxy_id));
+                }
+                tokio::time::Instant::now() >= next_tick
             }
+        };
+        if !run_tick {
+            continue;
         }
+        next_tick = tokio::time::Instant::now() + Duration::from_secs(1);
         let (mode, rotation) = shared
             .rotation
             .read()
@@ -386,6 +430,7 @@ impl ProxyService {
             last_down: Mutex::new(None),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             verify: Mutex::new(None),
+            in_flight: Mutex::new(HashSet::new()),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         shared.router.set_listener(Arc::new(move |event| {
@@ -536,6 +581,20 @@ impl ProxyService {
         if let Ok(mut upstreams) = self.shared.upstreams.write() {
             *upstreams = data.upstreams;
         }
+        // Close cached Hysteria 2 QUIC sessions for deleted/disabled/rotated keys.
+        let active_hy2: Vec<_> = self
+            .shared
+            .upstreams
+            .read()
+            .map(|upstreams| {
+                upstreams
+                    .iter()
+                    .filter(|(id, _)| self.is_enabled(**id))
+                    .filter_map(|(_, u)| u.hysteria2.as_deref().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        super::hysteria2::client::evict_unused(&active_hy2);
         self.checking
             .retain(|id| self.profiles.iter().any(|p| p.id == *id));
         self.apply_settings(settings);

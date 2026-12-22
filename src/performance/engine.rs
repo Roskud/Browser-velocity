@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 
-use super::{process_usage, ProcessUsage};
+use super::ProcessUsage;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct EngineProcess {
@@ -238,9 +238,9 @@ fn kind_from_command_line(line: &str) -> &'static str {
     let value = |name: &str| {
         line.split_whitespace()
             .find_map(|token| token.trim_matches('"').strip_prefix(name))
-            .map(|value| value.trim_matches('"').to_string())
+            .map(|value| value.trim_matches('"'))
     };
-    match value("--type=").as_deref() {
+    match value("--type=") {
         None => "browser",
         Some("renderer") if line.contains("--extension-process") => "extension",
         Some("renderer") => "renderer",
@@ -254,22 +254,18 @@ fn kind_from_command_line(line: &str) -> &'static str {
     }
 }
 
-/// The command line of process `pid`, if this process may read it.
+/// The command line of an already-opened process, if this process may read it.
 #[cfg(windows)]
-fn command_line_of(pid: u32) -> Option<String> {
+fn command_line_with_handle(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
     use windows::{
         Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS},
-        Win32::{
-            Foundation::{CloseHandle, UNICODE_STRING},
-            System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-        },
+        Win32::Foundation::UNICODE_STRING,
     };
     // ProcessCommandLineInformation (Windows 8.1 and later).
     const COMMAND_LINE: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
-    // SAFETY: a handle opened here and closed below; the buffer is as large
-    // as Windows asked for, and the string it returns points into it.
+    // SAFETY: `process` is an open handle owned by the caller; the buffer is
+    // as large as Windows asked for, and the string it returns points into it.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut needed = 0u32;
         let _ =
             NtQueryInformationProcess(process, COMMAND_LINE, std::ptr::null_mut(), 0, &mut needed);
@@ -293,14 +289,34 @@ fn command_line_of(pid: u32) -> Option<String> {
                 }
             }
         }
-        let _ = CloseHandle(process);
         line
     }
 }
 
+/// Reads optional role (from command line) and resource usage using one handle.
+#[cfg(windows)]
+fn inspect_process(pid: u32, need_kind: bool) -> Option<(&'static str, ProcessUsage)> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: the handle is opened, used and closed within this function.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let kind = if need_kind {
+            command_line_with_handle(handle).map(|line| kind_from_command_line(&line))
+        } else {
+            None
+        };
+        let usage = super::process_usage_with_handle(handle, pid);
+        let _ = CloseHandle(handle);
+        usage.map(|usage| (kind.unwrap_or(""), usage))
+    }
+}
+
 #[cfg(not(windows))]
-fn command_line_of(_pid: u32) -> Option<String> {
-    None
+fn inspect_process(pid: u32, _need_kind: bool) -> Option<(&'static str, ProcessUsage)> {
+    super::process_usage(pid).map(|usage| ("", usage))
 }
 
 // Keep OS enumeration order within each level, including ties on memory.
@@ -337,15 +353,14 @@ pub fn engine_processes_with(kinds: &[(u32, String)]) -> Vec<EngineProcess> {
     let mut processes: Vec<EngineProcess> = descendants(&table, std::process::id())
         .into_iter()
         .filter_map(|(pid, name)| {
-            let kind = roles
-                .get(&pid)
-                .copied()
-                .cloned()
-                .or_else(|| {
-                    command_line_of(pid).map(|line| kind_from_command_line(&line).to_string())
-                })
-                .unwrap_or_else(|| kind_from_name(name).to_string());
-            process_usage(pid).map(|usage| EngineProcess {
+            let reported = roles.get(&pid).copied();
+            let (probed_kind, usage) = inspect_process(pid, reported.is_none())?;
+            let kind = match reported {
+                Some(kind) => kind.clone(),
+                None if !probed_kind.is_empty() => probed_kind.to_string(),
+                None => kind_from_name(name).to_string(),
+            };
+            Some(EngineProcess {
                 pid,
                 name: name.to_owned(),
                 kind,

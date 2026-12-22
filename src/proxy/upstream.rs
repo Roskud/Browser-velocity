@@ -729,6 +729,7 @@ async fn socks5_connect<S>(
     stream: &mut S,
     upstream: &Upstream,
     target: &Target,
+    stage: &std::sync::atomic::AtomicBool,
 ) -> Result<(), ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -837,6 +838,8 @@ where
     }
     request.extend_from_slice(&target.port.to_be_bytes());
     stream.write_all(&request).await.map_err(io_error)?;
+    // From here on, the proxy is connecting to the target on our behalf.
+    stage.store(true, std::sync::atomic::Ordering::Release);
 
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await.map_err(io_error)?;
@@ -940,6 +943,18 @@ pub async fn open_tunnel(
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<(BoxIo, Timings), ConnectError> {
+    open_tunnel_with_fault(upstream, target, tls, options, None).await
+}
+
+/// Like [`open_tunnel`], forwarding asynchronous pre-response transport
+/// faults (e.g. gRPC/XHTTP non-200 status or header timeout) via `on_fault`.
+pub async fn open_tunnel_with_fault(
+    upstream: Option<&Upstream>,
+    target: &Target,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+    on_fault: Option<super::vless::h2link::FaultHook>,
+) -> Result<(BoxIo, Timings), ConnectError> {
     let started = Instant::now();
     let Some(upstream) = upstream else {
         let tcp = connect_tcp(
@@ -965,7 +980,7 @@ pub async fn open_tunnel(
                 "the VPN key of this profile is not available",
             ));
         };
-        return super::vless::connect(config, target, tls, options).await;
+        return super::vless::conn::connect_with_fault(config, target, tls, options, on_fault).await;
     }
     if upstream.kind == ProxyKind::Hysteria2 {
         let Some(config) = &upstream.hysteria2 else {
@@ -977,6 +992,9 @@ pub async fn open_tunnel(
         return super::hysteria2::connect(config, target, tls, options).await;
     }
     let (mut stream, connect) = reach_proxy(upstream, tls, options).await?;
+    // `false` while waiting on the proxy itself (HTTP CONNECT header or
+    // SOCKS5 greeting/auth); `true` only once SOCKS5 has sent the target.
+    let target_phase = std::sync::atomic::AtomicBool::new(false);
     let negotiate = async {
         match upstream.kind {
             ProxyKind::Http | ProxyKind::Https => {
@@ -984,7 +1002,7 @@ pub async fn open_tunnel(
                 Ok::<BoxIo, ConnectError>(Box::new(tunneled))
             }
             ProxyKind::Socks5 => {
-                socks5_connect(&mut stream, upstream, target).await?;
+                socks5_connect(&mut stream, upstream, target, &target_phase).await?;
                 Ok(stream)
             }
             // The two VPN keys are connected to above, before any proxy is
@@ -998,10 +1016,14 @@ pub async fn open_tunnel(
     let stream = tokio::time::timeout(options.handshake_timeout, negotiate)
         .await
         .map_err(|_| {
-            // The proxy accepted the connection but did not finish the
-            // exchange. Most proxies answer only after reaching the site,
-            // so this usually means the site is slow or unreachable.
-            ConnectError::target(FailureKind::Timeout, "no answer through the proxy in time")
+            if target_phase.load(std::sync::atomic::Ordering::Acquire) {
+                ConnectError::target(FailureKind::Timeout, "no answer through the proxy in time")
+            } else {
+                ConnectError::proxy(
+                    FailureKind::Timeout,
+                    "the proxy did not answer the handshake in time",
+                )
+            }
         })??;
     Ok((
         stream,
@@ -1366,6 +1388,8 @@ mod tests {
             .err()
             .unwrap();
             assert_eq!(err.kind, FailureKind::Timeout, "{kind:?}");
+            assert_eq!(err.stage, Stage::Proxy, "{kind:?}");
+            assert!(err.is_proxy_fault(), "{kind:?}");
             assert!(started.elapsed() < Duration::from_secs(3));
         }
     }
@@ -1639,7 +1663,11 @@ mod tests {
                 .await
                 .unwrap();
         });
-        socks5_connect(&mut client, &up, &target).await.unwrap();
+        let target_phase = std::sync::atomic::AtomicBool::new(false);
+        socks5_connect(&mut client, &up, &target, &target_phase)
+            .await
+            .unwrap();
+        assert!(target_phase.load(std::sync::atomic::Ordering::Acquire));
         peer.await.unwrap();
     }
 }

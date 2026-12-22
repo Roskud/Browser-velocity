@@ -214,6 +214,7 @@ def main() -> None:
 
     # Never publish a CEF executable without its runtime, or a ZIP
     # carrying a different executable from the tested and signed one.
+    licenses_bytes = b""
     try:
         with zipfile.ZipFile(dist / portable) as archive:
             required = {"velocity.exe", "libcef.dll", "chrome_elf.dll", "resources.pak",
@@ -235,13 +236,16 @@ def main() -> None:
                 fail(f"the CEF portable ZIP contains a damaged file: {damaged}")
             if archive.read("velocity.exe") != (dist / "velocity.exe").read_bytes():
                 fail("the portable CEF executable differs from the tested build")
+            licenses_bytes = archive.read("LICENSES-THIRD-PARTY.txt")
     except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, zlib.error) as error:
         fail(f"the CEF portable ZIP could not be verified: {error}")
 
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(dist / setup, out / setup)
     shutil.copyfile(dist / portable, out / portable)
-    shutil.copyfile(root / "THIRD-PARTY-NOTICES.md", out / "LICENSES-THIRD-PARTY.txt")
+    # Use the exact bytes packaged inside the verified portable ZIP so the
+    # standalone asset, SHA256SUMS.txt, and update-manifest.json agree.
+    (out / "LICENSES-THIRD-PARTY.txt").write_bytes(licenses_bytes)
 
     names = [setup, portable, "LICENSES-THIRD-PARTY.txt"]
     manifest = update_manifest(version, out / portable)

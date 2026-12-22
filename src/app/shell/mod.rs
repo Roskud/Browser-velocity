@@ -157,6 +157,10 @@ pub struct App {
     waker: Option<waker::Waker>,
     /// Session of the previous run, offered for restore after a crash.
     previous_session: Option<Session>,
+    /// Closed tabs loaded at startup while no normal window exists yet (for
+    /// example after a `--private` launch), preserved until a normal window
+    /// opens so private-only runs never overwrite SQLite `closed_tabs` with `[]`.
+    pending_closed_tabs: Vec<crate::tabs::ClosedTab>,
     /// The previous run did not end as it should: an error report is
     /// offered once the browser has started (see `offer_crash_report`).
     previous_run_unclean: bool,
@@ -211,6 +215,7 @@ impl App {
             waker: None,
             previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
             previous_session,
+            pending_closed_tabs: Vec::new(),
             self_test: None,
             #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
             recovery_probe: None,
@@ -276,8 +281,14 @@ impl App {
         target: &EventLoopWindowTarget<UserEvent>,
         options: WindowOptions<'_>,
     ) -> Option<WindowId> {
+        let is_private = options.private;
         match BrowserWindow::open(&mut self.core, target, options) {
-            Ok(window) => {
+            Ok(mut window) => {
+                if !is_private && !self.pending_closed_tabs.is_empty() {
+                    for tab in std::mem::take(&mut self.pending_closed_tabs) {
+                        window.strip.push_closed(tab);
+                    }
+                }
                 let id = window.id();
                 self.windows.insert(id, window);
                 self.touch_focus(id);
@@ -408,10 +419,28 @@ impl App {
     }
 
     /// Keeps the list of windows a tab's menu offers to move it to: while
-    /// there is only one window, none.
+    /// there is only one window, none. Checks existing entries in place first
+    /// so steady-state `pump()` turns allocate and sort nothing.
     fn list_windows(&mut self) {
         if self.windows.len() < 2 {
-            self.core.window_list.clear();
+            if !self.core.window_list.is_empty() {
+                self.core.window_list.clear();
+            }
+            return;
+        }
+        let open_count = self.windows.values().filter(|win| !win.closing).count();
+        let unchanged = self.core.window_list.len() == open_count
+            && self.core.window_list.iter().all(|entry| {
+                self.windows.get(&entry.id).is_some_and(|win| {
+                    !win.closing
+                        && win.serial == entry.serial
+                        && win.private == entry.private
+                        && win.strip.len() == entry.tabs
+                        && entry.title.as_str()
+                            == win.strip.active().map_or("", |tab| tab.title.as_str())
+                })
+            });
+        if unchanged {
             return;
         }
         let list = &mut self.core.window_list;
@@ -668,12 +697,10 @@ impl App {
         }
         if opened.is_empty() {
             tracing::error!("no window could be opened; exiting");
-            // Through the same orderly shutdown every other exit route
-            // uses (session save, clear-on-exit, the proxy service's own
-            // shutdown, both databases closed) rather than just setting
-            // the code directly and skipping all of it - begin_exit is
-            // itself safe to call with no windows open.
-            self.begin_exit(4);
+            // Do not overwrite the stored session or run clear_on_exit when
+            // startup could not open a single window (for example a transient
+            // OS/CEF failure), so recovery state and user data stay intact.
+            self.begin_exit_inner(4, false);
         }
     }
 
@@ -752,15 +779,15 @@ impl App {
         // of a stall (the commands name themselves in `handlers`).
         match &event {
             UserEvent::View { event, .. } => {
-                watchdog::note(&format!("a view event: {}", watchdog::variant_of(event)))
+                watchdog::note_static(watchdog::view_event_label(event))
             }
-            UserEvent::Reply { .. } => watchdog::note("an answer to a page"),
-            UserEvent::Task(_) => watchdog::note("work finished in the background"),
-            UserEvent::Instance(_) => watchdog::note("a later launch of the browser"),
-            UserEvent::Tray(_) => watchdog::note("the tray icon"),
-            UserEvent::Wake => watchdog::note("a deadline"),
+            UserEvent::Reply { .. } => watchdog::note_static("an answer to a page"),
+            UserEvent::Task(_) => watchdog::note_static("work finished in the background"),
+            UserEvent::Instance(_) => watchdog::note_static("a later launch of the browser"),
+            UserEvent::Tray(_) => watchdog::note_static("the tray icon"),
+            UserEvent::Wake => watchdog::note_static("a deadline"),
             #[cfg(feature = "cef-engine")]
-            UserEvent::Engine(_) => watchdog::note("the engine's work"),
+            UserEvent::Engine(_) => watchdog::note_static("the engine's work"),
         }
         match event {
             // A tab moved to another window posts its events under the
@@ -1785,6 +1812,7 @@ impl App {
     /// and the icons of sites that are neither open nor bookmarked.
     fn on_history_cleared(&mut self) {
         self.previous_session = None;
+        self.pending_closed_tabs.clear();
         // The zoom kept for sites names sites that were visited, as the
         // history did: it goes with it - and so do the sites found to have
         // no HTTPS.
@@ -1851,18 +1879,30 @@ impl App {
         }
         let snapshot = self.session_snapshot(clean_exit);
         // Closed tabs of the most recent normal window are kept across runs.
-        let closed: Vec<_> = self
+        // If no normal window has been opened yet (e.g. a `--private` launch),
+        // preserve the persisted `closed_tabs` rows untouched.
+        let normal_window = self
             .focus_order
             .iter()
             .rev()
             .chain(self.windows.keys())
             .filter_map(|id| self.windows.get(id))
-            .find(|win| !win.private)
+            .find(|win| !win.private);
+        let epoch = self.core.history_epoch.clone();
+        let save_closed = should_persist_closed_tabs(
+            epoch.stale(),
+            !self.pending_closed_tabs.is_empty(),
+            normal_window.is_some(),
+        );
+        let closed: Vec<_> = normal_window
+            .filter(|_| save_closed)
             .map(|win| win.strip.closed().cloned().collect())
             .unwrap_or_default();
-        let epoch = self.core.history_epoch.clone();
         let write = move |conn: &mut rusqlite::Connection| {
-            if epoch.stale() {
+            // Re-check epoch on the DB worker thread so a concurrent history
+            // clear queued ahead of this save cannot have old closed tabs
+            // written back.
+            if !save_closed || epoch.stale() {
                 session::save(conn, "current", &snapshot)
             } else {
                 session::save_current_with_closed_tabs(conn, &snapshot, &closed)
@@ -1902,12 +1942,18 @@ impl App {
 
     /// Orderly shutdown: persist, then leave the event loop.
     fn begin_exit(&mut self, code: i32) {
+        self.begin_exit_inner(code, true);
+    }
+
+    fn begin_exit_inner(&mut self, code: i32, persist_user_state: bool) {
         if self.exit_code.is_some() {
             return;
         }
         #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
         crate::app::supervisor::disarm();
-        self.save_session(true);
+        if persist_user_state {
+            self.save_session(true);
+        }
         // The icon goes with the windows: one left behind would linger in
         // the notification area until the mouse passed over it.
         self.tray = None;
@@ -1917,25 +1963,33 @@ impl App {
         for win in self.windows.values() {
             win.window.set_visible(false);
         }
-        // Private windows end with the run, and so does the record of what
-        // was downloaded in them (the files stay) - now, not at the next
-        // start: the last window closed may well be the only private one.
-        if self.windows.values().any(|win| win.private) {
-            self.core.db.execute("forget private downloads", |conn| {
-                downloads::forget_private(conn, true).map(|_| ())
-            });
+        if persist_user_state {
+            // Private windows end with the run, and so does the record of what
+            // was downloaded in them (the files stay) - now, not at the next
+            // start: the last window closed may well be the only private one.
+            if self.windows.values().any(|win| win.private) {
+                self.core.db.execute("forget private downloads", |conn| {
+                    downloads::forget_private(conn, true).map(|_| ())
+                });
+            }
+            let clear = self.core.settings.clear_on_exit.clone();
+            if clear.history || clear.downloads {
+                self.core.db.execute("clear on exit", move |conn| {
+                    crate::history::clear_on_exit(conn, &clear)
+                });
+            }
+            self.core.before_exit(&self.windows);
+        } else {
+            self.core.proxy.shutdown();
         }
-        let clear = self.core.settings.clear_on_exit.clone();
-        if clear.history || clear.downloads {
-            self.core.db.execute("clear on exit", move |conn| {
-                crate::history::clear_on_exit(conn, &clear)
-            });
-        }
-        self.core.before_exit(&self.windows);
         // Everything queued is written and the files are closed before the
         // process ends, so nothing is left half-way in a write-ahead log.
-        self.core.db.close(Duration::from_secs(5));
-        self.core.global_db.close(Duration::from_secs(2));
+        if !self.core.db.close(Duration::from_secs(5)) {
+            tracing::error!("profile database did not finish closing within 5s");
+        }
+        if !self.core.global_db.close(Duration::from_secs(2)) {
+            tracing::error!("global database did not finish closing within 2s");
+        }
         // Dropping the windows closes their WebViews - and the extensions'
         // bridges and windows theirs: the engine stops only once every page
         // of its has closed, and waited for these in vain.
@@ -1987,16 +2041,21 @@ impl App {
     /// Windows with `--diagnose`; see docs/ARCHITECTURE.md). Anything that
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
-        watchdog::note("queued actions");
+        watchdog::note_static("queued actions");
         self.process_actions(target);
-        watchdog::note("windows after the actions");
+        watchdog::note_static("windows after the actions");
         self.refocus_after_extension_window();
         #[cfg(all(windows, feature = "cef-engine"))]
         self.open_stray_urls();
         self.follow_torn_off_tab();
-        watchdog::note("the list of windows");
+        watchdog::note_static("the list of windows");
         self.list_windows();
         let now = Instant::now();
+        for (window, tab) in BrowserWindow::take_due_aborts(now) {
+            if let Some(win) = self.windows.get_mut(&window) {
+                win.resolve_aborted_navigation(&mut self.core, tab);
+            }
+        }
 
         let toolbar_waited_for = self.warmup_stage == 0
             && now < self.warmup_latest
@@ -2005,7 +2064,7 @@ impl App {
             self.warmup_due = Some(now + Duration::from_millis(50));
         } else if self.warmup_due.map(|due| now >= due).unwrap_or(false) {
             self.warmup_due = None;
-            watchdog::note("warming up");
+            watchdog::note_static("warming up");
             if self.warmup_stage == 0 {
                 self.core.metrics.mark("warmup_started");
                 // Only the foreground window may need a popup soon. Others
@@ -2063,7 +2122,7 @@ impl App {
             }
         }
 
-        watchdog::note("focus, hiding and redrawing views");
+        watchdog::note_static("focus, hiding and redrawing views");
         if std::mem::take(&mut self.core.focus_pending) && self.focus_due.is_none() {
             self.focus_due = Some(now + FOCUS_SHOWN_DELAY);
         }
@@ -2095,7 +2154,7 @@ impl App {
             }
         }
 
-        watchdog::note("the content filter");
+        watchdog::note_static("the content filter");
         if std::mem::take(&mut self.core.filter_work) && self.filters_due.is_none() {
             self.filters_due = Some(now + FILTER_TURN_GAP);
         }
@@ -2131,7 +2190,7 @@ impl App {
         let ready = spare.take_turn(now, wanted, || self.idle_window().is_some());
         self.spare = spare;
         if ready {
-            watchdog::note("making a spare view");
+            watchdog::note_static("making a spare view");
             self.prepare_spare_view();
         }
 
@@ -2148,7 +2207,7 @@ impl App {
 
         self.extension_windows.expire_clicks(now);
         if now >= self.next_memory_check {
-            watchdog::note("looking at the memory");
+            watchdog::note_static("looking at the memory");
             let short = self.relieve_memory();
             if short {
                 // Memory relief has a stricter, process-wide unload limit.
@@ -2163,7 +2222,7 @@ impl App {
         }
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + HOUSEKEEPING_INTERVAL;
-            watchdog::note("housekeeping of tabs");
+            watchdog::note_static("housekeeping of tabs");
             self.housekeeping(now);
             self.core.tick();
         }
@@ -2172,7 +2231,7 @@ impl App {
         }
         if now >= self.next_subscription_check {
             self.next_subscription_check = now + subscriptions::CHECK_EVERY;
-            watchdog::note("checking the subscriptions");
+            watchdog::note_static("checking the subscriptions");
             self.refresh_due_subscriptions(false);
         }
 
@@ -2181,11 +2240,11 @@ impl App {
             .values()
             .any(|win| !win.private && win.session_dirty);
         if self.session_save.ready(now, dirty) {
-            watchdog::note("saving the session");
+            watchdog::note_static("saving the session");
             self.save_session(false);
         }
 
-        watchdog::note("extension popups");
+        watchdog::note_static("extension popups");
         for win in self.windows.values_mut() {
             win.extension_popup_tick(&self.core, now);
         }
@@ -2327,6 +2386,7 @@ impl App {
             self.redraw_due,
             self.focus_due,
             self.page_focus_due(),
+            BrowserWindow::next_abort_deadline(),
             self.core.next_deadline(),
             test_due,
         ]
@@ -2547,12 +2607,21 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
         let extensions = crate::extensions::store::installed_and_wanted(conn, &extensions_root)?;
         let last_download = downloads::max_id(conn)?;
-        Ok((settings, last_session, closed, extensions, last_download))
+        let services_data = services::load_startup_services(conn);
+        Ok((
+            settings,
+            last_session,
+            closed,
+            extensions,
+            last_download,
+            services_data,
+        ))
     });
-    let (settings, last_session, closed_tabs, extensions, last_download) = match startup {
-        Ok(values) => values,
-        Err(err) => return fatal(&format!("Cannot read the profile: {err}")),
-    };
+    let (settings, last_session, closed_tabs, extensions, last_download, services_data) =
+        match startup {
+            Ok(values) => values,
+            Err(err) => return fatal(&format!("Cannot read the profile: {err}")),
+        };
     metrics.mark("storage_ready");
 
     let mut core = Core::new(
@@ -2574,7 +2643,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     core.extensions_wanted = wanted;
     core.extensions_installed = installed;
     core.last_download_id = last_download;
-    core.start_services();
+    core.start_services_with(Some(services_data));
     core.metrics.mark("services_ready");
     core.sweep_proxy_stores();
     let mut app = App::new(core, instance, last_session);
@@ -2590,12 +2659,15 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     if let Some(win) = app
         .current_window_id()
         .and_then(|id| app.windows.get_mut(&id))
+        .filter(|win| !win.private)
     {
-        if !win.private {
-            for tab in closed_tabs {
-                win.strip.push_closed(tab);
-            }
+        for tab in closed_tabs {
+            win.strip.push_closed(tab);
         }
+    } else if !closed_tabs.is_empty() {
+        // Launched with `--private` (or no normal window yet): hold onto
+        // closed tabs until a normal window opens instead of dropping them.
+        app.pending_closed_tabs = closed_tabs;
     }
     app.core.metrics.mark("startup_windows_open");
     if let Some(report) = app.core.args.self_test.clone() {
@@ -2621,13 +2693,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         watchdog::busy();
         match event {
             Event::NewEvents(_) => {
-                watchdog::note("housekeeping");
+                watchdog::note_static("housekeeping");
                 app.pump(target)
             }
             Event::WindowEvent {
                 window_id, event, ..
             } => {
-                watchdog::note("a window event");
+                watchdog::note_static("a window event");
                 app.on_window_event(window_id, event);
                 app.pump(target);
             }
@@ -2639,12 +2711,12 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 app.on_user_event(event);
             }
             Event::UserEvent(event) => {
-                watchdog::note("an event of a page or of the browser");
+                watchdog::note_static("an event of a page or of the browser");
                 app.on_user_event(event);
                 app.pump(target);
             }
             Event::MainEventsCleared => {
-                watchdog::note("sending the toolbar its state");
+                watchdog::note_static("sending the toolbar its state");
                 app.flush_windows()
             }
             Event::LoopDestroyed => {
@@ -2679,7 +2751,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         #[cfg(feature = "cef-engine")]
         {
             watchdog::busy();
-            watchdog::note("the engine's work");
+            watchdog::note_static("the engine's work");
             let engine_due = crate::webview::cef::pump();
             watchdog::idle();
             watchdog::tally_turn(|| {
@@ -2797,9 +2869,20 @@ fn should_clear_after_unclean_exit(unclean: bool, supervisor_restored: bool) -> 
     unclean && !supervisor_restored
 }
 
+fn should_persist_closed_tabs(
+    epoch_stale: bool,
+    has_pending_closed_tabs: bool,
+    has_normal_window: bool,
+) -> bool {
+    !epoch_stale && !has_pending_closed_tabs && has_normal_window
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{should_clear_after_unclean_exit, spare_view_follows, SPARE_SETTINGS};
+    use super::{
+        should_clear_after_unclean_exit, should_persist_closed_tabs, spare_view_follows,
+        SPARE_SETTINGS,
+    };
 
     fn follows(key: &str) -> bool {
         spare_view_follows(&[key.to_string()])
@@ -2855,5 +2938,14 @@ mod tests {
         assert!(!should_clear_after_unclean_exit(true, true));
         assert!(!should_clear_after_unclean_exit(false, false));
         assert!(!should_clear_after_unclean_exit(false, true));
+    }
+
+    #[test]
+    fn closed_tabs_are_not_overwritten_while_pending_or_without_a_normal_window() {
+        assert!(should_persist_closed_tabs(false, false, true));
+        assert!(!should_persist_closed_tabs(true, false, true));
+        assert!(!should_persist_closed_tabs(false, true, false));
+        assert!(!should_persist_closed_tabs(false, true, true));
+        assert!(!should_persist_closed_tabs(false, false, false));
     }
 }

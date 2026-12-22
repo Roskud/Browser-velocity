@@ -545,12 +545,21 @@ fn xray_vless(ob: &Value, name: &str, server: &Value, user: &Value) -> Option<St
         other => other,
     };
     params.push(("security", security.to_string()));
+    let is_reality = security == "reality";
     if let Some(tls) = stream.get("tlsSettings") {
-        params.push(("sni", s(tls.get("serverName")).to_string()));
-        params.push(("fp", s(tls.get("fingerprint")).to_string()));
-        params.push(("alpn", string_list(tls.get("alpn"))));
-        if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
-            params.push(("allowInsecure", "1".into()));
+        if !is_reality {
+            params.push(("sni", s(tls.get("serverName")).to_string()));
+            params.push(("fp", s(tls.get("fingerprint")).to_string()));
+            params.push(("alpn", string_list(tls.get("alpn"))));
+            if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+                params.push(("allowInsecure", "1".into()));
+            }
+        }
+        for key in ["pqv", "pcs", "ech"] {
+            let value = s(tls.get(key));
+            if !value.is_empty() {
+                params.push((key, value.to_string()));
+            }
         }
     }
     if let Some(reality) = stream.get("realitySettings") {
@@ -566,6 +575,12 @@ fn xray_vless(ob: &Value, name: &str, server: &Value, user: &Value) -> Option<St
         params.push(("pbk", public.to_string()));
         params.push(("sid", s(reality.get("shortId")).to_string()));
         params.push(("spx", s(reality.get("spiderX")).to_string()));
+        for key in ["pqv", "pcs", "ech"] {
+            let value = s(reality.get(key));
+            if !value.is_empty() {
+                params.push((key, value.to_string()));
+            }
+        }
     }
     if let Some(grpc) = stream.get("grpcSettings") {
         params.push(("serviceName", s(grpc.get("serviceName")).to_string()));
@@ -617,6 +632,30 @@ fn xray_hysteria(ob: &Value, name: &str, server: &Value) -> Option<String> {
         params.push(("sni", s(tls.get("serverName")).to_string()));
         if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
             params.push(("insecure", "1".into()));
+        }
+        let pin = string_list(tls.get("pinnedPeerCertSha256"));
+        if !pin.is_empty() {
+            params.push(("pinSHA256", pin));
+        }
+    }
+    if let Some(obfs) = stream
+        .get("obfs")
+        .or_else(|| ob.get("settings").and_then(|st| st.get("obfs")))
+        .or_else(|| server.get("obfs"))
+    {
+        if let Some(kind) = obfs.as_str() {
+            if !kind.is_empty() {
+                params.push(("obfs", kind.to_string()));
+            }
+        } else {
+            let kind = s(obfs.get("type"));
+            if !kind.is_empty() {
+                params.push(("obfs", kind.to_string()));
+            }
+            let pw = s(obfs.get("password"));
+            if !pw.is_empty() {
+                params.push(("obfs-password", pw.to_string()));
+            }
         }
     }
     Some(link("hysteria2", password, address, port, &params, name))
@@ -793,6 +832,7 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
     let mut in_proxies = false;
     let mut item_indent: Option<usize> = None;
     let mut current: Option<Vec<(String, String)>> = None;
+    let mut seq_key: Option<(String, usize)> = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -823,6 +863,7 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
         let new_item = trimmed.starts_with('-') && item_indent.is_none_or(|i| i == indent);
         if new_item {
             item_indent = Some(indent);
+            seq_key = None;
             if let Some(prev) = current.take() {
                 items.push(prev);
             }
@@ -835,15 +876,38 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
             }
             current = Some(pairs);
         } else if let Some(pairs) = current.as_mut() {
+            // Collect block-style sequence items (e.g. `alpn:\n  - h2`).
+            if trimmed.starts_with('-') {
+                if let Some((key, key_indent)) = seq_key.as_ref() {
+                    if indent >= *key_indent {
+                        let item = unquote(trimmed[1..].trim());
+                        if !item.is_empty() {
+                            if let Some((_, existing)) =
+                                pairs.iter_mut().find(|(k, _)| k == key)
+                            {
+                                existing.push(',');
+                                existing.push_str(&item);
+                            } else {
+                                pairs.push((key.clone(), item));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            seq_key = None;
             // A key of the item, or of a map nested in it (`reality-opts:`,
             // `ws-opts:` ...): read as if it were the item's own.
             let rest = trimmed.trim_start_matches('-').trim();
             if rest.contains('{') {
                 flow_pairs(rest, pairs);
             } else if let Some((k, v)) = rest.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
                 let v = unquote(v);
-                if !v.is_empty() {
-                    pairs.push((k.trim().to_ascii_lowercase(), v));
+                if v.is_empty() {
+                    seq_key = Some((key, indent));
+                } else {
+                    pairs.push((key, v));
                 }
             }
         }
@@ -905,10 +969,10 @@ fn yaml_links(text: &str) -> Option<String> {
                 } else {
                     get("servername")
                 };
-                let network = match get("network") {
-                    "" => "tcp",
-                    "http" => "h2",
-                    other => other,
+                let network = match get("network").to_ascii_lowercase().as_str() {
+                    "" => "tcp".to_string(),
+                    "http" => "h2".to_string(),
+                    other => other.to_string(),
                 };
                 let mut params: Vec<(&str, String)> = vec![
                     ("flow", get("flow").to_string()),
@@ -1205,6 +1269,44 @@ mod tests {
             assert!(text.starts_with("hysteria2://secret@fi.example:8443"), "{text}");
             assert!(crate::proxy::keys::read(&text,false)[0].outcome.is_ok());
         }
+    }
+
+    #[test]
+    fn xray_preserves_hy2_obfs_and_vless_pqv_and_yaml_parses_block_alpn() {
+        let hy2 = serde_json::json!({
+            "outbounds": [{
+                "protocol": "hysteria2",
+                "settings": {"servers": [{"address": "hy.example", "port": 443, "password": "pw", "obfs": {"type": "salamander", "password": "op"}}]},
+                "streamSettings": {"tlsSettings": {"pinnedPeerCertSha256": "aa".repeat(32)}}
+            }]
+        });
+        let text = links(&hy2.to_string()).unwrap();
+        assert!(text.contains("obfs=salamander"), "{text}");
+        assert!(text.contains("pinSHA256="), "{text}");
+        assert!(crate::proxy::keys::read(&text, false)[0].outcome.is_err());
+
+        let vless = serde_json::json!({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "v.example", "port": 443, "users": [{"id": ID}]}]},
+                "streamSettings": {
+                    "security": "reality",
+                    "tlsSettings": {"serverName": "wrong.example"},
+                    "realitySettings": {"serverName": "right.example", "publicKey": PBK, "pqv": "deadbeef"}
+                }
+            }]
+        });
+        let text = links(&vless.to_string()).unwrap();
+        assert!(text.contains("sni=right.example"), "{text}");
+        assert!(!text.contains("sni=wrong.example"), "{text}");
+        assert!(text.contains("pqv=deadbeef"), "{text}");
+
+        let yaml = format!(
+            "proxies:\n  - name: Node\n    type: vless\n    server: n.example\n    port: 443\n    uuid: {ID}\n    network: WS\n    tls: true\n    alpn:\n      - h2\n      - http/1.1\n"
+        );
+        let text = links(&yaml).unwrap();
+        assert!(text.contains("type=ws"), "{text}");
+        assert!(text.contains("alpn=h2%2Chttp%2F1.1"), "{text}");
     }
 
     #[test]

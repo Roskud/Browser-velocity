@@ -603,23 +603,22 @@ fn replace_pools(
     pools: &[ObservedXrayPool],
     routes: &HashMap<[u8; 32], i64>,
 ) -> Result<()> {
-    // A flat or partial refresh must not erase the groups the user relies on.
-    if pools.is_empty()
-        || pools
-            .iter()
-            .any(|pool| !pool.routes.iter().any(|route| routes.contains_key(route)))
-    {
+    // A flat refresh must not erase the groups the user relies on.
+    if pools.is_empty() {
         return Ok(());
     }
-    tx.execute(
-        "DELETE FROM proxy_subscription_pools WHERE subscription_id=?1",
-        [id],
+    let mut delete_pool = tx.prepare_cached(
+        "DELETE FROM proxy_subscription_pools WHERE subscription_id=?1 AND pool_key=?2",
     )?;
     let mut insert = tx.prepare_cached(
         "INSERT INTO proxy_subscription_pools(subscription_id,pool_key,label) VALUES (?1,?2,?3)",
     )?;
     let mut member = tx.prepare_cached("INSERT OR IGNORE INTO proxy_subscription_pool_members(subscription_id,pool_key,proxy_id) VALUES (?1,?2,?3)")?;
     for pool in pools {
+        // Skip only an individual unmatched pool instead of aborting all pools.
+        if !pool.routes.iter().any(|route| routes.contains_key(route)) {
+            continue;
+        }
         let identity = format!("{}:{}{}", pool.remarks.len(), pool.remarks, pool.tag);
         let digest = ring::digest::digest(&ring::digest::SHA256, identity.as_bytes());
         let key = format!(
@@ -648,6 +647,7 @@ fn replace_pools(
             .filter(|ch| !ch.is_control())
             .take(120)
             .collect();
+        delete_pool.execute(params![id, key])?;
         insert.execute(params![id, key, label])?;
         for proxy in pool.routes.iter().filter_map(|route| routes.get(route)) {
             member.execute(params![id, key, proxy])?;
@@ -1198,6 +1198,47 @@ mod tests {
             [shared, proxy_id(&conn, "AI")]
         );
         assert_eq!(proxy_id(&conn, "Legacy saved"), shared);
+    }
+
+    #[test]
+    fn replace_pools_updates_matched_pools_when_another_pool_is_unmatched() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let batch = read(&vless("ai.example", 443, UUID_A, "AI"));
+        apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        let fp = super::super::subformat::route_fingerprint(&batch[0].link());
+        let pools = [
+            ObservedXrayPool {
+                remarks: "Server for AI".into(),
+                tag: "pool-ai".into(),
+                routes: vec![fp],
+            },
+            ObservedXrayPool {
+                remarks: "Empty".into(),
+                tag: "pool-empty".into(),
+                routes: vec![[9u8; 32]],
+            },
+        ];
+        apply_with_pools(
+            &mut conn,
+            &vault,
+            id,
+            &batch,
+            0,
+            &meta(100),
+            "VPN",
+            15,
+            Feed::Complete(Some(&pools)),
+        )
+        .unwrap()
+        .unwrap();
+        let saved = list_pools(&conn).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].label, "Server for AI");
+        assert_eq!(saved[0].members.len(), 1);
     }
 
     #[test]

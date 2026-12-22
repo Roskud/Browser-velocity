@@ -29,7 +29,7 @@
   flex: none;
   display: grid;
   place-items: center;
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .mode-options[aria-expanded="true"] svg { transform: rotate(180deg); }
@@ -187,7 +187,7 @@
   opacity: 1;
 }
 .proxy-table td.actions .icon-btn.use:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 /* In a narrower window the reliability column goes (its share is also in
  * the tooltip of each check). */
@@ -260,7 +260,7 @@
 }
 .kind.socks5 {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 .kind.vless,
 .kind.hysteria2 {
@@ -456,7 +456,7 @@ button.rule-target.interactive:hover {
 }
 .rule-target.proxy {
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
 }
 .rule-target.warn {
   background: var(--warn-soft, rgba(240, 173, 78, 0.14));
@@ -751,7 +751,7 @@ pre.pac {
   padding: 0;
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--accent-text);
   font-family: var(--font-ui);
   font-size: var(--font-size-s);
   cursor: pointer;
@@ -914,7 +914,7 @@ pre.pac {
   flex: none;
   width: 20px;
   height: 20px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .sub-name {
   overflow: hidden;
@@ -1057,7 +1057,7 @@ pre.pac {
   flex: none;
   width: 12px;
   height: 12px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .rule-choice { min-width: 0; }
 .rule-choice-trigger {
@@ -1222,7 +1222,7 @@ pre.pac {
 .country-row[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .country-row[aria-pressed="true"]:not(:disabled):hover { background: var(--accent-soft); border-color: var(--accent); }
 .country-row[data-provider-pool] .country-emblem { background: var(--accent-soft); }
-.country-row .icon, .proxy-option[data-country].active .icon { color: var(--accent); }
+.country-row .icon, .proxy-option[data-country].active .icon { color: var(--accent-text); }
 .country-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 550; }
 .country-count {
   flex: none;

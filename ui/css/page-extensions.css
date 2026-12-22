@@ -352,5 +352,5 @@
   flex: 1;
 }
 .ext-update .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }

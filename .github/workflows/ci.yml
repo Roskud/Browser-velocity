@@ -612,13 +612,18 @@ jobs:
           $makensis = $null
           $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
           curl.exe -fsSL --connect-timeout 30 --max-time 120 --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 300 -o $zip 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip'
-          if ($LASTEXITCODE -eq 0 -and (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+          if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zip)) {
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+            if ($actual -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+              Remove-Item -LiteralPath $zip -Force
+              Write-Host "::error::the NSIS 3.13 archive SHA-256 mismatch: expected BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8, got $actual"
+              exit 1
+            }
             Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nsis') -Force
             $makensis = Join-Path $env:RUNNER_TEMP 'nsis\nsis-3.13\makensis.exe'
           } else {
-            # Without it: the image's NSIS, or Chocolatey's - whose feed times
-            # out or answers 503 now and then, so it is asked a few times.
-            Write-Host "::warning::the NSIS 3.13 archive could not be downloaded or did not match its SHA-256; using NSIS from the image or Chocolatey"
+            # Download failed (not a hash mismatch): fall back to the image's NSIS or Chocolatey.
+            Write-Host "::warning::the NSIS 3.13 archive could not be downloaded; using NSIS from the image or Chocolatey"
             $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
             if (-not $makensis) { $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
             for ($try = 1; -not (Test-Path $makensis) -and $try -le 3; $try++) {

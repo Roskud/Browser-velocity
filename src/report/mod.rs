@@ -312,6 +312,7 @@ fn clip(line: &str) -> String {
 pub fn sanitize(line: &str, home: Option<&str>) -> String {
     let line = without_home(line, home);
     let line = without_urls(&line);
+    let line = without_secrets(&line);
     without_names(&line)
 }
 
@@ -327,12 +328,10 @@ fn without_home(line: &str, home: Option<&str>) -> String {
     for marker in ["\\Users\\", "/Users/", "/home/"] {
         let mut out = String::new();
         let mut rest = text.as_str();
-        while let Some(at) = find_ignoring_case(rest, marker) {
-            out.push_str(&rest[..at + marker.len()]);
-            rest = &rest[at + marker.len()..];
-            let name_end = rest
-                .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ' ') || c.is_control())
-                .unwrap_or(rest.len());
+        while let Some((_, matched_end)) = find_range_ignoring_case(rest, marker) {
+            out.push_str(&rest[..matched_end]);
+            rest = &rest[matched_end..];
+            let name_end = username_end(rest);
             if name_end > 0 && !rest[..name_end].eq_ignore_ascii_case("public") {
                 out.push_str("<user>");
             } else {
@@ -346,25 +345,233 @@ fn without_home(line: &str, home: Option<&str>) -> String {
     text
 }
 
-fn find_ignoring_case(haystack: &str, needle: &str) -> Option<usize> {
-    let lower = haystack.to_lowercase();
-    // Lower-casing keeps byte offsets only for ASCII; fall back otherwise.
-    if lower.len() != haystack.len() {
-        return haystack.find(needle);
+/// Byte offset where the username segment after `\Users\` / `/Users/` / `/home/`
+/// ends. Allows multi-word Windows usernames (e.g. `John Doe\AppData`) when the
+/// segment ends at a path separator and contains no prose delimiters.
+fn username_end(rest: &str) -> usize {
+    let first = rest
+        .find(|c: char| matches!(c, '\\' | '/' | '"' | '\'' | ' ') || c.is_control())
+        .unwrap_or(rest.len());
+    if rest.as_bytes().get(first) != Some(&b' ') {
+        return first;
     }
-    lower.find(&needle.to_lowercase())
+    // Look ahead to see whether spaces are inside a directory name ending at `/` or `\`.
+    if let Some(sep) = rest.find(|c: char| matches!(c, '\\' | '/' | '"' | '\'') || c.is_control()) {
+        if matches!(rest.as_bytes().get(sep), Some(b'\\' | b'/')) {
+            let candidate = &rest[..sep];
+            let spaces = candidate.bytes().filter(|&b| b == b' ').count();
+            let has_delimiter = candidate
+                .chars()
+                .any(|c| matches!(c, '=' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
+            if spaces <= 3 && !has_delimiter {
+                return sep;
+            }
+        }
+    }
+    first
+}
+
+/// Finds the byte range `(start, end)` in `haystack` matching `needle`
+/// ignoring Unicode case, without assuming lowercasing preserves byte length.
+fn find_range_ignoring_case(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return Some((0, 0));
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let lower_hay = haystack.to_ascii_lowercase();
+        let lower_needle = needle.to_ascii_lowercase();
+        let start = lower_hay.find(&lower_needle)?;
+        return Some((start, start + needle.len()));
+    }
+    let needle_folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_folded.is_empty() {
+        return None;
+    }
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    for start_idx in 0..hay_chars.len() {
+        let mut matched = 0usize;
+        for (offset, (_, ch)) in hay_chars[start_idx..].iter().enumerate() {
+            let mut ok = true;
+            for folded in ch.to_lowercase() {
+                if needle_folded.get(matched) != Some(&folded) {
+                    ok = false;
+                    break;
+                }
+                matched += 1;
+            }
+            if !ok {
+                break;
+            }
+            if matched == needle_folded.len() {
+                let start_byte = hay_chars[start_idx].0;
+                let end_byte = hay_chars
+                    .get(start_idx + offset + 1)
+                    .map_or(haystack.len(), |(byte, _)| *byte);
+                return Some((start_byte, end_byte));
+            }
+        }
+    }
+    None
 }
 
 fn replace_ignoring_case(text: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
     let mut out = String::new();
     let mut rest = text;
-    while let Some(at) = find_ignoring_case(rest, needle) {
+    while let Some((at, end)) = find_range_ignoring_case(rest, needle) {
         out.push_str(&rest[..at]);
         out.push_str(with);
-        rest = &rest[at + needle.len()..];
+        rest = &rest[end..];
     }
     out.push_str(rest);
     out
+}
+
+/// Redacts bearer tokens and common secret key-value fields that do not carry
+/// a URL scheme (e.g. `Bearer <token>`, `api_key=...`, `password=...`).
+fn without_secrets(line: &str) -> String {
+    let text = redact_bearer_tokens(line);
+    redact_secret_fields(&text)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn redact_bearer_tokens(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some((at, end)) = find_range_ignoring_case(rest, "bearer") {
+        let before_ok = at == 0 || !is_word_byte(rest.as_bytes()[at - 1]);
+        let after = &rest[end..];
+        let ws_len = after
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(after.len());
+        let token_start = &after[ws_len..];
+        let token_len = token_start
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric()
+                    || matches!(c, '.' | '_' | '~' | '+' | '/' | '-' | '='))
+            })
+            .unwrap_or(token_start.len());
+        if before_ok && ws_len > 0 && token_len >= 8 {
+            out.push_str(&rest[..end + ws_len]);
+            out.push_str("<redacted>");
+            rest = &token_start[token_len..];
+        } else {
+            out.push_str(&rest[..end]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "private_key",
+    "authorization",
+    "set-cookie",
+    "id_token",
+    "password",
+    "api_key",
+    "apikey",
+    "passwd",
+    "secret",
+    "cookie",
+    "token",
+    "uuid",
+    "pwd",
+];
+
+fn redact_secret_fields(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let mut matched: Option<(usize, usize)> = None;
+        for key in SECRET_KEYS {
+            let mut offset = 0usize;
+            while let Some((rel_at, rel_end)) = find_range_ignoring_case(&rest[offset..], key) {
+                let at = offset + rel_at;
+                let end = offset + rel_end;
+                let before_ok = at == 0 || !is_word_byte(rest.as_bytes()[at - 1]);
+                let after = &rest[end..];
+                let delim_ok = after.starts_with('=') || after.starts_with(':');
+                if before_ok && delim_ok {
+                    match matched {
+                        Some((best_at, best_end))
+                            if (at, usize::MAX - end) >= (best_at, usize::MAX - best_end) => {}
+                        _ => matched = Some((at, end)),
+                    }
+                    break;
+                }
+                offset = end;
+            }
+        }
+        let Some((_at, end)) = matched else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..end]);
+        let after = &rest[end..];
+        let after_delim = &after[1..];
+        let ws_len = after_delim
+            .find(|c: char| !matches!(c, ' ' | '\t'))
+            .unwrap_or(after_delim.len());
+        let val_src = &after_delim[ws_len..];
+        out.push_str(&after[..1 + ws_len]);
+        // Keep the scheme prefix intact for `Authorization: Bearer <redacted>`.
+        let (val_src, remainder_after_scheme) =
+            if let Some((_, scheme_end)) = find_range_ignoring_case(val_src, "bearer") {
+                if val_src[..scheme_end].len() == 6
+                    && val_src[6..].starts_with(|c: char| c.is_whitespace())
+                {
+                    let scheme_ws = val_src[6..]
+                        .find(|c: char| !c.is_whitespace())
+                        .unwrap_or(val_src[6..].len());
+                    (&val_src[6 + scheme_ws..], true)
+                } else {
+                    (val_src, false)
+                }
+            } else {
+                (val_src, false)
+            };
+        if remainder_after_scheme {
+            out.push_str("Bearer ");
+        }
+        let (val, remainder) = take_secret_value(val_src);
+        let lower_val = val.to_ascii_lowercase();
+        let benign = val.is_empty()
+            || matches!(
+                lower_val.as_str(),
+                "<redacted>" | "***" | "true" | "false" | "null" | "none" | "0" | "1"
+            );
+        if benign {
+            out.push_str(val);
+        } else {
+            out.push_str("<redacted>");
+        }
+        rest = remainder;
+    }
+    out
+}
+
+fn take_secret_value(src: &str) -> (&str, &str) {
+    if let Some(quote) = src.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let inner = &src[quote.len_utf8()..];
+        if let Some(close) = inner.find(quote) {
+            return (&src[..quote.len_utf8() + close + quote.len_utf8()], &inner[close + quote.len_utf8()..]);
+        }
+        return (src, "");
+    }
+    let end = src
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+        .unwrap_or(src.len());
+    (&src[..end], &src[end..])
 }
 
 /// Addresses keep only their scheme: `https://…`. The browser's own pages
@@ -614,6 +821,18 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
                 "C:\\Users\\<user>\\AppData\\Local\\Velocity",
             ),
             (
+                "C:\\Users\\John Doe\\AppData\\Local\\Velocity",
+                "C:\\Users\\<user>\\AppData\\Local\\Velocity",
+            ),
+            (
+                "C:\\Users\\Олег Иванов\\Downloads\\file.zip",
+                "C:\\Users\\<user>\\Downloads\\file.zip",
+            ),
+            (
+                "cannot open C:\\Users\\Alice failed",
+                "cannot open C:\\Users\\<user> failed",
+            ),
+            (
                 "c:\\users\\alice\\velocity.log",
                 "%USERPROFILE%\\velocity.log",
             ),
@@ -622,6 +841,22 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
                 "%USERPROFILE%/x and /home/<user>/y",
             ),
             ("C:\\Users\\Public\\Desktop", "C:\\Users\\Public\\Desktop"),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef",
+                "Authorization: Bearer <redacted>",
+            ),
+            (
+                "header Bearer eyJhbGciOiJIUzI1NiJ9.abcdef rejected",
+                "header Bearer <redacted> rejected",
+            ),
+            (
+                "my_password=kept password=secret_value",
+                "my_password=kept password=<redacted>",
+            ),
+            (
+                "request failed api_key=sk_live_123456 password=\"my secret pass\" uuid=550e8400-e29b-41d4-a716-446655440000",
+                "request failed api_key=<redacted> password=<redacted> uuid=<redacted>",
+            ),
         ];
         for (line, expected) in cases {
             assert_eq!(sanitize(line, Some("C:\\Users\\Alice")), expected, "{line}");
@@ -734,5 +969,25 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
         );
         assert!(serde_json::from_value::<Kind>(json!("other")).is_err());
         assert_eq!(Kind::default(), Kind::Manual);
+    }
+
+    #[test]
+    fn non_ascii_case_folding_handles_length_changes() {
+        // Uppercase dotted I (`İ`) is 2 bytes in UTF-8 and lowercases to two chars (`i\u{307}`).
+        let line = "ERROR path İ:\\USERS\\ALICE\\velocity.log failed";
+        assert_eq!(
+            find_range_ignoring_case(line, "\\users\\"),
+            Some((14, 21))
+        );
+        assert_eq!(
+            sanitize(line, None),
+            "ERROR path İ:\\USERS\\<user>\\velocity.log failed"
+        );
+        // Turkish dotted I in `home` itself.
+        let home_line = "failed at C:\\Users\\İvan\\app.log";
+        assert_eq!(
+            sanitize(home_line, Some("c:\\users\\i\u{307}van")),
+            "failed at %USERPROFILE%\\app.log"
+        );
     }
 }

@@ -91,6 +91,12 @@ pub fn handle(
                     UpdateError::NotWindows,
                 )));
             }
+            if !core.downloads_live.is_empty() {
+                return Some(Err(error(
+                    "downloads_active",
+                    "finish active downloads before installing an update",
+                )));
+            }
             let request = match Request::begin(&INSTALL_BUSY, move |result| responder.send(result))
             {
                 Ok(request) => request,
@@ -150,6 +156,7 @@ fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Request
                         tracing::info!(files, bytes, "update staged from its changed files");
                         let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                             if !app.core.downloads_live.is_empty() {
+                                super::delta::discard_staging(&dir);
                                 responder.send(Err(error(
                                     "downloads_active",
                                     "finish active downloads before installing an update",
@@ -162,6 +169,8 @@ fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Request
                             ) {
                                 app.core
                                     .queue(crate::app::shell::state::AppAction::ForceQuit);
+                            } else {
+                                super::delta::discard_staging(&dir);
                             }
                         })));
                     }
@@ -246,15 +255,45 @@ fn install_with_installer(core: &mut Core, responder: Request) {
         });
 }
 
+/// Wait budget for the exiting browser process before swapping delta files,
+/// matching the shell's `--restart-of` wait.
+const OLD_PROCESS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Builds the relaunch command-line arguments after `--apply-update`.
+/// Keeps the original `args.restart_of` PID when present so the new browser
+/// waits for the exiting primary process to release `instance.lock` instead of
+/// only waiting on this short-lived helper.
+fn relaunch_args(args: &crate::app::args::Args, helper_pid: u32) -> Vec<std::ffi::OsString> {
+    let wait_pid = args.restart_of.unwrap_or(helper_pid);
+    let mut relaunch: Vec<std::ffi::OsString> =
+        vec!["--restart-of".into(), wait_pid.to_string().into()];
+    if let Some(profile) = &args.profile {
+        relaunch.extend(["--profile".into(), profile.into()]);
+    }
+    if let Some(data) = &args.user_data_dir {
+        relaunch.extend(["--user-data-dir".into(), data.as_os_str().into()]);
+    }
+    if let Some(level) = &args.log_level {
+        relaunch.extend(["--log-level".into(), level.into()]);
+    }
+    if args.native_frame {
+        relaunch.push("--native-frame".into());
+    }
+    if args.allow_extensions {
+        relaunch.push("--allow-extensions".into());
+    }
+    relaunch
+}
+
 /// Runs in place of the browser when it was started with `--apply-update`:
 /// waits for the instance it replaces to end, puts the staged update of its
 /// folder in place (or, failing that, leaves everything as it was and
-/// remembers not to try that version this way again), and starts the
-/// browser from its folder - the new version, or the old one.
+/// remembers not to try that version this way again for permanent errors), and
+/// starts the browser from its folder - the new version, or the old one.
 pub fn apply_and_relaunch(args: &crate::app::args::Args) -> i32 {
     use super::delta;
     if let Some(pid) = args.restart_of {
-        crate::app::shell::platform::wait_for_process_exit(pid, std::time::Duration::from_secs(20));
+        crate::app::shell::platform::wait_for_process_exit(pid, OLD_PROCESS_WAIT);
     }
     let Some(dir) = install_dir() else {
         return 1;
@@ -263,23 +302,15 @@ pub fn apply_and_relaunch(args: &crate::app::args::Args) -> i32 {
     match delta::apply_pending(&dir) {
         Ok(Some(version)) => installed_version(&dir, &version),
         Ok(None) => {}
-        Err(_) => {
-            if let Some(version) = version {
-                delta::mark_failed(&dir, &version);
+        Err(err) => {
+            if !delta::is_transient_lock_error(&err) {
+                if let Some(version) = version {
+                    delta::mark_failed(&dir, &version);
+                }
             }
         }
     }
-    let mut relaunch: Vec<std::ffi::OsString> =
-        vec!["--restart-of".into(), std::process::id().to_string().into()];
-    if let Some(profile) = &args.profile {
-        relaunch.extend(["--profile".into(), profile.into()]);
-    }
-    if let Some(data) = &args.user_data_dir {
-        relaunch.extend(["--user-data-dir".into(), data.as_os_str().into()]);
-    }
-    if args.native_frame {
-        relaunch.push("--native-frame".into());
-    }
+    let relaunch = relaunch_args(args, std::process::id());
     match std::process::Command::new(dir.join(delta::exe_name()))
         .args(relaunch)
         .spawn()
@@ -561,5 +592,44 @@ mod tests {
         }
         assert!(path.exists());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn relaunch_args_preserves_original_pid_and_runtime_flags() {
+        let args = crate::app::args::Args {
+            restart_of: Some(4242),
+            profile: Some("work".into()),
+            user_data_dir: Some(std::path::PathBuf::from("data-dir")),
+            log_level: Some("debug".into()),
+            native_frame: true,
+            allow_extensions: true,
+            ..Default::default()
+        };
+        let out: Vec<String> = relaunch_args(&args, 9999)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            out,
+            vec![
+                "--restart-of",
+                "4242",
+                "--profile",
+                "work",
+                "--user-data-dir",
+                "data-dir",
+                "--log-level",
+                "debug",
+                "--native-frame",
+                "--allow-extensions",
+            ]
+        );
+
+        let no_orig = crate::app::args::Args::default();
+        let fallback: Vec<String> = relaunch_args(&no_orig, 9999)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(fallback, vec!["--restart-of", "9999"]);
     }
 }

@@ -111,7 +111,11 @@ pub(super) fn script_response(body: &'static str) -> ResourceHandler {
     Asset::new(
         200,
         "text/javascript; charset=utf-8",
-        vec![("Cache-Control".into(), "no-store".into())],
+        vec![
+            ("Cache-Control".into(), "no-store".into()),
+            ("Access-Control-Allow-Origin".into(), "*".into()),
+            ("Cross-Origin-Resource-Policy".into(), "cross-origin".into()),
+        ],
         Arc::from(body.as_bytes()),
         Arc::new(AtomicUsize::new(0)),
     )

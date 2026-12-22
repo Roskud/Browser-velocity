@@ -13,11 +13,11 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
-            EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
-            SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DT_CALCRECT, DT_END_ELLIPSIS,
-            DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HFONT, HGDIOBJ, PAINTSTRUCT,
-            TRANSPARENT,
+            BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+            DrawTextW, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC, RoundRect,
+            SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DT_CALCRECT,
+            DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HFONT, HGDIOBJ,
+            PAINTSTRUCT, PS_SOLID, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -44,6 +44,8 @@ struct Painted {
     dark: bool,
     font: HFONT,
     font_dpi: u32,
+    last_area: (i32, i32, i32, i32),
+    last_dpi: u32,
 }
 
 /// The status line of one browser window.
@@ -89,6 +91,8 @@ impl StatusBubble {
                 dark: true,
                 font: HFONT::default(),
                 font_dpi: 0,
+                last_area: (0, 0, 0, 0),
+                last_dpi: 0,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(painted) as isize);
             Some(StatusBubble { hwnd, shown: false })
@@ -106,9 +110,20 @@ impl StatusBubble {
         // user data is the `Painted` put there when it was made.
         unsafe {
             let painted = &mut *(GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut Painted);
-            painted.text = text.encode_utf16().collect();
-            painted.dark = dark;
+            let encoded: Vec<u16> = text.encode_utf16().collect();
             let dpi = GetDpiForWindow(self.hwnd).max(96);
+            if self.shown
+                && painted.text == encoded
+                && painted.last_area == area
+                && painted.dark == dark
+                && painted.last_dpi == dpi
+            {
+                return;
+            }
+            painted.text = encoded;
+            painted.dark = dark;
+            painted.last_area = area;
+            painted.last_dpi = dpi;
             let px = |dip: i32| dip * dpi as i32 / 96;
             ensure_font(painted, dpi);
             // As wide as the text, at most half the tab.
@@ -216,14 +231,21 @@ unsafe fn ensure_font(painted: &mut Painted, dpi: u32) {
     painted.font_dpi = dpi;
 }
 
-/// The theme's colors (`ui/css/tokens.css`: `--bg-2` and `--text-2`), dark
-/// or light.
-fn colors(dark: bool) -> (COLORREF, COLORREF) {
+/// The theme's colors (`ui/css/tokens.css`: `--bg-2`, `--text-2`, and subtle border).
+fn colors(dark: bool) -> (COLORREF, COLORREF, COLORREF) {
     let rgb = |r: u32, g: u32, b: u32| COLORREF(r | (g << 8) | (b << 16));
     if dark {
-        (rgb(0x1a, 0x1d, 0x25), rgb(0xa8, 0xae, 0xc0))
+        (
+            rgb(0x25, 0x25, 0x25),
+            rgb(0xc7, 0xc7, 0xc7),
+            rgb(0x39, 0x39, 0x39),
+        )
     } else {
-        (rgb(0xff, 0xff, 0xff), rgb(0x4d, 0x54, 0x66))
+        (
+            rgb(0xff, 0xff, 0xff),
+            rgb(0x48, 0x48, 0x48),
+            rgb(0xda, 0xda, 0xd8),
+        )
     }
 }
 
@@ -241,13 +263,21 @@ unsafe extern "system" fn procedure(
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
             if let Some(painted) = painted.as_mut() {
-                let (back, fore) = colors(painted.dark);
+                let (back, fore, border) = colors(painted.dark);
                 let brush = CreateSolidBrush(back);
                 let mut whole = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut whole);
                 FillRect(dc, &whole, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                let pen = CreatePen(PS_SOLID, 1, border);
+                let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
+                let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
+                let rad = RADIUS_DIP * dpi / 96 * 2;
+                let _ = RoundRect(dc, whole.left, whole.top, whole.right, whole.bottom, rad, rad);
+                SelectObject(dc, old_brush);
+                SelectObject(dc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                let _ = DeleteObject(HGDIOBJ(brush.0));
                 let pad = PADDING_DIP * dpi / 96;
                 let mut text_rect = RECT {
                     left: whole.left + pad,

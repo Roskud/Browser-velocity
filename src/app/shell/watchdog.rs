@@ -9,7 +9,7 @@
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -154,14 +154,64 @@ fn last_stall() -> &'static Mutex<Option<(u64, u64)>> {
     LAST.get_or_init(|| Mutex::new(None))
 }
 
-fn noted() -> &'static Mutex<String> {
-    static NOTE: OnceLock<Mutex<String>> = OnceLock::new();
-    NOTE.get_or_init(|| Mutex::new(String::new()))
+fn noted() -> &'static Mutex<NoteSlot> {
+    static NOTE: OnceLock<Mutex<NoteSlot>> = OnceLock::new();
+    NOTE.get_or_init(|| Mutex::new(NoteSlot::Static("")))
+}
+
+enum NoteSlot {
+    Static(&'static str),
+    Owned(String),
+}
+
+impl NoteSlot {
+    fn as_str(&self) -> &str {
+        match self {
+            NoteSlot::Static(text) => text,
+            NoteSlot::Owned(text) => text.as_str(),
+        }
+    }
+
+    fn set_static(&mut self, text: &'static str) {
+        *self = NoteSlot::Static(text);
+    }
+
+    fn set_str(&mut self, text: &str) {
+        match self {
+            NoteSlot::Owned(buf) => {
+                if buf.as_str() != text {
+                    buf.clear();
+                    buf.push_str(text);
+                }
+            }
+            NoteSlot::Static(_) => {
+                *self = NoteSlot::Owned(text.to_owned());
+            }
+        }
+    }
+}
+
+static WATCHER_PARKED: AtomicBool = AtomicBool::new(false);
+
+fn idle_parker() -> &'static (Mutex<bool>, Condvar) {
+    static PARKER: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    PARKER.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn wake_stall_watcher() {
+    let (lock, cvar) = idle_parker();
+    if let Ok(mut parked) = lock.lock() {
+        *parked = false;
+        cvar.notify_one();
+    }
 }
 
 /// The UI thread starts handling something.
 pub fn busy() {
-    BUSY_SINCE.store(since_epoch_ms(), Ordering::Release);
+    BUSY_SINCE.store(since_epoch_ms(), Ordering::SeqCst);
+    if WATCHER_PARKED.load(Ordering::SeqCst) {
+        wake_stall_watcher();
+    }
 }
 
 /// The UI thread is done and waits.
@@ -202,20 +252,93 @@ pub fn variant_of(value: &impl std::fmt::Debug) -> String {
     head.0
 }
 
+/// Zero-allocation variant label for a [`crate::webview::events::ViewEvent`].
+pub fn view_event_label(event: &crate::webview::events::ViewEvent) -> &'static str {
+    use crate::webview::events::ViewEvent;
+    match event {
+        ViewEvent::Ipc { .. } => "a view event: Ipc",
+        ViewEvent::Login { .. } => "a view event: Login",
+        ViewEvent::PageTool(_) => "a view event: PageTool",
+        ViewEvent::TitleChanged(_) => "a view event: TitleChanged",
+        ViewEvent::NavStarting { .. } => "a view event: NavStarting",
+        ViewEvent::LoadStarted { .. } => "a view event: LoadStarted",
+        ViewEvent::LoadFinished { .. } => "a view event: LoadFinished",
+        ViewEvent::UrlChanged { .. } => "a view event: UrlChanged",
+        ViewEvent::HistoryChanged { .. } => "a view event: HistoryChanged",
+        ViewEvent::NavResult { .. } => "a view event: NavResult",
+        ViewEvent::NavigationDenied { .. } => "a view event: NavigationDenied",
+        ViewEvent::NewWindow { .. } => "a view event: NewWindow",
+        ViewEvent::PopupAttached { .. } => "a view event: PopupAttached",
+        ViewEvent::Favicon { .. } => "a view event: Favicon",
+        ViewEvent::FaviconFallback { .. } => "a view event: FaviconFallback",
+        ViewEvent::Audio { .. } => "a view event: Audio",
+        ViewEvent::Muted { .. } => "a view event: Muted",
+        ViewEvent::Zoom { .. } => "a view event: Zoom",
+        #[cfg(windows)]
+        ViewEvent::MediaCapture { .. } => "a view event: MediaCapture",
+        ViewEvent::Fullscreen { .. } => "a view event: Fullscreen",
+        ViewEvent::ProcessFailed { .. } => "a view event: ProcessFailed",
+        ViewEvent::Command(_) => "a view event: Command",
+        ViewEvent::Focused { .. } => "a view event: Focused",
+        ViewEvent::FocusLost => "a view event: FocusLost",
+        ViewEvent::FileDialogOpening => "a view event: FileDialogOpening",
+        ViewEvent::CloseRequested => "a view event: CloseRequested",
+        ViewEvent::Download(_) => "a view event: Download",
+        ViewEvent::StatusText { .. } => "a view event: StatusText",
+        ViewEvent::LoginRequired { .. } => "a view event: LoginRequired",
+        ViewEvent::Dialog { .. } => "a view event: Dialog",
+        ViewEvent::DialogGone { .. } => "a view event: DialogGone",
+        ViewEvent::LoginGone { .. } => "a view event: LoginGone",
+        #[cfg(windows)]
+        ViewEvent::PermissionGone { .. } => "a view event: PermissionGone",
+        ViewEvent::Permission { .. } => "a view event: Permission",
+        ViewEvent::ExternalStarting { .. } => "a view event: ExternalStarting",
+        ViewEvent::ExternalProtocol { .. } => "a view event: ExternalProtocol",
+        ViewEvent::ContextMenu { .. } => "a view event: ContextMenu",
+        ViewEvent::FindResult { .. } => "a view event: FindResult",
+        ViewEvent::Blocked { .. } => "a view event: Blocked",
+        ViewEvent::ExternalBlocked { .. } => "a view event: ExternalBlocked",
+        ViewEvent::CertificateError { .. } => "a view event: CertificateError",
+        ViewEvent::RuntimeUpdated => "a view event: RuntimeUpdated",
+    }
+}
+
+/// What the UI thread is busy with, using a static label (zero allocation).
+pub fn note_static(what: &'static str) {
+    let what = bounded_label_static(what);
+    if let Ok(mut note) = noted().lock() {
+        note.set_static(what);
+    }
+    record_tally(what);
+}
+
 /// What the UI thread is busy with, in a few words (a command's name).
 pub fn note(what: &str) {
     let what = bounded_label(what);
     if let Ok(mut note) = noted().lock() {
-        note.clear();
-        note.push_str(what);
+        note.set_str(what);
     }
-    if let Ok(mut tally) = tally().lock() {
+    record_tally(what);
+}
+
+fn record_tally(what: &str) {
+    TALLY.with(|cell| {
+        let mut tally = cell.borrow_mut();
         if let Some(count) = tally.counts.get_mut(what) {
             *count += 1;
         } else if tally.counts.len() < 256 {
             tally.counts.insert(what.to_owned(), 1);
         }
+    });
+}
+
+fn bounded_label_static(what: &'static str) -> &'static str {
+    if what.len() <= 64 {
+        return what;
     }
+    what.char_indices()
+        .nth(64)
+        .map_or(what, |(i, _)| &what[..i])
 }
 
 // Most labels are short static strings. Borrow the same key for the
@@ -234,20 +357,19 @@ fn bounded_label(what: &str) -> &str {
 // What the UI thread does, counted: when it does far more than an idle or
 // browsing user's browser does (a busy loop: something asked again and
 // again), the log says what, every ten seconds while it lasts.
+// Only the UI thread records and flushes turns, so keep it thread-local with
+// zero mutex traffic on the hot path.
 
 struct Tally {
     since: Instant,
     counts: std::collections::HashMap<String, u64>,
 }
 
-fn tally() -> &'static Mutex<Tally> {
-    static TALLY: OnceLock<Mutex<Tally>> = OnceLock::new();
-    TALLY.get_or_init(|| {
-        Mutex::new(Tally {
-            since: Instant::now(),
-            counts: std::collections::HashMap::new(),
-        })
-    })
+thread_local! {
+    static TALLY: std::cell::RefCell<Tally> = std::cell::RefCell::new(Tally {
+        since: Instant::now(),
+        counts: std::collections::HashMap::new(),
+    });
 }
 
 /// How often over [`TALLY_EVERY`] the UI thread may turn to something
@@ -258,15 +380,17 @@ const TALLY_EVERY: Duration = Duration::from_secs(10);
 /// Called once per turn of the UI thread: every [`TALLY_EVERY`], if it was
 /// busy, logs what it turned to most, with `more` (the engine's turns).
 pub fn tally_turn(more: impl FnOnce() -> String) {
-    let Ok(mut tally) = tally().lock() else {
+    let counts = TALLY.with(|cell| {
+        let mut tally = cell.borrow_mut();
+        if tally.since.elapsed() < TALLY_EVERY {
+            return None;
+        }
+        tally.since = Instant::now();
+        Some(std::mem::take(&mut tally.counts))
+    });
+    let Some(counts) = counts else {
         return;
     };
-    if tally.since.elapsed() < TALLY_EVERY {
-        return;
-    }
-    let counts = std::mem::take(&mut tally.counts);
-    tally.since = Instant::now();
-    drop(tally);
     let total: u64 = counts.values().sum();
     if total < TALLY_BUSY {
         return;
@@ -366,6 +490,26 @@ pub fn watch_stalls(limit: Duration) {
         .spawn(move || {
             let mut watch = StallWatch::new(limit_ms);
             loop {
+                let busy_since = BUSY_SINCE.load(Ordering::SeqCst);
+                if busy_since == 0 && watch.reported.is_none() {
+                    // Park with zero periodic wakeups while the UI thread is
+                    // idle. SeqCst on both sides prevents a lost wakeup if
+                    // `busy()` runs concurrently with parking.
+                    let (lock, cvar) = idle_parker();
+                    if let Ok(mut parked) = lock.lock() {
+                        *parked = true;
+                        WATCHER_PARKED.store(true, Ordering::SeqCst);
+                        if BUSY_SINCE.load(Ordering::SeqCst) == 0 && watch.reported.is_none() {
+                            while *parked {
+                                parked = cvar.wait(parked).unwrap_or_else(|e| e.into_inner());
+                            }
+                        } else {
+                            *parked = false;
+                        }
+                        WATCHER_PARKED.store(false, Ordering::SeqCst);
+                    }
+                    continue;
+                }
                 thread::sleep(Duration::from_millis(500));
                 let busy_since = BUSY_SINCE.load(Ordering::Acquire);
                 let last = last_stall().lock().map(|last| *last).unwrap_or(None);
@@ -373,7 +517,10 @@ pub fn watch_stalls(limit: Duration) {
                     None => {}
                     Some(StallNews::Stuck(ms)) => {
                         let (stage, _) = current();
-                        let note = noted().lock().map(|note| note.clone()).unwrap_or_default();
+                        let note = noted()
+                            .lock()
+                            .map(|note| note.as_str().to_owned())
+                            .unwrap_or_default();
                         tracing::warn!(
                             ms,
                             stage,
@@ -496,5 +643,26 @@ mod tests {
         assert_eq!(bounded_label("queued actions"), "queued actions");
         assert_eq!(bounded_label(&"ю".repeat(45)), "ю".repeat(45));
         assert_eq!(bounded_label(&"ю".repeat(75)), "ю".repeat(64));
+    }
+
+    #[test]
+    fn view_event_labels_and_static_notes_do_not_format_debug() {
+        let label = view_event_label(&crate::webview::events::ViewEvent::TitleChanged(
+            "x".repeat(200),
+        ));
+        assert_eq!(label, "a view event: TitleChanged");
+        note_static(label);
+        assert_eq!(noted().lock().unwrap().as_str(), label);
+        note("custom.cmd");
+        assert_eq!(noted().lock().unwrap().as_str(), "custom.cmd");
+    }
+
+    #[test]
+    fn idle_park_condition_handles_zero_and_busy_states() {
+        BUSY_SINCE.store(0, Ordering::SeqCst);
+        let (lock, _) = idle_parker();
+        // Calling wake when already unparked is a safe no-op.
+        wake_stall_watcher();
+        assert!(!*lock.lock().unwrap());
     }
 }

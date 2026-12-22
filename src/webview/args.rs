@@ -145,7 +145,15 @@ EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE ::1 , EXCLUDE [::1]\"";
 /// startup, so the process must already have this rule when it starts.
 #[cfg(all(windows, feature = "cef-engine"))]
 pub(crate) fn guard_cef_gateway_dns(config: &BrowserArgsConfig, switches: &mut Vec<String>) {
-    if matches!(config.network, NetworkMode::Gateway { .. }) && !engine_lookups_blocked(config) {
+    // Only block engine DNS lookups when the profile actually requires WebRTC
+    // to stay off non-proxied UDP (`engine_lookups_blocked`). Direct browsing
+    // or explicit `WebRtcPolicy::Default` behind the gateway needs STUN/TURN
+    // name resolution for normal video calls.
+    if engine_lookups_blocked(config)
+        && !switches
+            .iter()
+            .any(|s| s.starts_with("--host-resolver-rules="))
+    {
         switches.extend(split_browser_args(NO_ENGINE_LOOKUPS));
     }
 }
@@ -588,19 +596,28 @@ mod tests {
 
     #[cfg(all(windows, feature = "cef-engine"))]
     #[test]
-    fn cef_gateway_dns_guard_adds_rule_once_for_gateway_only() {
+    fn cef_gateway_dns_guard_adds_rule_once_only_when_lookups_are_blocked() {
+        // Direct browsing / non-kill-switch behind the gateway must keep DNS
+        // resolution available for ordinary WebRTC STUN/TURN calls.
         let mut gateway = config(NetworkMode::Gateway { port: 8080 });
         gateway.kill_switch = false;
         let mut switches = split_browser_args(&build_browser_args(&gateway).unwrap());
         guard_cef_gateway_dns(&gateway, &mut switches);
-        assert_eq!(
-            switches
-                .iter()
-                .filter(|s| s.starts_with("--host-resolver-rules="))
-                .count(),
-            1
-        );
+        assert!(switches
+            .iter()
+            .all(|s| !s.starts_with("--host-resolver-rules=")));
 
+        // Explicit WebRtcPolicy::Default even with kill_switch must keep DNS.
+        let mut relaxed = config(NetworkMode::Gateway { port: 8080 });
+        relaxed.kill_switch = true;
+        relaxed.webrtc = WebRtcPolicy::Default;
+        let mut switches = split_browser_args(&build_browser_args(&relaxed).unwrap());
+        guard_cef_gateway_dns(&relaxed, &mut switches);
+        assert!(switches
+            .iter()
+            .all(|s| !s.starts_with("--host-resolver-rules=")));
+
+        // Mandatory proxy with guarded WebRTC keeps exactly one rule.
         let mut blocked = config(NetworkMode::Gateway { port: 8080 });
         blocked.kill_switch = true;
         blocked.webrtc = WebRtcPolicy::DisableNonProxiedUdp;

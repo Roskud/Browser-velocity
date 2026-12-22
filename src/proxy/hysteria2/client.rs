@@ -32,10 +32,14 @@ use crate::proxy::{
 const AUTH_OK: u16 = 233;
 /// The padding of the authentication request, in bytes.
 const AUTH_PADDING: (usize, usize) = (256, 2048);
-/// Pings keep an idle connection (and the NAT on the way to it) open.
+/// Pings keep an active connection (and the NAT on the way to it) open.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// A connection that hears nothing for this long is closed.
 const IDLE: Duration = Duration::from_secs(60);
+/// Cached sessions not used for this long are closed and evicted so unused
+/// profiles do not leak QUIC connections and UDP sockets forever despite
+/// `KEEP_ALIVE` pings.
+const SESSION_IDLE_EVICT: Duration = Duration::from_secs(120);
 /// Delay before racing the next resolved server address (Happy Eyeballs).
 const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 
@@ -47,6 +51,14 @@ struct Session {
     /// The HTTP/3 side of the connection. Kept so that the HTTP/3 layer does
     /// not close the connection once the authentication request is answered.
     _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    last_used: Instant,
+}
+
+impl Session {
+    fn close(&self, reason: &[u8]) {
+        self.connection.close(0u32.into(), reason);
+        self._endpoint.close(0u32.into(), reason);
+    }
 }
 
 type DialOutcome = Result<quinn::Connection, ConnectError>;
@@ -87,35 +99,109 @@ impl Drop for DialGuard {
 }
 
 /// Removes server slots that have no active caller, no dial in flight, and
-/// either no session or an already-closed QUIC connection, keeping the table
-/// bounded across proxy checks and subscription rotations.
+/// either no session, an already-closed QUIC connection, or a session idle
+/// longer than [`SESSION_IDLE_EVICT`].
 fn prune_idle_slots(slots: &mut HashMap<Hysteria2Config, Slot>) {
+    let now = Instant::now();
     slots.retain(|_, slot| {
         if Arc::strong_count(slot) > 1 {
             return true;
         }
-        let Ok(state) = slot.try_lock() else {
+        let Ok(mut state) = slot.try_lock() else {
             return true;
         };
         if state.dialing.is_some() {
             return true;
         }
-        state
-            .session
-            .as_ref()
-            .is_some_and(|session| session.connection.close_reason().is_none())
+        let keep = state.session.as_ref().is_some_and(|session| {
+            session.connection.close_reason().is_none()
+                && now.duration_since(session.last_used) < SESSION_IDLE_EVICT
+        });
+        if !keep {
+            if let Some(session) = state.session.take() {
+                session.close(b"idle");
+            }
+        }
+        keep
+    });
+}
+
+fn slot_key(config: &Hysteria2Config) -> Hysteria2Config {
+    // The name is for listing only: it does not change the connection.
+    let mut key = config.clone();
+    key.name.clear();
+    key
+}
+
+fn slots_table() -> &'static StdMutex<HashMap<Hysteria2Config, Slot>> {
+    static SLOTS: OnceLock<StdMutex<HashMap<Hysteria2Config, Slot>>> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// Closes and removes cached QUIC sessions whose configs are no longer active
+/// (deleted, disabled, or replaced by subscription update), plus any stale
+/// idle sessions.
+pub fn evict_unused(active: &[Hysteria2Config]) {
+    let active: std::collections::HashSet<Hysteria2Config> =
+        active.iter().map(slot_key).collect();
+    let mut slots = slots_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evict_unused_from(&mut slots, &active);
+}
+
+fn evict_unused_from(
+    slots: &mut HashMap<Hysteria2Config, Slot>,
+    active: &std::collections::HashSet<Hysteria2Config>,
+) {
+    let now = Instant::now();
+    slots.retain(|key, slot| {
+        if active.contains(key) {
+            return true;
+        }
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        let Ok(mut state) = slot.try_lock() else {
+            return true;
+        };
+        if state.dialing.is_some() {
+            return true;
+        }
+        if let Some(session) = state.session.take() {
+            session.close(b"removed");
+        }
+        false
+    });
+    // Also prune any remaining active-but-closed/expired slots.
+    slots.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        let Ok(mut state) = slot.try_lock() else {
+            return true;
+        };
+        if state.dialing.is_some() {
+            return true;
+        }
+        let keep = state.session.as_ref().is_some_and(|session| {
+            session.connection.close_reason().is_none()
+                && now.duration_since(session.last_used) < SESSION_IDLE_EVICT
+        });
+        if !keep {
+            if let Some(session) = state.session.take() {
+                session.close(b"idle");
+            }
+        }
+        keep
     });
 }
 
 /// The session slot of a server. Each server has its own: the connection to
 /// one server does not wait for the connection to another.
 fn slot(config: &Hysteria2Config) -> Slot {
-    static SLOTS: OnceLock<StdMutex<HashMap<Hysteria2Config, Slot>>> = OnceLock::new();
-    // The name is for listing only: it does not change the connection.
-    let mut key = config.clone();
-    key.name.clear();
-    let slots = SLOTS.get_or_init(Default::default);
-    let mut slots = slots
+    let key = slot_key(config);
+    let mut slots = slots_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if slots.len() > 16 {
@@ -202,11 +288,20 @@ pub async fn connect(
                     format!("the server could not reach the destination: {message}"),
                 ));
             }
-            Err(_) if attempt == 0 && reused && connection.close_reason().is_some() => {
+            Err(err) if attempt == 0 && reused && (connection.close_reason().is_some() || err.kind == FailureKind::Timeout) => {
+                if connection.close_reason().is_none() {
+                    connection.close(0u32.into(), b"answer timed out");
+                }
                 attempt += 1;
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if err.kind == FailureKind::Timeout && connection.close_reason().is_none() {
+                    connection.close(0u32.into(), b"answer timed out");
+                    return Err(ConnectError::proxy(FailureKind::Timeout, err.detail));
+                }
+                return Err(err);
+            }
         }
     };
     Ok((
@@ -244,13 +339,19 @@ async fn live_connection(
             let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(live) = state
                 .session
-                .as_ref()
-                .filter(|live| live.connection.close_reason().is_none())
+                .as_mut()
+                .filter(|live| {
+                    live.connection.close_reason().is_none()
+                        && live.last_used.elapsed() < SESSION_IDLE_EVICT
+                })
             {
+                live.last_used = Instant::now();
                 return Ok((live.connection.clone(), Duration::ZERO));
             }
-            // Whatever was there has closed: its place is taken by a new connection.
-            state.session = None;
+            // Whatever was there has closed or expired: close and replace it.
+            if let Some(old) = state.session.take() {
+                old.close(b"expired");
+            }
             if let Some(dialing) = &state.dialing {
                 Ok(dialing.rx.clone())
             } else {
@@ -455,6 +556,7 @@ async fn dial(
             _endpoint: endpoint,
             connection,
             _requests: requests,
+            last_used: Instant::now(),
         }),
         Ok(Err(err)) => {
             connection.close(0u32.into(), b"the password was not accepted");
@@ -728,6 +830,15 @@ mod tests {
         drop(held);
         prune_idle_slots(&mut map);
         assert!(map.is_empty());
+
+        // `evict_unused_from` drops configs not in the active set and retains active ones.
+        let kept = Arc::new(StdMutex::new(SlotState::default()));
+        let removed = Arc::new(StdMutex::new(SlotState::default()));
+        map.insert(make_cfg(2001), kept);
+        map.insert(make_cfg(2002), removed);
+        let active: std::collections::HashSet<_> = [make_cfg(2001)].into_iter().collect();
+        evict_unused_from(&mut map, &active);
+        assert!(map.is_empty()); // No live session in either slot, so both pruned.
     }
 
     #[tokio::test]

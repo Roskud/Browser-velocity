@@ -2,23 +2,30 @@
 //
 // Runs in every document of a network context where WebRTC must not send
 // UDP around the proxy - a mandatory proxy, a tab bound to a proxy, or the
-// user's own choice. The engine's switch for that policy
-// (--force-webrtc-ip-handling-policy) is not honoured by WebView2: the
-// self-test caught a call in a tab bound to a proxy gathering a UDP host
-// candidate and sending STUN straight to the server, which would tell it
-// the real address. So a call here may use only TURN servers over TCP or
-// TLS, which the engine reaches through the proxy, and only relay
-// candidates: no STUN server, no UDP, no host candidate. A call without
-// such a server makes no connection, rather than one around the proxy.
+// user's own choice. Defense-in-depth alongside CEF's per-context native
+// `webrtc.ip_handling_policy` (historically added because WebView2 did not
+// honour `--force-webrtc-ip-handling-policy`). A call here may use only TURN
+// servers over TCP or TLS, which the engine reaches through the proxy, and
+// only relay candidates: no STUN server, no UDP, no host candidate. A call
+// without such a server makes no connection, rather than one around the proxy.
 (() => {
   "use strict";
   const Native = window.RTCPeerConnection;
   if (typeof Native !== "function" || Native.__velocityKeptToProxy) return;
 
-  // turn:host?transport=tcp and turns:host are TCP; plain turn: is UDP.
-  const throughProxy = (url) =>
-    typeof url === "string" &&
-    (/^turns:/i.test(url.trim()) || (/^turn:/i.test(url.trim()) && /[?&]transport=tcp(?:&|$)/i.test(url)));
+  // turn:host?transport=tcp and turns:host are TCP/TLS; plain turn: is UDP.
+  // Reject any URL that declares transport=udp anywhere in its query params
+  // (e.g. `turn:host?transport=udp&transport=tcp`).
+  const throughProxy = (url) => {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (/^turns:/i.test(trimmed)) return !/[?&]transport=udp(?:&|$)/i.test(trimmed);
+    if (/^turn:/i.test(trimmed)) {
+      if (/[?&]transport=udp(?:&|$)/i.test(trimmed)) return false;
+      return /[?&]transport=tcp(?:&|$)/i.test(trimmed);
+    }
+    return false;
+  };
 
   const servers = (list) =>
     (Array.isArray(list) ? list : [])

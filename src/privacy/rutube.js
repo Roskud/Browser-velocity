@@ -132,10 +132,11 @@
     };
   } catch (error) {}
 
-  // 3. Hide ad banners/overlays & auto-skip any in-player ad overlay
+  // 3. Hide ad banners/overlays & auto-skip any confirmed in-player ad
   const STYLE = `
     [class*="ad-banner"], [class*="adBanner"], [class*="ad_banner"],
-    [class*="advertising-module"], [class*="ra-ad"], [data-testid*="ad-banner"],
+    [class*="advertising-module"], .ra-ad, [class^="ra-ad-"], [class*=" ra-ad-"],
+    [class^="ra-ad_"], [class*=" ra-ad_"], [data-testid*="ad-banner"],
     [data-testid*="advertising"], [id^="adfox_"], [class^="adfox"],
     iframe[src*="adfox"], iframe[src*="yandex.ru/ads"], iframe[src*="yast.rutube.ru"]
     { display: none !important; }`;
@@ -153,6 +154,8 @@
   const SKIP_AD_TEXT = /пропустить\s+реклам|skip\s+ad/i;
   const AD_CONTAINER =
     "[class*='ad-overlay' i], [class*='adOverlay' i], [data-testid*='ad-skip' i], [class*='video-ad' i], [class*='player-ad' i]";
+  const AD_PLAYBACK_FLAG =
+    "[class*='ad-playing' i], [class*='ad-showing' i], [data-testid*='ad-countdown' i], [data-testid*='ad-skip' i]";
   let wasMuted = null;
   let prevRate = null;
   function check() {
@@ -163,8 +166,16 @@
       video.closest("[class*='player' i], [data-testid*='player' i]") ||
       video.parentElement ||
       document;
-    const adOverlay = playerRoot.querySelector(AD_CONTAINER);
-    let adActive = Boolean(adOverlay && adOverlay.offsetParent !== null);
+    // Only treat an ad as actively playing when a skip control or explicit
+    // ad-playback state indicator is visible (never static banner overlays).
+    let adActive = Boolean(
+      playerRoot.matches && playerRoot.matches(AD_PLAYBACK_FLAG)
+    );
+    if (!adActive) {
+      const flag = playerRoot.querySelector(AD_PLAYBACK_FLAG);
+      if (flag && flag.offsetParent !== null) adActive = true;
+    }
+    let skipClicked = false;
     const buttons = playerRoot.querySelectorAll("button, [role='button']");
     for (const btn of buttons) {
       if (btn.offsetParent === null) continue;
@@ -172,6 +183,7 @@
       const inAd = Boolean(btn.closest(AD_CONTAINER));
       if ((label && SKIP_AD_TEXT.test(label)) || (inAd && /пропустить|skip/i.test(label))) {
         adActive = true;
+        skipClicked = true;
         btn.click();
       }
     }
@@ -180,7 +192,15 @@
       if (prevRate === null) prevRate = video.playbackRate;
       video.muted = true;
       video.playbackRate = 16;
-      if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 180 && video.currentTime < video.duration - 0.1) {
+      // Seek to end only when a real skip control confirmed an active ad break
+      // (avoid skipping legitimate short videos on false-positive DOM matches).
+      if (
+        skipClicked &&
+        Number.isFinite(video.duration) &&
+        video.duration > 0 &&
+        video.duration < 180 &&
+        video.currentTime < video.duration - 0.1
+      ) {
         video.currentTime = video.duration;
       }
     } else {

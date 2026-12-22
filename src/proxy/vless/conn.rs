@@ -89,6 +89,18 @@ pub async fn connect(
     tls: &TlsSettings,
     options: &ConnectOptions,
 ) -> Result<(BoxIo, Timings), ConnectError> {
+    connect_with_fault(config, target, tls, options, None).await
+}
+
+/// Like [`connect`], forwarding pre-response HTTP/2 transport faults
+/// (gRPC/XHTTP non-200 status or header timeout) through `on_fault`.
+pub async fn connect_with_fault(
+    config: &VlessConfig,
+    target: &Target,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+    on_fault: Option<super::h2link::FaultHook>,
+) -> Result<(BoxIo, Timings), ConnectError> {
     let started = Instant::now();
     let request = codec::request(&config.id, config.flow, &target.host, target.port)
         .map_err(|err| ConnectError::new(FailureKind::Protocol, Stage::Target, err.to_string()))?;
@@ -146,7 +158,14 @@ pub async fn connect(
                 let secured = OuterIo::new(socket, layer, inbound);
                 finish_transport(
                     options.handshake_timeout,
-                    grpc::connect(secured, "https", &authority, service_name, request),
+                    grpc::connect_with_fault(
+                        secured,
+                        "https",
+                        &authority,
+                        service_name,
+                        request,
+                        on_fault,
+                    ),
                     "gRPC",
                 )
                 .await?
@@ -154,7 +173,14 @@ pub async fn connect(
             None => {
                 finish_transport(
                     options.handshake_timeout,
-                    grpc::connect(socket, "http", &authority, service_name, request),
+                    grpc::connect_with_fault(
+                        socket,
+                        "http",
+                        &authority,
+                        service_name,
+                        request,
+                        on_fault,
+                    ),
                     "gRPC",
                 )
                 .await?
@@ -188,7 +214,7 @@ pub async fn connect(
         let secured = OuterIo::new(socket, layer, inbound);
         let stream = finish_transport(
             options.handshake_timeout,
-            xhttp::connect(secured, &authority, path, *no_grpc_header, request),
+            xhttp::connect_with_fault(secured, &authority, path, *no_grpc_header, request, on_fault),
             "XHTTP",
         )
         .await?;
@@ -299,12 +325,17 @@ fn prepare_outer(
                 config.transport,
                 Transport::Ws { .. } | Transport::HttpUpgrade { .. }
             );
+            let h2_only = matches!(
+                config.transport,
+                Transport::Grpc { .. } | Transport::Xhttp { .. }
+            );
             settings.alpn_protocols = if upgrade {
                 // The upgrade request is HTTP/1.1, whatever else the link
                 // lists (as Xray does).
                 vec![b"http/1.1".to_vec()]
-            } else if alpn.is_empty() && config.transport != Transport::Tcp {
-                // gRPC is HTTP/2: the server is asked for it.
+            } else if h2_only {
+                // gRPC and XHTTP speak HTTP/2 exclusively: never let a link
+                // listing `h2,http/1.1` negotiate HTTP/1.1.
                 vec![b"h2".to_vec()]
             } else {
                 alpn.iter().map(|name| name.as_bytes().to_vec()).collect()
@@ -1486,5 +1517,40 @@ mod tests {
         assert!(err.detail.contains("gRPC"), "{err:?}");
 
         holder.abort();
+    }
+
+    #[test]
+    fn grpc_and_xhttp_force_h2_alpn_even_when_http11_is_listed() {
+        for transport in [
+            Transport::Grpc {
+                service_name: "Tun".into(),
+                authority: None,
+            },
+            Transport::Xhttp {
+                path: "/".into(),
+                host: None,
+                no_grpc_header: false,
+            },
+        ] {
+            let cfg = VlessConfig {
+                id: ID,
+                host: "vpn.example".into(),
+                port: 443,
+                flow: Flow::Plain,
+                security: Security::Tls {
+                    server_name: "vpn.example".into(),
+                    alpn: vec!["http/1.1".into(), "h2".into()],
+                    allow_insecure: false,
+                },
+                transport,
+                name: String::new(),
+            };
+            let (mut conn, _) = prepare_outer(&cfg, &no_roots()).unwrap().unwrap();
+            let mut client_hello = Vec::new();
+            conn.write_tls(&mut client_hello).unwrap();
+            // ClientHello ALPN extension carries "h2" and must not advertise "http/1.1".
+            assert!(client_hello.windows(2).any(|w| w == b"h2"));
+            assert!(!client_hello.windows(8).any(|w| w == b"http/1.1"));
+        }
     }
 }

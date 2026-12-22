@@ -30,6 +30,17 @@ pub const KINDS: &[&str] = &[
     "keyboard_lock",
     "local_network",
     "loopback_network",
+    "ar",
+    "vr",
+    "camera_pan_tilt_zoom",
+    "captured_surface_control",
+    "disk_quota",
+    "hand_tracking",
+    "identity_provider",
+    "idle_detection",
+    "registers_protocol",
+    "web_app_installation",
+    "ambient_login",
     "other",
 ];
 
@@ -151,13 +162,24 @@ mod tests {
             "keyboard_lock",
             "local_network",
             "loopback_network",
+            "ar",
+            "vr",
+            "camera_pan_tilt_zoom",
+            "captured_surface_control",
+            "disk_quota",
+            "hand_tracking",
+            "identity_provider",
+            "idle_detection",
+            "registers_protocol",
+            "web_app_installation",
+            "ambient_login",
         ] {
             assert!(
                 set(&conn, "https://cinema.example", kind, true).unwrap(),
                 "{kind}"
             );
         }
-        assert_eq!(list(&conn).unwrap().len(), 7);
+        assert_eq!(list(&conn).unwrap().len(), 18);
     }
 
     #[test]

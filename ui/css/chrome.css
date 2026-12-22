@@ -66,7 +66,7 @@ body.chrome {
   padding: 0 10px;
   border-radius: var(--radius-s);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: var(--font-size-s);
   font-weight: 600;
   white-space: nowrap;
@@ -96,10 +96,10 @@ body.chrome {
   height: 100%;
   overflow: hidden;
 }
-/* Allow the last moving tab to finish where the strip used to end.
-   A scrolling strip always retains its normal viewport. */
+/* Keep the strip clipped during close glide so moving tabs never draw over
+   the new-tab button or window controls. */
 .tabs.close-glide {
-  overflow: visible;
+  overflow: hidden;
 }
 /* The buttons that scroll the tabs, one at each end, as in Edge: centred
    on the tabs like the new-tab button. (No side margins: the script counts
@@ -478,7 +478,7 @@ body.chrome {
   background: var(--danger-soft);
 }
 .site-info.internal {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 /* In a narrow window a warning is its picture alone, so that the address
    keeps room for the site's name; its tooltip says what the words said
@@ -515,7 +515,7 @@ body.chrome {
 /* A bookmarked page: the filled star in the accent colour, as in the
    bubble it opens (and as Edge does with its own accent). */
 .omni-btn.on {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .zoom-badge {
   height: 22px;
@@ -699,7 +699,7 @@ body.chrome {
   position: relative;
 }
 #btn-downloads.busy {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 #btn-downloads.busy .icon {
   width: 14px;
@@ -900,7 +900,7 @@ html[data-animations="off"] .progress.loading::after {
 /* Only the leading icon carries the colour of the bar; its close button
    stays grey. */
 .infobar > .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .infobar.warn > .icon {
   color: var(--warn);
@@ -979,7 +979,7 @@ html[data-animations="off"] .progress.loading::after {
   white-space: nowrap;
 }
 .toast .icon {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .toast.warn .icon {
   color: var(--warn);
@@ -1194,7 +1194,7 @@ html[data-animations="on"] .tab-close:active {
 
 .toolbar .icon-btn[aria-expanded="true"],
 .toolbar .site-info[aria-expanded="true"] {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .toolbar :is(.proxy-chip, .profile-btn)[aria-expanded="true"] {

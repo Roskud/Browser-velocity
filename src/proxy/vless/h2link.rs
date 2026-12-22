@@ -3,18 +3,34 @@
 //! server sends. The transports that use it (gRPC and XHTTP) differ only in
 //! the request they make and in how the bytes are framed.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use h2::{client::ResponseFuture, RecvStream, SendStream};
 use http::{Request, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    task::AbortHandle,
+};
 
 use super::{
     codec,
     grpc::{self, Frames},
 };
 use crate::proxy::upstream::{BoxIo, ConnectError, FailureKind, Stage};
+
+/// Callback invoked if the HTTP/2 stream fails before delivering a 200 OK
+/// response (e.g., 404/403/502 or response-header timeout).
+pub type FaultHook = Arc<dyn Fn(ConnectError) + Send + Sync>;
+
+/// Aborts the background HTTP/2 connection driver when both stream halves exit.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Bytes read from the browser's side at a time.
 const CHUNK: usize = 16 * 1024;
@@ -53,13 +69,29 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_with_fault(io, request, framing, header, None).await
+}
+
+/// Like [`connect`], also reporting pre-response HTTP/2 failures (non-200
+/// status or header timeout) through `on_fault` so the router can fail over.
+pub async fn connect_with_fault<IO>(
+    io: IO,
+    request: Request<()>,
+    framing: Framing,
+    header: Vec<u8>,
+    on_fault: Option<FaultHook>,
+) -> Result<BoxIo, ConnectError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let failed = |detail: String| ConnectError::new(FailureKind::Protocol, Stage::Proxy, detail);
     let (sender, connection) = h2::client::handshake(io)
         .await
         .map_err(|err| failed(format!("HTTP/2 could not start: {err}")))?;
-    tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         let _ = connection.await;
     });
+    let driver_guard = Arc::new(AbortOnDrop(driver.abort_handle()));
     let mut sender = sender
         .ready()
         .await
@@ -70,8 +102,8 @@ where
 
     let (app, theirs) = tokio::io::duplex(PIPE);
     let (from_app, to_app) = tokio::io::split(app);
-    tokio::spawn(uplink(send, from_app, framing, header));
-    tokio::spawn(downlink(response, to_app, framing));
+    tokio::spawn(uplink(send, from_app, framing, header, driver_guard.clone()));
+    tokio::spawn(downlink(response, to_app, framing, on_fault, driver_guard));
     Ok(Box::new(theirs))
 }
 
@@ -81,6 +113,7 @@ async fn uplink(
     mut from_app: impl AsyncRead + Unpin,
     framing: Framing,
     header: Vec<u8>,
+    _driver: Arc<AbortOnDrop>,
 ) {
     if send_bytes(&mut send, framing.encode(&header))
         .await
@@ -163,12 +196,44 @@ async fn write_payload(
 
 /// The server's side: what it sends, without the VLESS response header and
 /// the gRPC framing, goes to the browser.
-async fn downlink(response: ResponseFuture, mut to_app: impl AsyncWrite + Unpin, framing: Framing) {
+async fn downlink(
+    response: ResponseFuture,
+    mut to_app: impl AsyncWrite + Unpin,
+    framing: Framing,
+    on_fault: Option<FaultHook>,
+    _driver: Arc<AbortOnDrop>,
+) {
     let response = match tokio::time::timeout(ANSWER, response).await {
         Ok(Ok(response)) => response,
-        _ => return,
+        Ok(Err(err)) => {
+            if let Some(hook) = on_fault {
+                hook(ConnectError::proxy(
+                    FailureKind::Closed,
+                    format!("HTTP/2 stream failed before answering: {err}"),
+                ));
+            }
+            return;
+        }
+        Err(_) => {
+            if let Some(hook) = on_fault {
+                hook(ConnectError::proxy(
+                    FailureKind::Timeout,
+                    "the server did not answer the HTTP/2 stream in time",
+                ));
+            }
+            return;
+        }
     };
     if response.status() != StatusCode::OK {
+        if let Some(hook) = on_fault {
+            hook(ConnectError::proxy(
+                FailureKind::Protocol,
+                format!(
+                    "the server rejected the HTTP/2 stream with status {}",
+                    response.status().as_u16()
+                ),
+            ));
+        }
         return;
     }
     let mut body: RecvStream = response.into_body();
@@ -200,4 +265,47 @@ async fn downlink(response: ResponseFuture, mut to_app: impl AsyncWrite + Unpin,
         }
     }
     let _ = to_app.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn non_200_response_reports_proxy_fault_and_stops_driver() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let reply = http::Response::builder().status(404).body(()).unwrap();
+                let _ = respond.send_response(reply, true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let sink = reported.clone();
+        let hook: FaultHook = Arc::new(move |err| sink.lock().unwrap().push(err));
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/Tun")
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let mut stream = connect_with_fault(client, req, Framing::Raw, b"REQ".to_vec(), Some(hook))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let faults = reported.lock().unwrap();
+        assert_eq!(faults.len(), 1);
+        assert!(faults[0].is_proxy_fault());
+        assert_eq!(faults[0].kind, FailureKind::Protocol);
+        assert!(faults[0].detail.contains("404"));
+        server_task.abort();
+    }
 }

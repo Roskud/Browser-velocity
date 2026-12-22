@@ -197,7 +197,7 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<Hysteria2Config, LinkEr
     let mut pin = None;
     let mut insecure = false;
     for (key, value) in url.query_pairs() {
-        match key.as_ref() {
+        match key.to_ascii_lowercase().as_str() {
             "obfs" if !value.is_empty() && value != "none" => {
                 return Err(LinkError::UnsupportedObfuscation(value.into_owned()));
             }
@@ -207,7 +207,7 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<Hysteria2Config, LinkEr
             "sni" => sni = value.trim().to_string(),
             // Any other value than these two means "verify": the safe reading.
             "insecure" => insecure = matches!(value.as_ref(), "1" | "true"),
-            "pinSHA256" if !value.trim().is_empty() => pin = Some(parse_fingerprint(&value)?),
+            "pinsha256" if !value.trim().is_empty() => pin = Some(parse_fingerprint(&value)?),
             _ => {}
         }
     }
@@ -402,6 +402,30 @@ mod tests {
     fn the_debug_text_does_not_show_the_password() {
         let config = parse(&link(""), false).unwrap();
         assert!(!format!("{config:?}").contains(PASSWORD));
+    }
+
+    #[test]
+    fn query_keys_are_case_insensitive() {
+        let pin = "AB:".repeat(31) + "AB";
+        let config = parse(
+            &link(&format!("?pinsha256={pin}&SNI=alt.example")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(config.verification, Verification::Pinned([0xab; 32]));
+        assert_eq!(config.server_name, "alt.example");
+        assert_eq!(
+            parse(&link("?OBFS=salamander"), true),
+            Err(LinkError::UnsupportedObfuscation("salamander".into()))
+        );
+        assert_eq!(
+            parse(&link("?MPORT=20000-30000"), false),
+            Err(LinkError::UnsupportedOption("port hopping"))
+        );
+        assert_eq!(
+            parse(&link("?INSECURE=1"), false),
+            Err(LinkError::InsecureNeedsConsent)
+        );
     }
 
     #[test]

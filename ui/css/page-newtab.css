@@ -57,13 +57,12 @@ body.page-newtab {
   padding: 0 9px 0 20px;
   border: 1px solid var(--line-strong);
   border-radius: calc(29px * var(--round));
-  background: color-mix(in srgb, var(--bg-1) 72%, transparent);
-  backdrop-filter: blur(20px);
+  background: var(--bg-1);
   box-shadow: var(--shadow-1);
 }
-html[data-surfaces="off"] .nt-search-box {
-  background: var(--bg-1);
-  backdrop-filter: none;
+html[data-surfaces="on"] .nt-search-box {
+  background: color-mix(in srgb, var(--bg-1) 72%, transparent);
+  backdrop-filter: blur(20px);
 }
 .nt-search-box:focus-within {
   border-color: var(--accent);
@@ -149,7 +148,7 @@ html[data-surfaces="off"] .nt-search-box {
   background: var(--accent-soft);
 }
 .nt-suggestion.selected .kind {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* Up to four tiles a row (six in a wide window), centred under the search
@@ -208,10 +207,12 @@ html[data-surfaces="off"] .nt-search-box {
   width: 52px;
   height: 52px;
   border-radius: calc(17px * var(--round));
-  background: color-mix(in srgb, var(--bg-2) 66%, transparent);
-  backdrop-filter: blur(14px) saturate(1.2);
+  background: var(--bg-2);
   border: 1px solid var(--line);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / .08), var(--shadow-1);
+}
+html[data-surfaces="on"] .nt-site-icon {
+  background: color-mix(in srgb, var(--bg-2) 76%, transparent);
 }
 .nt-site-icon.add {
   border-style: dashed;
@@ -226,7 +227,7 @@ html[data-surfaces="off"] .nt-search-box {
 }
 .nt-site-add:hover .nt-site-icon.add {
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .nt-site-icon .favicon {
@@ -236,7 +237,7 @@ html[data-surfaces="off"] .nt-search-box {
 }
 .nt-site-icon .favicon.letter {
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: calc(18px + var(--font-delta));
 }
 /* A site without an icon yet: its letter on a colour of its own. */
@@ -287,6 +288,9 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   align-items: center;
   justify-content: center;
   padding: 24px;
+  background: color-mix(in srgb, var(--bg-0) 92%, transparent);
+}
+html[data-surfaces="on"] .ob-overlay {
   background: color-mix(in srgb, var(--bg-0) 86%, transparent);
   backdrop-filter: blur(18px);
 }
@@ -366,7 +370,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 .ob-feature .icon {
   width: 20px;
   height: 20px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ob-feature strong {
   color: var(--text-1);
@@ -415,13 +419,13 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   flex-direction: column;
 }
 .ob-preview.theme-dark {
-  background: #14161c;
+  background: #151515;
 }
 .ob-preview.theme-light {
-  background: #f5f7fb;
+  background: #fafaf9;
 }
 .ob-preview.theme-system {
-  background: linear-gradient(135deg, #14161c 50%, #f5f7fb 50%);
+  background: linear-gradient(135deg, #151515 50%, #fafaf9 50%);
 }
 .ob-preview-bar {
   display: flex;
@@ -555,7 +559,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   width: 20px;
   height: 20px;
   margin-top: 2px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .nt-private p {
   margin-top: 2px;
@@ -592,23 +596,23 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   opacity: 0.7;
 }
 :root[data-nt-background="aurora"] .page-newtab .nt::before {
-  inset: -20%;
+  inset: -12%;
   background:
-    radial-gradient(ellipse 34% 30% at 30% 30%, color-mix(in srgb, var(--accent-a) 13%, transparent), transparent 70%),
-    radial-gradient(ellipse 30% 34% at 70% 25%, color-mix(in srgb, var(--accent-b) 12%, transparent), transparent 70%),
-    radial-gradient(ellipse 40% 30% at 50% 75%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%);
-  filter: blur(24px);
+    radial-gradient(ellipse 40% 36% at 30% 30%, color-mix(in srgb, var(--accent-a) 15%, transparent), transparent 72%),
+    radial-gradient(ellipse 36% 40% at 70% 25%, color-mix(in srgb, var(--accent-b) 14%, transparent), transparent 72%),
+    radial-gradient(ellipse 46% 36% at 50% 75%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+  will-change: transform;
   animation: nt-aurora 28s ease-in-out infinite alternate;
 }
 /* The curtains of the aurora: soft vertical bands of light - teal into the
  * accent colours - fading out above and below, drifting sideways and
- * breathing. Drawn once and blurred; only moved and faded after that
- * (transform and opacity), which costs the GPU next to nothing. */
+ * breathing. Softened gradients avoid expensive runtime filter: blur() passes
+ * while moving only transform and opacity on the compositor. */
 :root[data-nt-background="aurora"] .page-newtab .nt::after {
   content: "";
   position: fixed;
-  left: -30%;
-  right: -30%;
+  left: -20%;
+  right: -20%;
   top: -6%;
   height: 72%;
   z-index: -1;
@@ -616,27 +620,31 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   background:
     linear-gradient(
       100deg,
-      transparent 0 4%,
-      color-mix(in srgb, var(--aurora-teal) 15%, transparent) 9%,
-      transparent 15% 19%,
-      color-mix(in srgb, var(--accent-a) 12%, transparent) 26%,
-      transparent 31%,
-      color-mix(in srgb, var(--aurora-teal) 9%, transparent) 37%,
-      transparent 46% 52%,
-      color-mix(in srgb, var(--accent-b) 14%, transparent) 61%,
-      transparent 66% 71%,
-      color-mix(in srgb, var(--aurora-teal) 11%, transparent) 79%,
-      transparent 83%,
-      color-mix(in srgb, var(--accent-a) 8%, transparent) 90%,
-      transparent 97%
+      transparent 0 2%,
+      color-mix(in srgb, var(--aurora-teal) 13%, transparent) 9%,
+      transparent 17% 19%,
+      color-mix(in srgb, var(--accent-a) 11%, transparent) 26%,
+      transparent 34%,
+      color-mix(in srgb, var(--aurora-teal) 8%, transparent) 39%,
+      transparent 47% 52%,
+      color-mix(in srgb, var(--accent-b) 12%, transparent) 61%,
+      transparent 69% 71%,
+      color-mix(in srgb, var(--aurora-teal) 10%, transparent) 79%,
+      transparent 86%,
+      color-mix(in srgb, var(--accent-a) 7%, transparent) 91%,
+      transparent 98%
     );
   -webkit-mask: linear-gradient(to bottom, transparent 0%, #000 30%, #000 52%, transparent 100%);
   mask: linear-gradient(to bottom, transparent 0%, #000 30%, #000 52%, transparent 100%);
-  filter: blur(18px);
   transform-origin: 50% 0;
+  will-change: transform, opacity;
   animation:
     nt-aurora-drift 46s ease-in-out infinite alternate,
     nt-aurora-breathe 9s ease-in-out infinite alternate;
+}
+:root[data-nt-background="aurora"] .page-newtab.page-hidden .nt::before,
+:root[data-nt-background="aurora"] .page-newtab.page-hidden .nt::after {
+  animation-play-state: paused;
 }
 :root[data-nt-background="aurora"] {
   --aurora-teal: #2dd4bf;
@@ -759,10 +767,13 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   padding: 16px 18px;
   border: 1px solid var(--line);
   border-radius: var(--radius-l);
-  background: linear-gradient(135deg, var(--accent-soft), transparent 68%), color-mix(in srgb, var(--bg-1) 84%, transparent);
-  backdrop-filter: blur(18px) saturate(1.2);
+  background: linear-gradient(135deg, var(--accent-soft), transparent 68%), var(--bg-1);
   box-shadow: var(--shadow-1);
   animation: nt-widget-in var(--medium) var(--ease) both;
+}
+html[data-surfaces="on"] .nt-widget {
+  background: linear-gradient(135deg, var(--accent-soft), transparent 68%), color-mix(in srgb, var(--bg-1) 84%, transparent);
+  backdrop-filter: blur(14px);
 }
 @keyframes nt-widget-in {
   from {
@@ -786,7 +797,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
 .nt-widget-head .icon {
   width: 18px;
   height: 18px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .nt-widget-body {
   display: flex;
@@ -818,7 +829,7 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   height: 52px;
   border-radius: calc(16px * var(--round));
   background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .nt-weather-icon .icon {
   width: 30px;
@@ -874,18 +885,22 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   position: fixed;
   right: 18px;
   bottom: 18px;
+  z-index: 20;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   padding: 8px 14px;
   border: 1px solid var(--line-strong);
   border-radius: calc(999px * var(--round));
-  background: color-mix(in srgb, var(--bg-1) 80%, transparent);
-  backdrop-filter: blur(14px);
+  background: var(--bg-1);
   color: var(--text-2);
   font-size: var(--font-size);
-  opacity: 0.75;
+  opacity: 0.78;
   transition: opacity var(--fast);
+}
+html[data-surfaces="on"] .nt-customize {
+  background: color-mix(in srgb, var(--bg-1) 80%, transparent);
+  backdrop-filter: blur(12px);
 }
 .nt-customize:hover,
 .nt-customize:focus-visible {
@@ -1052,7 +1067,7 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
   margin-top: -6px;
   font-size: var(--font-size-xs);
 }
-.nt-note-count.near-limit { color: var(--accent); font-weight: 600; }
+.nt-note-count.near-limit { color: var(--accent-text); font-weight: 600; }
 .nt-note-text { min-width: 0; }
 .nt-note .nt-note-state { white-space: normal; overflow-wrap: anywhere; }
 

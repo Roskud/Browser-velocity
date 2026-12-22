@@ -963,16 +963,18 @@ void main(){
       node.classList.add("fresh");
     }
     if (release.html_url) for (const link of document.querySelectorAll(".release-chip")) link.href = release.html_url;
-    if (installer) {
+    if (installer && isAllowedAssetUrl(installer.browser_download_url)) {
       for (const link of document.querySelectorAll(".download-installer")) link.href = installer.browser_download_url;
       for (const node of document.querySelectorAll(".installer-meta")) node.textContent = `EXE · ${formatSize(installer.size)}`;
     }
-    if (portable) {
+    if (portable && isAllowedAssetUrl(portable.browser_download_url)) {
       for (const link of document.querySelectorAll(".download-portable")) link.href = portable.browser_download_url;
       for (const node of document.querySelectorAll(".portable-meta")) node.textContent = `ZIP · ${formatSize(portable.size)}`;
     }
-    if (sums) for (const link of document.querySelectorAll(".sums-link")) link.href = sums.browser_download_url;
+    if (sums && isAllowedAssetUrl(sums.browser_download_url)) for (const link of document.querySelectorAll(".sums-link")) link.href = sums.browser_download_url;
   }
+  const ASSET_URL_PREFIX = `https://github.com/${REPO}/releases/download/`;
+  const isAllowedAssetUrl = (url) => typeof url === "string" && url.startsWith(ASSET_URL_PREFIX);
   listeners.push(showRelease);
   cached(
     "velocity-site-release-2",
@@ -984,7 +986,9 @@ void main(){
             published_at: json.published_at,
             html_url: String(json.html_url || "").startsWith(`https://github.com/${REPO}/`) ? json.html_url : "",
             highlight: highlightsOf(json.body),
-            assets: (json.assets || []).map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url })),
+            assets: (json.assets || [])
+              .filter((asset) => isAllowedAssetUrl(asset.browser_download_url))
+              .map(({ name, size, browser_download_url }) => ({ name, size, browser_download_url })),
           }
         : null,
     (data) => {

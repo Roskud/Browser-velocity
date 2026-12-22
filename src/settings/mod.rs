@@ -687,12 +687,28 @@ impl Settings {
         Ok(())
     }
 
-    /// Persists every key.
+    /// Persists every key atomically inside a savepoint.
     pub fn save_all(&self, conn: &Connection) -> Result<(), SettingsError> {
-        for key in Settings::keys() {
-            self.save_key(conn, &key)?;
+        conn.execute_batch("SAVEPOINT settings_save_all")
+            .map_err(storage::Error::from)?;
+        let outcome = (|| -> Result<(), SettingsError> {
+            for key in Settings::keys() {
+                self.save_key(conn, &key)?;
+            }
+            Ok(())
+        })();
+        if outcome.is_ok() {
+            if let Err(err) = conn.execute_batch("RELEASE settings_save_all") {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO settings_save_all; RELEASE settings_save_all",
+                );
+                return Err(storage::Error::from(err).into());
+            }
+        } else {
+            let _ =
+                conn.execute_batch("ROLLBACK TO settings_save_all; RELEASE settings_save_all");
         }
-        Ok(())
+        outcome
     }
 
     /// Semantic validation beyond what the types enforce.
@@ -1285,5 +1301,21 @@ mod tests {
         for key in RESTART_KEYS {
             assert!(keys.iter().any(|k| k == key), "{key} is not a setting");
         }
+    }
+
+    #[test]
+    fn save_all_is_atomic_on_failure() {
+        let conn = conn();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_theme_save BEFORE INSERT ON settings
+             WHEN NEW.key = 'theme' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let err = Settings::default().save_all(&conn);
+        assert!(err.is_err());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

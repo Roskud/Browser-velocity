@@ -256,16 +256,97 @@ pub fn last_used(conn: &Connection) -> Result<Profile> {
 /// The caller is responsible for having asked the user to confirm.
 pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
     let profile = get(conn, id)?;
-    if list(conn)?.len() <= 1 {
-        return Err(ProfileError::LastProfile);
-    }
     let profile_paths = paths.profile(&profile.id).ok_or(ProfileError::NotFound)?;
-    if crate::app::instance::is_running(&profile_paths) {
-        return Err(ProfileError::InUse);
+    let profiles_dir = paths.profiles_dir();
+    let use_immediate = conn.is_autocommit();
+    conn.execute_batch(if use_immediate {
+        "BEGIN IMMEDIATE"
+    } else {
+        "SAVEPOINT profile_delete"
+    })?;
+
+    let end_tx = |commit: bool| -> Result<()> {
+        if use_immediate {
+            conn.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" })?;
+        } else if commit {
+            conn.execute_batch("RELEASE profile_delete")?;
+        } else {
+            conn.execute_batch("ROLLBACK TO profile_delete; RELEASE profile_delete")?;
+        }
+        Ok(())
+    };
+
+    let mut moved_to: Option<std::path::PathBuf> = None;
+    let outcome = (|| -> Result<()> {
+        let _ = get(conn, id)?;
+        if list(conn)?.len() <= 1 {
+            return Err(ProfileError::LastProfile);
+        }
+        if crate::app::instance::is_running(&profile_paths) {
+            return Err(ProfileError::InUse);
+        }
+        let dir = profile_paths.dir();
+        if dir.parent() != Some(profiles_dir.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "profile directory is outside the profiles folder",
+            )
+            .into());
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Never follow or rename a symlink target: unlink directly
+                // after the DB row delete succeeds below.
+            }
+            Ok(_) => {
+                // Atomically move the directory aside before removing the DB
+                // row: on Windows this fails immediately if any process still
+                // holds a file open inside the profile, closing the TOCTOU
+                // window between `is_running()` and `remove_dir_all()`.
+                let trash = profiles_dir.join(format!(".deleting-{}-{}", profile.id, std::process::id()));
+                match fs::rename(dir, &trash) {
+                    Ok(()) => moved_to = Some(trash),
+                    Err(err) if is_dir_busy(&err) => return Err(ProfileError::InUse),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        conn.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
+        Ok(())
+    })();
+
+    if outcome.is_err() {
+        if let Some(trash) = moved_to.take() {
+            let _ = fs::rename(&trash, profile_paths.dir());
+        }
+        let _ = end_tx(false);
+        return outcome;
     }
-    remove_profile_dir(&paths.profiles_dir(), profile_paths.dir())?;
-    conn.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
+    if let Err(err) = end_tx(true) {
+        if let Some(trash) = moved_to.take() {
+            let _ = fs::rename(&trash, profile_paths.dir());
+        }
+        return Err(err);
+    }
+
+    if let Some(trash) = moved_to {
+        if let Err(err) = remove_profile_dir(&profiles_dir, &trash) {
+            tracing::warn!(dir = %trash.display(), %err, "deleted profile folder could not be fully removed");
+        }
+    } else if matches!(fs::symlink_metadata(profile_paths.dir()), Ok(m) if m.file_type().is_symlink())
+    {
+        if let Err(err) = remove_profile_dir(&profiles_dir, profile_paths.dir()) {
+            tracing::warn!(dir = %profile_paths.dir().display(), %err, "deleted profile symlink could not be removed");
+        }
+    }
     Ok(())
+}
+
+fn is_dir_busy(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33)))
 }
 
 /// Removes a profile directory, refusing anything that is not a direct,
@@ -486,5 +567,33 @@ mod tests {
         remove_profile_dir(&profiles, &link).unwrap();
         assert!(!link.exists());
         assert!(target.join("file").exists(), "the link target must survive");
+    }
+
+    #[test]
+    fn delete_keeps_registry_and_dir_consistent_on_db_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let work = create(&conn, "Work", PROFILE_COLORS[1]).unwrap();
+        let work_paths = paths.profile(&work.id).unwrap();
+        fs::create_dir_all(work_paths.dir()).unwrap();
+        fs::write(work_paths.db(), b"data").unwrap();
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_profile_delete BEFORE DELETE ON profiles
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(delete(&conn, &paths, &work.id).is_err());
+        assert!(work_paths.dir().is_dir());
+        assert!(work_paths.db().is_file());
+        assert!(get(&conn, &work.id).is_ok());
+        let leftovers: Vec<_> = fs::read_dir(paths.profiles_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".deleting-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

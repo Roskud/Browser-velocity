@@ -111,7 +111,7 @@ pub fn open_connection(path: &Path, schema: &Schema) -> Result<Connection> {
 fn open_connection_once(path: &Path, schema: &Schema) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
-    migrate(&mut conn, schema)?;
+    migrations::migrate_with_backup(&mut conn, schema, Some(path))?;
     Ok(conn)
 }
 
@@ -197,6 +197,36 @@ impl std::fmt::Debug for Db {
     }
 }
 
+/// Truncates the write-ahead log on close and logs busy/error outcomes instead
+/// of silently discarding them.
+fn checkpoint_wal_on_close(conn: &Connection) -> Option<(i64, i64, i64)> {
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((busy, log, checkpointed)) => {
+            if busy != 0 || checkpointed < log {
+                tracing::warn!(
+                    busy,
+                    log,
+                    checkpointed,
+                    "WAL checkpoint on close did not complete cleanly"
+                );
+            } else if log > 0 {
+                tracing::debug!(log, checkpointed, "WAL checkpointed on close");
+            }
+            Some((busy, log, checkpointed))
+        }
+        Err(err) => {
+            tracing::warn!(%err, "WAL checkpoint on close failed");
+            None
+        }
+    }
+}
+
 impl Db {
     /// Opens and migrates the database at `path`, then moves the connection to
     /// a new worker thread.
@@ -241,7 +271,7 @@ impl Db {
                 // Closed, or all handles are gone: fold the WAL back into the
                 // main file so the profile directory is left compact, then
                 // let go of the file.
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let _ = checkpoint_wal_on_close(&conn);
                 drop(conn);
                 if let Some(done) = closed {
                     let _ = done.send(());
@@ -322,7 +352,16 @@ impl Db {
         if self.tx.send(Job::Close(tx)).is_err() {
             return true; // already closed
         }
-        rx.recv_timeout(timeout).is_ok()
+        if rx.recv_timeout(timeout).is_ok() {
+            true
+        } else {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                path = ?self.path,
+                "database close timed out before worker finished"
+            );
+            false
+        }
     }
 }
 
@@ -441,5 +480,23 @@ mod tests {
             Ok(())
         });
         assert!(matches!(result, Err(Error::Sqlite(_))));
+    }
+
+    #[test]
+    fn checkpoint_wal_on_close_truncates_wal_and_reports_clean_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let conn = open_connection(&path, &PROFILE_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('cp', '1')",
+            [],
+        )
+        .unwrap();
+        let (busy, log, checkpointed) = checkpoint_wal_on_close(&conn).unwrap();
+        assert_eq!(busy, 0);
+        assert!(checkpointed >= log);
+        drop(conn);
+        let wal = dir.path().join("velocity.db-wal");
+        assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
     }
 }

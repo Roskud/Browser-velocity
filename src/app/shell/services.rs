@@ -11,9 +11,106 @@ use crate::{browser::window::BrowserWindow, privacy::permissions, tabs::Tab};
 
 pub use crate::proxy::service::RouteSummary;
 
+/// Profile metadata loaded in the single startup database batch so the UI
+/// thread does not wait on three extra worker round-trips before opening the
+/// first window.
+pub(super) struct StartupServices {
+    permissions: HashMap<(String, String), bool>,
+    filter: Option<(String, Vec<String>, Option<String>)>,
+    site_prefs: Option<(HashMap<String, f64>, HashMap<String, u16>)>,
+}
+
+fn read_permissions(conn: &rusqlite::Connection) -> HashMap<(String, String), bool> {
+    permissions::list(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| ((p.origin, p.kind), p.allow))
+        .collect()
+}
+
+fn read_filter(
+    conn: &rusqlite::Connection,
+) -> crate::storage::Result<(String, Vec<String>, Option<String>)> {
+    use crate::privacy::{CUSTOM_RULES_KEY, SITE_PROTECTION_KEY};
+    let rules: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        [CUSTOM_RULES_KEY],
+        |row| row.get(0),
+    ))?;
+    let mut stmt =
+        conn.prepare("SELECT host FROM site_settings WHERE key = ?1 AND value = 'off'")?;
+    let sites = stmt
+        .query_map([SITE_PROTECTION_KEY], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let lists: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        [crate::privacy::lists::LISTS_KEY],
+        |row| row.get(0),
+    ))?;
+    Ok((rules.unwrap_or_default(), sites, lists))
+}
+
+fn read_site_preferences(
+    conn: &rusqlite::Connection,
+) -> crate::storage::Result<(HashMap<String, f64>, HashMap<String, u16>)> {
+    use crate::browser::{volume::SITE_VOLUME_KEY, SITE_ZOOM_KEY};
+    let mut stmt =
+        conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2)")?;
+    let mut rows = stmt.query([SITE_VOLUME_KEY, SITE_ZOOM_KEY])?;
+    let mut zoom = HashMap::new();
+    let mut volume = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(1)?;
+        let value: String = row.get(2)?;
+        if key == SITE_VOLUME_KEY {
+            if let Some(percent) = value
+                .parse::<u16>()
+                .ok()
+                .filter(|v| crate::browser::volume::valid_site_volume(*v))
+            {
+                volume.insert(row.get::<_, String>(0)?, percent);
+            }
+        } else if let Some(level) = value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| crate::browser::valid_site_zoom(*v))
+        {
+            zoom.insert(row.get::<_, String>(0)?, level);
+        }
+    }
+    Ok((zoom, volume))
+}
+
+pub(super) fn load_startup_services(conn: &rusqlite::Connection) -> StartupServices {
+    let permissions = read_permissions(conn);
+    let filter = match read_filter(conn) {
+        Ok(data) => Some(data),
+        Err(err) => {
+            tracing::error!(%err, "cannot load the content filter settings");
+            None
+        }
+    };
+    let site_prefs = match read_site_preferences(conn) {
+        Ok(data) => Some(data),
+        Err(err) => {
+            tracing::error!(%err, "cannot load site zoom and volume");
+            None
+        }
+    };
+    StartupServices {
+        permissions,
+        filter,
+        site_prefs,
+    }
+}
+
 impl Core {
     /// Starts background services (called once, before the first window).
     pub fn start_services(&mut self) {
+        self.start_services_with(None);
+    }
+
+    pub(super) fn start_services_with(&mut self, preloaded: Option<StartupServices>) {
         let events = self.events.clone();
         let notifier: crate::proxy::service::Notifier = std::sync::Arc::new(move |event| {
             let _ = events.send_event(super::UserEvent::Task(Box::new(move |app| {
@@ -31,92 +128,35 @@ impl Core {
             &seed,
         );
         self.default_network = self.proxy.default_network(&self.settings);
-        let permissions = self
-            .db
-            .call(|conn| permissions::list(conn))
-            .unwrap_or_default();
-        self.permissions = permissions
-            .into_iter()
-            .map(|p| ((p.origin, p.kind), p.allow))
-            .collect();
-        self.load_filter();
-        self.load_site_preferences();
-    }
-
-    /// One worker round-trip and one pass over the site preferences.
-    fn load_site_preferences(&mut self) {
-        use crate::browser::{volume::SITE_VOLUME_KEY, SITE_ZOOM_KEY};
-        let loaded = self.db.call(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2)")?;
-            let mut rows = stmt.query([SITE_VOLUME_KEY, SITE_ZOOM_KEY])?;
-            let mut zoom = HashMap::new();
-            let mut volume = HashMap::new();
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(1)?;
-                let value: String = row.get(2)?;
-                if key == SITE_VOLUME_KEY {
-                    if let Some(percent) = value
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|v| crate::browser::volume::valid_site_volume(*v))
-                    {
-                        volume.insert(row.get::<_, String>(0)?, percent);
-                    }
-                } else if let Some(level) = value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| crate::browser::valid_site_zoom(*v))
-                {
-                    zoom.insert(row.get::<_, String>(0)?, level);
-                }
-            }
-            Ok((zoom, volume))
+        let data = preloaded.unwrap_or_else(|| {
+            self.db
+                .call(|conn| Ok(load_startup_services(conn)))
+                .unwrap_or(StartupServices {
+                    permissions: HashMap::new(),
+                    filter: None,
+                    site_prefs: None,
+                })
         });
-        match loaded {
-            Ok((zoom, volume)) => {
-                self.site_zoom = zoom;
-                self.site_volume = volume;
-            }
-            Err(err) => tracing::error!(%err, "cannot load site zoom and volume"),
+        self.permissions = data.permissions;
+        self.apply_filter(data.filter);
+        if let Some((zoom, volume)) = data.site_prefs {
+            self.site_zoom = zoom;
+            self.site_volume = volume;
         }
     }
 
-    /// Loads the user's filter rules and the sites where blocking is off.
-    fn load_filter(&mut self) {
-        use crate::privacy::{CUSTOM_RULES_KEY, SITE_PROTECTION_KEY};
-        let loaded = self.db.call(|conn| {
-            let rules: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                [CUSTOM_RULES_KEY],
-                |row| row.get(0),
-            ))?;
-            let mut stmt =
-                conn.prepare("SELECT host FROM site_settings WHERE key = ?1 AND value = 'off'")?;
-            let sites = stmt
-                .query_map([SITE_PROTECTION_KEY], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let lists: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                [crate::privacy::lists::LISTS_KEY],
-                |row| row.get(0),
-            ))?;
-            Ok((rules.unwrap_or_default(), sites, lists))
-        });
-        match loaded {
-            Ok((rules, sites, lists)) => {
-                // The built-in rules and the user's at once; the lists, which
-                // take a moment to read, follow (`rebuild_filter`).
-                self.filter.set_custom_rules(&rules);
-                self.filter.set_sites_off(sites);
-                self.custom_rules = rules;
-                self.filter_lists = lists
-                    .map(|json| crate::privacy::lists::ListsState::from_json(&json))
-                    .unwrap_or_default();
-                crate::privacy::commands::rebuild_filter(self);
-                crate::privacy::commands::refresh_lists_later(self);
-            }
-            Err(err) => tracing::error!(%err, "cannot load the content filter settings"),
+    fn apply_filter(&mut self, loaded: Option<(String, Vec<String>, Option<String>)>) {
+        if let Some((rules, sites, lists)) = loaded {
+            // The built-in rules and the user's at once; the lists, which
+            // take a moment to read, follow (`rebuild_filter`).
+            self.filter.set_custom_rules(&rules);
+            self.filter.set_sites_off(sites);
+            self.custom_rules = rules;
+            self.filter_lists = lists
+                .map(|json| crate::privacy::lists::ListsState::from_json(&json))
+                .unwrap_or_default();
+            crate::privacy::commands::rebuild_filter(self);
+            crate::privacy::commands::refresh_lists_later(self);
         }
         self.filter.set_enabled(self.settings.adblock_enabled);
     }
