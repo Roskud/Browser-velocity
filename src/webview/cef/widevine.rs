@@ -242,6 +242,14 @@ fn inspect_package(dir: &Path) -> Option<Candidate> {
     if !bin_meta.is_file() || bin_meta.len() == 0 {
         return None;
     }
+    let sig_path = dir
+        .join("_platform_specific")
+        .join(PLATFORM_DIR)
+        .join(CDM_SIG);
+    let sig_meta = fs::metadata(&sig_path).ok()?;
+    if !sig_meta.is_file() || sig_meta.len() == 0 {
+        return None;
+    }
 
     let manifest_text = fs::read_to_string(&manifest_path).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest_text).ok()?;
@@ -262,12 +270,28 @@ fn inspect_package(dir: &Path) -> Option<Candidate> {
     if interface_versions.trim().is_empty() {
         return None;
     }
+    if let Some(host_versions) = manifest
+        .get("x-cdm-host-versions")
+        .and_then(serde_json::Value::as_str)
+    {
+        if !valid_host_versions(host_versions) {
+            return None;
+        }
+    }
 
     Some(Candidate {
         version,
         version_text: version_text.to_string(),
         source_dir: dir.to_path_buf(),
     })
+}
+
+fn valid_host_versions(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    !parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| part.parse::<u32>().is_ok_and(|v| v > 0))
 }
 
 fn stage_candidate(candidate: &Candidate, target_root: &Path) -> std::io::Result<bool> {
@@ -375,16 +399,28 @@ mod tests {
     fn stages_newest_valid_widevine_into_data_dir_and_is_idempotent() {
         let temp = tempfile::tempdir().unwrap();
         let app_dir = temp.path().join("Edge").join("Application");
+        // Package without signature must be ignored.
         write_fake_package(
             &app_dir.join("158.0.0.1").join("WidevineCdm"),
             "4.10.2800.0",
             false,
         );
+        assert!(inspect_package(&app_dir.join("158.0.0.1").join("WidevineCdm")).is_none());
+        // Valid signed package.
         write_fake_package(
             &app_dir.join("159.0.0.1").join("WidevineCdm"),
             "4.10.3112.1",
             true,
         );
+        // Malformed x-cdm-host-versions must be rejected.
+        let bad_host = app_dir.join("161.0.0.1").join("WidevineCdm");
+        write_fake_package(&bad_host, "4.10.3200.0", true);
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(bad_host.join("manifest.json")).unwrap())
+                .unwrap();
+        manifest["x-cdm-host-versions"] = serde_json::json!("10,abc");
+        fs::write(bad_host.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(inspect_package(&bad_host).is_none());
         // Incomplete package without binary must be ignored.
         let broken = app_dir.join("160.0.0.1").join("WidevineCdm");
         fs::create_dir_all(&broken).unwrap();

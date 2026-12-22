@@ -71,13 +71,18 @@ pub fn content_security_policy(bundle: Bundle, path: &str) -> String {
 /// the documents with exactly the policy the browser uses.
 const CSP_TEMPLATE: &str = include_str!("../../ui/csp.txt");
 
-fn response(status: u16, content_type: &'static str, body: Cow<'static, [u8]>) -> AssetResponse {
+fn response(
+    status: u16,
+    content_type: &'static str,
+    cache_control: &'static str,
+    body: Cow<'static, [u8]>,
+) -> AssetResponse {
     AssetResponse {
         status,
         content_type,
         headers: vec![
             ("X-Content-Type-Options", "nosniff".into()),
-            ("Cache-Control", "no-store".into()),
+            ("Cache-Control", cache_control.into()),
             // Nothing of the browser's interface is a resource for other
             // origins: a web page that pulls in one of these files (as a
             // script, an image, a style sheet) to see whether it is running
@@ -94,7 +99,12 @@ fn error(status: u16) -> AssetResponse {
         405 => b"Method Not Allowed",
         _ => b"Not Found",
     };
-    response(status, "text/plain; charset=utf-8", Cow::Borrowed(text))
+    response(
+        status,
+        "text/plain; charset=utf-8",
+        "no-store",
+        Cow::Borrowed(text),
+    )
 }
 
 /// Serves a custom-protocol request.
@@ -136,7 +146,12 @@ pub fn serve(
     let Some(body) = assets::load(&path) else {
         return error(404);
     };
-    let mut out = response(200, assets::content_type(&path), body);
+    let cache_control = if is_document {
+        "no-store"
+    } else {
+        "private, max-age=3600"
+    };
+    let mut out = response(200, assets::content_type(&path), cache_control, body);
     if is_document {
         out.headers.push((
             "Content-Security-Policy",
@@ -349,6 +364,8 @@ mod tests {
         let r = get(Bundle::Ui, "velocity-ui://localhost/js/lib/bridge.js");
         assert_eq!(r.content_type, "text/javascript; charset=utf-8");
         assert!(header(&r, "Content-Security-Policy").is_none());
-        assert_eq!(header(&r, "Cache-Control"), Some("no-store"));
+        assert_eq!(header(&r, "Cache-Control"), Some("private, max-age=3600"));
+        let doc = get(Bundle::Ui, "velocity-ui://localhost/chrome.html");
+        assert_eq!(header(&doc, "Cache-Control"), Some("no-store"));
     }
 }

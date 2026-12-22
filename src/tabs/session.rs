@@ -280,7 +280,8 @@ pub fn save(conn: &Connection, kind: &str, session: &Session) -> storage::Result
     Ok(())
 }
 
-/// Loads a session. A corrupt or incompatible document is treated as absent.
+/// Loads a session. A corrupt or incompatible document is logged and treated
+/// as absent so startup can still proceed.
 pub fn load(conn: &Connection, kind: &str) -> storage::Result<Option<Session>> {
     let mut statement = conn.prepare_cached("SELECT data FROM sessions WHERE kind = ?1")?;
     let mut rows = statement.query([kind])?;
@@ -289,12 +290,30 @@ pub fn load(conn: &Connection, kind: &str) -> storage::Result<Option<Session>> {
     };
     // Borrow the SQLite text during decoding. Invalid UTF-8 is a corrupt
     // document too, not a reason to prevent the browser from opening.
-    Ok(row
-        .get_ref(0)?
-        .as_str()
-        .ok()
-        .and_then(|data| serde_json::from_str::<Session>(data).ok())
-        .filter(|session| session.version == SESSION_VERSION))
+    let data = match row.get_ref(0)?.as_str() {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::warn!(kind, %err, "ignoring session with invalid UTF-8");
+            return Ok(None);
+        }
+    };
+    let session = match serde_json::from_str::<Session>(data) {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::warn!(kind, %err, "ignoring corrupt session JSON");
+            return Ok(None);
+        }
+    };
+    if session.version != SESSION_VERSION {
+        tracing::warn!(
+            kind,
+            found = session.version,
+            supported = SESSION_VERSION,
+            "ignoring session with unsupported version"
+        );
+        return Ok(None);
+    }
+    Ok(Some(session))
 }
 
 pub fn delete(conn: &Connection, kind: &str) -> storage::Result<()> {
@@ -348,6 +367,22 @@ pub fn begin_supervised_run(
     } else {
         rotate_session(conn, true)
     }
+}
+
+/// Merges per-window closed-tab lists (each newest-first) into a single
+/// newest-first list capped at [`CLOSED_TABS_LIMIT`]. Pass windows most
+/// recently focused first: stable sorting by `closed_at_ms` descending keeps
+/// intra-window recency order intact on timestamp ties.
+pub fn merge_closed_tabs<'a>(
+    windows: impl IntoIterator<Item = impl IntoIterator<Item = &'a ClosedTab>>,
+) -> Vec<ClosedTab> {
+    let mut merged: Vec<ClosedTab> = windows
+        .into_iter()
+        .flat_map(|iter| iter.into_iter().cloned())
+        .collect();
+    merged.sort_by(|a, b| b.closed_at_ms.cmp(&a.closed_at_ms));
+    merged.truncate(CLOSED_TABS_LIMIT);
+    merged
 }
 
 /// Saves the current window snapshot and recently closed tabs as one
@@ -1154,6 +1189,40 @@ mod tests {
 
         let unique: std::collections::HashSet<_> = restored.ids().into_iter().collect();
         assert_eq!(unique.len(), 100);
+    }
+
+    #[test]
+    fn merge_closed_tabs_preserves_all_windows_and_respects_recency_and_limit() {
+        let mk = |url: &str, ms: i64| ClosedTab {
+            url: url.into(),
+            title: url.into(),
+            pinned: false,
+            context: DEFAULT_CONTEXT.into(),
+            index: 0,
+            closed_at_ms: ms,
+        };
+        // Window B is focused (most recent) with an empty closed list; Window A
+        // has two closed tabs sharing the same millisecond (newest-first).
+        let win_b: Vec<ClosedTab> = Vec::new();
+        let win_a = vec![mk("https://a2.example/", 100), mk("https://a1.example/", 100)];
+        let win_c = vec![mk("https://c1.example/", 200)];
+        let merged = merge_closed_tabs([win_b.iter(), win_a.iter(), win_c.iter()]);
+        let urls: Vec<&str> = merged.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://c1.example/",
+                "https://a2.example/",
+                "https://a1.example/"
+            ]
+        );
+
+        let many: Vec<ClosedTab> = (0..(CLOSED_TABS_LIMIT + 10))
+            .map(|i| mk(&format!("https://t{i}.example/"), i as i64))
+            .collect();
+        let capped = merge_closed_tabs([many.iter()]);
+        assert_eq!(capped.len(), CLOSED_TABS_LIMIT);
+        assert_eq!(capped[0].closed_at_ms, (CLOSED_TABS_LIMIT + 9) as i64);
     }
 }
 

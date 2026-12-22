@@ -38,6 +38,10 @@ const CHUNK: usize = 16 * 1024;
 const PIPE: usize = 64 * 1024;
 /// How long the server may take to answer the request.
 const ANSWER: Duration = Duration::from_secs(60);
+/// Larger initial HTTP/2 flow-control windows than `h2`'s 64 KiB default so
+/// high-latency gRPC/XHTTP tunnels do not stall on every round trip.
+const INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+const INITIAL_CONN_WINDOW: u32 = 4 * 1024 * 1024;
 
 /// How the bytes of the VLESS stream are put into the HTTP/2 body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +89,10 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let failed = |detail: String| ConnectError::new(FailureKind::Protocol, Stage::Proxy, detail);
-    let (sender, connection) = h2::client::handshake(io)
+    let (sender, connection) = h2::client::Builder::new()
+        .initial_window_size(INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(INITIAL_CONN_WINDOW)
+        .handshake(io)
         .await
         .map_err(|err| failed(format!("HTTP/2 could not start: {err}")))?;
     let driver = tokio::spawn(async move {

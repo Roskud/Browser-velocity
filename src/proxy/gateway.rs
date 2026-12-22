@@ -83,10 +83,15 @@ impl GatewayOptions {
     }
 }
 
+/// Maximum concurrent pre-auth / request-head handshakes allowed at once so
+/// a burst of loopback connections cannot flood tokio's blocking pool.
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+
 struct Context {
     router: Arc<Router>,
     tls: TlsSettings,
     options: GatewayOptions,
+    handshakes: Arc<tokio::sync::Semaphore>,
 }
 
 /// A running gateway. Stops accepting when dropped; connections in progress
@@ -140,6 +145,7 @@ impl Gateway {
             router,
             tls,
             options,
+            handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
         });
         let task = tokio::spawn(async move {
             loop {
@@ -1222,6 +1228,14 @@ async fn handle_plain(
 
 async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Context>) {
     let _ = client.set_nodelay(true);
+    let handshake_permit = match context.handshakes.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            tracing::warn!(%peer, "gateway handshake limit reached; refusing connection");
+            respond(&mut client, 503, "busy", Audience::Engine).await;
+            return;
+        }
+    };
     if let Some(check) = &context.options.peer_check {
         // Without both ends of the connection it cannot be identified. The
         // check reads the system's connection table and may list processes:
@@ -1260,6 +1274,8 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, context: Arc<Con
             return;
         }
     };
+    // Release the handshake slot before long-lived tunnel relaying.
+    drop(handshake_permit);
     if is_connect {
         match parse_authority(&authority) {
             Some(target) => handle_connect(client, target, leftover, context).await,

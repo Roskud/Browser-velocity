@@ -3,6 +3,9 @@
 use crate::tabs::{TabId, TabStrip, DEFAULT_CONTEXT};
 use serde_json::{json, Value};
 
+const MAX_MENU_WINDOWS: usize = 5;
+const MAX_MENU_PROXIES: usize = 12;
+
 pub fn menu<'a>(
     strip: &TabStrip,
     id: TabId,
@@ -14,7 +17,27 @@ pub fn menu<'a>(
     };
     let tab = &strip.tabs()[index];
     let selected = tab.proxy_id();
-    json!({
+    let mut windows_list = Vec::with_capacity(MAX_MENU_WINDOWS);
+    let mut windows_more = 0usize;
+    for (win_id, title) in windows {
+        if windows_list.len() < MAX_MENU_WINDOWS {
+            windows_list.push(json!({ "id": win_id, "title": title }));
+        } else {
+            windows_more += 1;
+        }
+    }
+    let mut proxies_list = Vec::with_capacity(MAX_MENU_PROXIES);
+    let mut proxies_more = 0usize;
+    for (proxy_id, name) in proxies {
+        if proxies_list.len() < MAX_MENU_PROXIES {
+            proxies_list.push(json!({
+                "id": proxy_id, "name": name, "checked": selected == Some(proxy_id)
+            }));
+        } else {
+            proxies_more += 1;
+        }
+    }
+    let mut out = json!({
         "id": tab.id,
         "pinned": tab.pinned,
         "muted": tab.muted,
@@ -26,11 +49,16 @@ pub fn menu<'a>(
         "can_close_others": strip.other_ids(tab).next().is_some(),
         "can_close_right": strip.right_ids(index).next().is_some(),
         "duplicates": strip.duplicate_ids(tab).count(),
-        "windows": windows.take(5).map(|(id, title)| json!({ "id": id, "title": title })).collect::<Vec<_>>(),
-        "proxies": proxies.take(12).map(|(id, name)| json!({
-            "id": id, "name": name, "checked": selected == Some(id)
-        })).collect::<Vec<_>>(),
-    })
+        "windows": windows_list,
+        "proxies": proxies_list,
+    });
+    if windows_more > 0 {
+        out["windows_more"] = json!(windows_more);
+    }
+    if proxies_more > 0 {
+        out["proxies_more"] = json!(proxies_more);
+    }
+    out
 }
 
 pub fn search(strip: &TabStrip, private: bool) -> Value {
@@ -105,7 +133,9 @@ mod tests {
             (1..=40).map(|i| (i, "Route")),
         );
         assert_eq!(data["windows"].as_array().unwrap().len(), 5);
+        assert_eq!(data["windows_more"], 4);
         assert_eq!(data["proxies"].as_array().unwrap().len(), 12);
+        assert_eq!(data["proxies_more"], 28);
         assert_eq!(
             data["proxies"][6],
             json!({"id":7,"name":"Route","checked":true})

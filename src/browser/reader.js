@@ -181,13 +181,7 @@ td, th { border: 1px solid var(--line); padding: 4px 8px; }
 @media (prefers-reduced-motion: reduce) { .scroll { transition: none; } }
 `;
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-  const saved = (() => {
-    try {
-      return JSON.parse(localStorage.getItem("velocity-reader") || "{}");
-    } catch (e) {
-      return {};
-    }
-  })();
+  const saved = window.__velocityReaderPrefs || (window.__velocityReaderPrefs = {});
   let size = Math.min(26, Math.max(14, Number(saved.size) || 19));
   let theme = ["light", "sepia", "dark"].includes(saved.theme) ? saved.theme : dark ? "dark" : "light";
   const scroll = document.createElement("div");
@@ -200,9 +194,8 @@ td, th { border: 1px solid var(--line); padding: 4px 8px; }
     for (const button of themeButtons) button.classList.toggle("on", button.dataset.theme === theme);
   };
   const remember = () => {
-    try {
-      localStorage.setItem("velocity-reader", JSON.stringify({ size, theme }));
-    } catch (e) {}
+    saved.size = size;
+    saved.theme = theme;
   };
   const button = (text, label, action) => {
     const b = document.createElement("button");

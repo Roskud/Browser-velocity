@@ -333,8 +333,10 @@ impl TabStrip {
             return false;
         }
         self.active = Some(id);
-        self.mru.retain(|t| *t != id);
-        self.mru.push(id);
+        if self.mru.last() != Some(&id) {
+            self.mru.retain(|t| *t != id);
+            self.mru.push(id);
+        }
         true
     }
 

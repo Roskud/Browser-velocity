@@ -90,8 +90,26 @@ pub fn owner_of(peer: SocketAddr, local: SocketAddr) -> Result<Option<u32>, Stri
     let gateway_addr = u32::from_ne_bytes(local.ip().octets());
     let gateway_port = local.port();
 
-    let mut size = 0u32;
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut buffer: Vec<u8> = {
+        static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<u8>>> = std::sync::OnceLock::new();
+        let pool = POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        pool.lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default()
+    };
+    let mut size = buffer.len() as u32;
+    let return_buffer = |mut buf: Vec<u8>| {
+        static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<u8>>> = std::sync::OnceLock::new();
+        if buf.capacity() <= 1024 * 1024 {
+            let pool = POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            if let Ok(mut slot) = pool.lock() {
+                if slot.capacity() < buf.capacity() {
+                    buf.clear();
+                    *slot = buf;
+                }
+            }
+        }
+    };
     // The table can grow between the size query and the read; retry.
     for _ in 0..4 {
         // SAFETY: `buffer` is at least `size` bytes; the API writes at most
@@ -109,6 +127,7 @@ pub fn owner_of(peer: SocketAddr, local: SocketAddr) -> Result<Option<u32>, Stri
         match status {
             NO_ERROR if !buffer.is_empty() => {
                 if buffer.len() < std::mem::size_of::<u32>() {
+                    return_buffer(buffer);
                     return Ok(None);
                 }
                 let mut owner = None;
@@ -134,21 +153,28 @@ pub fn owner_of(peer: SocketAddr, local: SocketAddr) -> Result<Option<u32>, Stri
                             if owner.is_some_and(|found| found != row.dwOwningPid) {
                                 // Two owners for one connection cannot be
                                 // told apart: nobody is identified.
+                                return_buffer(buffer);
                                 return Ok(None);
                             }
                             owner = Some(row.dwOwningPid);
                         }
                     }
                 }
+                return_buffer(buffer);
                 return Ok(owner);
             }
             NO_ERROR | ERROR_INSUFFICIENT_BUFFER => {
-                buffer = vec![0u8; size as usize + 1024];
+                let needed = (size as usize).saturating_add(1024);
+                buffer.resize(needed, 0);
                 size = buffer.len() as u32;
             }
-            other => return Err(format!("GetExtendedTcpTable failed ({other})")),
+            other => {
+                return_buffer(buffer);
+                return Err(format!("GetExtendedTcpTable failed ({other})"));
+            }
         }
     }
+    return_buffer(buffer);
     Err("the TCP table kept changing".into())
 }
 
@@ -187,8 +213,10 @@ pub fn browser_only() -> super::gateway::PeerCheck {
     // chain of a process does not change, but there is no reason to trust an
     // old answer more than a fresh one.
     const MEMORY: Duration = Duration::from_secs(60);
+    const PARENTS_TTL: Duration = Duration::from_secs(2);
     let me = std::process::id();
     let verdicts: Mutex<HashMap<(u32, u64), (bool, Instant)>> = Mutex::new(HashMap::new());
+    let parents_cache: Mutex<Option<(Instant, Vec<(u32, u32)>)>> = Mutex::new(None);
     std::sync::Arc::new(move |peer: SocketAddr, local: SocketAddr| {
         if !peer.ip().is_loopback() {
             return false;
@@ -218,7 +246,21 @@ pub fn browser_only() -> super::gateway::PeerCheck {
                 return *allowed;
             }
         }
-        let parents = crate::performance::engine::process_parents();
+        let parents = {
+            let mut cache = parents_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let fresh = cache
+                .as_ref()
+                .filter(|(at, rows)| at.elapsed() < PARENTS_TTL && rows.iter().any(|(p, _)| *p == owner))
+                .map(|(_, rows)| rows.clone());
+            match fresh {
+                Some(rows) => rows,
+                None => {
+                    let rows = crate::performance::engine::process_parents();
+                    *cache = Some((Instant::now(), rows.clone()));
+                    rows
+                }
+            }
+        };
         let allowed = descends_from(
             owner,
             me,

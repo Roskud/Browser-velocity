@@ -364,14 +364,18 @@ fn remember_in_favicon_cache(
     host: &str,
     data_url: &str,
 ) -> Option<String> {
-    if favicons.contains_key(host) {
-        order.retain(|remembered| remembered != host);
-    } else if favicons.len() >= limit {
-        if let Some(evict) = order.pop_front() {
-            favicons.remove(&evict);
+    let exists = favicons.contains_key(host);
+    let already_newest = exists && order.back().map(String::as_str) == Some(host);
+    if !already_newest {
+        if exists {
+            order.retain(|remembered| remembered != host);
+        } else if favicons.len() >= limit {
+            if let Some(evict) = order.pop_front() {
+                favicons.remove(&evict);
+            }
         }
+        order.push_back(host.to_string());
     }
-    order.push_back(host.to_string());
     favicons.insert(host.to_string(), data_url.to_string())
 }
 

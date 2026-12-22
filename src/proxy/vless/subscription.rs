@@ -507,15 +507,20 @@ async fn fetch_with_agent(
             Err(tester::FetchError::Exchange(detail)) => return Err(FetchError::Exchange(detail)),
             Err(tester::FetchError::BadUrl(_)) => return Err(FetchError::BadAddress),
             Err(tester::FetchError::Tls(detail)) => {
-                // Was it the certificate? Then say which one was presented,
-                // so that the user can decide about exactly that one.
-                if detail.contains("certificate") {
+                // Only prompt to trust the certificate of the host the user
+                // configured; a pinned fingerprint is never applied across a
+                // redirect to another host.
+                if detail.contains("certificate") && same_host {
                     if let Some(fingerprint) = presented(route, &url, &options).await {
                         return Err(FetchError::Untrusted {
                             fingerprint,
                             detail,
                         });
                     }
+                } else if detail.contains("certificate") && !same_host {
+                    return Err(FetchError::Tls(
+                        "the redirect target's certificate is not trusted".into(),
+                    ));
                 }
                 return Err(FetchError::Tls(detail));
             }
@@ -608,13 +613,20 @@ fn device_refusal(head: &str) -> Option<FetchError> {
 /// when it starts with `base64:`. Shown as one line.
 fn panel_notice(head: &str) -> String {
     let raw = tester::header(head, "announce").unwrap_or_default();
-    let text = match raw.strip_prefix("base64:") {
-        Some(encoded) => base64::engine::general_purpose::STANDARD
-            .decode(encoded.trim())
+    let text = if let Some(encoded) = raw
+        .strip_prefix("base64:")
+        .or_else(|| raw.strip_prefix("BASE64:"))
+    {
+        let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact = compact.trim_end_matches('=');
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(compact)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact))
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_default(),
-        None => raw.to_string(),
+            .unwrap_or_default()
+    } else {
+        raw.to_string()
     };
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     flat.chars().take(300).collect()
@@ -1178,6 +1190,41 @@ mod tests {
             .requests()
             .iter()
             .all(|r| r.header("x-hwid").is_none()));
+    }
+
+    #[test]
+    fn panel_notice_decodes_base64_variants_like_profile_title() {
+        let msg = "Limit reached!";
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(msg);
+        let head = format!("HTTP/1.1 200 OK\r\nannounce: BASE64:{url_safe}\r\n");
+        assert_eq!(panel_notice(&head), msg);
+        let std_padded = base64::engine::general_purpose::STANDARD.encode(msg);
+        let head = format!("HTTP/1.1 200 OK\r\nannounce: base64:{std_padded}\r\n");
+        assert_eq!(panel_notice(&head), msg);
+    }
+
+    #[tokio::test]
+    async fn untrusted_redirect_target_does_not_prompt_unpinnable_fingerprint() {
+        let (target, _target_roots) =
+            HttpOrigin::start_tls(OriginBehavior::text(KEYS), "untrusted.example").await;
+        let (first, first_roots) = HttpOrigin::start_tls(
+            OriginBehavior {
+                status: 302,
+                headers: vec![(
+                    "location".into(),
+                    format!("https://127.0.0.1:{}/sub", target.port()),
+                )],
+                ..OriginBehavior::text("")
+            },
+            "localhost",
+        )
+        .await;
+        let trusted = TlsSettings::with_roots(first_roots).unwrap();
+        let address = url::Url::parse(&format!("https://localhost:{}/sub", first.port())).unwrap();
+        let err = fetch(&address, None, &trusted, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Tls(_)), "{err:?}");
     }
 
     #[tokio::test]

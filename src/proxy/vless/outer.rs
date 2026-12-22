@@ -151,7 +151,16 @@ impl AsyncRead for OuterIo {
             // Then whatever came from the socket and is not taken yet.
             if this.inbound_offset < this.inbound.len() {
                 match this.feed() {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        // Flush any post-handshake TLS records (e.g. KeyUpdate
+                        // response) immediately even on read-only streams.
+                        if !this.outbound.is_empty() {
+                            if let Poll::Ready(Err(err)) = this.poll_flush_outbound(cx) {
+                                return Poll::Ready(Err(err));
+                            }
+                        }
+                        continue;
+                    }
                     // Nothing taken: the rest of a record has to come first.
                     Ok(false) => {}
                     Err(err) => {

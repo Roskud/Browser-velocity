@@ -18,17 +18,31 @@
     state.active = -1;
   }
 
+  const FIND_CSS =
+    "::highlight(velocity-find){background-color:rgba(255,200,0,.45);color:inherit}" +
+    "::highlight(velocity-find-active){background-color:rgba(255,140,0,.9);color:#000}";
+
   function ensureStyle(root) {
     if (!root) return;
+    if (typeof CSSStyleSheet === "function" && Array.isArray(root.adoptedStyleSheets)) {
+      try {
+        if (!state.sheet) {
+          state.sheet = new CSSStyleSheet();
+          state.sheet.replaceSync(FIND_CSS);
+        }
+        if (!root.adoptedStyleSheets.includes(state.sheet)) {
+          root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet];
+        }
+        return;
+      } catch (_) {}
+    }
     const host = root === document ? (document.head || document.documentElement) : root;
     if (!host) return;
     if (root === document && document.getElementById("__velocity-find-style")) return;
     if (root !== document && root.querySelector && root.querySelector("#__velocity-find-style")) return;
     const sheet = document.createElement("style");
     sheet.id = "__velocity-find-style";
-    sheet.textContent =
-      "::highlight(velocity-find){background-color:rgba(255,200,0,.45);color:inherit}" +
-      "::highlight(velocity-find-active){background-color:rgba(255,140,0,.9);color:#000}";
+    sheet.textContent = FIND_CSS;
     host.appendChild(sheet);
   }
 

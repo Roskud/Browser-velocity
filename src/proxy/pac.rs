@@ -65,7 +65,8 @@ fn condition(pattern: &Pattern) -> Option<String> {
         ),
         Pattern::Net(IpAddr::V6(_), _) => return None,
         // Mirrors `rules::is_private_address`/`is_local_destination` - the
-        // same ranges, the same "." (not ".localhost" exactly) suffix, and
+        // same ranges, the same "." (not ".localhost" exactly) suffix,
+        // bracketed/expanded loopback and IPv4-mapped IPv6 addresses, and
         // (via `v6Head`, defined alongside `isIpV4` in the preamble) the two
         // IPv6 ranges a plain CIDR check cannot express in PAC at all for a
         // user-defined `Pattern::Net` (the arm just above this one), but
@@ -73,12 +74,8 @@ fn condition(pattern: &Pattern) -> Option<String> {
         Pattern::Local => "isPlainHostName(host) || host === \"localhost\" || \
              /\\.localhost$/.test(host) || host === \"0.0.0.0\" || \
              host === \"::\" || host === \"::1\" || \
-             (isIpV4(host) && (isInNet(host, \"10.0.0.0\", \"255.0.0.0\") || \
-             isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || \
-             isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || \
-             isInNet(host, \"127.0.0.0\", \"255.0.0.0\") || \
-             isInNet(host, \"169.254.0.0\", \"255.255.0.0\") || \
-             isInNet(host, \"100.64.0.0\", \"255.192.0.0\"))) || \
+             /^(0+:){7}0*[01]$/.test(host) || \
+             (isPrivateV4(unmapV4(host))) || \
              (v6Head(host) & 0xFE00) === 0xFC00 || (v6Head(host) & 0xFFC0) === 0xFE80"
             .to_string(),
     })
@@ -90,6 +87,25 @@ pub fn pool_rules_exportable(rules: &[SiteRule]) -> bool {
     rules
         .iter()
         .filter(|rule| rule.enabled && rule.proxy_pool.is_some())
+        .all(|rule| {
+            super::rules::rule_patterns(&rule.pattern).all(|text| {
+                Pattern::parse(text)
+                    .ok()
+                    .and_then(|pattern| condition(&pattern))
+                    .is_some()
+            })
+        })
+}
+
+/// Refuse the export rather than silently omit a pool rule or a non-direct
+/// IPv6 CIDR rule that the PAC format cannot express and let its traffic fall
+/// through to the default route.
+pub fn rules_exportable(rules: &[SiteRule]) -> bool {
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.enabled && (rule.proxy_pool.is_some() || rule.action != RuleAction::Direct)
+        })
         .all(|rule| {
             super::rules::rule_patterns(&rule.pattern).all(|text| {
                 Pattern::parse(text)
@@ -114,8 +130,20 @@ pub fn generate(
          // A PAC script cannot contain credentials: proxies that need a user\n\
          // name and password will ask the program that uses this script.\n\
          function FindProxyForURL(url, host) {\n  \
-         host = host.toLowerCase();\n  \
+         host = host.toLowerCase().replace(/^\\[|\\]$/g, \"\");\n  \
          function isIpV4(h) { return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(h); }\n  \
+         function unmapV4(h) {\n    \
+         var m = /^(?:::ffff:|(?:0+:){5}ffff:)(\\d{1,3}(?:\\.\\d{1,3}){3})$/.exec(h);\n    \
+         return m ? m[1] : h;\n  \
+         }\n  \
+         function isPrivateV4(h) {\n    \
+         return isIpV4(h) && (isInNet(h, \"10.0.0.0\", \"255.0.0.0\") || \
+         isInNet(h, \"172.16.0.0\", \"255.240.0.0\") || \
+         isInNet(h, \"192.168.0.0\", \"255.255.0.0\") || \
+         isInNet(h, \"127.0.0.0\", \"255.0.0.0\") || \
+         isInNet(h, \"169.254.0.0\", \"255.255.0.0\") || \
+         isInNet(h, \"100.64.0.0\", \"255.192.0.0\"));\n  \
+         }\n  \
          // The first 16-bit group of an IPv6 literal, as a number: enough\n  \
          // to test the one or two leading bits a `fc00::/7` or `fe80::/10`\n  \
          // range check needs, not a full address parse. (Not written with\n  \
@@ -366,6 +394,7 @@ mod tests {
         // (`fakelocalhost.com`, `203.0.113.5`, `2001:db8::1`) - the way
         // `is_local_destination` does.
         let test = condition(&Pattern::Local).unwrap();
+        let pac = generate(&[], &[], None, true);
         for needed in [
             "isPlainHostName(host)",
             "host === \"localhost\"",
@@ -373,11 +402,27 @@ mod tests {
             "host === \"0.0.0.0\"",
             "host === \"::\"",
             "host === \"::1\"",
-            "100.64.0.0",
+            "^(0+:){7}0*[01]$",
+            "isPrivateV4(unmapV4(host))",
             "0xFC00",
             "0xFE80",
         ] {
             assert!(test.contains(needed), "{needed} missing from: {test}");
         }
+        assert!(pac.contains("100.64.0.0"), "100.64.0.0 missing from: {pac}");
+    }
+
+    #[test]
+    fn non_pool_ipv6_cidr_block_and_proxy_rules_are_flagged_unexportable() {
+        let block = rule(1, "2001:db8::/32", RuleAction::Block, None);
+        let proxy = rule(2, "fd00::/8", RuleAction::Proxy, Some(1));
+        let direct = rule(3, "fd00::/8", RuleAction::Direct, None);
+        assert!(!rules_exportable(std::slice::from_ref(&block)));
+        assert!(!rules_exportable(std::slice::from_ref(&proxy)));
+        assert!(rules_exportable(&[direct]));
+        let pac = generate(&[], &[], None, true);
+        assert!(pac.contains("unmapV4"));
+        assert!(pac.contains("replace(/^\\[|\\]$/g"));
+        assert!(pac.contains("^(0+:){7}0*[01]$"));
     }
 }

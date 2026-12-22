@@ -163,17 +163,30 @@ const TAG_MANAGER: &str = r#"(function () {
 const YANDEX_METRIKA: &str = r#"(function () {
   'use strict';
   var noop = function () {};
-  var metrika = function () { return { reachGoal: noop, hit: noop, params: noop, userParams: noop, extLink: noop, file: noop, notBounce: noop, getClientID: function () { return '0'; } }; };
+  var metrika = function () {
+    return {
+      reachGoal: noop, hit: noop, params: noop, userParams: noop,
+      extLink: noop, file: noop, notBounce: noop,
+      getClientID: function (cb) {
+        if (typeof cb === 'function') { try { cb('0'); } catch (e) {} }
+        return '0';
+      }
+    };
+  };
   window.Ya = window.Ya || {};
   window.Ya.Metrika = window.Ya.Metrika || metrika;
   window.Ya.Metrika2 = window.Ya.Metrika2 || metrika;
   var invoke = function (args) {
     if (!args || !args.length) return;
+    if (args[1] === 'reachGoal') {
+      if (typeof args[4] === 'function') { try { args[4].call(args[5] || null); } catch (e) {} return; }
+    } else if (args[2] && typeof args[2] === 'object' && typeof args[2].callback === 'function') {
+      try { args[2].callback.call(args[2].ctx || null); } catch (e) {}
+      return;
+    }
     var last = args[args.length - 1];
-    if (typeof last === 'function') { try { last(); } catch (e) {} }
-    var opts = args[2];
-    if (opts && typeof opts === 'object' && typeof opts.callback === 'function') {
-      try { opts.callback.call(opts.ctx || null); } catch (e) {}
+    if (typeof last === 'function') {
+      try { args[1] === 'getClientID' ? last('0') : last(); } catch (e) {}
     }
   };
   var queued = window.ym && window.ym.a;
@@ -475,12 +488,15 @@ const FB_EVENTS: &str = r#"(function () {
 /// `window.adsbygoogle` without requesting any ads.
 const ADSBYGOOGLE: &str = r#"(function () {
   'use strict';
-  var queue = Array.isArray(window.adsbygoogle) ? window.adsbygoogle : [];
-  var stub = {
-    loaded: true,
-    length: 0,
-    push: function () { return 0; }
-  };
+  var queue = Array.isArray(window.adsbygoogle) ? window.adsbygoogle.slice() : [];
+  var stub = [];
+  stub.loaded = true;
+  Object.defineProperty(stub, 'push', {
+    value: function () { return 0; },
+    writable: true,
+    configurable: true,
+    enumerable: false
+  });
   for (var i = 0; i < queue.length; i++) { stub.push(queue[i]); }
   window.adsbygoogle = stub;
 })();"#;

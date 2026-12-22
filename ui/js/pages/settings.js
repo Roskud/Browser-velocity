@@ -2578,21 +2578,18 @@ const views = {
       )
     ),
     section(
-      t("set.customization"),
+      t("set.appearance.motion"),
       h(
         "div.group",
         row(t("set.ui_animations"), t("set.ui_animations.desc"), bool("ui_animations")),
         // Each animation on its own; all of them stop with the one above.
         ...["tab_animations", "popup_animations", "page_animations"].map((key) =>
           row(t(`set.${key}`), t(`set.${key}.desc`), toggle(value(key), (checked) => set(key, checked), !value("ui_animations")))
-        ),
-        row(t("set.floating_tabs"), t("set.floating_tabs.desc"), bool("floating_tabs")),
-        row(t("set.translucent_surfaces"), t("set.translucent_surfaces.desc"), bool("translucent_surfaces"))
+        )
       )
     ),
-    // The look itself, piece by piece; each choice shows at once everywhere.
     section(
-      t("set.look"),
+      t("set.appearance.layout"),
       h(
         "div.group",
         row(
@@ -2613,6 +2610,8 @@ const views = {
             (style) => set("corner_style", style)
           )
         ),
+        row(t("set.floating_tabs"), t("set.floating_tabs.desc"), bool("floating_tabs")),
+        row(t("set.translucent_surfaces"), t("set.translucent_surfaces.desc"), bool("translucent_surfaces")),
         row(t("set.tinted_chrome"), t("set.tinted_chrome.desc"), bool("tinted_chrome")),
         row(
           t("set.tab_close_buttons"),
@@ -2625,6 +2624,17 @@ const views = {
         ),
         row(t("set.menu_icons"), t("set.menu_icons.desc"), bool("menu_icons")),
         row(t("set.thin_scrollbars"), t("set.thin_scrollbars.desc"), bool("thin_scrollbars")),
+        row(
+          t("set.look_reset"),
+          t("set.look_reset.desc"),
+          h("button.btn", { attrs: { "data-action": "look-reset" }, text: t("set.look_reset.button"), onclick: resetLook })
+        )
+      )
+    ),
+    section(
+      t("set.appearance.newtab"),
+      h(
+        "div.group",
         row(
           t("set.newtab_background"),
           t("set.newtab_background.desc"),
@@ -2660,11 +2670,6 @@ const views = {
               )
             )
           )
-        ),
-        row(
-          t("set.look_reset"),
-          t("set.look_reset.desc"),
-          h("button.btn", { attrs: { "data-action": "look-reset" }, text: t("set.look_reset.button"), onclick: resetLook })
         )
       )
     ),

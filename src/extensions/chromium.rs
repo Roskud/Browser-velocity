@@ -140,20 +140,30 @@ pub fn set_host_access(id: &str, policy: &super::sync::SitePolicy) -> String {
                 .collect::<Vec<_>>());
             script(&format!(
                 "const dp = chrome.developerPrivate; const id = {id}; const wanted = {wanted}; \
+                 const hostOf = p => {{ const i = p.indexOf('://'); if (i < 0) return ''; return p.slice(i + 3).split('/')[0]; }}; \
+                 const wantedHosts = new Set(wanted.map(hostOf).filter(Boolean)); \
                  await dp.updateExtensionConfiguration({{extensionId: id, hostAccess: 'ON_SPECIFIC_SITES'}}); \
                  const info = await dp.getExtensionInfo(id); \
                  const have = ((info.permissions.runtimeHostPermissions || {{}}).hosts || []) \
                    .filter(h => h.granted).map(h => h.host); \
-                 for (const host of have) if (!wanted.includes(host)) await dp.removeHostPermission(id, host); \
-                 for (const host of wanted) if (!have.includes(host)) await dp.addHostPermission(id, host); \
+                 const haveHosts = new Set(have.map(hostOf).filter(Boolean)); \
+                 for (const pattern of have) if (!wantedHosts.has(hostOf(pattern))) await dp.removeHostPermission(id, pattern); \
+                 for (const pattern of wanted) if (!haveHosts.has(hostOf(pattern))) await dp.addHostPermission(id, pattern); \
                  return true;"
             ))
         }
     }
 }
 
+/// Keeps `failQuietly: true` so the hidden `chrome://extensions` manager page
+/// never blocks on a native modal dialog; Chromium rejects the returned promise
+/// (or returns an error string) on manifest/validation failures.
 pub fn load_unpacked() -> String {
-    script("await chrome.developerPrivate.loadUnpacked({failQuietly: true}); return true;")
+    script(
+        "const res = await chrome.developerPrivate.loadUnpacked({failQuietly: true}); \
+         if (typeof res === 'string' && res.length > 0) throw new Error(res); \
+         return true;",
+    )
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> String {

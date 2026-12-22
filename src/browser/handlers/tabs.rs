@@ -15,6 +15,72 @@ use crate::{
     ui::ipc::{args, CmdError},
 };
 
+/// Tab projection for `tabs.list` omitting `favicon` so callers never
+/// serialize multi-megabyte base64 images on large tab strips.
+#[derive(serde::Serialize)]
+struct ListTab<'a> {
+    id: TabId,
+    url: &'a str,
+    title: &'a str,
+    loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+    pinned: bool,
+    muted: bool,
+    audible: bool,
+    zoom: f64,
+    volume: u16,
+    state: crate::tabs::TabState,
+    context: &'a str,
+    last_active_ms: i64,
+    blocked: u32,
+    security: crate::navigation::Security,
+    error: Option<&'a str>,
+    opener: Option<TabId>,
+}
+
+impl<'a> From<&'a crate::tabs::Tab> for ListTab<'a> {
+    fn from(tab: &'a crate::tabs::Tab) -> Self {
+        Self {
+            id: tab.id,
+            url: &tab.url,
+            title: &tab.title,
+            loading: tab.loading,
+            can_go_back: tab.can_go_back,
+            can_go_forward: tab.can_go_forward,
+            pinned: tab.pinned,
+            muted: tab.muted,
+            audible: tab.audible,
+            zoom: tab.zoom,
+            volume: tab.volume,
+            state: tab.state,
+            context: &tab.context,
+            last_active_ms: tab.last_active_ms,
+            blocked: tab.blocked,
+            security: tab.security,
+            error: tab.error.as_deref(),
+            opener: tab.opener,
+        }
+    }
+}
+
+/// Zero-allocation case-insensitive substring check for ASCII haystacks and
+/// needles, falling back to Unicode `history::fold` otherwise.
+fn matches_folded(haystack: &str, folded_needle: &str) -> bool {
+    if folded_needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && folded_needle.is_ascii() {
+        let needle = folded_needle.as_bytes();
+        let bytes = haystack.as_bytes();
+        return bytes.len() >= needle.len()
+            && bytes
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    history::fold(haystack).contains(folded_needle)
+}
+
 #[derive(Deserialize)]
 struct TabArg {
     id: TabId,
@@ -381,9 +447,10 @@ pub fn handle(
             if raw.get("for_search").and_then(Value::as_bool) == Some(true) {
                 return Some(Ok(crate::ui::tab_popup::search(&win.strip, win.private)));
             }
+            let tabs: Vec<ListTab<'_>> = win.strip.tabs().iter().map(ListTab::from).collect();
             Some(Ok(json!({
                 "private": win.private,
-                "tabs": win.strip.tabs(),
+                "tabs": tabs,
                 "active": win.strip.active_id(),
                 "closed_count": win.strip.closed().count(),
                 // The tabs closed last, the last one first.
@@ -570,9 +637,7 @@ fn omnibox_query(
         if Some(tab.id) == own_tab || tab.url == "velocity://newtab" {
             continue;
         }
-        if crate::history::fold(&tab.title).contains(&folded)
-            || crate::history::fold(&tab.url).contains(&folded)
-        {
+        if matches_folded(&tab.title, &folded) || matches_folded(&tab.url, &folded) {
             items.push(json!({
                 "type": "tab", "title": tab.title, "detail": navigation::display_url(&tab.url).short,
                 "tab_id": tab.id, "favicon": tab.favicon,
@@ -628,7 +693,7 @@ fn omnibox_query(
                 }
             };
             let mut items = items;
-            let mut seen: Vec<String> = items
+            let mut seen: std::collections::HashSet<String> = items
                 .iter()
                 .filter_map(|i| i["url"].as_str().map(str::to_string))
                 .collect();
@@ -646,10 +711,9 @@ fn omnibox_query(
             }
             for mark in marks {
                 let Some(url) = mark.url else { continue };
-                if seen.contains(&url) {
+                if !seen.insert(url.clone()) {
                     continue;
                 }
-                seen.push(url.clone());
                 items.push(json!({
                     "type": "bookmark", "title": mark.title, "url": url,
                     "detail": navigation::display_url(&url).short,
@@ -657,10 +721,9 @@ fn omnibox_query(
                 }));
             }
             for suggestion in suggestions {
-                if seen.contains(&suggestion.url) {
+                if !seen.insert(suggestion.url.clone()) {
                     continue;
                 }
-                seen.push(suggestion.url.clone());
                 let detail = navigation::display_url(&suggestion.url).short;
                 items.push(json!({
                     "type": "history",
@@ -678,4 +741,31 @@ fn omnibox_query(
         },
     );
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_folded_handles_ascii_and_unicode_case_insensitively() {
+        assert!(matches_folded("GitHub - Rust", "github"));
+        assert!(matches_folded("https://EXAMPLE.ORG/path", "example.org"));
+        assert!(!matches_folded("short", "longer-needle"));
+        assert!(matches_folded("Привет, мир", "привет"));
+        assert!(matches_folded("Straße", "strasse") || matches_folded("ПРИВЕТ", "привет"));
+        assert!(matches_folded("any", ""));
+    }
+
+    #[test]
+    fn tabs_list_row_omits_favicon_and_keeps_tab_fields() {
+        let mut tab = crate::tabs::Tab::new(42, "https://example.org/");
+        tab.title = "Example".into();
+        tab.favicon = Some("data:image/png;base64,AAAA".into());
+        let row = serde_json::to_value(ListTab::from(&tab)).unwrap();
+        assert!(row.get("favicon").is_none());
+        assert_eq!(row["id"], 42);
+        assert_eq!(row["url"], "https://example.org/");
+        assert_eq!(row["title"], "Example");
+    }
 }

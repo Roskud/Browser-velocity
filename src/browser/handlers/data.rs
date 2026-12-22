@@ -352,11 +352,64 @@ pub fn handle(
             )
         }
         "settings.reset" => {
-            // Appearance and behaviour only: proxy configuration is not reset
-            // from here (that would silently change the network route).
+            // Appearance and behaviour only: proxy configuration and the
+            // shared new-tab note are excluded by reset_values(), so write
+            // only changed keys atomically inside one savepoint rather than
+            // calling save_all() (which could overwrite a concurrent note edit).
+            let reset_map = core.settings.reset_values();
+            let mut updated = core.settings.clone();
+            let mut changed_keys = Vec::with_capacity(reset_map.len());
             let mut restart = false;
-            for (key, value) in core.settings.reset_values() {
-                restart |= set_setting(win, core, &key, value).unwrap_or(false);
+            for (key, value) in reset_map {
+                match updated.with(&key, value) {
+                    Ok(next) => {
+                        if next != updated {
+                            updated = next;
+                            restart |= RESTART_KEYS.contains(&key.as_str());
+                            changed_keys.push(key);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            key = %key,
+                            %err,
+                            "failed to apply default value during settings reset"
+                        );
+                    }
+                }
+            }
+            if !changed_keys.is_empty() {
+                core.settings = updated.clone();
+                let saved_keys = changed_keys.clone();
+                core.db.execute("reset settings", move |conn| {
+                    conn.execute_batch("SAVEPOINT settings_reset")?;
+                    let outcome = (|| -> crate::storage::Result<()> {
+                        for key in &saved_keys {
+                            updated
+                                .save_key(conn, key)
+                                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+                        }
+                        Ok(())
+                    })();
+                    if outcome.is_ok() {
+                        if let Err(err) = conn.execute_batch("RELEASE settings_reset") {
+                            let _ = conn.execute_batch(
+                                "ROLLBACK TO settings_reset; RELEASE settings_reset",
+                            );
+                            return Err(err.into());
+                        }
+                    } else {
+                        let _ = conn.execute_batch(
+                            "ROLLBACK TO settings_reset; RELEASE settings_reset",
+                        );
+                    }
+                    outcome
+                });
+                if restart {
+                    core.restart_pending = true;
+                }
+                win.mark_dirty();
+                core.queue(AppAction::SettingsChanged { keys: changed_keys });
             }
             Some(Ok(json!({ "restart_required": restart })))
         }

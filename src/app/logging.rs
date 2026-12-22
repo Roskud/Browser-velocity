@@ -28,6 +28,11 @@ pub fn parse_level(value: &str) -> Option<Level> {
     }
 }
 
+/// Wait this many more bytes before retrying a failed rotation so a locked
+/// file (for example under antivirus scanning) does not thrash `rename()` on
+/// every single log line.
+const ROTATE_RETRY_BYTES: u64 = 64 * 1024;
+
 /// The log file this run is writing to, and how much of it this run has
 /// written so far - tracked so the cap holds during a long-lived run, not
 /// only across restarts.
@@ -35,14 +40,31 @@ struct LogFile {
     file: File,
     dir: PathBuf,
     written: u64,
+    next_rotate_at: u64,
 }
 
 impl LogFile {
+    fn new(file: File, dir: PathBuf, written: u64) -> Self {
+        Self {
+            file,
+            dir,
+            written,
+            next_rotate_at: MAX_LOG_BYTES,
+        }
+    }
+
     fn write_all(&mut self, buf: &[u8]) {
-        let _ = self.file.write_all(buf);
-        self.written += buf.len() as u64;
-        if self.written > MAX_LOG_BYTES {
-            rotate(&self.dir);
+        if self.file.write_all(buf).is_ok() {
+            self.written += buf.len() as u64;
+        }
+        if self.written > self.next_rotate_at {
+            if let Err(err) = rotate(&self.dir) {
+                // Keep `written` intact so the cap is not forgotten; retry
+                // after a small backoff instead of failing on every line.
+                self.next_rotate_at = self.written.saturating_add(ROTATE_RETRY_BYTES);
+                eprintln!("velocity: cannot rotate log file: {err}");
+                return;
+            }
             match OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -51,8 +73,12 @@ impl LogFile {
                 Ok(file) => {
                     self.file = file;
                     self.written = 0;
+                    self.next_rotate_at = MAX_LOG_BYTES;
                 }
-                Err(err) => eprintln!("velocity: cannot rotate log file: {err}"),
+                Err(err) => {
+                    self.next_rotate_at = self.written.saturating_add(ROTATE_RETRY_BYTES);
+                    eprintln!("velocity: cannot reopen rotated log file: {err}");
+                }
             }
         }
     }
@@ -111,10 +137,14 @@ impl<'a> MakeWriter<'a> for TeeMaker {
 
 /// Renames the log file to `.old` (replacing any previous one), making way
 /// for a fresh one.
-fn rotate(dir: &Path) {
+fn rotate(dir: &Path) -> io::Result<()> {
     let old = dir.join("velocity.log.old");
-    let _ = fs::remove_file(&old);
-    let _ = fs::rename(dir.join("velocity.log"), &old);
+    if let Err(err) = fs::remove_file(&old) {
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    fs::rename(dir.join("velocity.log"), &old)
 }
 
 fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
@@ -124,7 +154,7 @@ fn open_log_file(dir: &Path) -> io::Result<(File, PathBuf)> {
         .map(|m| m.len() > MAX_LOG_BYTES)
         .unwrap_or(false)
     {
-        rotate(dir);
+        let _ = rotate(dir);
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     Ok((file, path))
@@ -141,11 +171,7 @@ pub fn init(logs_dir: Option<&Path>, level: Level, stderr: bool) -> Option<PathB
                 // process: the running count starts from its real size,
                 // not from zero, so the cap holds from here on regardless.
                 let written = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let log = LogFile {
-                    file,
-                    dir: dir.to_path_buf(),
-                    written,
-                };
+                let log = LogFile::new(file, dir.to_path_buf(), written);
                 (Some(log), Some(path))
             }
             Err(err) => {
@@ -222,11 +248,11 @@ mod tests {
     fn panic_is_written_to_the_log() {
         let dir = tempfile::tempdir().unwrap();
         let (file, path) = open_log_file(dir.path()).unwrap();
-        let shared = SharedFile(Arc::new(Mutex::new(Some(LogFile {
+        let shared = SharedFile(Arc::new(Mutex::new(Some(LogFile::new(
             file,
-            dir: dir.path().to_path_buf(),
-            written: 0,
-        }))));
+            dir.path().to_path_buf(),
+            0,
+        )))));
         let previous = std::panic::take_hook();
         install_panic_hook(shared);
         let result = std::thread::Builder::new()
@@ -276,11 +302,7 @@ mod tests {
     fn a_long_running_session_rotates_the_log_file_too() {
         let dir = tempfile::tempdir().unwrap();
         let (file, _path) = open_log_file(dir.path()).unwrap();
-        let mut log = LogFile {
-            file,
-            dir: dir.path().to_path_buf(),
-            written: 0,
-        };
+        let mut log = LogFile::new(file, dir.path().to_path_buf(), 0);
         log.write_all(&vec![b'x'; (MAX_LOG_BYTES - 1) as usize]);
         assert!(!dir.path().join("velocity.log.old").exists());
 
@@ -294,5 +316,22 @@ mod tests {
             0
         );
         assert_eq!(log.written, 0);
+    }
+
+    #[test]
+    fn failed_rotation_does_not_reset_written_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _path) = open_log_file(dir.path()).unwrap();
+        // Make `velocity.log.old` a non-empty directory so `remove_file` and
+        // `rename` fail consistently across Windows and Unix.
+        let blocker = dir.path().join("velocity.log.old");
+        fs::create_dir(&blocker).unwrap();
+        fs::write(blocker.join("keep"), b"x").unwrap();
+
+        let mut log = LogFile::new(file, dir.path().to_path_buf(), MAX_LOG_BYTES);
+        let line = b"still over limit\n";
+        log.write_all(line);
+        assert_eq!(log.written, MAX_LOG_BYTES + line.len() as u64);
+        assert!(log.next_rotate_at > log.written);
     }
 }

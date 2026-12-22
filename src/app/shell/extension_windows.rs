@@ -94,6 +94,14 @@ pub struct ExtensionWindows {
         String,
         std::collections::HashMap<String, crate::extensions::toolbar::ActionState>,
     >,
+    /// Cached result of checking `velocity/bridge.html` on disk, keyed by
+    /// `(extension_id, extension_dir)`, so the UI thread never calls `is_file()`.
+    bridge_files: std::collections::HashMap<(String, std::path::PathBuf), bool>,
+    /// In-flight off-thread bridge file probes to avoid duplicate checks.
+    bridge_probes: std::collections::HashSet<(String, std::path::PathBuf)>,
+    /// Most recent `present` report per context, re-applied when an async
+    /// bridge probe completes.
+    last_present: std::collections::HashMap<String, Vec<(String, bool)>>,
 }
 
 impl Default for ExtensionWindows {
@@ -112,6 +120,9 @@ impl Default for ExtensionWindows {
             refocus: false,
             closed_focus: Vec::new(),
             actions: std::collections::HashMap::new(),
+            bridge_files: std::collections::HashMap::new(),
+            bridge_probes: std::collections::HashSet::new(),
+            last_present: std::collections::HashMap::new(),
         }
     }
 }
@@ -417,6 +428,7 @@ impl ExtensionWindows {
         self.windows.retain(|own| own.context != context);
         self.bridges.retain(|bridge| bridge.context != context);
         self.asked.retain(|asked| asked.context != context);
+        self.last_present.remove(context);
     }
 }
 
@@ -426,22 +438,93 @@ impl App {
     /// windows gets its bridge, and those that went lose theirs, and their
     /// windows.
     pub(crate) fn extension_bridges_wanted(&mut self, context: &str, present: &[(String, bool)]) {
-        let wanted: std::collections::HashSet<String> = present
+        self.extension_windows
+            .last_present
+            .insert(context.to_owned(), present.to_vec());
+        // Keep the cache bounded to currently wanted extensions.
+        let live_keys: std::collections::HashSet<(String, std::path::PathBuf)> = self
+            .core
+            .extensions_wanted
             .iter()
-            .filter(|(_, running)| *running)
-            .filter_map(|(id, _)| {
-                let extension = self
-                    .core
-                    .extensions_wanted
-                    .iter()
-                    .find(|wanted| wanted.id == *id)?;
-                extension
-                    .path
-                    .join(rules::BRIDGE_PAGE)
-                    .is_file()
-                    .then(|| id.clone())
-            })
+            .map(|ext| (ext.id.clone(), ext.path.clone()))
             .collect();
+        self.extension_windows
+            .bridge_files
+            .retain(|key, _| live_keys.contains(key));
+
+        let mut wanted = std::collections::HashSet::new();
+        let mut to_probe: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for (id, running) in present {
+            if !*running {
+                continue;
+            }
+            let Some(extension) = self
+                .core
+                .extensions_wanted
+                .iter()
+                .find(|wanted| wanted.id == *id)
+            else {
+                continue;
+            };
+            let key = (extension.id.clone(), extension.path.clone());
+            match self.extension_windows.bridge_files.get(&key).copied() {
+                Some(true) => {
+                    wanted.insert(id.clone());
+                }
+                Some(false) => {}
+                None => {
+                    if self.extension_windows.bridge_probes.insert(key.clone()) {
+                        to_probe.push(key);
+                    }
+                    // Keep any already-active bridge/window alive while the
+                    // first off-thread file check completes.
+                    if self.extension_windows.bridge(context, id).is_some()
+                        || self
+                            .core
+                            .windowed_extensions
+                            .get(context)
+                            .is_some_and(|ids| ids.contains(id))
+                    {
+                        wanted.insert(id.clone());
+                    }
+                }
+            }
+        }
+        if !to_probe.is_empty() {
+            let events = self.core.events.clone();
+            let context_owned = context.to_owned();
+            super::platform::on_shell_thread(
+                move || {
+                    let results: Vec<((String, std::path::PathBuf), bool)> = to_probe
+                        .into_iter()
+                        .map(|(id, path)| {
+                            let has_bridge = path.join(rules::BRIDGE_PAGE).is_file();
+                            ((id, path), has_bridge)
+                        })
+                        .collect();
+                    Ok(results)
+                },
+                move |outcome| {
+                    let Ok(results) = outcome else {
+                        return;
+                    };
+                    let _ = events.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+                        for (key, has_bridge) in results {
+                            app.extension_windows.bridge_probes.remove(&key);
+                            app.extension_windows.bridge_files.insert(key, has_bridge);
+                        }
+                        if let Some(latest) = app
+                            .extension_windows
+                            .last_present
+                            .get(&context_owned)
+                            .cloned()
+                        {
+                            app.extension_bridges_wanted(&context_owned, &latest);
+                        }
+                    })));
+                },
+            );
+        }
         let windows = &mut self.extension_windows;
         let gone: Vec<i64> = windows
             .windows

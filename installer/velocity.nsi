@@ -199,18 +199,61 @@ Function .onInit
   InitPluginsDir
 FunctionEnd
 
+Function un.RemoveOldFiles
+  Exch $R0 ; directory to scan
+  Exch
+  Exch $R1 ; remaining directory depth (3 = root, matching delta.rs safe_path)
+  Push $R2
+  Push $R3
+  Push $R4
+  Delete "$R0\*.velocity-old"
+  IntCmp $R1 0 done done
+  IntOp $R1 $R1 - 1
+  FindFirst $R2 $R3 "$R0\*"
+  loop:
+    StrCmp $R3 "" done_find
+    StrCmp $R3 "." next
+    StrCmp $R3 ".." next
+    ${If} ${FileExists} "$R0\$R3\*.*"
+      ${If} $R3 != ".velocity-update"
+        ; Skip symlinks and junctions so uninstall never leaves INSTDIR.
+        System::Call 'kernel32::GetFileAttributesW(w "$R0\$R3") i .R4'
+        ${If} $R4 != -1
+          IntOp $R4 $R4 & 0x400 ; FILE_ATTRIBUTE_REPARSE_POINT
+          ${If} $R4 == 0
+            Push $R1
+            Push "$R0\$R3"
+            Call un.RemoveOldFiles
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  next:
+    FindNext $R2 $R3
+    Goto loop
+  done_find:
+    FindClose $R2
+  done:
+    Pop $R4
+    Pop $R3
+    Pop $R2
+    Pop $R1
+    Pop $R0
+FunctionEnd
+
 Section "Uninstall"
   !insertmacro WaitForBrowserExit
   Delete "$INSTDIR\${EXE}"
   !insertmacro CefRuntimeFiles RemoveRuntimeFile
   Delete "$INSTDIR\locales\*.pak"
-  RMDir "$INSTDIR\locales"
   Delete "$INSTDIR\LICENSES-THIRD-PARTY.txt"
   Delete "$INSTDIR\uninstall.exe"
-  ; What an update by changed files left: files set aside, an unfinished
-  ; staging folder, the note of a failed one (src/update/delta.rs).
-  Delete "$INSTDIR\*.velocity-old"
-  Delete "$INSTDIR\locales\*.velocity-old"
+  ; What an update by changed files left: files set aside (up to depth 3,
+  ; matching src/update/delta.rs), an unfinished staging folder, and the note
+  ; of a failed update.
+  Push 3
+  Push "$INSTDIR"
+  Call un.RemoveOldFiles
   RMDir "$INSTDIR\locales"
   RMDir /r "$INSTDIR\.velocity-update"
   Delete "$INSTDIR\.velocity-update-failed"

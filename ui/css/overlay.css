@@ -936,7 +936,7 @@ html[data-animations="off"] .dl-bar.indeterminate > span {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  color: #fff;
+  color: var(--avatar-fg, #fff);
   font-size: calc(12px + var(--font-delta));
   font-weight: 700;
   text-transform: uppercase;

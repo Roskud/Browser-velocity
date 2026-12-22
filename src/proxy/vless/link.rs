@@ -114,6 +114,20 @@ impl fmt::Debug for Security {
     }
 }
 
+impl Drop for Security {
+    fn drop(&mut self) {
+        if let Security::Reality {
+            public_key,
+            short_id,
+            ..
+        } = self
+        {
+            zeroize::Zeroize::zeroize(public_key);
+            zeroize::Zeroize::zeroize(short_id);
+        }
+    }
+}
+
 /// A parsed link.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VlessConfig {
@@ -126,6 +140,12 @@ pub struct VlessConfig {
     pub transport: Transport,
     /// The name after `#`, if any.
     pub name: String,
+}
+
+impl Drop for VlessConfig {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.id);
+    }
 }
 
 impl fmt::Debug for VlessConfig {
@@ -456,7 +476,7 @@ fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, Li
         }
     }
     let path = params.get("path").unwrap_or("");
-    if path.len() > 512 || path.contains(['#', ' ', '\\']) {
+    if path.len() > 512 || path.contains(['#', ' ', '\\', '\r', '\n']) {
         return Err(LinkError::UnsupportedOption("xhttp path"));
     }
     // Xray's path of an inbound always ends in a slash: its sessions are
@@ -482,7 +502,7 @@ fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, Li
         .filter(|host| !host.is_empty())
         .map(str::to_string);
     if let Some(host) = &host {
-        if host.len() > 255 || host.contains(['/', '?', '#', ' ']) {
+        if host.len() > 255 || host.contains(['/', '?', '#', ' ', '\r', '\n']) {
             return Err(LinkError::UnsupportedOption("xhttp host"));
         }
     }
@@ -512,7 +532,7 @@ fn grpc_transport(params: &Params) -> Result<Transport, LinkError> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string());
     if let Some(authority) = &authority {
-        if authority.len() > 255 || authority.contains(['/', '?', '#', ' ']) {
+        if authority.len() > 255 || authority.contains(['/', '?', '#', ' ', '\r', '\n']) {
             return Err(LinkError::UnsupportedOption("authority"));
         }
     }
@@ -557,9 +577,8 @@ const CLIENT_SIDE_MASKS: &[&str] = &["fragment", "noise", "udphop", "filter", "r
 /// `salamander` ...) would leave a key that is added but never connects.
 /// Text that is not JSON is left to the client that wrote it, as before.
 fn check_final_mask(mask: &str) -> Result<(), LinkError> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(mask) else {
-        return Ok(());
-    };
+    let value = serde_json::from_str::<serde_json::Value>(mask)
+        .map_err(|_| LinkError::UnsupportedOption("fm"))?;
     for layer in ["tcp", "udp"] {
         let Some(list) = value.get(layer).and_then(|v| v.as_array()) else {
             continue;
@@ -988,10 +1007,11 @@ mod tests {
             let link = format!(
                 "vless://{ID}@198.51.100.1:443?security=reality&pbk={PBK}&sni=a.example&sid={sid}"
             );
-            let Security::Reality { short_id, .. } = parse(&link, false).unwrap().security else {
+            let cfg = parse(&link, false).unwrap();
+            let Security::Reality { short_id, .. } = &cfg.security else {
                 panic!();
             };
-            assert_eq!(short_id, expected, "{sid}");
+            assert_eq!(*short_id, expected, "{sid}");
         }
         for sid in ["abc", "zz", "0123456789abcdef00"] {
             let link = format!(
@@ -1352,11 +1372,35 @@ mod tests {
         for mask in [
             r#"{"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]}"#,
             r#"{"udp":[{"type":"noise"}],"quicParams":{}}"#,
-            "not json at all",
         ] {
             let link = format!("{base}&fm={}", encode(mask));
             assert!(parse(&link, false).is_ok(), "{mask}");
         }
+        let bad_fm = format!("{base}&fm={}", encode("not json at all"));
+        assert_eq!(
+            parse(&bad_fm, false),
+            Err(LinkError::UnsupportedOption("fm"))
+        );
+    }
+
+    #[test]
+    fn xhttp_and_grpc_reject_crlf_at_import() {
+        let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let xhttp_path = format!("vless://{id}@a.example:443?security=tls&type=xhttp&path=%2Fok%0d%0aX:1");
+        assert_eq!(
+            parse(&xhttp_path, false),
+            Err(LinkError::UnsupportedOption("xhttp path"))
+        );
+        let xhttp_host = format!("vless://{id}@a.example:443?security=tls&type=xhttp&host=a.example%0d%0aX:1");
+        assert_eq!(
+            parse(&xhttp_host, false),
+            Err(LinkError::UnsupportedOption("xhttp host"))
+        );
+        let grpc_auth = format!("vless://{id}@a.example:443?security=tls&type=grpc&serviceName=Tun&authority=a.example%0aX:1");
+        assert_eq!(
+            parse(&grpc_auth, false),
+            Err(LinkError::UnsupportedOption("authority"))
+        );
     }
 
     #[test]

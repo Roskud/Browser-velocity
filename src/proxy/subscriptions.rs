@@ -43,6 +43,9 @@ pub const RETRY_AFTER_MS: i64 = 10 * 60 * 1000;
 pub const FRESH_AT_START_MS: i64 = 5 * 60 * 1000;
 /// Subscriptions kept at most (each is a separate fetch).
 pub const MAX_SUBSCRIPTIONS: i64 = 64;
+/// Maximum ids interpolated per SQL `IN (...)` clause to stay well within
+/// SQLite expression limits on large subscriptions.
+const SQL_CHUNK: usize = 500;
 
 /// A subscription as the UI sees it: everything but its address.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -396,24 +399,26 @@ pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
     if proxy_ids.is_empty() {
         return Ok(());
     }
-    let list = proxy_ids
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    conn.execute(
-        &format!(
-            "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
-             SELECT p.subscription_id,
-               CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
-                 WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
-                   AND sibling.host=p.host AND sibling.port=p.port AND sibling.id<>p.id)
-               THEN p.scheme || ':' || p.name ELSE p.scheme END,
-               p.host, p.port FROM proxies p
-             WHERE p.id IN ({list}) AND p.subscription_id IS NOT NULL"
-        ),
-        [],
-    )?;
+    for chunk in proxy_ids.chunks(SQL_CHUNK) {
+        let list = chunk
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
+                 SELECT p.subscription_id,
+                   CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
+                     WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
+                       AND sibling.host=p.host AND sibling.port=p.port AND sibling.id<>p.id)
+                   THEN p.scheme || ':' || p.name ELSE p.scheme END,
+                   p.host, p.port FROM proxies p
+                 WHERE p.id IN ({list}) AND p.subscription_id IS NOT NULL"
+            ),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -506,9 +511,8 @@ pub fn apply_with_pools(
         .iter()
         .filter(|key| {
             countries.as_ref().is_none_or(|codes| {
-                matches!(key, ServerKey::Vless(_))
-                    && super::service::region(&store::key_name(key))
-                        .is_some_and(|code| codes.contains(code.as_str()))
+                super::service::region(&store::key_name(key))
+                    .is_some_and(|code| codes.contains(code.as_str()))
             })
         })
         .collect();
@@ -550,13 +554,13 @@ pub fn apply_with_pools(
         Some(id),
         pools.map(|_| &mut pool_routes),
     )?;
-    let list = outcome
-        .all_ids
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    if !list.is_empty() {
+    let kept: HashSet<i64> = outcome.all_ids.iter().copied().collect();
+    for chunk in outcome.all_ids.chunks(SQL_CHUNK) {
+        let list = chunk
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         tx.execute(
             &format!(
                 "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0 WHERE id IN ({list})"
@@ -567,14 +571,29 @@ pub fn apply_with_pools(
     let missing = if truncated {
         0
     } else {
-        tx.execute(
-            &format!(
-                "UPDATE proxies SET subscription_missing = 1
-             WHERE subscription_id = ?1 AND id NOT IN ({})",
-                if list.is_empty() { "-1" } else { &list }
-            ),
-            [id],
-        )? as u32
+        let existing_ids: Vec<i64> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT id FROM proxies WHERE subscription_id = ?1")?;
+            let rows = stmt.query_map([id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let to_mark: Vec<i64> = existing_ids
+            .into_iter()
+            .filter(|pid| !kept.contains(pid))
+            .collect();
+        let mut marked = 0u32;
+        for chunk in to_mark.chunks(SQL_CHUNK) {
+            let list = chunk
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            marked += tx.execute(
+                &format!("UPDATE proxies SET subscription_missing = 1 WHERE id IN ({list})"),
+                [],
+            )? as u32;
+        }
+        marked
     };
     if let Some(pools) = pools {
         // Provider pools may include endpoints outside a country selection.
@@ -1239,6 +1258,36 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].label, "Server for AI");
         assert_eq!(saved[0].members.len(), 1);
+    }
+
+    #[test]
+    fn country_filtered_subscription_keeps_matching_hysteria2_keys() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        conn.execute(
+            "UPDATE proxy_subscriptions SET vless_countries = 'DE' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let batch = read(&format!(
+            "{}\n{}\n{}",
+            vless("de.example", 443, UUID_A, "🇩🇪 DE-1"),
+            "hysteria2://pw@de-hy.example:443#🇩🇪 DE-HY2",
+            "hysteria2://pw@us-hy.example:443#🇺🇸 US-HY2",
+        ));
+        let applied = apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.added, 2);
+        let names: Vec<String> = store::list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert!(names.iter().any(|n| n.contains("DE-1")));
+        assert!(names.iter().any(|n| n.contains("DE-HY2")));
+        assert!(!names.iter().any(|n| n.contains("US-HY2")));
     }
 
     #[test]

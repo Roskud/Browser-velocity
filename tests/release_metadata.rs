@@ -108,3 +108,13 @@ fn the_installer_has_every_message_in_both_languages() {
     assert_eq!(english, russian);
     assert!(names(include_str!("../installer/velocity.nsi"), "RUSSIAN").is_empty());
 }
+
+#[test]
+fn the_uninstaller_cleans_delta_backup_files_recursively_without_following_reparse_points() {
+    let script = include_str!("../installer/velocity.nsi");
+    assert!(script.contains("Function un.RemoveOldFiles"));
+    assert!(script.contains("Delete \"$R0\\*.velocity-old\""));
+    assert!(script.contains("FILE_ATTRIBUTE_REPARSE_POINT"));
+    assert!(script.contains("Push 3\n  Push \"$INSTDIR\"\n  Call un.RemoveOldFiles")
+        || script.contains("Push 3\r\n  Push \"$INSTDIR\"\r\n  Call un.RemoveOldFiles"));
+}

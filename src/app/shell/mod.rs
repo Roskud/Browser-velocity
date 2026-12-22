@@ -1878,26 +1878,31 @@ impl App {
             win.session_dirty = false;
         }
         let snapshot = self.session_snapshot(clean_exit);
-        // Closed tabs of the most recent normal window are kept across runs.
-        // If no normal window has been opened yet (e.g. a `--private` launch),
-        // preserve the persisted `closed_tabs` rows untouched.
-        let normal_window = self
+        // Merge closed tabs across every normal window (most recently focused
+        // first) so switching focus to another window never overwrites another
+        // window's closed-tab history. If no normal window has been opened yet
+        // (e.g. a `--private` launch), preserve persisted `closed_tabs` rows.
+        let mut seen_windows = std::collections::HashSet::new();
+        let normal_windows: Vec<_> = self
             .focus_order
             .iter()
             .rev()
             .chain(self.windows.keys())
+            .filter(|id| seen_windows.insert(**id))
             .filter_map(|id| self.windows.get(id))
-            .find(|win| !win.private);
+            .filter(|win| !win.private)
+            .collect();
         let epoch = self.core.history_epoch.clone();
         let save_closed = should_persist_closed_tabs(
             epoch.stale(),
             !self.pending_closed_tabs.is_empty(),
-            normal_window.is_some(),
+            !normal_windows.is_empty(),
         );
-        let closed: Vec<_> = normal_window
-            .filter(|_| save_closed)
-            .map(|win| win.strip.closed().cloned().collect())
-            .unwrap_or_default();
+        let closed: Vec<_> = if save_closed {
+            session::merge_closed_tabs(normal_windows.into_iter().map(|win| win.strip.closed()))
+        } else {
+            Vec::new()
+        };
         let write = move |conn: &mut rusqlite::Connection| {
             // Re-check epoch on the DB worker thread so a concurrent history
             // clear queued ahead of this save cannot have old closed tabs
@@ -2561,8 +2566,15 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             "Cannot identify the profile for crash recovery: {error}"
         ));
     }
-    let db = match Db::open(&profile_paths.db(), &PROFILE_SCHEMA) {
-        Ok(db) => db,
+    let db = match Db::open_with_recovery(&profile_paths.db(), &PROFILE_SCHEMA) {
+        Ok((db, Some(backup))) => {
+            tracing::error!(
+                backup = %backup.display(),
+                "profile database was corrupted and quarantined; started with a fresh database"
+            );
+            db
+        }
+        Ok((db, None)) => db,
         Err(err) => return fatal(&format!("Cannot open the profile database: {err}")),
     };
     // A copy of another browser's database that an import did not get to

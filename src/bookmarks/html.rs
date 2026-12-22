@@ -162,7 +162,25 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 
 /// Imports a Netscape bookmark file below `parent_id`. The file's own toolbar
 /// folder is merged into the bookmarks bar when importing at the top level.
+/// Runs inside an internal savepoint so direct callers never leave a partial
+/// import behind on error.
 pub fn import_html(conn: &Connection, html: &str, parent_id: i64) -> Result<ImportStats> {
+    conn.execute_batch("SAVEPOINT bookmark_import_html")?;
+    let outcome = import_html_inner(conn, html, parent_id);
+    if outcome.is_ok() {
+        if let Err(err) = conn.execute_batch("RELEASE bookmark_import_html") {
+            let _ = conn
+                .execute_batch("ROLLBACK TO bookmark_import_html; RELEASE bookmark_import_html");
+            return Err(err.into());
+        }
+    } else {
+        let _ =
+            conn.execute_batch("ROLLBACK TO bookmark_import_html; RELEASE bookmark_import_html");
+    }
+    outcome
+}
+
+fn import_html_inner(conn: &Connection, html: &str, parent_id: i64) -> Result<ImportStats> {
     let mut stats = ImportStats::default();
     // Stack of folder ids; `pending` is the folder a following <DL> opens.
     let mut stack: Vec<i64> = vec![parent_id];
@@ -591,5 +609,25 @@ mod tests {
         // Multi-byte text right after an ampersand must not split a character.
         assert_eq!(unescape("&привет мир и ещё"), "&привет мир и ещё");
         assert_eq!(unescape("&日本語日本語日本語;"), "&日本語日本語日本語;");
+    }
+
+    #[test]
+    fn import_html_rolls_back_on_error_without_outer_transaction() {
+        let conn = conn();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_second_bm BEFORE INSERT ON bookmarks
+             WHEN NEW.url = 'https://boom.example/'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let html = r#"<DL><p>
+            <DT><H3>Folder</H3><DL><p>
+                <DT><A HREF="https://ok.example/">OK</A>
+                <DT><A HREF="https://boom.example/">Boom</A>
+            </DL><p>
+        </DL><p>"#;
+        assert!(import_html(&conn, html, OTHER_ID).is_err());
+        assert_eq!(count(&conn).unwrap(), 0);
+        assert!(children(&conn, OTHER_ID).unwrap().is_empty());
     }
 }

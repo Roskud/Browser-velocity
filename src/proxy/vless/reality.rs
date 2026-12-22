@@ -163,9 +163,11 @@ fn start_with(
         .ok()
         .filter(|name| matches!(name, ServerName::DnsName(_)))
         .ok_or(RealityError::ServerName)?;
-    let key = auth_key(&secrets.x25519, &params.public_key, &secrets.random)
-        .ok_or(RealityError::PublicKey)?;
-    let config = Arc::new(client_config(key));
+    let key = zeroize::Zeroizing::new(
+        auth_key(&secrets.x25519, &params.public_key, &secrets.random)
+            .ok_or(RealityError::PublicKey)?,
+    );
+    let config = Arc::new(client_config(*key));
 
     // First with an empty session id: the seal is computed over this hello.
     let (_, blank) = build(config.clone(), name.clone(), secrets, [0u8; 32])?;

@@ -705,7 +705,10 @@ pub(super) async fn uplink(
             frame(None, &mut out);
         }
     }
-    link.send(&out, Via::Outer).await?;
+    let sent = link.send(&out, Via::Outer).await;
+    // `out` carries the VLESS request header (including the user UUID).
+    zeroize::Zeroize::zeroize(&mut out);
+    sent?;
     if open {
         loop {
             let read = app.read(&mut chunk).await?;
@@ -1432,11 +1435,9 @@ mod tests {
         assert_eq!(failure.stage, Stage::Proxy);
         // Something that is not a TLS server, for a link that expects one.
         let garbage = testkit::garbage_server(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-        let config = VlessConfig {
-            port: garbage.port(),
-            security: tls("vpn.example"),
-            ..config
-        };
+        let mut config = config;
+        config.port = garbage.port();
+        config.security = tls("vpn.example");
         let failure = connect(
             &config,
             &Target::new("a.example", 80),

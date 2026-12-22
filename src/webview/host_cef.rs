@@ -191,6 +191,28 @@ fn downloads_go_to(context: &Rc<Context>, dir: &std::path::Path) {
     });
 }
 
+/// System `Accept-Language` header list derived from Windows' active locale.
+fn default_accept_languages() -> String {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length 85 (LOCALE_NAME_MAX_LENGTH).
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len > 1 {
+        let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        if !locale.is_empty() {
+            if let Some((lang, _)) = locale.split_once('-') {
+                return if lang.eq_ignore_ascii_case("en") {
+                    format!("{locale},{lang}")
+                } else {
+                    format!("{locale},{lang},en-US,en")
+                };
+            }
+            return format!("{locale},en-US,en");
+        }
+    }
+    "en-US,en".to_string()
+}
+
 /// The CEF request context of a network context: its folder is the
 /// context's own inside CEF's root folder. A private one is kept in memory
 /// only, apart from the ordinary one: nothing of it is written, and it
@@ -219,7 +241,7 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
     let context = Rc::new(
         Context::new(&ContextSpec {
             data_dir,
-            languages: String::new(),
+            languages: default_accept_languages(),
             webrtc_policy: policy,
         })
         .map_err(|err| HostError::Platform(err.to_string()))?,
@@ -421,6 +443,7 @@ pub struct UiView {
     view: cef_view::ContentView,
     parent: tao::window::WindowId,
     parent_hwnd: isize,
+    cache_dir: Option<std::path::PathBuf>,
     /// Clipped to `POPUP_RADIUS_DIP`'s rounded corners (a floating popup).
     rounded: bool,
 }
@@ -474,11 +497,13 @@ pub fn create_ui_view(
         },
     );
     let _ = spec.devtools;
+    let cache_dir = folder_of(context).ok();
     Ok(UiView {
         id: spec.id,
         view,
         parent: parent.window.id(),
         parent_hwnd: hwnd_of(parent.window),
+        cache_dir,
         rounded: spec.rounded,
     })
 }
@@ -532,19 +557,24 @@ impl UiView {
         kinds: DataKinds,
         done: impl FnOnce(std::result::Result<(), String>) + 'static,
     ) {
-        clear_data(&self.view, kinds, done);
+        clear_data(&self.view, self.cache_dir.as_deref(), kinds, done);
     }
 
     /// Clears data and waits for it, at most `timeout` (on closing).
     pub fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
         let finished = Rc::new(std::cell::Cell::new(false));
         let flag = finished.clone();
-        clear_data(&self.view, kinds, move |result| {
-            if let Err(err) = result {
-                tracing::warn!(%err, "clearing browsing data failed");
-            }
-            flag.set(true);
-        });
+        clear_data(
+            &self.view,
+            self.cache_dir.as_deref(),
+            kinds,
+            move |result| {
+                if let Err(err) = result {
+                    tracing::warn!(%err, "clearing browsing data failed");
+                }
+                flag.set(true);
+            },
+        );
         let deadline = std::time::Instant::now() + timeout;
         while !finished.get() && std::time::Instant::now() < deadline {
             let _ = super::cef::pump();
@@ -638,10 +668,12 @@ impl UiView {
 }
 
 /// Clears data of the profile a view belongs to, by the DevTools protocol.
-/// Site storage is cleared site by site - CEF has no call for all of them -
-/// for every site the profile holds a cookie of; the cookies go after.
+/// Site storage is cleared for origins derived from cookies, the active page,
+/// and the profile's IndexedDB storage directory (covering cookie-less sites
+/// and non-default ports); the cookies go after.
 fn clear_data(
     view: &cef_view::ContentView,
+    cache_dir: Option<&std::path::Path>,
     kinds: DataKinds,
     done: impl FnOnce(std::result::Result<(), String>) + 'static,
 ) {
@@ -659,13 +691,15 @@ fn clear_data(
         return;
     }
     let view_for_sites = view.clone();
+    let current_url = view.url();
+    let extra_origins = indexeddb_origins(cache_dir);
     let cookies = kinds.cookies;
     view.devtools_call("Network.getAllCookies", "{}", move |answer| {
         let answer = match answer {
             Ok(answer) => answer,
             Err(err) => return done(Err(format!("Network.getAllCookies: {err}"))),
         };
-        for origin in cookie_origins(&answer) {
+        for origin in collect_clear_origins(&answer, &current_url, &extra_origins) {
             let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
             calls.push(("Storage.clearDataForOrigin", params));
         }
@@ -674,6 +708,58 @@ fn clear_data(
         }
         run_calls(&view_for_sites, calls, Box::new(done));
     });
+}
+
+/// Parses a Chromium IndexedDB directory name (e.g.
+/// `https_example.com_0.indexeddb.leveldb` or
+/// `http_localhost_3000.indexeddb.leveldb`) back into its origin.
+fn parse_indexeddb_origin(name: &str) -> Option<String> {
+    let stem = name
+        .strip_suffix(".indexeddb.leveldb")
+        .or_else(|| name.strip_suffix(".indexeddb.blob"))?;
+    let (scheme, rest) = stem.split_once('_')?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let (host, port) = rest.rsplit_once('_')?;
+    if host.is_empty() || host.contains('_') {
+        return None;
+    }
+    let port_num: u16 = port.parse().ok()?;
+    let origin = if port_num == 0 {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port_num}")
+    };
+    crate::navigation::origin_of(&origin)
+}
+
+fn indexeddb_origins(cache_dir: Option<&std::path::Path>) -> Vec<String> {
+    let Some(dir) = cache_dir.map(|d| d.join("IndexedDB")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| parse_indexeddb_origin(&entry.file_name().to_string_lossy()))
+        .collect()
+}
+
+fn collect_clear_origins(
+    cookie_answer: &str,
+    current_url: &str,
+    extra_origins: &[String],
+) -> Vec<String> {
+    let mut origins = cookie_origins(cookie_answer);
+    if let Some(origin) = crate::navigation::origin_of(current_url) {
+        origins.push(origin);
+    }
+    origins.extend(extra_origins.iter().cloned());
+    origins.sort();
+    origins.dedup();
+    origins
 }
 
 /// The origins (both schemes) of the sites cookies are kept for.
@@ -866,6 +952,54 @@ mod tests {
     }
 
     #[test]
+    fn indexeddb_and_active_origins_extend_cookie_clearing() {
+        assert_eq!(
+            super::parse_indexeddb_origin("https_app.example_0.indexeddb.leveldb").as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(
+            super::parse_indexeddb_origin("http_localhost_3000.indexeddb.leveldb").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            super::parse_indexeddb_origin("file__0.indexeddb.leveldb"),
+            None
+        );
+        let merged = super::collect_clear_origins(
+            r#"{"cookies":[{"domain":"a.test"}]}"#,
+            "http://localhost:5173/app",
+            &["https://cookieless.example".to_string()],
+        );
+        assert!(merged.contains(&"https://a.test".to_string()));
+        assert!(merged.contains(&"http://localhost:5173".to_string()));
+        assert!(merged.contains(&"https://cookieless.example".to_string()));
+    }
+
+    #[test]
+    fn same_origin_spa_address_updates_even_while_loading() {
+        assert!(super::should_emit_address_change(
+            false,
+            "https://a.example/1",
+            "https://b.example/2"
+        ));
+        assert!(super::should_emit_address_change(
+            true,
+            "https://a.example/1",
+            "https://a.example/2"
+        ));
+        assert!(!super::should_emit_address_change(
+            true,
+            "https://a.example/1",
+            "https://b.example/2"
+        ));
+        assert!(!super::should_emit_address_change(
+            false,
+            "https://a.example/1",
+            "https://a.example/1"
+        ));
+    }
+
+    #[test]
     fn the_sites_of_cookies_are_their_origins_once() {
         let answer = r#"{"cookies":[{"domain":".Example.com"},{"domain":"example.com"},{"domain":"a.test"}]}"#;
         assert_eq!(
@@ -998,6 +1132,7 @@ pub struct ContentView {
     pub shared: Rc<ContentShared>,
     _live: super::common::LiveView,
     state: Rc<TabState>,
+    cache_dir: Option<std::path::PathBuf>,
     visible: std::cell::Cell<bool>,
     layout_epoch: std::cell::Cell<u64>,
     _private: Option<PrivateTab>,
@@ -1012,16 +1147,28 @@ pub fn create_content_view(
     create_page_view(parent, context, spec, sink, None, Vec::new())
 }
 
+const PENDING_POPUP_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 thread_local! {
     /// Popup views prepared synchronously inside CEF's `on_before_popup` and
     /// waiting for `BrowserWindow` to attach them on the very next event turn.
-    static PENDING_POPUPS: RefCell<HashMap<u64, ContentView>> = RefCell::default();
+    static PENDING_POPUPS: RefCell<HashMap<u64, (ContentView, std::time::Instant)>> =
+        RefCell::default();
     static NEXT_POPUP_TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn prune_pending_popups(pending: &mut HashMap<u64, (ContentView, std::time::Instant)>) {
+    let now = std::time::Instant::now();
+    pending.retain(|_, (_, created)| now.saturating_duration_since(*created) < PENDING_POPUP_TTL);
 }
 
 /// Claims a popup view stashed during `on_before_popup`.
 pub fn take_pending_popup(token: u64) -> Option<ContentView> {
-    PENDING_POPUPS.with(|pending| pending.borrow_mut().remove(&token))
+    PENDING_POPUPS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        prune_pending_popups(&mut pending);
+        pending.remove(&token).map(|(view, _)| view)
+    })
 }
 
 /// Blueprint shared by a regular content tab so `window.open()` popups it
@@ -1029,6 +1176,7 @@ pub fn take_pending_popup(token: u64) -> Option<ContentView> {
 #[derive(Clone)]
 struct PopupBlueprint {
     context_name: String,
+    cache_dir: Option<std::path::PathBuf>,
     settings: ContentSettings,
     flavor: UrlFlavor,
     private: bool,
@@ -1131,7 +1279,11 @@ fn page_owner(
                     if parent_hwnd == 0 {
                         return None;
                     }
-                    if PENDING_POPUPS.with(|pending| pending.borrow().len() >= 4) {
+                    if PENDING_POPUPS.with(|pending| {
+                        let mut pending = pending.borrow_mut();
+                        prune_pending_popups(&mut pending);
+                        pending.len() >= 4
+                    }) {
                         return None;
                     }
                     let child_id = crate::webview::events::next_view_id();
@@ -1159,6 +1311,7 @@ fn page_owner(
                         shared: child_shared,
                         _live: super::common::LiveView::new(&bp.live),
                         state: child_state,
+                        cache_dir: bp.cache_dir.clone(),
                         visible: std::cell::Cell::new(false),
                         layout_epoch: std::cell::Cell::new(0),
                         _private: bp.private.then(PrivateTab::new),
@@ -1169,7 +1322,9 @@ fn page_owner(
                         current
                     });
                     PENDING_POPUPS.with(|pending| {
-                        pending.borrow_mut().insert(token, host_view);
+                        pending
+                            .borrow_mut()
+                            .insert(token, (host_view, std::time::Instant::now()));
                     });
                     popup_sink.send(ViewEvent::PopupAttached {
                         token,
@@ -1357,8 +1512,10 @@ fn create_page_view(
             scripts
         },
     };
+    let cache_dir = (!spec.private).then(|| folder_of(context).ok()).flatten();
     let popup = extension.is_none().then(|| PopupBlueprint {
         context_name: context.name.clone(),
+        cache_dir: cache_dir.clone(),
         settings: spec.settings.clone(),
         flavor: spec.flavor,
         private: spec.private,
@@ -1414,6 +1571,7 @@ fn create_page_view(
         shared,
         _live: super::common::LiveView::new(&context.live),
         state,
+        cache_dir,
         visible: std::cell::Cell::new(spec.visible),
         layout_epoch: std::cell::Cell::new(0),
         _private: spec.private.then(PrivateTab::new),
@@ -1500,6 +1658,21 @@ fn download_update(download: &cef_view::DownloadState) -> super::events::Downloa
     }
 }
 
+/// Allow address-bar updates when idle, or for same-origin SPA history
+/// changes (`pushState`/`replaceState`) while subresources/beacons keep
+/// `loading == true`. Cross-origin pre-commit navigations still wait for
+/// `Committed`.
+fn should_emit_address_change(loading: bool, current: &str, next: &str) -> bool {
+    if current == next {
+        return false;
+    }
+    if !loading {
+        return true;
+    }
+    let cur_origin = crate::navigation::origin_of(current);
+    cur_origin.is_some() && cur_origin == crate::navigation::origin_of(next)
+}
+
 /// What a tab's page reports, as the browser takes it.
 fn tab_event(
     shared: &ContentShared,
@@ -1579,7 +1752,11 @@ fn tab_event(
             sink.send(ViewEvent::UrlChanged { url });
         }
         Cef::Address(url) => {
-            if !state.loading.get() && *shared.current_url.borrow() != url {
+            let emit = {
+                let current = shared.current_url.borrow();
+                should_emit_address_change(state.loading.get(), &current, &url)
+            };
+            if emit {
                 *shared.current_url.borrow_mut() = url.clone();
                 sink.send(ViewEvent::UrlChanged { url });
             }
@@ -2249,18 +2426,23 @@ impl ContentView {
         kinds: DataKinds,
         done: impl FnOnce(std::result::Result<(), String>) + 'static,
     ) {
-        clear_data(&self.view, kinds, done);
+        clear_data(&self.view, self.cache_dir.as_deref(), kinds, done);
     }
 
     pub fn clear_browsing_data_blocking(&self, kinds: DataKinds, timeout: std::time::Duration) {
         let finished = Rc::new(std::cell::Cell::new(false));
         let flag = finished.clone();
-        clear_data(&self.view, kinds, move |result| {
-            if let Err(err) = result {
-                tracing::warn!(%err, "clearing browsing data failed");
-            }
-            flag.set(true);
-        });
+        clear_data(
+            &self.view,
+            self.cache_dir.as_deref(),
+            kinds,
+            move |result| {
+                if let Err(err) = result {
+                    tracing::warn!(%err, "clearing browsing data failed");
+                }
+                flag.set(true);
+            },
+        );
         let deadline = std::time::Instant::now() + timeout;
         while !finished.get() && std::time::Instant::now() < deadline {
             super::cef::schedule(std::time::Duration::ZERO);
@@ -2316,6 +2498,7 @@ impl ContentView {
     pub fn clear_all_browsing_data(&self) {
         clear_data(
             &self.view,
+            self.cache_dir.as_deref(),
             DataKinds {
                 cookies: true,
                 cache: true,

@@ -123,6 +123,54 @@ fn is_database_busy(err: &Error) -> bool {
     )
 }
 
+/// Whether `err` indicates on-disk SQLite file corruption (or a non-SQLite
+/// header) rather than a schema mismatch, lock contention, or I/O error.
+pub fn is_corruption_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
+/// Moves a corrupt database file (plus its `-wal` and `-shm` sidecars, if
+/// present) aside to `<path>.corrupt-<timestamp>`. Never overwrites an
+/// existing quarantine copy. Returns the quarantined main file path when one
+/// was moved.
+pub fn quarantine_corrupt_database(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let stamp = now_ms();
+    let mut base = path.as_os_str().to_os_string();
+    base.push(format!(".corrupt-{stamp}"));
+    let mut target = PathBuf::from(&base);
+    let mut suffix = 1u32;
+    while target.exists() {
+        let mut alt = base.clone();
+        alt.push(format!("-{suffix}"));
+        target = PathBuf::from(alt);
+        suffix += 1;
+    }
+    let mut moved_any = false;
+    for ext in ["", "-wal", "-shm"] {
+        let mut src_name = path.as_os_str().to_os_string();
+        src_name.push(ext);
+        let src = PathBuf::from(src_name);
+        if !src.exists() {
+            continue;
+        }
+        let mut dst_name = target.as_os_str().to_os_string();
+        dst_name.push(ext);
+        match std::fs::rename(&src, PathBuf::from(dst_name)) {
+            Ok(()) => moved_any = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(moved_any.then_some(target))
+}
+
 /// Opens a private in-memory database (tests, private windows).
 pub fn open_memory_connection(schema: &Schema) -> Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
@@ -233,6 +281,29 @@ impl Db {
     pub fn open(path: &Path, schema: &Schema) -> Result<Db> {
         let conn = open_connection(path, schema)?;
         Ok(Self::start(conn, Some(path.to_path_buf())))
+    }
+
+    /// Like [`Db::open`], but if the file is corrupt (`SQLITE_CORRUPT` /
+    /// `SQLITE_NOTADB`), quarantines it (with `-wal`/`-shm`) as `.corrupt-<ts>`
+    /// and initializes a fresh database instead of permanently failing startup.
+    /// Non-corruption errors (e.g. `SchemaTooNew`, `WrongDatabase`) are never
+    /// quarantined.
+    pub fn open_with_recovery(path: &Path, schema: &Schema) -> Result<(Db, Option<PathBuf>)> {
+        match Db::open(path, schema) {
+            Ok(db) => Ok((db, None)),
+            Err(err) if is_corruption_error(&err) => {
+                let backup = quarantine_corrupt_database(path)?;
+                tracing::error!(
+                    %err,
+                    path = %path.display(),
+                    backup = ?backup,
+                    "corrupt SQLite database quarantined; recreating fresh database"
+                );
+                let db = Db::open(path, schema)?;
+                Ok((db, backup))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Opens a migrated in-memory database on a new worker thread.
@@ -498,5 +569,45 @@ mod tests {
         drop(conn);
         let wal = dir.path().join("velocity.db-wal");
         assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
+    }
+
+    #[test]
+    fn open_with_recovery_quarantines_corrupt_db_and_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = dir.path().join("velocity.db-wal");
+        let shm = dir.path().join("velocity.db-shm");
+        std::fs::write(&path, b"not a valid sqlite database header!").unwrap();
+        std::fs::write(&wal, b"wal-bytes").unwrap();
+        std::fs::write(&shm, b"shm-bytes").unwrap();
+
+        let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
+        let backup = backup.expect("corrupt DB should be quarantined");
+        assert!(backup.is_file());
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"not a valid sqlite database header!"
+        );
+        let mut wal_bak = backup.as_os_str().to_os_string();
+        wal_bak.push("-wal");
+        let mut shm_bak = backup.as_os_str().to_os_string();
+        shm_bak.push("-shm");
+        assert_eq!(std::fs::read(PathBuf::from(wal_bak)).unwrap(), b"wal-bytes");
+        assert_eq!(std::fs::read(PathBuf::from(shm_bak)).unwrap(), b"shm-bytes");
+        assert_eq!(
+            db.call(|conn| migrations::schema_version(conn)).unwrap(),
+            PROFILE_SCHEMA.migrations.last().unwrap().version
+        );
+        assert!(db.close(Duration::from_secs(5)));
+
+        // Non-corruption errors (WrongDatabase / SchemaTooNew) must never be quarantined.
+        let wrong = Db::open_with_recovery(&path, &GLOBAL_SCHEMA);
+        assert!(matches!(wrong, Err(Error::WrongDatabase { .. })));
+        let corrupt_copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(corrupt_copies.len(), 3);
     }
 }

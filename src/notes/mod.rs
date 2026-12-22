@@ -37,16 +37,32 @@ pub fn add(
     let text: String = text.chars().take(MAX_TEXT).collect();
     let url: String = url.chars().take(4096).collect();
     let title: String = title.chars().take(500).collect();
-    conn.execute(
-        "INSERT INTO notes (text, url, title, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![text, url, title, now_ms],
-    )?;
-    let id = conn.last_insert_rowid();
-    conn.execute(
-        "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1)",
-        [MAX_NOTES],
-    )?;
-    Ok(Some(id))
+    conn.execute_batch("SAVEPOINT note_add")?;
+    let outcome = (|| -> Result<i64> {
+        conn.execute(
+            "INSERT INTO notes (text, url, title, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![text, url, title, now_ms],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1)",
+            [MAX_NOTES],
+        )?;
+        Ok(id)
+    })();
+    match outcome {
+        Ok(id) => {
+            if let Err(err) = conn.execute_batch("RELEASE note_add") {
+                let _ = conn.execute_batch("ROLLBACK TO note_add; RELEASE note_add");
+                return Err(err.into());
+            }
+            Ok(Some(id))
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK TO note_add; RELEASE note_add");
+            Err(err)
+        }
+    }
 }
 
 /// The newest notes first.
@@ -121,5 +137,17 @@ mod tests {
             .unwrap();
         assert_eq!(count, MAX_NOTES);
         assert_eq!(list(&conn).unwrap()[0].text, format!("n{}", MAX_NOTES + 4));
+    }
+
+    #[test]
+    fn add_is_atomic_when_retention_delete_fails() {
+        let conn = db();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_note_prune BEFORE DELETE ON notes
+             BEGIN SELECT RAISE(ABORT, 'simulated prune failure'); END;",
+        )
+        .unwrap();
+        assert!(add(&conn, "hello", "https://a.example/", "A", 1).is_err());
+        assert!(list(&conn).unwrap().is_empty());
     }
 }

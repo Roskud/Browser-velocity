@@ -53,6 +53,12 @@ pub struct Hysteria2Config {
     pub name: String,
 }
 
+impl Drop for Hysteria2Config {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.auth);
+    }
+}
+
 impl fmt::Debug for Hysteria2Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hysteria2Config")

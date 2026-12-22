@@ -311,6 +311,8 @@ impl MenuRow {
 pub struct PageMenu {
     pub rows: Vec<MenuRow>,
     pub actions: Vec<ContextAction>,
+    /// Number of additional proxies omitted when `config.proxies` exceeds `MAX_PROXIES`.
+    pub proxies_more: usize,
 }
 
 /// Engine entries that are not shown: the browser has its own way of
@@ -389,7 +391,10 @@ fn action_icon(action: &ContextAction) -> &'static str {
 /// Builds the page menu: the browser's entries for this target first, then
 /// what the engine offers (without the entries the browser replaces).
 pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
-    let mut menu = PageMenu::default();
+    let mut menu = PageMenu {
+        proxies_more: config.proxies.len().saturating_sub(MAX_PROXIES),
+        ..PageMenu::default()
+    };
     let add_action = |menu: &mut PageMenu,
                       label: String,
                       label_params: Option<LabelParams>,
@@ -1010,6 +1015,7 @@ mod tests {
             .unwrap()
             .children;
         assert_eq!(proxies.len(), MAX_PROXIES);
+        assert_eq!(build(&target, &config, &[]).proxies_more, 18);
         assert!(proxies
             .iter()
             .all(|p| !p.label.contains('\n') && p.label.chars().count() <= PROXY_NAME_CHARS + 1));

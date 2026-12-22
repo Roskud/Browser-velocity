@@ -556,6 +556,25 @@ END;
         name: "optional VLESS countries for transferred subscriptions",
         sql: "ALTER TABLE proxy_subscriptions ADD COLUMN vless_countries TEXT;",
     },
+    Migration {
+        version: 21,
+        name: "never reuse download IDs after clearing finished downloads",
+        // Downloads are referenced across UI views and async file-size
+        // updates by ID. Track the high-water mark so clearing all finished
+        // rows never hands an old ID to a new download.
+        sql: r#"
+CREATE TABLE download_id_seq (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    highest   INTEGER NOT NULL
+);
+INSERT INTO download_id_seq (singleton, highest)
+    SELECT 1, COALESCE(MAX(id), 0) FROM downloads;
+CREATE TRIGGER downloads_advances_id_seq AFTER INSERT ON downloads
+BEGIN
+    UPDATE download_id_seq SET highest = MAX(highest, NEW.id) WHERE singleton = 1;
+END;
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -667,26 +686,34 @@ pub fn migrate_with_backup(
         schema.name
     );
     let latest = migrations.last().map(|m| m.version).unwrap_or(0);
-    let current = schema_version(conn)?;
-    let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-    if application_id == 0 && current == 0 {
-        // Fresh file: claim it. PRAGMA does not accept bound parameters; the
-        // value is a compile-time constant.
-        conn.execute_batch(&format!(
-            "PRAGMA application_id = {}",
-            schema.application_id
-        ))?;
-    } else if application_id != schema.application_id {
-        return Err(Error::WrongDatabase {
-            expected: schema.name,
-        });
-    }
-    if current > latest {
-        return Err(Error::SchemaTooNew {
-            found: current,
-            supported: latest,
-        });
-    }
+    // Read and claim `application_id` / `user_version` inside `BEGIN IMMEDIATE`
+    // so two processes opening a brand-new `global.db` serialize before
+    // checking or writing the header.
+    let current = {
+        let claim = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = schema_version(&claim)?;
+        let application_id: i32 = claim.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        if application_id == 0 && current == 0 {
+            // Fresh file: claim it. PRAGMA does not accept bound parameters;
+            // the value is a compile-time constant.
+            claim.execute_batch(&format!(
+                "PRAGMA application_id = {}",
+                schema.application_id
+            ))?;
+        } else if application_id != schema.application_id {
+            return Err(Error::WrongDatabase {
+                expected: schema.name,
+            });
+        }
+        if current > latest {
+            return Err(Error::SchemaTooNew {
+                found: current,
+                supported: latest,
+            });
+        }
+        claim.commit()?;
+        current
+    };
     if current > 0 && current < latest {
         if let Some(path) = db_path {
             match create_pre_migration_backup(conn, path, current) {
@@ -798,7 +825,7 @@ mod tests {
              VALUES(11, 12, 'safe.example', 'block', 1, 'keep');",
         )
         .unwrap();
-        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 2);
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 3);
         let filter: Option<String> = conn
             .query_row(
                 "SELECT vless_countries FROM proxy_subscriptions WHERE id=17",
@@ -1104,5 +1131,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(value, "\"yes\"");
+    }
+
+    #[test]
+    fn version_21_download_id_seq_initializes_from_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v20 = Schema {
+            migrations: &PROFILE_MIGRATIONS[..20],
+            ..PROFILE_SCHEMA
+        };
+        migrate(&mut conn, &v20).unwrap();
+        conn.execute(
+            "INSERT INTO downloads (id, url, path, state, started_at)
+             VALUES (42, 'https://a.example/f', 'f', 'completed', 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 1);
+        let highest: i64 = conn
+            .query_row("SELECT highest FROM download_id_seq", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(highest, 42);
     }
 }

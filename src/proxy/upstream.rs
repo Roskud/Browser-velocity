@@ -788,7 +788,7 @@ where
             written.map_err(io_error)?;
             let mut status = [0u8; 2];
             stream.read_exact(&mut status).await.map_err(io_error)?;
-            if status[1] != 0 {
+            if status[0] != 0x01 || status[1] != 0 {
                 return Err(ConnectError::proxy(
                     FailureKind::AuthFailed,
                     "the proxy rejected the user name or password",

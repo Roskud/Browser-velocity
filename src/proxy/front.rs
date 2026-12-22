@@ -118,8 +118,11 @@ fn new_secret() -> std::io::Result<String> {
 
 /// The size of each direction's buffer of a connection let through.
 const RELAY_BUFFER: usize = 64 * 1024;
+/// Maximum concurrent pre-auth handshakes accepted at once.
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 
 async fn serve(listener: TcpListener, secret: Arc<str>, routes: Routes) {
+    let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     loop {
         let Ok((client, peer)) = listener.accept().await else {
             continue;
@@ -127,6 +130,10 @@ async fn serve(listener: TcpListener, secret: Arc<str>, routes: Routes) {
         if !peer.ip().is_loopback() {
             continue;
         }
+        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+            tracing::debug!("the front door handshake limit was reached");
+            continue;
+        };
         // Small writes (a request's head, then its body) go at once, as on
         // the gateway's sockets: Nagle's algorithm would hold the second
         // until the first is acknowledged.
@@ -134,7 +141,7 @@ async fn serve(listener: TcpListener, secret: Arc<str>, routes: Routes) {
         let secret = Arc::clone(&secret);
         let routes = routes.clone();
         tokio::spawn(async move {
-            let _ = handle(client, &secret, &routes).await;
+            let _ = handle(client, &secret, &routes, permit).await;
         });
     }
 }
@@ -317,10 +324,17 @@ async fn open_gateway(
     }
 }
 
-async fn handle(mut client: TcpStream, secret: &str, routes: &Routes) -> std::io::Result<()> {
+async fn handle(
+    mut client: TcpStream,
+    secret: &str,
+    routes: &Routes,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> std::io::Result<()> {
     let Some(mut gateway) = open_gateway(&mut client, secret, routes).await? else {
         return Ok(());
     };
+    // Release the handshake slot before long-lived bidirectional relaying.
+    drop(permit);
     // Every byte of the pages passes here: in 64 KiB pieces, as the
     // gateway copies, not tokio's default 8 KiB. Handshake buffers have
     // already been released by `open_gateway`.

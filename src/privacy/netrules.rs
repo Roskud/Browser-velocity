@@ -26,7 +26,10 @@
 //! matches must hold whole), and an address is only tested against the
 //! rules of its own tokens.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::proxy::rules::site_key;
 
@@ -139,6 +142,8 @@ pub struct NetRules {
     document_untokened: Vec<u32>,
     /// True once at least one blocking rule with `$important` has been added.
     has_important: bool,
+    /// Canonical signatures of rules cancelled by `$badfilter`.
+    badfilters: HashSet<Box<str>>,
 }
 
 fn is_token_char(c: u8) -> bool {
@@ -375,8 +380,31 @@ impl Rule {
     }
 }
 
+/// Canonical key for matching `$badfilter` rules against the rules they disable,
+/// independent of option order or load order.
+fn rule_key(rule: &Rule, exception: bool) -> Box<str> {
+    let mut domains: Vec<&str> = rule.domains.iter().map(Box::as_ref).collect();
+    domains.sort_unstable();
+    let mut not_domains: Vec<&str> = rule.not_domains.iter().map(Box::as_ref).collect();
+    not_domains.sort_unstable();
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        u8::from(exception),
+        rule.start as u8,
+        u8::from(rule.end),
+        rule.pattern,
+        rule.kinds,
+        rule.party as u8,
+        u8::from(rule.important),
+        domains.join(","),
+        not_domains.join(","),
+    )
+    .into_boxed_str()
+}
+
 /// Reads one line as a network rule. `Ok(None)` for a line that is not one.
-fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
+/// Returns `(rule, exception, badfilter)`.
+fn parse(line: &str) -> Result<Option<(Rule, bool, bool)>, ()> {
     let line = line.trim();
     if line.is_empty()
         || line.starts_with('!')
@@ -413,12 +441,14 @@ fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
     let mut domains = Vec::new();
     let mut not_domains = Vec::new();
     let mut important = false;
+    let mut badfilter = false;
     for option in options.split(',').map(str::trim).filter(|o| !o.is_empty()) {
         let option = option.to_ascii_lowercase();
         match option.as_str() {
             "third-party" | "3p" | "~first-party" | "~1p" => party = Party::Third,
             "~third-party" | "~3p" | "first-party" | "1p" => party = Party::First,
             "important" => important = true,
+            "badfilter" => badfilter = true,
             "match-case" => {}
             _ => {
                 if let Some(list) = option
@@ -510,6 +540,7 @@ fn parse(line: &str) -> Result<Option<(Rule, bool)>, ()> {
             important,
         },
         exception,
+        badfilter,
     )))
 }
 
@@ -527,13 +558,17 @@ fn lower_cow(text: &str) -> Cow<'_, str> {
 impl NetRules {
     /// Adds one line of a list.
     pub fn add_line(&mut self, line: &str) -> Parsed {
-        let (rule, exception) = match parse(line) {
+        let (rule, exception, badfilter) = match parse(line) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => return Parsed::NotNetwork,
             Err(()) => return Parsed::Unsupported,
         };
         if self.len() >= MAX_NET_RULES {
             return Parsed::Unsupported;
+        }
+        if badfilter {
+            self.badfilters.insert(rule_key(&rule, exception));
+            return Parsed::Rule;
         }
         let token = best_token(&rule.pattern, rule.start, rule.end).map(Box::<str>::from);
         if exception && rule.kinds & Kind::Document as u16 != 0 {
@@ -582,6 +617,10 @@ impl NetRules {
         self.len() == 0
     }
 
+    fn is_badfiltered(&self, rule: &Rule, exception: bool) -> bool {
+        !self.badfilters.is_empty() && self.badfilters.contains(rule_key(rule, exception).as_ref())
+    }
+
     /// Is nothing to be blocked on the page at `page_url` (an exception
     /// with `$document` for it)?
     pub fn page_allowed(&self, page_url: &str, page_host: &str) -> bool {
@@ -594,7 +633,11 @@ impl NetRules {
             &self.document_index,
             &self.document_untokened,
             &page_url,
-            |rule| rule.applies(Kind::Document, false, page_host) && rule.matches_url(&page_url),
+            |rule| {
+                rule.applies(Kind::Document, false, page_host)
+                    && rule.matches_url(&page_url)
+                    && !self.is_badfiltered(rule, true)
+            },
         )
         .is_some()
     }
@@ -651,10 +694,18 @@ impl NetRules {
             return false;
         }
         let url = lower_cow(url);
-        let applies =
-            |rule: &Rule| rule.applies(kind, third_party, page_host) && rule.matches_url(&url);
+        let block_applies = |rule: &Rule| {
+            rule.applies(kind, third_party, page_host)
+                && rule.matches_url(&url)
+                && !self.is_badfiltered(rule, false)
+        };
+        let exc_applies = |rule: &Rule| {
+            rule.applies(kind, third_party, page_host)
+                && rule.matches_url(&url)
+                && !self.is_badfiltered(rule, true)
+        };
         let Some(rule) =
-            Self::first_match(&self.rules, &self.index, &self.untokened, &url, applies)
+            Self::first_match(&self.rules, &self.index, &self.untokened, &url, block_applies)
         else {
             return false;
         };
@@ -666,7 +717,7 @@ impl NetRules {
             &self.exception_index,
             &self.exception_untokened,
             &url,
-            applies,
+            exc_applies,
         )
         .is_some();
         if !excepted {
@@ -674,7 +725,7 @@ impl NetRules {
         }
         self.has_important
             && Self::first_match(&self.rules, &self.index, &self.untokened, &url, |rule| {
-                rule.important && applies(rule)
+                rule.important && block_applies(rule)
             })
             .is_some()
     }
@@ -701,7 +752,11 @@ impl NetRules {
             &self.exception_index,
             &self.exception_untokened,
             &url,
-            |rule| rule.applies(kind, third_party, page_host) && rule.matches_url(&url),
+            |rule| {
+                rule.applies(kind, third_party, page_host)
+                    && rule.matches_url(&url)
+                    && !self.is_badfiltered(rule, true)
+            },
         )
         .is_some()
     }
@@ -1145,5 +1200,69 @@ mod tests {
         huge.push_str(&"A".repeat(MAX_MATCHED + 64 * 1024));
         huge.push_str("/never-scanned-token/");
         assert!(!tokens(&huge).any(|t| t == "scanned"));
+    }
+
+    #[test]
+    fn badfilter_cancels_matching_rules_regardless_of_order() {
+        let mut r = NetRules::default();
+        assert_eq!(
+            r.add_line("||cdn.example/widget.js$script,domain=b.test|a.test"),
+            Parsed::Rule
+        );
+        assert!(blocked(
+            &r,
+            "https://cdn.example/widget.js",
+            "a.test",
+            Kind::Script
+        ));
+        // Disable regardless of domain option ordering.
+        assert_eq!(
+            r.add_line("||cdn.example/widget.js$domain=a.test|b.test,script,badfilter"),
+            Parsed::Rule
+        );
+        assert!(!blocked(
+            &r,
+            "https://cdn.example/widget.js",
+            "a.test",
+            Kind::Script
+        ));
+        // Badfilter declared before the rule also cancels it.
+        assert_eq!(
+            r.add_line("||early.example/ad.js$script,badfilter"),
+            Parsed::Rule
+        );
+        assert_eq!(r.add_line("||early.example/ad.js$script"), Parsed::Rule);
+        assert!(!blocked(
+            &r,
+            "https://early.example/ad.js",
+            "site.test",
+            Kind::Script
+        ));
+        // Unrelated rules remain active.
+        assert_eq!(r.add_line("||other.example/ad.js$script"), Parsed::Rule);
+        assert!(blocked(
+            &r,
+            "https://other.example/ad.js",
+            "site.test",
+            Kind::Script
+        ));
+        // Exception badfilter re-enables blocking.
+        assert_eq!(r.add_line("@@||other.example/ad.js$script"), Parsed::Rule);
+        assert!(!blocked(
+            &r,
+            "https://other.example/ad.js",
+            "site.test",
+            Kind::Script
+        ));
+        assert_eq!(
+            r.add_line("@@||other.example/ad.js$script,badfilter"),
+            Parsed::Rule
+        );
+        assert!(blocked(
+            &r,
+            "https://other.example/ad.js",
+            "site.test",
+            Kind::Script
+        ));
     }
 }

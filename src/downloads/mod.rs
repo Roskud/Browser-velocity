@@ -376,13 +376,17 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
 const COLUMNS: &str = "id, url, path, mime, total_bytes, received_bytes, state, error, \
      started_at, ended_at, private, context";
 
-/// The largest number a download was recorded under (0: none).
+/// The largest number a download was ever recorded under (0: none), including
+/// rows that have since been cleared.
 pub fn max_id(conn: &Connection) -> Result<i64> {
-    Ok(
-        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM downloads", [], |row| {
-            row.get(0)
-        })?,
-    )
+    Ok(conn.query_row(
+        "SELECT MAX(
+            COALESCE((SELECT MAX(id) FROM downloads), 0),
+            COALESCE((SELECT highest FROM download_id_seq WHERE singleton = 1), 0)
+         )",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 /// Where a download was made: in a private window or not, and in which
@@ -432,6 +436,34 @@ pub fn insert_with_id(
     Ok(())
 }
 
+/// Records a new download with an explicit [`Origin`] (privacy mode and
+/// network context), allocating above the high-water mark so cleared IDs are
+/// never reused.
+pub fn insert_with_origin(
+    conn: &Connection,
+    url: &str,
+    path: &str,
+    mime: &str,
+    total_bytes: i64,
+    origin: &Origin,
+) -> Result<i64> {
+    conn.execute_batch("SAVEPOINT download_insert")?;
+    let outcome = (|| -> Result<i64> {
+        let id = max_id(conn)? + 1;
+        insert_with_id(conn, id, url, path, mime, total_bytes, origin)?;
+        Ok(id)
+    })();
+    if outcome.is_ok() {
+        if let Err(err) = conn.execute_batch("RELEASE download_insert") {
+            let _ = conn.execute_batch("ROLLBACK TO download_insert; RELEASE download_insert");
+            return Err(err.into());
+        }
+    } else {
+        let _ = conn.execute_batch("ROLLBACK TO download_insert; RELEASE download_insert");
+    }
+    outcome
+}
+
 /// Records a new download and returns its id. `private`: it was started in
 /// a private window, and the record goes when those windows do
 /// ([`forget_private`]).
@@ -443,20 +475,11 @@ pub fn insert(
     total_bytes: i64,
     private: bool,
 ) -> Result<i64> {
-    conn.prepare_cached(
-        "INSERT INTO downloads (url, path, mime, total_bytes, received_bytes, state, danger, started_at, private)
-         VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', ?5, ?6, ?7)",
-    )?
-    .execute(params![
-        url,
-        path,
-        mime,
-        total_bytes,
-        classify_danger(path).as_str(),
-        now_ms(),
-        private
-    ])?;
-    Ok(conn.last_insert_rowid())
+    let origin = Origin {
+        private,
+        context: crate::tabs::DEFAULT_CONTEXT.to_string(),
+    };
+    insert_with_origin(conn, url, path, mime, total_bytes, &origin)
 }
 
 /// Removes the records of downloads started in private windows. With
@@ -1802,5 +1825,27 @@ mod tests {
         assert_eq!(dl.total_bytes, 1024);
         assert_eq!(dl.state, DownloadState::Paused);
         assert_eq!(dl.error.as_deref(), Some("net_reset"));
+    }
+
+    #[test]
+    fn cleared_downloads_never_reuse_ids_and_origin_context_is_persisted() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let first = insert(&conn, "https://a.example/1", "1.bin", "", 10, false).unwrap();
+        let origin = Origin {
+            private: false,
+            context: "proxy:9".into(),
+        };
+        let second =
+            insert_with_origin(&conn, "https://a.example/2", "2.bin", "", 20, &origin).unwrap();
+        assert_eq!(second, first + 1);
+        assert_eq!(get(&conn, second).unwrap().unwrap().context, "proxy:9");
+
+        finish(&conn, first, DownloadState::Completed, None, None).unwrap();
+        finish(&conn, second, DownloadState::Completed, None, None).unwrap();
+        assert_eq!(clear_finished(&conn).unwrap(), 2);
+        assert_eq!(max_id(&conn).unwrap(), second);
+
+        let third = insert(&conn, "https://a.example/3", "3.bin", "", 30, false).unwrap();
+        assert_eq!(third, second + 1);
     }
 }

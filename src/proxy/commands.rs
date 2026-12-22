@@ -1101,9 +1101,9 @@ pub fn handle(
             })))
         }
         "proxy.pac" => {
-            if !pac::pool_rules_exportable(core.proxy.rules()) {
+            if !pac::rules_exportable(core.proxy.rules()) {
                 return Some(Err(CmdError::unsupported(
-                    "A subscription pool rule has a pattern that PAC cannot express.",
+                    "A routing rule has a pattern (such as an IPv6 network) that PAC cannot express.",
                 )));
             }
             let default = match core.settings.proxy_mode {

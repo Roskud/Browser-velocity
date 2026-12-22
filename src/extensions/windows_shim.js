@@ -167,9 +167,17 @@
   }
 
   // Velocity's news of the windows, sent by the bridge page alone.
-  api.runtime.onMessage.addListener((message, sender) => {
-    if (!message || message[KEY] !== "event") return;
-    if (!sender || sender.id !== api.runtime.id || sender.url !== BRIDGE) return;
+  // Wrap `runtime.onMessage` so internal `{ __velocityWindows: "event" }`
+  // broadcasts do not leak into the extension's own message listeners.
+  const isVelocityEvent = (message, sender) =>
+    Boolean(
+      message &&
+        message[KEY] === "event" &&
+        sender &&
+        sender.id === api.runtime.id &&
+        sender.url === BRIDGE,
+    );
+  const handleVelocityEvent = (message) => {
     // The engine has set its APIs again (an extension loaded or went, or
     // permissions changed): this script's go back in their place.
     if (message.name === "__velocityReinstall") {
@@ -179,7 +187,43 @@
     if (open && message.name === "onCreated" && message.args && message.args[0]) open.add(message.args[0].id);
     if (open && message.name === "onRemoved") open.delete(message.args && message.args[0]);
     dispatch(message.name, message.args || []);
-  });
+  };
+  const onMsg = api.runtime.onMessage;
+  if (onMsg && typeof onMsg.addListener === "function") {
+    const rawAdd = onMsg.addListener.bind(onMsg);
+    const rawRemove = typeof onMsg.removeListener === "function" ? onMsg.removeListener.bind(onMsg) : null;
+    const rawHas = typeof onMsg.hasListener === "function" ? onMsg.hasListener.bind(onMsg) : null;
+    const wrappedListeners = new WeakMap();
+    rawAdd((message, sender) => {
+      if (isVelocityEvent(message, sender)) handleVelocityEvent(message);
+    });
+    define(onMsg, "addListener", function (listener) {
+      if (typeof listener !== "function") return rawAdd(listener);
+      if (wrappedListeners.has(listener)) return;
+      const wrapped = function (message, sender, sendResponse) {
+        if (isVelocityEvent(message, sender)) return undefined;
+        return listener.call(this, message, sender, sendResponse);
+      };
+      wrappedListeners.set(listener, wrapped);
+      return rawAdd(wrapped);
+    });
+    if (rawRemove) {
+      define(onMsg, "removeListener", function (listener) {
+        const wrapped = wrappedListeners.get(listener);
+        if (wrapped) {
+          wrappedListeners.delete(listener);
+          return rawRemove(wrapped);
+        }
+        return rawRemove(listener);
+      });
+    }
+    if (rawHas) {
+      define(onMsg, "hasListener", function (listener) {
+        const wrapped = wrappedListeners.get(listener);
+        return rawHas(wrapped || listener);
+      });
+    }
+  }
 
   const windows = {
     WINDOW_ID_NONE: -1,
@@ -282,10 +326,19 @@
             },
           );
       const promise = Promise.all([theirs, ours]).then(([engineTabs, own]) => {
-        const shown = new Set(own.map((tab) => tab.url));
+        const ownIds = new Set(own.map((tab) => tab.id));
+        const extOrigin = api.runtime.getURL("");
+        const ownUrls = new Set(own.map((tab) => tab.url));
         // A page of Velocity's window the engine lists as well is told once,
-        // as Velocity has it (with its window).
-        const merged = engineTabs.filter((tab) => !shown.has(tab.url)).concat(own);
+        // as Velocity has it (with its window); never drop an unrelated web
+        // tab whose URL happens to collide.
+        const merged = engineTabs
+          .filter(
+            (tab) =>
+              !ownIds.has(tab.id) &&
+              !(typeof tab.url === "string" && tab.url.startsWith(extOrigin) && ownUrls.has(tab.url)),
+          )
+          .concat(own);
         if (!wantsCurrent || !here || !engineTabs.some((tab) => tab.url === here)) return merged;
         return browsersTab(asked, merged);
       });
@@ -323,20 +376,28 @@
             }
           }).then((found) => {
             const stripHash = (u) => (typeof u === "string" ? u.split("#")[0] : "");
-            let same = found.filter((tab) => tab.url === active.url);
+            const extOrigin = api.runtime.getURL("");
+            const candidates = found.filter(
+              (tab) => tab.url !== here && !(typeof tab.url === "string" && tab.url.startsWith(extOrigin) && !active.url.startsWith(extOrigin)),
+            );
+            let same = candidates.filter((tab) => tab.url === active.url);
             if (!same.length) {
-              same = found.filter((tab) => tab.pendingUrl === active.url);
+              same = candidates.filter((tab) => tab.pendingUrl === active.url);
             }
             if (!same.length) {
               const target = stripHash(active.url);
               if (target) {
-                same = found.filter(
+                same = candidates.filter(
                   (tab) => stripHash(tab.url) === target || stripHash(tab.pendingUrl) === target,
                 );
               }
             }
             if (!same.length) return merged;
-            const chosen = same.find((tab) => tab.active) || same[0];
+            const chosen =
+              (active.title && same.find((tab) => tab.active && tab.title === active.title)) ||
+              same.find((tab) => tab.active) ||
+              (active.title && same.find((tab) => tab.title === active.title)) ||
+              same[0];
             if (asked.active === true) return [Object.assign({}, chosen, { active: true })];
             return merged.filter((tab) => tab.url !== here).concat(chosen);
           });

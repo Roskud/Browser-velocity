@@ -102,27 +102,40 @@ pub fn handle(
         "profiles.list" => {
             let current = core.profile.id.clone();
             let paths = core.paths.clone();
-            let global = core.global_db.clone();
-            std::thread::spawn(move || {
-                let result = global.call(move |conn| {
+            core.global_db.spawn(
+                move |conn| {
                     profiles::list(conn).map_err(|e| crate::storage::Error::Invalid(e.to_string()))
-                });
-                responder.send(result.map_err(CmdError::from).map(|list| {
-                    let profiles: Vec<Value> = list
-                        .into_iter()
-                        .map(|profile| {
-                            let running = paths
-                                .profile(&profile.id)
-                                .map(|p| crate::app::instance::is_running(&p))
-                                .unwrap_or(false);
-                            let mut value = serde_json::to_value(&profile).unwrap_or(Value::Null);
-                            value["running"] = json!(running);
-                            value
-                        })
-                        .collect();
-                    json!({ "profiles": profiles, "current": current, "colors": profiles::PROFILE_COLORS })
-                }));
-            });
+                },
+                move |result| {
+                    let list = match result {
+                        Ok(list) => list,
+                        Err(err) => return responder.send(Err(err.into())),
+                    };
+                    crate::app::shell::platform::on_shell_thread(
+                        move || {
+                            let profiles: Vec<Value> = list
+                                .into_iter()
+                                .map(|profile| {
+                                    let running = paths
+                                        .profile(&profile.id)
+                                        .map(|p| crate::app::instance::is_running(&p))
+                                        .unwrap_or(false);
+                                    let mut value =
+                                        serde_json::to_value(&profile).unwrap_or(Value::Null);
+                                    value["running"] = json!(running);
+                                    value
+                                })
+                                .collect();
+                            Ok(json!({
+                                "profiles": profiles,
+                                "current": current,
+                                "colors": profiles::PROFILE_COLORS,
+                            }))
+                        },
+                        move |reply| responder.send(reply.map_err(CmdError::internal)),
+                    );
+                },
+            );
             None
         }
         "profiles.open" => {
