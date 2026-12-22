@@ -241,16 +241,14 @@ impl Cosmetic {
 
 /// Remove only the style injected by the content filter.
 pub const CLEAR_STYLE: &str =
-    "(()=>{const s=window.__velocityCosmeticSheet;if(s&&document.adoptedStyleSheets){document.adoptedStyleSheets=document.adoptedStyleSheets.filter(x=>x!==s);delete window.__velocityCosmeticSheet;}document.querySelector('style#velocity-cosmetic[data-velocity-filter]')?.remove();})()";
+    "document.querySelector('style#velocity-cosmetic[data-velocity-filter]')?.remove()";
 
 /// A script that puts `css` into the document it runs in, once, as soon as
-/// the document has somewhere to put it. Prefers `adoptedStyleSheets` so
-/// strict `style-src` CSP pages do not block cosmetic rules.
+/// the document has somewhere to put it.
 pub fn style_script(css: &str) -> String {
     let css = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "(()=>{{const css={css};const add=()=>{{if(typeof CSSStyleSheet==='function'&&Array.isArray(document.adoptedStyleSheets)){{try{{let s=window.__velocityCosmeticSheet;if(!s){{s=new CSSStyleSheet();window.__velocityCosmeticSheet=s;}}s.replaceSync(css);if(!document.adoptedStyleSheets.includes(s))document.adoptedStyleSheets=[...document.adoptedStyleSheets,s];document.querySelector('style#velocity-cosmetic[data-velocity-filter]')?.remove();return true;}}catch(_){{}}}}\
-const old=document.getElementById('velocity-cosmetic');\
+        "(()=>{{const css={css};const add=()=>{{const old=document.getElementById('velocity-cosmetic');\
 if(old){{if(old.matches('style[data-velocity-filter]')&&old.textContent!==css)old.textContent=css;return true;}}\
 const root=document.head||document.documentElement;if(!root)return false;\
 const style=document.createElement('style');style.id='velocity-cosmetic';style.dataset.velocityFilter='';style.textContent=css;\
@@ -324,7 +322,6 @@ mod tests {
         let script = style_script(".a[title=\"x\"]{display:none!important}\n");
         assert!(script.contains(r#"const css=".a[title=\"x\"]{display:none!important}\n""#));
         assert!(script.contains("velocity-cosmetic"));
-        assert!(script.contains("adoptedStyleSheets"));
         assert!(script.contains("removeEventListener('readystatechange',retry)"));
     }
 
