@@ -146,7 +146,7 @@
   };
   const collectMedia = (root, out, budget) => {
     if (!root || budget.left <= 0) return;
-    if (s.gain > 1 && root instanceof ShadowRoot) s.observer.observe(root, { childList: true, subtree: true });
+    if (s.gain !== 1 && root instanceof ShadowRoot) s.observer.observe(root, { childList: true, subtree: true });
     if (root instanceof HTMLMediaElement) out.add(root);
     for (const el of root.querySelectorAll("video, audio")) out.add(el);
     if (root.shadowRoot) collectMedia(root.shadowRoot, out, budget);
