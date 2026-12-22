@@ -225,6 +225,7 @@ async fn downlink(
                     format!("HTTP/2 stream failed before answering: {err}"),
                 ));
             }
+            let _ = to_app.shutdown().await;
             return;
         }
         Err(_) => {
@@ -234,6 +235,7 @@ async fn downlink(
                     "the server did not answer the HTTP/2 stream in time",
                 ));
             }
+            let _ = to_app.shutdown().await;
             return;
         }
     };
@@ -247,6 +249,7 @@ async fn downlink(
                 ),
             ));
         }
+        let _ = to_app.shutdown().await;
         return;
     }
     let mut body: RecvStream = response.into_body();

@@ -570,13 +570,35 @@ mod tests {
 
     #[test]
     fn open_with_recovery_quarantines_corrupt_db_and_sidecars() {
+        // First verify quarantine_corrupt_database() itself moves main + WAL + SHM sidecars.
+        let qdir = tempfile::tempdir().unwrap();
+        let qpath = qdir.path().join("velocity.db");
+        let qwal = qdir.path().join("velocity.db-wal");
+        let qshm = qdir.path().join("velocity.db-shm");
+        std::fs::write(&qpath, b"corrupt-main").unwrap();
+        std::fs::write(&qwal, b"wal-bytes").unwrap();
+        std::fs::write(&qshm, b"shm-bytes").unwrap();
+        let qbak = quarantine_corrupt_database(&qpath)
+            .unwrap()
+            .expect("quarantine should move corrupt files");
+        assert_eq!(std::fs::read(&qbak).unwrap(), b"corrupt-main");
+        let mut qwal_bak = qbak.as_os_str().to_os_string();
+        qwal_bak.push("-wal");
+        let mut qshm_bak = qbak.as_os_str().to_os_string();
+        qshm_bak.push("-shm");
+        assert_eq!(
+            std::fs::read(PathBuf::from(qwal_bak)).unwrap(),
+            b"wal-bytes"
+        );
+        assert_eq!(
+            std::fs::read(PathBuf::from(qshm_bak)).unwrap(),
+            b"shm-bytes"
+        );
+
+        // Now verify Db::open_with_recovery() quarantines a corrupt DB and opens a fresh one.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("velocity.db");
-        let wal = dir.path().join("velocity.db-wal");
-        let shm = dir.path().join("velocity.db-shm");
         std::fs::write(&path, b"not a valid sqlite database header!").unwrap();
-        std::fs::write(&wal, b"wal-bytes").unwrap();
-        std::fs::write(&shm, b"shm-bytes").unwrap();
 
         let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
         let backup = backup.expect("corrupt DB should be quarantined");
@@ -585,12 +607,6 @@ mod tests {
             std::fs::read(&backup).unwrap(),
             b"not a valid sqlite database header!"
         );
-        let mut wal_bak = backup.as_os_str().to_os_string();
-        wal_bak.push("-wal");
-        let mut shm_bak = backup.as_os_str().to_os_string();
-        shm_bak.push("-shm");
-        assert_eq!(std::fs::read(PathBuf::from(wal_bak)).unwrap(), b"wal-bytes");
-        assert_eq!(std::fs::read(PathBuf::from(shm_bak)).unwrap(), b"shm-bytes");
         assert_eq!(
             db.call(|conn| migrations::schema_version(conn)).unwrap(),
             PROFILE_SCHEMA.migrations.last().unwrap().version
@@ -605,6 +621,6 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .collect();
-        assert_eq!(corrupt_copies.len(), 3);
+        assert_eq!(corrupt_copies.len(), 1);
     }
 }
