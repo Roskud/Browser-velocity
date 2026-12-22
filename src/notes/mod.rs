@@ -142,12 +142,19 @@ mod tests {
     #[test]
     fn add_is_atomic_when_retention_delete_fails() {
         let conn = db();
+        for n in 0..MAX_NOTES {
+            add(&conn, &format!("seed-{n}"), "", "", n).unwrap();
+        }
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_note_prune BEFORE DELETE ON notes
              BEGIN SELECT RAISE(ABORT, 'simulated prune failure'); END;",
         )
         .unwrap();
-        assert!(add(&conn, "hello", "https://a.example/", "A", 1).is_err());
-        assert!(list(&conn).unwrap().is_empty());
+        assert!(add(&conn, "hello", "https://a.example/", "A", MAX_NOTES + 1).is_err());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_NOTES);
+        assert!(list(&conn).unwrap().iter().all(|n| n.text != "hello"));
     }
 }

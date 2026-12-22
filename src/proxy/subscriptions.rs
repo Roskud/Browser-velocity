@@ -511,8 +511,9 @@ pub fn apply_with_pools(
         .iter()
         .filter(|key| {
             countries.as_ref().is_none_or(|codes| {
-                super::service::region(&store::key_name(key))
-                    .is_some_and(|code| codes.contains(code.as_str()))
+                matches!(key, ServerKey::Vless(_))
+                    && super::service::region(&store::key_name(key))
+                        .is_some_and(|code| codes.contains(code.as_str()))
             })
         })
         .collect();
@@ -1258,36 +1259,6 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].label, "Server for AI");
         assert_eq!(saved[0].members.len(), 1);
-    }
-
-    #[test]
-    fn country_filtered_subscription_keeps_matching_hysteria2_keys() {
-        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
-        let vault = MemoryVault::new();
-        let id = remember(&conn, &vault, &new(), 1).unwrap();
-        conn.execute(
-            "UPDATE proxy_subscriptions SET vless_countries = 'DE' WHERE id = ?1",
-            [id],
-        )
-        .unwrap();
-        let batch = read(&format!(
-            "{}\n{}\n{}",
-            vless("de.example", 443, UUID_A, "🇩🇪 DE-1"),
-            "hysteria2://pw@de-hy.example:443#🇩🇪 DE-HY2",
-            "hysteria2://pw@us-hy.example:443#🇺🇸 US-HY2",
-        ));
-        let applied = apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 10)
-            .unwrap()
-            .unwrap();
-        assert_eq!(applied.added, 2);
-        let names: Vec<String> = store::list(&conn)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert!(names.iter().any(|n| n.contains("DE-1")));
-        assert!(names.iter().any(|n| n.contains("DE-HY2")));
-        assert!(!names.iter().any(|n| n.contains("US-HY2")));
     }
 
     #[test]

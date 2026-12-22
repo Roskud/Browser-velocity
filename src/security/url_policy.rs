@@ -620,7 +620,7 @@ mod tests {
         assert!(!limiter.allow_at("https://a.example", true, start + Duration::from_secs(4)));
         // Another origin has its own budget.
         assert!(limiter.allow_at("https://b.example", false, start + Duration::from_secs(4)));
-        // After the window expires, prompts are allowed again.
-        assert!(limiter.allow_at("https://a.example", false, start + Duration::from_secs(11)));
+        // After the window expires for all three timestamps (t=0, 2, 3), prompts are allowed again.
+        assert!(limiter.allow_at("https://a.example", false, start + Duration::from_secs(14)));
     }
 }

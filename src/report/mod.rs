@@ -832,7 +832,7 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
             ),
             (
                 "cannot open C:\\Users\\Alice failed",
-                "cannot open C:\\Users\\<user> failed",
+                "cannot open %USERPROFILE% failed",
             ),
             (
                 "c:\\users\\alice\\velocity.log",

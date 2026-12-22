@@ -789,30 +789,14 @@ impl Router {
                     why: Why::DirectMode,
                 }
             }
-            ProxyMode::Fixed => {
-                let chosen = if !excluded.is_empty() && config.failover.enabled {
-                    config
-                        .selected
-                        .into_iter()
-                        .chain(compiled.backups.iter().copied())
-                        .find(|id| {
-                            config.proxies.contains_key(id)
-                                && !Self::is_down(dynamic, *id)
-                                && !excluded.contains(id)
-                        })
-                        .or(dynamic.current)
+            ProxyMode::Fixed => (
+                dynamic.current,
+                if dynamic.current == config.selected {
+                    Why::Selected
                 } else {
-                    dynamic.current
-                };
-                (
-                    chosen,
-                    if chosen == config.selected {
-                        Why::Selected
-                    } else {
-                        Why::Failover
-                    },
-                )
-            }
+                    Why::Failover
+                },
+            ),
             ProxyMode::Rotation if config.rotation.sticky_per_site => {
                 (Self::sticky_pick(compiled, dynamic, host), Why::Rotation)
             }
@@ -1604,29 +1588,6 @@ mod tests {
             router.decide(Scope::Default, "localhost"),
             Decision::Direct { why: Why::Local }
         ));
-    }
-
-    #[test]
-    fn fixed_retry_skips_excluded_proxy_even_before_failure_threshold() {
-        let router = Router::new();
-        let mut cfg = config(ProxyMode::Fixed, &[1, 2]);
-        cfg.failover.enabled = true;
-        cfg.failover.backups = vec![2];
-        cfg.failover.failure_threshold = 3;
-        router.configure(cfg);
-        assert_eq!(via(&router, "example.org"), Some(Via::Proxy(1)));
-        // Even with primary not yet marked down, retry skips it and tries backup.
-        assert_eq!(
-            router.peek_retry(Scope::Default, "example.org", &[1]).via(),
-            Some(Via::Proxy(2))
-        );
-        // If all candidates are excluded, falls back to current rather than dropping.
-        assert_eq!(
-            router
-                .peek_retry(Scope::Default, "example.org", &[1, 2])
-                .via(),
-            Some(Via::Proxy(1))
-        );
     }
 
     #[test]

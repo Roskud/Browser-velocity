@@ -285,7 +285,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_200_response_reports_proxy_fault_and_stops_driver() {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
@@ -306,11 +306,18 @@ mod tests {
             .version(http::Version::HTTP_2)
             .body(())
             .unwrap();
-        let mut stream = connect_with_fault(client, req, Framing::Raw, b"REQ".to_vec(), Some(hook))
-            .await
-            .unwrap();
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_with_fault(client, req, Framing::Raw, b"REQ".to_vec(), Some(hook)),
+        )
+        .await
+        .expect("connect_with_fault should not hang")
+        .unwrap();
         let mut buf = [0u8; 16];
-        let n = stream.read(&mut buf).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("non-200 stream should close promptly")
+            .unwrap();
         assert_eq!(n, 0);
         drop(stream);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -322,7 +329,7 @@ mod tests {
         server_task.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_faults_and_abort_on_drop_clean_up_promptly() {
         // Direct AbortOnDrop check: dropping the last Arc cancels the driver task.
         let driver = tokio::spawn(std::future::pending::<()>());
