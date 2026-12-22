@@ -214,9 +214,10 @@ pub fn browser_only() -> super::gateway::PeerCheck {
     // old answer more than a fresh one.
     const MEMORY: Duration = Duration::from_secs(60);
     const PARENTS_TTL: Duration = Duration::from_secs(2);
+    type ParentsCache = Option<(Instant, Vec<(u32, u32)>)>;
     let me = std::process::id();
     let verdicts: Mutex<HashMap<(u32, u64), (bool, Instant)>> = Mutex::new(HashMap::new());
-    let parents_cache: Mutex<Option<(Instant, Vec<(u32, u32)>)>> = Mutex::new(None);
+    let parents_cache: Mutex<ParentsCache> = Mutex::new(None);
     std::sync::Arc::new(move |peer: SocketAddr, local: SocketAddr| {
         if !peer.ip().is_loopback() {
             return false;

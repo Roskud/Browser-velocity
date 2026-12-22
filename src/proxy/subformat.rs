@@ -877,10 +877,10 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
             current = Some(pairs);
         } else if let Some(pairs) = current.as_mut() {
             // Collect block-style sequence items (e.g. `alpn:\n  - h2`).
-            if trimmed.starts_with('-') {
+            if let Some(after_dash) = trimmed.strip_prefix('-') {
                 if let Some((key, key_indent)) = seq_key.as_ref() {
                     if indent >= *key_indent {
-                        let item = unquote(trimmed[1..].trim());
+                        let item = unquote(after_dash.trim());
                         if !item.is_empty() {
                             if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
                                 existing.push(',');

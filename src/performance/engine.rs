@@ -234,6 +234,7 @@ fn kind_from_name(name: &str) -> &'static str {
 /// A Chromium process's role from its command line (`--type=`): a page's,
 /// an extension's (its renderer), the graphics', the network service's or
 /// another service's.
+#[cfg(any(windows, test))]
 fn kind_from_command_line(line: &str) -> &'static str {
     let value = |name: &str| {
         line.split_whitespace()

@@ -381,34 +381,6 @@ impl Drop for StagedInstaller {
     }
 }
 
-/// Streams the already-verified installer bytes to a unique temporary file off
-/// the UI thread, re-verifying SHA-256 on the written stream and removing any
-/// partial file if writing fails.
-#[cfg_attr(not(test), allow(dead_code))]
-fn stage_installer(name: &str, bytes: &[u8]) -> std::io::Result<StagedInstaller> {
-    // This process's id makes the path unpredictable: by the time it
-    // exists, nothing could have pre-created or been watching it in
-    // advance, unlike a name derived only from the (public) release
-    // version. The same reasoning is why app::paths, app::shell::data and
-    // app::shell::diagnose mix process::id() into their own temp paths.
-    let path = std::env::temp_dir().join(format!(
-        "velocity-update-{}-{}",
-        std::process::id(),
-        installer_filename(name)
-    ));
-    let expected = super::sha256_hex(bytes);
-    let mut cursor = std::io::Cursor::new(bytes);
-    let written = write_exclusively_from_reader(&path, &mut cursor)?;
-    if written != expected {
-        let _ = std::fs::remove_file(&path);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "staged installer digest mismatch",
-        ));
-    }
-    Ok(StagedInstaller::new(path))
-}
-
 /// Spawns the staged installer and releases ownership only if launch succeeds.
 fn launch_staged_installer(mut staged: StagedInstaller) -> std::io::Result<()> {
     let path = staged

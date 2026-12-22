@@ -380,7 +380,7 @@ pub fn merge_closed_tabs<'a>(
         .into_iter()
         .flat_map(|iter| iter.into_iter().cloned())
         .collect();
-    merged.sort_by(|a, b| b.closed_at_ms.cmp(&a.closed_at_ms));
+    merged.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
     merged.truncate(CLOSED_TABS_LIMIT);
     merged
 }
@@ -1204,11 +1204,11 @@ mod tests {
         // Window B is focused (most recent) with an empty closed list; Window A
         // has two closed tabs sharing the same millisecond (newest-first).
         let win_b: Vec<ClosedTab> = Vec::new();
-        let win_a = vec![
+        let win_a = [
             mk("https://a2.example/", 100),
             mk("https://a1.example/", 100),
         ];
-        let win_c = vec![mk("https://c1.example/", 200)];
+        let win_c = [mk("https://c1.example/", 200)];
         let merged = merge_closed_tabs([win_b.iter(), win_a.iter(), win_c.iter()]);
         let urls: Vec<&str> = merged.iter().map(|t| t.url.as_str()).collect();
         assert_eq!(
