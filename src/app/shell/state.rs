@@ -637,21 +637,12 @@ impl Core {
     /// The animations of their own the documents may play, as letters
     /// (t: tabs, p: popups, g: pages); "-" for none. The documents read it
     /// from their address before their first paint.
-    fn motion(&self) -> String {
-        let mut letters = String::new();
-        for (on, letter) in [
-            (self.settings.tab_animations, 't'),
-            (self.settings.popup_animations, 'p'),
-            (self.settings.page_animations, 'g'),
-        ] {
-            if on {
-                letters.push(letter);
-            }
-        }
-        if letters.is_empty() {
-            letters.push('-');
-        }
-        letters
+    fn motion(&self) -> &'static str {
+        motion_query(
+            self.settings.tab_animations,
+            self.settings.popup_animations,
+            self.settings.page_animations,
+        )
     }
 
     pub fn native_frame(&self) -> bool {
@@ -1102,6 +1093,19 @@ fn system_language() -> String {
         .unwrap_or_default()
 }
 
+fn motion_query(tabs: bool, popups: bool, pages: bool) -> &'static str {
+    match (tabs, popups, pages) {
+        (true, true, true) => "tpg",
+        (true, true, false) => "tp",
+        (true, false, true) => "tg",
+        (true, false, false) => "t",
+        (false, true, true) => "pg",
+        (false, true, false) => "p",
+        (false, false, true) => "g",
+        (false, false, false) => "-",
+    }
+}
+
 /// The customized look as query parameters (see `CoreState::look`).
 fn look_query(s: &crate::settings::Settings) -> String {
     use crate::settings::{CornerStyle, NewTabBackground, TabCloseButtons, UiFontSize};
@@ -1135,6 +1139,18 @@ fn look_query(s: &crate::settings::Settings) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn motion_query_matches_all_eight_combinations() {
+        assert_eq!(super::motion_query(true, true, true), "tpg");
+        assert_eq!(super::motion_query(true, true, false), "tp");
+        assert_eq!(super::motion_query(true, false, true), "tg");
+        assert_eq!(super::motion_query(true, false, false), "t");
+        assert_eq!(super::motion_query(false, true, true), "pg");
+        assert_eq!(super::motion_query(false, true, false), "p");
+        assert_eq!(super::motion_query(false, false, true), "g");
+        assert_eq!(super::motion_query(false, false, false), "-");
+    }
+
     #[test]
     fn look_query_carries_every_customization() {
         let mut settings = crate::settings::Settings::default();

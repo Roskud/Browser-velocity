@@ -933,7 +933,12 @@ function renderToolbar() {
 
   // Bookmarked just now: the star pops.
   const starred = !!nav.bookmarked;
-  if (starred && els.star.dataset.icon === "star" && document.documentElement.dataset.animations === "on") {
+  if (
+    starred &&
+    els.star.dataset.icon === "star" &&
+    document.documentElement.dataset.animations === "on" &&
+    !matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
     els.star.classList.remove("pop");
     void els.star.offsetWidth;
     els.star.classList.add("pop");

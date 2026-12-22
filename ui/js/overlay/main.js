@@ -88,6 +88,20 @@ async function showNotes() {
   if (!current) return;
   const list = h("div.notes-list");
   let shownNotes = [];
+  const flashCopied = (button, originalTitle) => {
+    clearTimeout(button._copiedTimer);
+    button.title = t("sel.copied");
+    button.setAttribute("aria-label", t("sel.copied"));
+    button.classList.add("active");
+    mount(button, icon("check"));
+    button._copiedTimer = setTimeout(() => {
+      if (!button.isConnected) return;
+      button.title = originalTitle;
+      button.setAttribute("aria-label", originalTitle);
+      button.classList.remove("active");
+      mount(button, icon("copy"));
+    }, 1500);
+  };
   const copyAll = h(
     "button.icon-btn.notes-copy-all",
     {
@@ -98,7 +112,7 @@ async function showNotes() {
         // Each note with the page it came from, oldest last, as plain text.
         const text = shownNotes.map((note) => (note.url ? `${note.text}\n— ${note.title || note.url} (${note.url})` : note.text)).join("\n\n");
         call("selection.copy", { text })
-          .then(() => (copyAll.title = t("sel.copied")))
+          .then(() => flashCopied(copyAll, t("notes.copy_all")))
           .catch(() => {});
       },
     },
@@ -137,11 +151,21 @@ async function showNotes() {
               ? h("button.note-source", { title: note.url, onclick: () => openPage(note.url) }, favicon(null, site), h("span", { text: note.title || site }))
               : h("span"),
             h("span.note-time", { text: relativeTime(note.created_at) }),
-            h(
-              "button.icon-btn",
-              { title: t("sel.copy"), attrs: { "data-action": "note-copy" }, onclick: () => call("selection.copy", { text: note.text }).catch(() => {}) },
-              icon("copy")
-            ),
+            (() => {
+              const copyBtn = h(
+                "button.icon-btn",
+                {
+                  title: t("sel.copy"),
+                  attrs: { "data-action": "note-copy", "aria-label": t("sel.copy") },
+                  onclick: () =>
+                    call("selection.copy", { text: note.text })
+                      .then(() => flashCopied(copyBtn, t("sel.copy")))
+                      .catch(() => {}),
+                },
+                icon("copy")
+              );
+              return copyBtn;
+            })(),
             h(
               "button.icon-btn",
               {
@@ -234,8 +258,10 @@ function focusedControl(container) {
  * or a removal), which takes Enter as a button does.
  */
 function enableRowKeys(container, selector, { focusRows = false } = {}) {
+  let rowSeq = 0;
   const unselect = () => {
     for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
+    if (!focusRows) container.removeAttribute("aria-activedescendant");
   };
   const handler = (event) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
@@ -269,9 +295,15 @@ function enableRowKeys(container, selector, { focusRows = false } = {}) {
     // assistive technology announces it and Tab continues from it.
     if (!focusRows && control && control.matches("button, a[href]")) control.blur();
     unselect();
-    list[next].classList.add("selected");
-    if (focusRows) list[next].focus({ preventScroll: true });
-    list[next].scrollIntoView({ block: "nearest" });
+    const target = list[next];
+    target.classList.add("selected");
+    if (focusRows) {
+      target.focus({ preventScroll: true });
+    } else {
+      if (!target.id) target.id = `menu-opt-${++rowSeq}`;
+      container.setAttribute("aria-activedescendant", target.id);
+    }
+    target.scrollIntoView({ block: "nearest" });
   };
   const moved = (event) => {
     if (!event.target.classList || !event.target.classList.contains("selected")) unselect();
@@ -861,6 +893,7 @@ const views = {
         label: t("tab.move_to_window", { title: shorten(other.title || t("tab.untitled"), 40) }),
         action: act("tabs.move_to_window", { window: other.id }),
       })),
+      tab.windows_more > 0 ? { label: `+${tab.windows_more}…`, disabled: true } : null,
       {
         icon: "pin",
         label: t(tab.pinned ? "tab.unpin" : "tab.pin"),
@@ -949,6 +982,13 @@ const views = {
           }
         : null,
       ...proxyItems,
+      tab.proxies_more > 0
+        ? {
+            icon: "proxy",
+            label: t("proxy.more_in_manager", { n: tab.proxies_more }),
+            action: () => openPage("velocity://proxy"),
+          }
+        : null,
       "-",
       { icon: "close", label: t("tab.close"), hint: mod + "W", action: act("tabs.close") },
       { label: t("tab.close_others"), action: act("tabs.close_others"), disabled: !tab.can_close_others },
@@ -995,6 +1035,13 @@ const views = {
         action: choose(item),
       };
     });
+    if (data.proxies_more > 0) {
+      items.push("-", {
+        icon: "proxy",
+        label: t("proxy.more_in_manager", { n: data.proxies_more }),
+        action: () => openPage("velocity://proxy"),
+      });
+    }
     return menu(items);
   },
 

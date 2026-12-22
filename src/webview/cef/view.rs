@@ -538,6 +538,39 @@ struct Pending {
 /// What is done with a script's result (JSON; empty when it threw).
 type EvalDone = Box<dyn FnOnce(String)>;
 
+const PENDING_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_PENDING_CALLBACKS: usize = 128;
+
+/// Removes expired pending callbacks (and oldest entries if still at capacity),
+/// returning them to be invoked after releasing the `RefCell` borrow.
+fn drain_stale_callbacks<T>(
+    map: &mut HashMap<i32, (T, std::time::Instant)>,
+    now: std::time::Instant,
+    timeout: std::time::Duration,
+    max_entries: usize,
+) -> Vec<T> {
+    let mut expired_ids: Vec<i32> = map
+        .iter()
+        .filter(|(_, (_, created))| now.saturating_duration_since(*created) >= timeout)
+        .map(|(&id, _)| id)
+        .collect();
+    if map.len().saturating_sub(expired_ids.len()) >= max_entries {
+        let mut remaining: Vec<(i32, std::time::Instant)> = map
+            .iter()
+            .filter(|(id, _)| !expired_ids.contains(id))
+            .map(|(&id, (_, created))| (id, *created))
+            .collect();
+        remaining.sort_by_key(|(_, created)| *created);
+        let target = max_entries.saturating_sub(1);
+        let drop_count = remaining.len().saturating_sub(target);
+        expired_ids.extend(remaining.into_iter().take(drop_count).map(|(id, _)| id));
+    }
+    expired_ids
+        .into_iter()
+        .filter_map(|id| map.remove(&id).map(|(done, _)| done))
+        .collect()
+}
+
 /// Destroying a child window alone does not mean the user closed its tab.
 /// The host can also drop a view to reclaim memory or move a tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -548,12 +581,12 @@ enum CloseSource {
 
 struct Shared {
     owner: Owner,
-    evals: RefCell<HashMap<i32, EvalDone>>,
+    evals: RefCell<HashMap<i32, (EvalDone, std::time::Instant)>>,
     waiting: RefCell<HashMap<u64, Waiting>>,
     /// What controls each running download (its latest callback).
     downloads: RefCell<HashMap<u32, DownloadItemCallback>>,
     download_targets: RefCell<HashMap<u32, DownloadTarget>>,
-    devtools: RefCell<HashMap<i32, DevtoolsDone>>,
+    devtools: RefCell<HashMap<i32, (DevtoolsDone, std::time::Instant)>>,
     next_devtools: Cell<i32>,
     /// Held while DevTools answers are wanted.
     devtools_observer: RefCell<Option<Registration>>,
@@ -1032,14 +1065,24 @@ wrap_life_span_handler! {
             }
             self.shared.refuse_all();
             self.shared.devtools_observer.borrow_mut().take();
-            let calls: Vec<DevtoolsDone> =
-                self.shared.devtools.borrow_mut().drain().map(|(_, done)| done).collect();
+            let calls: Vec<DevtoolsDone> = self
+                .shared
+                .devtools
+                .borrow_mut()
+                .drain()
+                .map(|(_, (done, _))| done)
+                .collect();
             for done in calls {
                 done(Err("the page closed".into()));
             }
             // Scripts still waiting get nothing.
-            let waiting: Vec<EvalDone> =
-                self.shared.evals.borrow_mut().drain().map(|(_, done)| done).collect();
+            let waiting: Vec<EvalDone> = self
+                .shared
+                .evals
+                .borrow_mut()
+                .drain()
+                .map(|(_, (done, _))| done)
+                .collect();
             for done in waiting {
                 done(String::new());
             }
@@ -1731,7 +1774,12 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
-            let done = self.shared.devtools.borrow_mut().remove(&message_id);
+            let done = self
+                .shared
+                .devtools
+                .borrow_mut()
+                .remove(&message_id)
+                .map(|(done, _)| done);
             if let Some(done) = done {
                 let text = String::from_utf8_lossy(result.unwrap_or_default()).into_owned();
                 done(if success == 1 { Ok(text) } else { Err(text) });
@@ -1871,7 +1919,12 @@ wrap_client! {
                 }
                 super::ipc::EVAL_RESULT => {
                     if let Some((id, json)) = super::ipc::read(message, true) {
-                        let done = self.shared.evals.borrow_mut().remove(&id);
+                        let done = self
+                            .shared
+                            .evals
+                            .borrow_mut()
+                            .remove(&id)
+                            .map(|(done, _)| done);
                         if let Some(done) = done {
                             done(json);
                         }
@@ -2402,7 +2455,20 @@ impl ContentView {
         let message = super::ipc::message(super::ipc::EVAL, Some(id), script);
         match (frame, message) {
             (Some(frame), Some(mut message)) => {
-                self.shared.evals.borrow_mut().insert(id, Box::new(done));
+                let now = std::time::Instant::now();
+                let expired = drain_stale_callbacks(
+                    &mut self.shared.evals.borrow_mut(),
+                    now,
+                    PENDING_CALLBACK_TIMEOUT,
+                    MAX_PENDING_CALLBACKS,
+                );
+                for stale in expired {
+                    stale(String::new());
+                }
+                self.shared
+                    .evals
+                    .borrow_mut()
+                    .insert(id, (Box::new(done), now));
                 frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
             }
             _ => done(String::new()),
@@ -2733,9 +2799,27 @@ impl ContentView {
         let id = self.shared.next_devtools.get();
         self.shared.next_devtools.set(id.wrapping_add(1).max(1));
         let message = serde_json::json!({"id": id, "method": method, "params": params}).to_string();
-        self.shared.devtools.borrow_mut().insert(id, Box::new(done));
+        let now = std::time::Instant::now();
+        let expired = drain_stale_callbacks(
+            &mut self.shared.devtools.borrow_mut(),
+            now,
+            PENDING_CALLBACK_TIMEOUT,
+            MAX_PENDING_CALLBACKS,
+        );
+        for stale in expired {
+            stale(Err("devtools call timed out".into()));
+        }
+        self.shared
+            .devtools
+            .borrow_mut()
+            .insert(id, (Box::new(done), now));
         if host.send_dev_tools_message(Some(message.as_bytes())) != 1 {
-            let done = self.shared.devtools.borrow_mut().remove(&id);
+            let done = self
+                .shared
+                .devtools
+                .borrow_mut()
+                .remove(&id)
+                .map(|(done, _)| done);
             if let Some(done) = done {
                 done(Err("CEF did not take the message".into()));
             }
@@ -2779,6 +2863,24 @@ mod tests {
             adopt_popup: None,
         };
         ContentView::prepare(owner, false)
+    }
+
+    #[test]
+    fn stale_and_overflow_callbacks_are_pruned_oldest_first() {
+        let base = std::time::Instant::now();
+        let mut map: HashMap<i32, (&'static str, std::time::Instant)> = HashMap::new();
+        map.insert(1, ("expired", base));
+        map.insert(2, ("old", base + std::time::Duration::from_secs(25)));
+        map.insert(3, ("mid", base + std::time::Duration::from_secs(28)));
+        map.insert(4, ("new", base + std::time::Duration::from_secs(29)));
+        let now = base + std::time::Duration::from_secs(30);
+        let mut pruned = drain_stale_callbacks(&mut map, now, std::time::Duration::from_secs(30), 3);
+        pruned.sort_unstable();
+        // Entry 1 expired by timeout; entry 2 evicted oldest-first so cap=3 has room for 1 new.
+        assert_eq!(pruned, vec!["expired", "old"]);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&3));
+        assert!(map.contains_key(&4));
     }
 
     #[test]

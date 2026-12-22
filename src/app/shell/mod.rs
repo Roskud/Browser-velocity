@@ -164,6 +164,9 @@ pub struct App {
     /// The previous run did not end as it should: an error report is
     /// offered once the browser has started (see `offer_crash_report`).
     previous_run_unclean: bool,
+    /// True when startup quarantined a corrupted profile database and opened a
+    /// fresh one, so the user is shown `infobar.db_recovered` once.
+    db_recovered: bool,
     self_test: Option<selftest::SelfTest>,
     #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
     recovery_probe: Option<recovery_probe::Probe>,
@@ -214,6 +217,7 @@ impl App {
             focus_due: None,
             waker: None,
             previous_run_unclean: previous_session.as_ref().is_some_and(|s| !s.clean_exit),
+            db_recovered: false,
             previous_session,
             pending_closed_tabs: Vec::new(),
             self_test: None,
@@ -1402,6 +1406,38 @@ impl App {
         }
     }
 
+    /// Shows a one-time notice when startup had to quarantine a corrupted
+    /// profile database and start with a fresh one.
+    fn offer_db_recovered(&mut self) {
+        if !should_offer_db_recovered(
+            self.db_recovered,
+            self.core.args.cef_recovery_probe,
+        ) {
+            return;
+        }
+        let Some(id) = self
+            .focus_order
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.windows.get(id).is_some_and(|win| !win.private))
+            .or_else(|| self.current_window_id())
+        else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        self.db_recovered = false;
+        win.add_infobar(
+            "warn",
+            "db-recovered",
+            "infobar.db_recovered",
+            json!({}),
+            Vec::new(),
+        );
+    }
+
     /// The previous run did not end as it should: a bar in the window in use
     /// (an ordinary one) offers to look at the error report and send it,
     /// with a box not to be asked again. Closing the bar sends nothing.
@@ -2508,12 +2544,19 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // release its lock. Do not forward the restart to the exiting process.
         platform::wait_for_process_exit(pid, Duration::from_secs(60));
     }
-    // What an update by changed files left behind: the old files, once
+    // What an update by changed files left behind: recover any interrupted
+    // swap immediately before loading the browser, then remove old files once
     // nothing uses them any more.
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
     {
+        if crate::update::delta::recover_interrupted(&dir) {
+            tracing::warn!(
+                dir = %dir.display(),
+                "rolled back an interrupted delta update at startup"
+            );
+        }
         let _ = std::thread::Builder::new()
             .name("velocity-update-cleanup".into())
             .spawn(move || {
@@ -2566,15 +2609,15 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             "Cannot identify the profile for crash recovery: {error}"
         ));
     }
-    let db = match Db::open_with_recovery(&profile_paths.db(), &PROFILE_SCHEMA) {
+    let (db, db_recovered) = match Db::open_with_recovery(&profile_paths.db(), &PROFILE_SCHEMA) {
         Ok((db, Some(backup))) => {
             tracing::error!(
                 backup = %backup.display(),
                 "profile database was corrupted and quarantined; started with a fresh database"
             );
-            db
+            (db, true)
         }
-        Ok((db, None)) => db,
+        Ok((db, None)) => (db, false),
         Err(err) => return fatal(&format!("Cannot open the profile database: {err}")),
     };
     // A copy of another browser's database that an import did not get to
@@ -2681,6 +2724,8 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // closed tabs until a normal window opens instead of dropping them.
         app.pending_closed_tabs = closed_tabs;
     }
+    app.db_recovered = db_recovered;
+    app.offer_db_recovered();
     app.core.metrics.mark("startup_windows_open");
     if let Some(report) = app.core.args.self_test.clone() {
         match selftest::SelfTest::new(&app, report) {
@@ -2881,6 +2926,10 @@ fn should_clear_after_unclean_exit(unclean: bool, supervisor_restored: bool) -> 
     unclean && !supervisor_restored
 }
 
+fn should_offer_db_recovered(recovered: bool, cef_recovery_probe: bool) -> bool {
+    recovered && !cef_recovery_probe
+}
+
 fn should_persist_closed_tabs(
     epoch_stale: bool,
     has_pending_closed_tabs: bool,
@@ -2892,8 +2941,8 @@ fn should_persist_closed_tabs(
 #[cfg(test)]
 mod tests {
     use super::{
-        should_clear_after_unclean_exit, should_persist_closed_tabs, spare_view_follows,
-        SPARE_SETTINGS,
+        should_clear_after_unclean_exit, should_offer_db_recovered, should_persist_closed_tabs,
+        spare_view_follows, SPARE_SETTINGS,
     };
 
     fn follows(key: &str) -> bool {
@@ -2959,5 +3008,12 @@ mod tests {
         assert!(!should_persist_closed_tabs(false, true, false));
         assert!(!should_persist_closed_tabs(false, true, true));
         assert!(!should_persist_closed_tabs(false, false, false));
+    }
+
+    #[test]
+    fn db_recovered_notice_fires_only_when_recovered_outside_probe() {
+        assert!(should_offer_db_recovered(true, false));
+        assert!(!should_offer_db_recovered(false, false));
+        assert!(!should_offer_db_recovered(true, true));
     }
 }

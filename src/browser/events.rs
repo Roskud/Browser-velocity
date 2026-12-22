@@ -138,11 +138,114 @@ impl<W: Copy + Eq> AbortQueue<W> {
     }
 }
 
+const TITLE_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
+const TITLE_TRACKED_LIMIT: usize = 512;
+
+struct TitleEntry {
+    url: String,
+    last_persisted: Instant,
+    pending_title: Option<String>,
+}
+
+/// Coalesces rapid `TitleChanged` history/session writes (e.g. unread counters
+/// in chat or mail tabs) while keeping the UI tab title immediate.
+struct TitleWriteDebouncer {
+    interval: Duration,
+    entries: std::collections::HashMap<TabId, TitleEntry>,
+}
+
+impl TitleWriteDebouncer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Records a title change. Returns zero or more `(url, title)` pairs that
+    /// should be persisted to history now (and mark `session_dirty`).
+    fn record(
+        &mut self,
+        tab: TabId,
+        url: &str,
+        title: &str,
+        now: Instant,
+    ) -> Vec<(String, String)> {
+        let mut flush = Vec::new();
+        if self.entries.len() >= TITLE_TRACKED_LIMIT && !self.entries.contains_key(&tab) {
+            let interval = self.interval;
+            self.entries.retain(|_, entry| {
+                entry.pending_title.is_some()
+                    || now.saturating_duration_since(entry.last_persisted) < interval
+            });
+            if self.entries.len() >= TITLE_TRACKED_LIMIT {
+                if let Some(evict) = self.entries.keys().next().copied() {
+                    self.entries.remove(&evict);
+                }
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(&tab) {
+            if entry.url != url {
+                if let Some(pending) = entry.pending_title.take() {
+                    flush.push((std::mem::replace(&mut entry.url, url.to_string()), pending));
+                } else {
+                    entry.url = url.to_string();
+                }
+                entry.last_persisted = now;
+                flush.push((url.to_string(), title.to_string()));
+                return flush;
+            }
+            if now.saturating_duration_since(entry.last_persisted) >= self.interval {
+                entry.last_persisted = now;
+                entry.pending_title = None;
+                flush.push((url.to_string(), title.to_string()));
+                return flush;
+            }
+            entry.pending_title = Some(title.to_string());
+            return flush;
+        }
+        self.entries.insert(
+            tab,
+            TitleEntry {
+                url: url.to_string(),
+                last_persisted: now,
+                pending_title: None,
+            },
+        );
+        flush.push((url.to_string(), title.to_string()));
+        flush
+    }
+
+    fn take_pending(&mut self, tab: TabId) -> Option<(String, String)> {
+        let entry = self.entries.get_mut(&tab)?;
+        let title = entry.pending_title.take()?;
+        Some((entry.url.clone(), title))
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<(String, String)> {
+        let interval = self.interval;
+        let mut due = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.pending_title.is_some()
+                && now.saturating_duration_since(entry.last_persisted) >= interval
+            {
+                if let Some(title) = entry.pending_title.take() {
+                    entry.last_persisted = now;
+                    due.push((entry.url.clone(), title));
+                }
+            }
+        }
+        due
+    }
+}
+
 thread_local! {
     static ABORT_QUEUE: std::cell::RefCell<AbortQueue<tao::window::WindowId>> =
         const { std::cell::RefCell::new(AbortQueue::new()) };
     static EXTERNAL_PROMPT_LIMITER: std::cell::RefCell<crate::security::url_policy::ExternalPromptLimiter> =
         std::cell::RefCell::new(crate::security::url_policy::ExternalPromptLimiter::default());
+    static TITLE_DEBOUNCER: std::cell::RefCell<TitleWriteDebouncer> =
+        std::cell::RefCell::new(TitleWriteDebouncer::new(TITLE_PERSIST_INTERVAL));
 }
 
 fn allow_external_prompt(origin: &str, user_initiated: bool) -> bool {
@@ -337,19 +440,37 @@ impl BrowserWindow {
                     tab.title = title.clone();
                     let url = tab.url.clone();
                     let is_error = tab.error.is_some();
-                    if !self.private && !is_error && history::should_record(&url) {
-                        core.db.execute("update history title", move |conn| {
-                            history::update_title(conn, &url, &title)
-                        });
-                    }
                     self.mark_dirty();
-                    self.session_dirty = true;
                     if is_active {
                         self.set_title_for_active();
+                    }
+                    if !self.private && !is_error && history::should_record(&url) {
+                        let now = Instant::now();
+                        let mut updates =
+                            TITLE_DEBOUNCER.with(|d| d.borrow_mut().record(id, &url, &title, now));
+                        updates.extend(TITLE_DEBOUNCER.with(|d| d.borrow_mut().take_due(now)));
+                        if !updates.is_empty() {
+                            self.session_dirty = true;
+                            for (u, t) in updates {
+                                core.db.execute("update history title", move |conn| {
+                                    history::update_title(conn, &u, &t)
+                                });
+                            }
+                        }
                     }
                 }
             }
             ViewEvent::NavStarting { url } => {
+                if !self.private {
+                    if let Some((prev_url, prev_title)) =
+                        TITLE_DEBOUNCER.with(|d| d.borrow_mut().take_pending(id))
+                    {
+                        self.session_dirty = true;
+                        core.db.execute("update history title", move |conn| {
+                            history::update_title(conn, &prev_url, &prev_title)
+                        });
+                    }
+                }
                 self.wake_for_work(id);
                 let display = core.to_display_url(&url);
                 let meta = self.nav.entry(id).or_default();
@@ -3351,5 +3472,45 @@ mod tests {
         let origin = "https://flood-test.example";
         assert!(allow_external_prompt(origin, false));
         assert!(!allow_external_prompt(origin, false));
+    }
+
+    #[test]
+    fn title_write_debouncer_coalesces_bursts_and_flushes_on_interval_or_url_change() {
+        let t0 = Instant::now();
+        let mut debouncer = TitleWriteDebouncer::new(Duration::from_secs(2));
+        let url = "https://chat.example/room";
+        // First update writes immediately.
+        assert_eq!(
+            debouncer.record(1, url, "(1) Chat", t0),
+            vec![(url.to_string(), "(1) Chat".to_string())]
+        );
+        // Rapid burst within interval is coalesced (no immediate DB writes).
+        assert!(debouncer
+            .record(1, url, "(2) Chat", t0 + Duration::from_millis(200))
+            .is_empty());
+        assert!(debouncer
+            .record(1, url, "(3) Chat", t0 + Duration::from_millis(500))
+            .is_empty());
+        assert!(debouncer
+            .take_due(t0 + Duration::from_millis(1999))
+            .is_empty());
+        // After interval elapses, only the latest title is flushed.
+        assert_eq!(
+            debouncer.take_due(t0 + Duration::from_secs(2)),
+            vec![(url.to_string(), "(3) Chat".to_string())]
+        );
+        // Pending title flushes before navigating to a new URL.
+        assert!(debouncer
+            .record(1, url, "(4) Chat", t0 + Duration::from_millis(2500))
+            .is_empty());
+        let next = "https://other.example/";
+        assert_eq!(
+            debouncer.record(1, next, "Other", t0 + Duration::from_millis(2600)),
+            vec![
+                (url.to_string(), "(4) Chat".to_string()),
+                (next.to_string(), "Other".to_string()),
+            ]
+        );
+        assert!(debouncer.take_pending(1).is_none());
     }
 }

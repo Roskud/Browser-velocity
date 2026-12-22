@@ -315,4 +315,92 @@ mod tests {
         assert!(faults[0].detail.contains("404"));
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn concurrent_faults_and_abort_on_drop_clean_up_promptly() {
+        // Direct AbortOnDrop check: dropping the last Arc cancels the driver task.
+        let driver = tokio::spawn(std::future::pending::<()>());
+        let guard = Arc::new(AbortOnDrop(driver.abort_handle()));
+        let guard_clone = guard.clone();
+        drop(guard);
+        assert!(!driver.is_finished(), "driver stays alive while a clone remains");
+        drop(guard_clone);
+        let joined = tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver aborted promptly");
+        assert!(joined.unwrap_err().is_cancelled());
+
+        // Four concurrent streams mixing non-200 status codes and pre-response resets.
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let mut servers = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        for case in [Some(502u16), Some(403u16), None, None] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            servers.push(tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server).await.unwrap();
+                if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    match case {
+                        Some(status) => {
+                            let reply = http::Response::builder()
+                                .status(status)
+                                .body(())
+                                .unwrap();
+                            let _ = respond.send_response(reply, true);
+                        }
+                        None => {
+                            respond.send_reset(h2::Reason::CANCEL);
+                        }
+                    }
+                }
+                while conn.accept().await.is_some() {}
+            }));
+            let sink = reported.clone();
+            let hook: FaultHook = Arc::new(move |err| sink.lock().unwrap().push(err));
+            let req = Request::builder()
+                .method(http::Method::POST)
+                .uri("https://example.com/Tun")
+                .version(http::Version::HTTP_2)
+                .body(())
+                .unwrap();
+            tasks.spawn(async move {
+                let mut stream =
+                    connect_with_fault(client, req, Framing::Raw, b"REQ".to_vec(), Some(hook))
+                        .await
+                        .unwrap();
+                let mut buf = [0u8; 16];
+                let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                    .await
+                    .expect("stream closed promptly")
+                    .unwrap();
+                assert_eq!(n, 0);
+                drop(stream);
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+        }
+        let faults = reported.lock().unwrap();
+        assert_eq!(faults.len(), 4);
+        assert!(faults.iter().all(|f| f.is_proxy_fault()));
+        assert_eq!(
+            faults
+                .iter()
+                .filter(|f| f.kind == FailureKind::Protocol)
+                .count(),
+            2
+        );
+        assert_eq!(
+            faults
+                .iter()
+                .filter(|f| f.kind == FailureKind::Closed)
+                .count(),
+            2
+        );
+        assert!(faults.iter().any(|f| f.detail.contains("502")));
+        assert!(faults.iter().any(|f| f.detail.contains("403")));
+        drop(faults);
+        for server in servers {
+            server.abort();
+        }
+    }
 }

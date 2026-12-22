@@ -360,6 +360,47 @@ async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>
     }
 }
 
+fn active_probe_ids(
+    status: &router::Status,
+    traffic: &HashMap<Via, router::Traffic>,
+    include: impl Fn(i64) -> bool,
+    in_flight: Option<&HashSet<i64>>,
+) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |id: i64| {
+        if in_flight.is_some_and(|set| set.contains(&id)) {
+            return;
+        }
+        if include(id) && seen.insert(id) {
+            out.push(id);
+        }
+    };
+    if let Some(id) = status.current {
+        push(id);
+    }
+    if let Some(id) = status.selected {
+        push(id);
+    }
+    if status.mode == ProxyMode::Rotation {
+        for &id in &status.pool {
+            push(id);
+        }
+    }
+    let mut used: Vec<i64> = traffic
+        .keys()
+        .filter_map(|via| match via {
+            Via::Proxy(id) => Some(*id),
+            Via::Direct => None,
+        })
+        .collect();
+    used.sort_unstable();
+    for id in used {
+        push(id);
+    }
+    out
+}
+
 fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -946,6 +987,52 @@ impl ProxyService {
     /// The UI thread has no timers of its own for the proxy machinery.
     pub fn next_deadline(&self) -> Option<Instant> {
         None
+    }
+
+    /// Closes stale pooled Hysteria 2 QUIC sessions after sleep/wake or a
+    /// network change and queues non-blocking re-probes for active proxies
+    /// (deduplicated against probes already in flight).
+    pub fn on_network_change(&self) {
+        let closed_hy2 = super::hysteria2::client::reset_all();
+        let status = self.shared.router.status();
+        let traffic = self.shared.router.traffic();
+        let ids = {
+            let upstreams = self.shared.upstreams.read().ok();
+            let in_flight = self.shared.in_flight.lock().ok();
+            active_probe_ids(
+                &status,
+                &traffic,
+                |id| {
+                    self.is_enabled(id)
+                        && upstreams
+                            .as_ref()
+                            .is_some_and(|map| map.contains_key(&id))
+                },
+                in_flight.as_deref(),
+            )
+        };
+        let queued = if let Ok(verify) = self.shared.verify.lock() {
+            if let Some(tx) = verify.as_ref() {
+                let mut count = 0usize;
+                for id in ids {
+                    if tx.send(id).is_ok() {
+                        count += 1;
+                    }
+                }
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if closed_hy2 > 0 || queued > 0 {
+            tracing::info!(
+                closed_hy2,
+                queued,
+                "network changed; reset pooled sessions and queued re-probes"
+            );
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -3867,5 +3954,49 @@ mod tests {
             1,
             "the site was reached without the VPN"
         );
+    }
+
+    #[test]
+    fn on_network_change_queues_active_proxies_and_dedups_in_flight() {
+        let mut status = router::Status {
+            mode: ProxyMode::Fixed,
+            selected: Some(1),
+            current: Some(2),
+            pool: vec![1, 2, 3, 4],
+            ..Default::default()
+        };
+        let mut traffic = HashMap::new();
+        traffic.insert(Via::Direct, router::Traffic::default());
+        traffic.insert(Via::Proxy(5), router::Traffic::default());
+        traffic.insert(Via::Proxy(2), router::Traffic::default());
+        let in_flight: HashSet<i64> = [2].into_iter().collect();
+
+        // Fixed mode queues selected, current, and traffic proxies (not unused pool members).
+        let ids = active_probe_ids(&status, &traffic, |id| id != 99, Some(&in_flight));
+        assert_eq!(ids, vec![1, 5]);
+
+        // Rotation mode also includes pool members, skipping in-flight and disabled IDs.
+        status.mode = ProxyMode::Rotation;
+        let ids = active_probe_ids(&status, &traffic, |id| id != 4, Some(&in_flight));
+        assert_eq!(ids, vec![1, 3, 5]);
+
+        // Through ProxyService::on_network_change with a verify channel.
+        let mut fx = fixture();
+        let p1 = fx.add_proxy(ProxyKind::Http, 1080, None);
+        let p2 = fx.add_proxy(ProxyKind::Http, 1081, None);
+        fx.settings.proxy_mode = ProxyMode::Rotation;
+        fx.settings.proxy_active_id = Some(p1);
+        fx.reload();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *fx.service.shared.verify.lock().unwrap() = Some(tx);
+        fx.service.shared.in_flight.lock().unwrap().insert(p1);
+
+        fx.service.on_network_change();
+        let mut got = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            got.push(id);
+        }
+        assert_eq!(got, vec![p2]);
     }
 }

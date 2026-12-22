@@ -210,6 +210,8 @@ fn install_with_installer(core: &mut Core, responder: Request) {
         .fetch_update(deadline, move |result| match result {
             Ok((name, bytes)) => {
                 // Stream to disk off both the UI loop and the async runtime.
+                // NOTE (Batch 5): once `proxy::download` supports streaming to
+                // a file/writer, avoid buffering up to 400 MB in `bytes` first.
                 let stage = move || {
                     if Instant::now() >= deadline {
                         return responder.send(Err(error(

@@ -95,6 +95,12 @@ pub const MAX_INSTALLER_BYTES: usize = 400 * 1024 * 1024;
 /// the installer's name and bytes once they match the published checksum -
 /// everything fetched the way the browser's own traffic goes (so a
 /// mandatory proxy is honoured). The caller writes and runs it.
+///
+/// NOTE (memory hygiene): `crate::proxy::download::download` currently
+/// buffers the whole response (`Vec<u8>`, up to `MAX_INSTALLER_BYTES`).
+/// Batch 5 can stream directly to disk once `proxy::download` exposes a
+/// `download_to_writer` / `download_to_file` helper returning `(u64, String)`
+/// (bytes written + SHA-256 hex).
 pub async fn fetch_and_verify_installer(
     route_for: crate::proxy::download::RouteFor<'_>,
     tls: &crate::proxy::upstream::TlsSettings,
@@ -583,6 +589,44 @@ pub fn checksum_matches_reader<R: std::io::Read>(
     Ok(sha256_reader(reader)? == expected)
 }
 
+/// Optional pinned Ed25519 public key (raw 32 bytes) used to verify detached
+/// release signatures over `SHA256SUMS.txt`. Remains `None` until release
+/// signing keys are provisioned, keeping unsigned `0.4.6` fetches working.
+pub const RELEASE_SIGNING_PUBLIC_KEY: Option<&[u8; 32]> = None;
+
+/// Verifies a raw 64-byte Ed25519 detached `signature` over `payload` using a
+/// raw 32-byte `public_key`. Rejects malformed key/signature lengths cleanly.
+pub fn verify_release_signature(
+    payload: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+) -> Result<(), UpdateError> {
+    if public_key.len() != 32 || signature.len() != 64 {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key);
+    key.verify(payload, signature)
+        .map_err(|_| UpdateError::ChecksumMismatch)
+}
+
+/// Verifies `payload` against an optional detached signature when a pinned
+/// public key is configured. When `pinned_key` is `None`, returns `Ok(())` so
+/// current unsigned releases continue to work; when `pinned_key` is `Some`,
+/// a missing or invalid signature fails closed.
+pub fn verify_release_signature_opt(
+    payload: &[u8],
+    signature: Option<&[u8]>,
+    pinned_key: Option<&[u8; 32]>,
+) -> Result<(), UpdateError> {
+    let Some(key) = pinned_key else {
+        return Ok(());
+    };
+    let Some(sig) = signature else {
+        return Err(UpdateError::ChecksumMismatch);
+    };
+    verify_release_signature(payload, sig, key)
+}
+
 /// What the browser tells the page about updates.
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatus {
@@ -938,5 +982,60 @@ mod tests {
         assert!(release.html_url.is_empty());
         assert!(release.installer.is_none());
         assert_eq!(release.sums.unwrap().name, "SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn verify_release_signature_checks_ed25519_validity() {
+        use ring::{
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        let rng = SystemRandom::new();
+        let pkcs8_a = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair_a = Ed25519KeyPair::from_pkcs8(pkcs8_a.as_ref()).unwrap();
+        let pkcs8_b = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair_b = Ed25519KeyPair::from_pkcs8(pkcs8_b.as_ref()).unwrap();
+
+        let payload = b"deadbeef  VelocityBrowser-0.4.7-setup.exe\n";
+        let sig = pair_a.sign(payload);
+        let pub_a: [u8; 32] = pair_a.public_key().as_ref().try_into().unwrap();
+        let pub_b: [u8; 32] = pair_b.public_key().as_ref().try_into().unwrap();
+
+        // Valid signature passes.
+        assert!(verify_release_signature(payload, sig.as_ref(), &pub_a).is_ok());
+        // Tampered payload fails.
+        let tampered = b"deadbeee  VelocityBrowser-0.4.7-setup.exe\n";
+        assert_eq!(
+            verify_release_signature(tampered, sig.as_ref(), &pub_a),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        // Wrong key fails.
+        assert_eq!(
+            verify_release_signature(payload, sig.as_ref(), &pub_b),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        // Malformed signatures / keys fail cleanly.
+        assert_eq!(
+            verify_release_signature(payload, &sig.as_ref()[..63], &pub_a),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        assert_eq!(
+            verify_release_signature(payload, &[0u8; 64], &pub_a),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        assert_eq!(
+            verify_release_signature(payload, sig.as_ref(), &pub_a[..16]),
+            Err(UpdateError::ChecksumMismatch)
+        );
+
+        // Optional wrapper: unsigned stays allowed when no key is pinned,
+        // and fails closed once a key is pinned.
+        assert!(verify_release_signature_opt(payload, None, None).is_ok());
+        assert_eq!(
+            verify_release_signature_opt(payload, None, Some(&pub_a)),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        assert!(verify_release_signature_opt(payload, Some(sig.as_ref()), Some(&pub_a)).is_ok());
+        assert_eq!(RELEASE_SIGNING_PUBLIC_KEY, None);
     }
 }

@@ -543,18 +543,37 @@
   // then, and again a little later - each time nothing where they still
   // are this script's.
   let reinstalls = 0;
+  let reinstallTimer = 0;
+  const REINSTALL_DELAYS = [150, 600, 2400];
   try {
     Object.defineProperty(api, "__velocityReinstalls", { get: () => reinstalls, configurable: true });
   } catch (error) {}
+  function applyShims() {
+    installWindows();
+    installTabs();
+    installActions();
+  }
   function reinstall() {
     reinstalls += 1;
-    for (const delay of [0, 100, 500, 2000, 5000]) {
-      setTimeout(() => {
-        installWindows();
-        installTabs();
-        installActions();
-      }, delay);
+    if (reinstallTimer) {
+      clearTimeout(reinstallTimer);
+      reinstallTimer = 0;
     }
+    applyShims();
+    let step = 0;
+    const next = () => {
+      if (step >= REINSTALL_DELAYS.length) {
+        reinstallTimer = 0;
+        return;
+      }
+      const delay = REINSTALL_DELAYS[step++];
+      reinstallTimer = setTimeout(() => {
+        reinstallTimer = 0;
+        applyShims();
+        next();
+      }, delay);
+    };
+    next();
   }
   // A background that has just started (the engine starts an extension's
   // service worker for each event, after it stopped for being idle) is

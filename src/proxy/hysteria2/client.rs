@@ -197,6 +197,33 @@ fn evict_unused_from(
     });
 }
 
+/// Closes all cached QUIC sessions (e.g., after sleep/wake or a network
+/// change) and removes slots with no active caller or dial in flight.
+/// Returns the number of cached sessions closed.
+pub fn reset_all() -> usize {
+    let mut slots = slots_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset_all_from(&mut slots)
+}
+
+fn reset_all_from(slots: &mut HashMap<Hysteria2Config, Slot>) -> usize {
+    let mut closed = 0;
+    slots.retain(|_, slot| {
+        if let Ok(mut state) = slot.try_lock() {
+            if let Some(session) = state.session.take() {
+                session.close(b"network changed");
+                closed += 1;
+            }
+            // Keep the slot in the map while another caller holds it or a dial
+            // is in flight so concurrent callers still coalesce on one slot.
+            return Arc::strong_count(slot) > 1 || state.dialing.is_some();
+        }
+        true
+    });
+    closed
+}
+
 /// The session slot of a server. Each server has its own: the connection to
 /// one server does not wait for the connection to another.
 fn slot(config: &Hysteria2Config) -> Slot {
@@ -839,6 +866,52 @@ mod tests {
         let active: std::collections::HashSet<_> = [make_cfg(2001)].into_iter().collect();
         evict_unused_from(&mut map, &active);
         assert!(map.is_empty()); // No live session in either slot, so both pruned.
+    }
+
+    #[test]
+    fn reset_all_from_evicts_idle_and_keeps_active_or_dialing_slots() {
+        let make_cfg = |port: u16| Hysteria2Config {
+            host: "127.0.0.1".into(),
+            port,
+            auth: "pw".into(),
+            server_name: "localhost".into(),
+            verification: Verification::Unverified,
+            name: String::new(),
+        };
+        let mut map: HashMap<Hysteria2Config, Slot> = HashMap::new();
+        let idle = Arc::new(StdMutex::new(SlotState::default()));
+        let active = Arc::new(StdMutex::new(SlotState::default()));
+        let active_holder = active.clone();
+        let (_tx, rx) = watch::channel(None);
+        let dialing = Arc::new(StdMutex::new(SlotState {
+            session: None,
+            dialing: Some(Dialing { id: 1, rx }),
+            next_dial_id: 1,
+        }));
+        let locked = Arc::new(StdMutex::new(SlotState::default()));
+        let locked_guard = locked.lock().unwrap();
+
+        map.insert(make_cfg(3001), idle);
+        map.insert(make_cfg(3002), active);
+        map.insert(make_cfg(3003), dialing.clone());
+        map.insert(make_cfg(3004), locked.clone());
+
+        assert_eq!(reset_all_from(&mut map), 0);
+        assert!(!map.contains_key(&make_cfg(3001)), "idle slot evicted");
+        assert!(map.contains_key(&make_cfg(3002)), "active slot kept");
+        assert!(map.contains_key(&make_cfg(3003)), "dialing slot kept");
+        assert!(map.contains_key(&make_cfg(3004)), "locked slot kept");
+
+        drop(locked_guard);
+        drop(active_holder);
+        dialing.lock().unwrap().dialing = None;
+        drop(dialing);
+        drop(locked);
+        assert_eq!(reset_all_from(&mut map), 0);
+        assert!(map.is_empty(), "all slots evicted once idle");
+
+        // Public entry point works cleanly on the process-wide table.
+        let _ = reset_all();
     }
 
     #[tokio::test]

@@ -148,6 +148,10 @@ struct Job {
     primer: RefCell<Option<ContentView>>,
     /// Whether the manager page has been opened (after priming if needed).
     opened: Cell<bool>,
+    /// Extensions freshly installed during this job: if a post-install
+    /// `SetSites` restriction fails, disable them rather than leaving them
+    /// running unrestricted.
+    just_installed: RefCell<std::collections::HashSet<String>>,
     /// Its number among the jobs of this run (see `JOBS`), and whether it
     /// has answered.
     number: u64,
@@ -214,6 +218,7 @@ pub fn carry_out(
         proxy_login,
         primer: RefCell::new(None),
         opened: Cell::new(false),
+        just_installed: RefCell::default(),
         number: NEXT_JOB.replace(NEXT_JOB.get() + 1),
         finished: Cell::new(false),
     });
@@ -468,11 +473,21 @@ impl Job {
                 *self.folder.borrow_mut() = Some(wanted.path.clone());
                 self.evaluate(load_unpacked(), move |job, answer| {
                     job.folder.borrow_mut().take();
-                    if let Err(err) = answer {
-                        job.report
-                            .borrow_mut()
-                            .refused
-                            .push((wanted.id.clone(), err));
+                    match answer {
+                        Ok(_) => {
+                            job.just_installed.borrow_mut().insert(wanted.id.clone());
+                        }
+                        Err(err) => {
+                            job.report
+                                .borrow_mut()
+                                .refused
+                                .push((wanted.id.clone(), err));
+                            // Skip queued post-install SetSites/SetEnabled for a failed install.
+                            job.tasks.borrow_mut().retain(|task| match task {
+                                Task::SetSites(id, _) | Task::SetEnabled(id, _) => id != &wanted.id,
+                                _ => true,
+                            });
+                        }
                     }
                     job.next();
                 });
@@ -480,6 +495,8 @@ impl Job {
             Some(Task::SetEnabled(id, enabled)) => {
                 self.evaluate(set_enabled(&id, enabled), move |job, answer| {
                     if let Err(err) = answer {
+                        tracing::warn!(job = job.number, %id, enabled, %err, "extension setEnabled failed");
+                        job.just_installed.borrow_mut().remove(&id);
                         job.report.borrow_mut().refused.push((id, err));
                     }
                     job.next();
@@ -488,10 +505,21 @@ impl Job {
             Some(Task::SetSites(id, sites)) => {
                 self.evaluate(set_sites(&id, sites.as_deref()), move |job, answer| {
                     if let Err(err) = answer {
+                        let rollback = job.just_installed.borrow_mut().remove(&id);
+                        tracing::warn!(job = job.number, %id, rollback, %err, "extension setSites failed");
                         job.report
                             .borrow_mut()
                             .refused
-                            .push((id, format!("its sites could not be set: {err}")));
+                            .push((id.clone(), format!("its sites could not be set: {err}")));
+                        if rollback {
+                            let mut tasks = job.tasks.borrow_mut();
+                            let already_disabling = tasks
+                                .iter()
+                                .any(|t| matches!(t, Task::SetEnabled(tid, false) if tid == &id));
+                            if !already_disabling {
+                                tasks.push_front(Task::SetEnabled(id, false));
+                            }
+                        }
                     }
                     job.next();
                 });

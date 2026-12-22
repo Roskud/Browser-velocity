@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
+    sync::{mpsc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -49,6 +50,60 @@ pub fn remove_folders(folders: &[PathBuf]) -> (usize, usize) {
         }
     }
     (removed, failed)
+}
+
+/// Serializes background storage-folder deletion onto a single named worker
+/// thread (`velocity-data-gc`) so repeated deletes/clears never spawn
+/// unbounded OS threads and every outcome (including errors) is logged.
+fn enqueue_folder_removal(
+    folders: Vec<PathBuf>,
+    what: &'static str,
+    on_done: impl FnOnce(usize, usize) + Send + 'static,
+) {
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+
+    let count = folders.len();
+    let sender = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        match std::thread::Builder::new()
+            .name("velocity-data-gc".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        tracing::error!("storage cleanup job panicked");
+                    }
+                }
+            }) {
+            Ok(_) => Some(tx),
+            Err(err) => {
+                tracing::warn!(%err, "cannot start storage cleanup worker thread");
+                None
+            }
+        }
+    });
+    let Some(tx) = sender else {
+        tracing::warn!(what, count, "storage cleanup worker unavailable");
+        on_done(0, count);
+        return;
+    };
+    let job: Job = Box::new(move || {
+        let (removed, failed) = remove_folders(&folders);
+        if failed > 0 {
+            tracing::warn!(
+                what,
+                removed,
+                failed,
+                "some storage folders could not be removed"
+            );
+        } else {
+            tracing::info!(what, removed, "removed unused storage folders");
+        }
+        on_done(removed, failed);
+    });
+    if tx.send(job).is_err() {
+        tracing::error!(what, count, "storage cleanup worker stopped");
+    }
 }
 
 /// Decides which separate stores are removed when the browser starts:
@@ -154,9 +209,7 @@ impl Core {
             .collect();
         let folders = self.release_proxy_stores(stores);
         if !folders.is_empty() {
-            std::thread::spawn(move || {
-                remove_folders(&folders);
-            });
+            enqueue_folder_removal(folders, "deleted proxy stores", |_, _| {});
         }
     }
 
@@ -177,10 +230,7 @@ impl Core {
         if folders.is_empty() {
             return;
         }
-        std::thread::spawn(move || {
-            let (removed, failed) = remove_folders(&folders);
-            tracing::info!(removed, failed, "removed unused proxy tab storage");
-        });
+        enqueue_folder_removal(folders, "unused proxy stores", |_, _| {});
     }
 }
 
@@ -298,11 +348,8 @@ impl App {
             if folders.is_empty() {
                 answer(0, 0);
             } else {
-                // Removing a store can take a while; not on the UI thread.
-                std::thread::spawn(move || {
-                    let (removed, failed) = remove_folders(&folders);
-                    answer(removed, failed);
-                });
+                // Removing a store can take a while; keep it off the UI thread.
+                enqueue_folder_removal(folders, "cleared unused proxy stores", answer);
             }
         };
         if stores_cleared == 0 {
@@ -464,5 +511,20 @@ mod tests {
             pick_default_store_entry(std::iter::empty::<(u32, bool)>()),
             None
         );
+    }
+
+    #[test]
+    fn enqueue_folder_removal_deletes_dirs_and_invokes_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("proxy-42");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("Cookies"), b"x").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        enqueue_folder_removal(vec![store.clone()], "unit test", move |removed, failed| {
+            let _ = tx.send((removed, failed));
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, 0));
+        assert!(!store.exists());
     }
 }
