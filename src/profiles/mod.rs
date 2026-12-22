@@ -303,7 +303,8 @@ pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
                 // row: on Windows this fails immediately if any process still
                 // holds a file open inside the profile, closing the TOCTOU
                 // window between `is_running()` and `remove_dir_all()`.
-                let trash = profiles_dir.join(format!(".deleting-{}-{}", profile.id, std::process::id()));
+                let trash =
+                    profiles_dir.join(format!(".deleting-{}-{}", profile.id, std::process::id()));
                 match fs::rename(dir, &trash) {
                     Ok(()) => moved_to = Some(trash),
                     Err(err) if is_dir_busy(&err) => return Err(ProfileError::InUse),

@@ -188,7 +188,9 @@ pub fn acquire(
                             .unwrap_or(false) =>
                     {
                         if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
-                            tracing::debug!("dropping instance connection: concurrency cap reached");
+                            tracing::debug!(
+                                "dropping instance connection: concurrency cap reached"
+                            );
                             continue;
                         }
                         let token = token.clone();

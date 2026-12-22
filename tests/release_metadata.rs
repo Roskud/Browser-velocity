@@ -115,6 +115,8 @@ fn the_uninstaller_cleans_delta_backup_files_recursively_without_following_repar
     assert!(script.contains("Function un.RemoveOldFiles"));
     assert!(script.contains("Delete \"$R0\\*.velocity-old\""));
     assert!(script.contains("FILE_ATTRIBUTE_REPARSE_POINT"));
-    assert!(script.contains("Push 3\n  Push \"$INSTDIR\"\n  Call un.RemoveOldFiles")
-        || script.contains("Push 3\r\n  Push \"$INSTDIR\"\r\n  Call un.RemoveOldFiles"));
+    assert!(
+        script.contains("Push 3\n  Push \"$INSTDIR\"\n  Call un.RemoveOldFiles")
+            || script.contains("Push 3\r\n  Push \"$INSTDIR\"\r\n  Call un.RemoveOldFiles")
+    );
 }

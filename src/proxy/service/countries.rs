@@ -263,7 +263,10 @@ impl ProxyService {
                 && settings.proxy_auto_country.as_ref() == Some(key);
             // The popup only needs the winner. Keep stable ties in both views.
             let best = if quick {
-                let Some(best) = members.iter().copied().min_by_key(|p| rank(p, &status.down))
+                let Some(best) = members
+                    .iter()
+                    .copied()
+                    .min_by_key(|p| rank(p, &status.down))
                 else {
                     continue;
                 };

@@ -109,7 +109,13 @@ where
 
     let (app, theirs) = tokio::io::duplex(PIPE);
     let (from_app, to_app) = tokio::io::split(app);
-    tokio::spawn(uplink(send, from_app, framing, header, driver_guard.clone()));
+    tokio::spawn(uplink(
+        send,
+        from_app,
+        framing,
+        header,
+        driver_guard.clone(),
+    ));
     tokio::spawn(downlink(response, to_app, framing, on_fault, driver_guard));
     Ok(Box::new(theirs))
 }
@@ -323,7 +329,10 @@ mod tests {
         let guard = Arc::new(AbortOnDrop(driver.abort_handle()));
         let guard_clone = guard.clone();
         drop(guard);
-        assert!(!driver.is_finished(), "driver stays alive while a clone remains");
+        assert!(
+            !driver.is_finished(),
+            "driver stays alive while a clone remains"
+        );
         drop(guard_clone);
         let joined = tokio::time::timeout(Duration::from_secs(2), driver)
             .await
@@ -341,10 +350,7 @@ mod tests {
                 if let Some(Ok((_req, mut respond))) = conn.accept().await {
                     match case {
                         Some(status) => {
-                            let reply = http::Response::builder()
-                                .status(status)
-                                .body(())
-                                .unwrap();
+                            let reply = http::Response::builder().status(status).body(()).unwrap();
                             let _ = respond.send_response(reply, true);
                         }
                         None => {

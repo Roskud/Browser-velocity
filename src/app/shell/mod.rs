@@ -1409,10 +1409,7 @@ impl App {
     /// Shows a one-time notice when startup had to quarantine a corrupted
     /// profile database and start with a fresh one.
     fn offer_db_recovered(&mut self) {
-        if !should_offer_db_recovered(
-            self.db_recovered,
-            self.core.args.cef_recovery_probe,
-        ) {
+        if !should_offer_db_recovered(self.db_recovered, self.core.args.cef_recovery_probe) {
             return;
         }
         let Some(id) = self

@@ -704,9 +704,13 @@ impl NetRules {
                 && rule.matches_url(&url)
                 && !self.is_badfiltered(rule, true)
         };
-        let Some(rule) =
-            Self::first_match(&self.rules, &self.index, &self.untokened, &url, block_applies)
-        else {
+        let Some(rule) = Self::first_match(
+            &self.rules,
+            &self.index,
+            &self.untokened,
+            &url,
+            block_applies,
+        ) else {
             return false;
         };
         if rule.important {

@@ -295,8 +295,8 @@ pub fn delete_all(conn: &Connection, vault: &dyn SecretVault) -> Result<usize> {
             Ok(removed)
         }
         Err(err) => {
-            let _ = conn
-                .execute_batch("ROLLBACK TO password_delete_all; RELEASE password_delete_all");
+            let _ =
+                conn.execute_batch("ROLLBACK TO password_delete_all; RELEASE password_delete_all");
             Err(err)
         }
     }
@@ -683,7 +683,14 @@ mod tests {
     fn failed_delete_and_delete_all_do_not_forget_vault_blobs() {
         let conn = db();
         let vault = Forgets::default();
-        add_if_new(&conn, &vault, "https://a.example", "u", &Secret::new("keep")).unwrap();
+        add_if_new(
+            &conn,
+            &vault,
+            "https://a.example",
+            "u",
+            &Secret::new("keep"),
+        )
+        .unwrap();
         let id = list(&conn).unwrap()[0].id;
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_pw_delete BEFORE DELETE ON saved_passwords

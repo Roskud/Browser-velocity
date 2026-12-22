@@ -214,7 +214,14 @@ pub async fn connect_with_fault(
         let secured = OuterIo::new(socket, layer, inbound);
         let stream = finish_transport(
             options.handshake_timeout,
-            xhttp::connect_with_fault(secured, &authority, path, *no_grpc_header, request, on_fault),
+            xhttp::connect_with_fault(
+                secured,
+                &authority,
+                path,
+                *no_grpc_header,
+                request,
+                on_fault,
+            ),
             "XHTTP",
         )
         .await?;

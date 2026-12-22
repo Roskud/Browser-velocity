@@ -411,10 +411,9 @@ async fn fetch_within(
             Ok(_) => {}
             // The panel said why it gives no keys (the device limit) or the
             // address/credentials are invalid: that answer is final.
-            Err(
-                err @ (FetchError::DeviceLimit(_)
-                | FetchError::Status(401 | 404 | 429)),
-            ) => return Err(err),
+            Err(err @ (FetchError::DeviceLimit(_) | FetchError::Status(401 | 404 | 429))) => {
+                return Err(err)
+            }
             Err(err) => last_error = Some(err),
         }
     }

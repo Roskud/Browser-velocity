@@ -976,8 +976,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
 
         // Probe timeout before tunnel establishment counts as a proxy fault.
-        let (probed, health) =
-            probe(Some(&hanging), url, &tls(), Duration::from_millis(250)).await;
+        let (probed, health) = probe(Some(&hanging), url, &tls(), Duration::from_millis(250)).await;
         assert_eq!(probed.status, CheckStatus::Timeout);
         assert_eq!(health, Some(false));
 

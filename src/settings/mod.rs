@@ -699,14 +699,12 @@ impl Settings {
         })();
         if outcome.is_ok() {
             if let Err(err) = conn.execute_batch("RELEASE settings_save_all") {
-                let _ = conn.execute_batch(
-                    "ROLLBACK TO settings_save_all; RELEASE settings_save_all",
-                );
+                let _ =
+                    conn.execute_batch("ROLLBACK TO settings_save_all; RELEASE settings_save_all");
                 return Err(storage::Error::from(err).into());
             }
         } else {
-            let _ =
-                conn.execute_batch("ROLLBACK TO settings_save_all; RELEASE settings_save_all");
+            let _ = conn.execute_batch("ROLLBACK TO settings_save_all; RELEASE settings_save_all");
         }
         outcome
     }

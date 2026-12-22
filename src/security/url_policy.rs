@@ -237,7 +237,12 @@ impl ExternalPromptLimiter {
         self.allow_at(origin, user_initiated, std::time::Instant::now())
     }
 
-    pub fn allow_at(&mut self, origin: &str, user_initiated: bool, now: std::time::Instant) -> bool {
+    pub fn allow_at(
+        &mut self,
+        origin: &str,
+        user_initiated: bool,
+        now: std::time::Instant,
+    ) -> bool {
         let cap = if user_initiated {
             self.max_prompts
         } else {

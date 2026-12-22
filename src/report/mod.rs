@@ -452,8 +452,7 @@ fn redact_bearer_tokens(line: &str) -> String {
         let token_start = &after[ws_len..];
         let token_len = token_start
             .find(|c: char| {
-                !(c.is_ascii_alphanumeric()
-                    || matches!(c, '.' | '_' | '~' | '+' | '/' | '-' | '='))
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '-' | '='))
             })
             .unwrap_or(token_start.len());
         if before_ok && ws_len > 0 && token_len >= 8 {
@@ -564,7 +563,10 @@ fn take_secret_value(src: &str) -> (&str, &str) {
     if let Some(quote) = src.chars().next().filter(|&c| c == '"' || c == '\'') {
         let inner = &src[quote.len_utf8()..];
         if let Some(close) = inner.find(quote) {
-            return (&src[..quote.len_utf8() + close + quote.len_utf8()], &inner[close + quote.len_utf8()..]);
+            return (
+                &src[..quote.len_utf8() + close + quote.len_utf8()],
+                &inner[close + quote.len_utf8()..],
+            );
         }
         return (src, "");
     }
@@ -975,10 +977,7 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
     fn non_ascii_case_folding_handles_length_changes() {
         // Uppercase dotted I (`İ`) is 2 bytes in UTF-8 and lowercases to two chars (`i\u{307}`).
         let line = "ERROR path İ:\\USERS\\ALICE\\velocity.log failed";
-        assert_eq!(
-            find_range_ignoring_case(line, "\\users\\"),
-            Some((14, 21))
-        );
+        assert_eq!(find_range_ignoring_case(line, "\\users\\"), Some((14, 21)));
         assert_eq!(
             sanitize(line, None),
             "ERROR path İ:\\USERS\\<user>\\velocity.log failed"

@@ -1004,9 +1004,7 @@ impl ProxyService {
                 &traffic,
                 |id| {
                     self.is_enabled(id)
-                        && upstreams
-                            .as_ref()
-                            .is_some_and(|map| map.contains_key(&id))
+                        && upstreams.as_ref().is_some_and(|map| map.contains_key(&id))
                 },
                 in_flight.as_deref(),
             )

@@ -273,7 +273,15 @@ unsafe extern "system" fn procedure(
                 let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
                 let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
                 let rad = RADIUS_DIP * dpi / 96 * 2;
-                let _ = RoundRect(dc, whole.left, whole.top, whole.right, whole.bottom, rad, rad);
+                let _ = RoundRect(
+                    dc,
+                    whole.left,
+                    whole.top,
+                    whole.right,
+                    whole.bottom,
+                    rad,
+                    rad,
+                );
                 SelectObject(dc, old_brush);
                 SelectObject(dc, old_pen);
                 let _ = DeleteObject(HGDIOBJ(pen.0));

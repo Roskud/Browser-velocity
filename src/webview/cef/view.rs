@@ -2874,7 +2874,8 @@ mod tests {
         map.insert(3, ("mid", base + std::time::Duration::from_secs(28)));
         map.insert(4, ("new", base + std::time::Duration::from_secs(29)));
         let now = base + std::time::Duration::from_secs(30);
-        let mut pruned = drain_stale_callbacks(&mut map, now, std::time::Duration::from_secs(30), 3);
+        let mut pruned =
+            drain_stale_callbacks(&mut map, now, std::time::Duration::from_secs(30), 3);
         pruned.sort_unstable();
         // Entry 1 expired by timeout; entry 2 evicted oldest-first so cap=3 has room for 1 new.
         assert_eq!(pruned, vec!["expired", "old"]);
@@ -2885,11 +2886,20 @@ mod tests {
 
     #[test]
     fn terminal_download_interrupts_are_distinguished_from_transient_ones() {
-        for terminal in [1, 2, 3, 5, 6, 7, 11, 12, 13, 14, 15, 24, 30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41, 50] {
-            assert!(is_terminal_interrupt(terminal), "reason {terminal} should be terminal");
+        for terminal in [
+            1, 2, 3, 5, 6, 7, 11, 12, 13, 14, 15, 24, 30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+            50,
+        ] {
+            assert!(
+                is_terminal_interrupt(terminal),
+                "reason {terminal} should be terminal"
+            );
         }
         for transient in [0, 10, 20, 21, 22, 23] {
-            assert!(!is_terminal_interrupt(transient), "reason {transient} should be transient");
+            assert!(
+                !is_terminal_interrupt(transient),
+                "reason {transient} should be transient"
+            );
         }
     }
 

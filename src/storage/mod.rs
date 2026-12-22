@@ -558,11 +558,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("velocity.db");
         let conn = open_connection(&path, &PROFILE_SCHEMA).unwrap();
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('cp', '1')",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO settings (key, value) VALUES ('cp', '1')", [])
+            .unwrap();
         let (busy, log, checkpointed) = checkpoint_wal_on_close(&conn).unwrap();
         assert_eq!(busy, 0);
         assert!(checkpointed >= log);

@@ -399,9 +399,8 @@ pub fn handle(
                             return Err(err.into());
                         }
                     } else {
-                        let _ = conn.execute_batch(
-                            "ROLLBACK TO settings_reset; RELEASE settings_reset",
-                        );
+                        let _ = conn
+                            .execute_batch("ROLLBACK TO settings_reset; RELEASE settings_reset");
                     }
                     outcome
                 });

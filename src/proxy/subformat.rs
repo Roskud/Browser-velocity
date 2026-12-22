@@ -882,9 +882,7 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
                     if indent >= *key_indent {
                         let item = unquote(trimmed[1..].trim());
                         if !item.is_empty() {
-                            if let Some((_, existing)) =
-                                pairs.iter_mut().find(|(k, _)| k == key)
-                            {
+                            if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
                                 existing.push(',');
                                 existing.push_str(&item);
                             } else {

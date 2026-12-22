@@ -335,9 +335,16 @@ pub async fn download_to_file(
     };
     let result: Result<(u64, String), DownloadError> = async {
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let streamed =
-            download_to_writer(address, route_for, tls, agent, max_bytes, timeout, &mut writer)
-                .await?;
+        let streamed = download_to_writer(
+            address,
+            route_for,
+            tls,
+            agent,
+            max_bytes,
+            timeout,
+            &mut writer,
+        )
+        .await?;
         writer.flush().map_err(|err| {
             DownloadError::Exchange(format!("could not flush destination file: {err}"))
         })?;
@@ -482,10 +489,7 @@ impl StreamChunkedDecoder {
                     if line.ends_with(b"\r") {
                         line = &line[..line.len() - 1];
                     }
-                    let size_part = line
-                        .split(|&b| b == b';')
-                        .next()
-                        .unwrap_or_default();
+                    let size_part = line.split(|&b| b == b';').next().unwrap_or_default();
                     let size_text = std::str::from_utf8(size_part)
                         .map_err(|_| DownloadError::Exchange("invalid chunk size".into()))?
                         .trim();
@@ -554,7 +558,17 @@ async fn follow_to_writer<W: Write>(
     let mut unused_plain = false;
     for _ in 0..=MAX_HOPS {
         let route = check_hop_route(&url, route_for, None, &mut unused_plain)?;
-        match stream_once(route.as_deref(), &url, tls, &options, agent, max_bytes, writer).await? {
+        match stream_once(
+            route.as_deref(),
+            &url,
+            tls,
+            &options,
+            agent,
+            max_bytes,
+            writer,
+        )
+        .await?
+        {
             StreamOutcome::Done(written, digest) => return Ok((written, digest)),
             StreamOutcome::Redirect(location) => {
                 url = next_redirect(&url, location.as_deref(), 302)?;
@@ -612,7 +626,9 @@ async fn stream_once<W: Write>(
             break end;
         }
         if head_buf.len() > upstream::MAX_HEAD_BYTES {
-            return Err(DownloadError::Exchange("the answer head is too large".into()));
+            return Err(DownloadError::Exchange(
+                "the answer head is too large".into(),
+            ));
         }
         let n = stream.read(&mut chunk).await.map_err(exchange)?;
         if n == 0 {
@@ -1375,10 +1391,17 @@ mod tests {
         // Valid payload writes exact bytes and returns matching SHA-256 hex.
         let ok_path = temp_path("ok");
         let _ = std::fs::remove_file(&ok_path);
-        let (written, digest) =
-            download_to_file(&address, &direct, &tls, "Velocity-Test", 1024, SECOND, &ok_path)
-                .await
-                .unwrap();
+        let (written, digest) = download_to_file(
+            &address,
+            &direct,
+            &tls,
+            "Velocity-Test",
+            1024,
+            SECOND,
+            &ok_path,
+        )
+        .await
+        .unwrap();
         assert_eq!(written, payload.len() as u64);
         assert_eq!(digest, expected_hex);
         assert_eq!(std::fs::read(&ok_path).unwrap(), payload);

@@ -142,8 +142,7 @@ fn slots_table() -> &'static StdMutex<HashMap<Hysteria2Config, Slot>> {
 /// (deleted, disabled, or replaced by subscription update), plus any stale
 /// idle sessions.
 pub fn evict_unused(active: &[Hysteria2Config]) {
-    let active: std::collections::HashSet<Hysteria2Config> =
-        active.iter().map(slot_key).collect();
+    let active: std::collections::HashSet<Hysteria2Config> = active.iter().map(slot_key).collect();
     let mut slots = slots_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -315,7 +314,12 @@ pub async fn connect(
                     format!("the server could not reach the destination: {message}"),
                 ));
             }
-            Err(err) if attempt == 0 && reused && (connection.close_reason().is_some() || err.kind == FailureKind::Timeout) => {
+            Err(err)
+                if attempt == 0
+                    && reused
+                    && (connection.close_reason().is_some()
+                        || err.kind == FailureKind::Timeout) =>
+            {
                 if connection.close_reason().is_none() {
                     connection.close(0u32.into(), b"answer timed out");
                 }
@@ -364,14 +368,10 @@ async fn live_connection(
     loop {
         let action = {
             let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(live) = state
-                .session
-                .as_mut()
-                .filter(|live| {
-                    live.connection.close_reason().is_none()
-                        && live.last_used.elapsed() < SESSION_IDLE_EVICT
-                })
-            {
+            if let Some(live) = state.session.as_mut().filter(|live| {
+                live.connection.close_reason().is_none()
+                    && live.last_used.elapsed() < SESSION_IDLE_EVICT
+            }) {
                 live.last_used = Instant::now();
                 return Ok((live.connection.clone(), Duration::ZERO));
             }

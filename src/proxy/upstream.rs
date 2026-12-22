@@ -980,7 +980,8 @@ pub async fn open_tunnel_with_fault(
                 "the VPN key of this profile is not available",
             ));
         };
-        return super::vless::conn::connect_with_fault(config, target, tls, options, on_fault).await;
+        return super::vless::conn::connect_with_fault(config, target, tls, options, on_fault)
+            .await;
     }
     if upstream.kind == ProxyKind::Hysteria2 {
         let Some(config) = &upstream.hysteria2 else {

@@ -250,7 +250,9 @@ pub fn browser_only() -> super::gateway::PeerCheck {
             let mut cache = parents_cache.lock().unwrap_or_else(|p| p.into_inner());
             let fresh = cache
                 .as_ref()
-                .filter(|(at, rows)| at.elapsed() < PARENTS_TTL && rows.iter().any(|(p, _)| *p == owner))
+                .filter(|(at, rows)| {
+                    at.elapsed() < PARENTS_TTL && rows.iter().any(|(p, _)| *p == owner)
+                })
                 .map(|(_, rows)| rows.clone());
             match fresh {
                 Some(rows) => rows,

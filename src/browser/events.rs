@@ -108,11 +108,12 @@ impl<W: Copy + Eq> AbortQueue<W> {
     }
 
     fn schedule(&mut self, due: Instant, window: W, tab: TabId) {
-        self.items
-            .retain(|&(_, w, t)| !(w == window && t == tab));
+        self.items.retain(|&(_, w, t)| !(w == window && t == tab));
         // Insert keeping ascending order in case a caller passes an earlier
         // deadline (normal calls all add the same ABORT_GRACE and hit the tail).
-        let pos = self.items.partition_point(|(existing, _, _)| *existing <= due);
+        let pos = self
+            .items
+            .partition_point(|(existing, _, _)| *existing <= due);
         if pos == self.items.len() {
             self.items.push_back((due, window, tab));
         } else {
@@ -981,7 +982,15 @@ impl BrowserWindow {
                 scheme,
                 app_name,
                 user_initiated,
-            } => self.on_external_protocol(core, id, &url, &origin, &scheme, &app_name, user_initiated),
+            } => self.on_external_protocol(
+                core,
+                id,
+                &url,
+                &origin,
+                &scheme,
+                &app_name,
+                user_initiated,
+            ),
             ViewEvent::ContextMenu {
                 request,
                 x,
@@ -1304,11 +1313,7 @@ impl BrowserWindow {
         tab.security = navigation::display_url(&display).security;
         if host_changed {
             // A site opens at the zoom chosen for it (100% if none was).
-            let zoom = core
-                .site_zoom
-                .get(&new_host)
-                .copied()
-                .unwrap_or(1.0);
+            let zoom = core.site_zoom.get(&new_host).copied().unwrap_or(1.0);
             if (zoom - tab.zoom).abs() > 0.001 {
                 tab.zoom = zoom;
                 if let Some(view) = self.views.get(&id) {
@@ -1317,11 +1322,7 @@ impl BrowserWindow {
             }
             // And at the volume chosen for it (put in when its page has
             // loaded, see LoadFinished).
-            tab.volume = super::volume::volume_for_site(
-                core.site_volume
-                    .get(&new_host)
-                    .copied(),
-            );
+            tab.volume = super::volume::volume_for_site(core.site_volume.get(&new_host).copied());
             let Some(tab) = self.strip.get_mut(id) else {
                 return;
             };
@@ -1845,7 +1846,11 @@ impl BrowserWindow {
                 return;
             }
         }
-        let limiter_key = if site.is_empty() { scheme } else { site.as_str() };
+        let limiter_key = if site.is_empty() {
+            scheme
+        } else {
+            site.as_str()
+        };
         if !allow_external_prompt(limiter_key, user_initiated) {
             tracing::debug!(
                 origin = %site,
@@ -3460,10 +3465,16 @@ mod tests {
         queue.schedule(t0 + Duration::from_millis(600), 1u32, 10);
         assert_eq!(queue.next_deadline(), Some(t0 + Duration::from_millis(200)));
         assert!(queue.take_due(t0 + Duration::from_millis(199)).is_empty());
-        assert_eq!(queue.take_due(t0 + Duration::from_millis(200)), vec![(2, 20)]);
+        assert_eq!(
+            queue.take_due(t0 + Duration::from_millis(200)),
+            vec![(2, 20)]
+        );
         assert_eq!(queue.next_deadline(), Some(t0 + Duration::from_millis(600)));
         assert!(queue.take_due(t0 + Duration::from_millis(400)).is_empty());
-        assert_eq!(queue.take_due(t0 + Duration::from_millis(600)), vec![(1, 10)]);
+        assert_eq!(
+            queue.take_due(t0 + Duration::from_millis(600)),
+            vec![(1, 10)]
+        );
         assert_eq!(queue.next_deadline(), None);
     }
 

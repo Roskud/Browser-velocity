@@ -413,11 +413,7 @@ mod tests {
     #[test]
     fn query_keys_are_case_insensitive() {
         let pin = "AB:".repeat(31) + "AB";
-        let config = parse(
-            &link(&format!("?pinsha256={pin}&SNI=alt.example")),
-            false,
-        )
-        .unwrap();
+        let config = parse(&link(&format!("?pinsha256={pin}&SNI=alt.example")), false).unwrap();
         assert_eq!(config.verification, Verification::Pinned([0xab; 32]));
         assert_eq!(config.server_name, "alt.example");
         assert_eq!(

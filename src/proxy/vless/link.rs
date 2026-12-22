@@ -1386,12 +1386,14 @@ mod tests {
     #[test]
     fn xhttp_and_grpc_reject_crlf_at_import() {
         let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
-        let xhttp_path = format!("vless://{id}@a.example:443?security=tls&type=xhttp&path=%2Fok%0d%0aX:1");
+        let xhttp_path =
+            format!("vless://{id}@a.example:443?security=tls&type=xhttp&path=%2Fok%0d%0aX:1");
         assert_eq!(
             parse(&xhttp_path, false),
             Err(LinkError::UnsupportedOption("xhttp path"))
         );
-        let xhttp_host = format!("vless://{id}@a.example:443?security=tls&type=xhttp&host=a.example%0d%0aX:1");
+        let xhttp_host =
+            format!("vless://{id}@a.example:443?security=tls&type=xhttp&host=a.example%0d%0aX:1");
         assert_eq!(
             parse(&xhttp_host, false),
             Err(LinkError::UnsupportedOption("xhttp host"))
