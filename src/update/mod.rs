@@ -96,11 +96,8 @@ pub const MAX_INSTALLER_BYTES: usize = 400 * 1024 * 1024;
 /// everything fetched the way the browser's own traffic goes (so a
 /// mandatory proxy is honoured). The caller writes and runs it.
 ///
-/// NOTE (memory hygiene): `crate::proxy::download::download` currently
-/// buffers the whole response (`Vec<u8>`, up to `MAX_INSTALLER_BYTES`).
-/// Batch 5 can stream directly to disk once `proxy::download` exposes a
-/// `download_to_writer` / `download_to_file` helper returning `(u64, String)`
-/// (bytes written + SHA-256 hex).
+/// Prefer [`fetch_and_verify_installer_to_file`] to avoid buffering up to
+/// `MAX_INSTALLER_BYTES` in memory.
 pub async fn fetch_and_verify_installer(
     route_for: crate::proxy::download::RouteFor<'_>,
     tls: &crate::proxy::upstream::TlsSettings,
@@ -139,6 +136,70 @@ pub async fn fetch_and_verify_installer(
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
     verify_installer_bytes(&sums_txt, installer, &bytes)?;
     Ok((installer.name.clone(), bytes))
+}
+
+/// Like [`fetch_and_verify_installer`], but streams the installer directly to
+/// an exclusive file at `dest` while computing its SHA-256 instead of
+/// buffering up to `MAX_INSTALLER_BYTES` in memory. Removes `dest` on any
+/// error, timeout, or checksum mismatch.
+pub async fn fetch_and_verify_installer_to_file(
+    route_for: crate::proxy::download::RouteFor<'_>,
+    tls: &crate::proxy::upstream::TlsSettings,
+    deadline: Instant,
+    dest: &std::path::Path,
+) -> Result<(String, u64), UpdateError> {
+    use crate::proxy::download::{download, download_to_file};
+    const AGENT: &str = "Velocity-Browser";
+    let fetch = |address: url::Url, limit: usize| async move {
+        download(
+            &address,
+            route_for,
+            tls,
+            AGENT,
+            limit,
+            install::remaining(deadline, Instant::now())?,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+            _ => UpdateError::Network,
+        })
+    };
+    let json = fetch(latest_release_url(), MAX_METADATA_BYTES).await?;
+    let release = parse_latest(&json)?;
+    let (installer, sums) = validate_release_for_install(&release)?;
+    let parse = |asset: &Asset| {
+        if !is_allowed_download_url(&asset.url) {
+            return Err(UpdateError::BadAnswer);
+        }
+        url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer)
+    };
+    let sums_url = parse(sums)?;
+    let installer_url = parse(installer)?;
+    let sums_txt =
+        String::from_utf8_lossy(&fetch(sums_url, MAX_METADATA_BYTES).await?).into_owned();
+    let (written, digest) = download_to_file(
+        &installer_url,
+        route_for,
+        tls,
+        AGENT,
+        MAX_INSTALLER_BYTES as u64,
+        install::remaining(deadline, Instant::now())?,
+        dest,
+    )
+    .await
+    .map_err(|err| {
+        let _ = std::fs::remove_file(dest);
+        match err {
+            crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+            _ => UpdateError::Network,
+        }
+    })?;
+    if let Err(err) = verify_installer_digest(&sums_txt, installer, written, &digest) {
+        let _ = std::fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok((installer.name.clone(), written))
 }
 
 /// The files of a newer release that differ from those in the browser's
@@ -331,10 +392,24 @@ pub fn verify_installer_bytes(
     installer: &Asset,
     bytes: &[u8],
 ) -> Result<(), UpdateError> {
-    if installer.size > 0 && bytes.len() as u64 != installer.size {
+    verify_installer_digest(sums_txt, installer, bytes.len() as u64, &sha256_hex(bytes))
+}
+
+/// Checks a streamed installer's written length and lowercase SHA-256 hex
+/// digest against both the published asset size and `SHA256SUMS.txt`.
+pub fn verify_installer_digest(
+    sums_txt: &str,
+    installer: &Asset,
+    written: u64,
+    sha256_hex: &str,
+) -> Result<(), UpdateError> {
+    if installer.size > 0 && written != installer.size {
         return Err(UpdateError::ChecksumMismatch);
     }
-    if !checksum_matches(sums_txt, &installer.name, bytes) {
+    let Some(expected) = published_checksum(sums_txt, &installer.name) else {
+        return Err(UpdateError::ChecksumMismatch);
+    };
+    if !expected.eq_ignore_ascii_case(sha256_hex) {
         return Err(UpdateError::ChecksumMismatch);
     }
     Ok(())

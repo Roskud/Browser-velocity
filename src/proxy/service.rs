@@ -1386,6 +1386,45 @@ impl ProxyService {
         });
     }
 
+    /// Streams and verifies the installer of the latest release directly to
+    /// `dest` (see [`crate::update::fetch_and_verify_installer_to_file`]), by
+    /// the same route as ordinary tabs. Removes `dest` on any error or
+    /// checksum mismatch.
+    pub fn fetch_update_to_file(
+        &mut self,
+        dest: std::path::PathBuf,
+        deadline: Instant,
+        done: impl FnOnce(Result<(String, u64), crate::update::UpdateError>) + Send + 'static,
+    ) {
+        let Some(handle) = self.runtime_handle() else {
+            return done(Err(crate::update::UpdateError::Network));
+        };
+        let shared = self.shared.clone();
+        handle.spawn(async move {
+            let route_for = |host: &str| {
+                let host = rules::normalize_destination(host);
+                match shared.router.peek(Scope::Default, &host) {
+                    Decision::Direct { .. } => Ok(None),
+                    Decision::Proxy { upstream, .. } => Ok(Some(upstream)),
+                    Decision::Block { why } => Err(why.message().to_string()),
+                }
+            };
+            let fetch = crate::update::fetch_and_verify_installer_to_file(
+                &route_for,
+                &shared.tls,
+                deadline,
+                &dest,
+            );
+            let result = tokio::time::timeout_at(deadline.into(), fetch)
+                .await
+                .unwrap_or(Err(crate::update::UpdateError::Timeout));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            done(result);
+        });
+    }
+
     /// Fetches only the changed files of the latest release (see
     /// [`crate::update::fetch_delta`]) the way the browser's own traffic
     /// goes; `done` runs on the network runtime.

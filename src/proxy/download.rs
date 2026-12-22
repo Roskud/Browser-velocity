@@ -11,11 +11,18 @@
 //! has from a secure source ([`Pin`]): it may come over plain `http` from
 //! the hosts the pin names, and is accepted only if it has that hash.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
     tester::{self, Client},
-    upstream::{ConnectError, ConnectOptions, TlsSettings, Upstream},
+    upstream::{self, ConnectError, ConnectOptions, Target, TlsSettings, Upstream},
 };
 
 /// Redirects followed.
@@ -286,6 +293,430 @@ impl Fetcher {
     }
 }
 
+/// Like [`download`], but streams the response directly into `writer` with
+/// incremental SHA-256 hashing instead of buffering the full body in memory.
+/// Enforces `https`-only hops, `route_for`, redirects, `max_bytes`, and
+/// `timeout`. Returns `(bytes_written, lowercase_sha256_hex)`.
+pub async fn download_to_writer<W: Write>(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    max_bytes: u64,
+    timeout: Duration,
+    writer: &mut W,
+) -> Result<(u64, String), DownloadError> {
+    tokio::time::timeout(
+        timeout,
+        follow_to_writer(address, route_for, tls, agent, max_bytes, writer),
+    )
+    .await
+    .unwrap_or(Err(DownloadError::Timeout))
+}
+
+/// Streams what is behind `address` directly into a newly created exclusive
+/// file at `path` (refusing to overwrite an existing file) while computing its
+/// SHA-256. Removes `path` on any error, limit violation, or timeout after
+/// closing the file handle. Returns `(bytes_written, lowercase_sha256_hex)`.
+pub async fn download_to_file(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    max_bytes: u64,
+    timeout: Duration,
+    path: &Path,
+) -> Result<(u64, String), DownloadError> {
+    let file = open_exclusive_new(path).map_err(|err| {
+        DownloadError::Exchange(format!("could not create destination file: {err}"))
+    })?;
+    let mut guard = TempFileGuard {
+        path: Some(path.to_path_buf()),
+    };
+    let result: Result<(u64, String), DownloadError> = async {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let streamed =
+            download_to_writer(address, route_for, tls, agent, max_bytes, timeout, &mut writer)
+                .await?;
+        writer.flush().map_err(|err| {
+            DownloadError::Exchange(format!("could not flush destination file: {err}"))
+        })?;
+        let file = writer.into_inner().map_err(|err| {
+            DownloadError::Exchange(format!("could not finish destination file: {err}"))
+        })?;
+        file.sync_all().map_err(|err| {
+            DownloadError::Exchange(format!("could not sync destination file: {err}"))
+        })?;
+        Ok(streamed)
+    }
+    .await;
+    if result.is_ok() {
+        guard.path = None;
+    }
+    result
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_exclusive_new(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_exclusive_new(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+fn check_hop_route(
+    url: &url::Url,
+    route_for: RouteFor<'_>,
+    pin: Option<&Pin>,
+    plain: &mut bool,
+) -> Result<Option<Arc<Upstream>>, DownloadError> {
+    // Every hop is judged on its own: a redirect from a host the pin
+    // allows leads nowhere else without encryption.
+    let host = match (url.scheme(), url.host()) {
+        ("https", Some(host)) => host.to_string(),
+        ("http", Some(url::Host::Domain(host)))
+            if pin.is_some_and(|pin| pin.allows_plain(host)) =>
+        {
+            *plain = true;
+            host.to_string()
+        }
+        _ => return Err(DownloadError::NotSecure),
+    };
+    let host = host.trim_matches(['[', ']']);
+    route_for(host).map_err(DownloadError::Blocked)
+}
+
+fn next_redirect(
+    url: &url::Url,
+    location: Option<&str>,
+    status: u16,
+) -> Result<url::Url, DownloadError> {
+    location
+        .and_then(|location| url.join(location).ok())
+        .ok_or(DownloadError::Status(status))
+}
+
+fn user_agent(agent: &str) -> String {
+    if agent.contains('/') {
+        agent.to_string()
+    } else {
+        format!("{agent}/{}", crate::VERSION)
+    }
+}
+
+fn digest_to_hex(digest: ring::digest::Digest) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+enum StreamOutcome {
+    Done(u64, String),
+    Redirect(Option<String>),
+}
+
+enum ChunkState {
+    SizeLine,
+    Data(u64),
+    DataEnd,
+    Done,
+}
+
+struct StreamChunkedDecoder {
+    buf: Vec<u8>,
+    state: ChunkState,
+}
+
+impl Default for StreamChunkedDecoder {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            state: ChunkState::SizeLine,
+        }
+    }
+}
+
+impl StreamChunkedDecoder {
+    fn push(
+        &mut self,
+        bytes: &[u8],
+        emit: &mut impl FnMut(&[u8]) -> Result<(), DownloadError>,
+    ) -> Result<bool, DownloadError> {
+        self.buf.extend_from_slice(bytes);
+        loop {
+            match self.state {
+                ChunkState::SizeLine => {
+                    let Some(nl) = self.buf.iter().position(|&b| b == b'\n') else {
+                        if self.buf.len() > 8 * 1024 {
+                            return Err(DownloadError::Exchange(
+                                "chunk size line is too long".into(),
+                            ));
+                        }
+                        return Ok(false);
+                    };
+                    let mut line = &self.buf[..nl];
+                    if line.ends_with(b"\r") {
+                        line = &line[..line.len() - 1];
+                    }
+                    let size_part = line
+                        .split(|&b| b == b';')
+                        .next()
+                        .unwrap_or_default();
+                    let size_text = std::str::from_utf8(size_part)
+                        .map_err(|_| DownloadError::Exchange("invalid chunk size".into()))?
+                        .trim();
+                    let size = u64::from_str_radix(size_text, 16)
+                        .map_err(|_| DownloadError::Exchange("invalid chunk size".into()))?;
+                    self.buf.drain(..=nl);
+                    if size == 0 {
+                        self.state = ChunkState::Done;
+                        return Ok(true);
+                    }
+                    self.state = ChunkState::Data(size);
+                }
+                ChunkState::Data(remaining) => {
+                    if self.buf.is_empty() {
+                        return Ok(false);
+                    }
+                    let take = (self.buf.len() as u64).min(remaining) as usize;
+                    emit(&self.buf[..take])?;
+                    self.buf.drain(..take);
+                    let left = remaining - take as u64;
+                    self.state = if left == 0 {
+                        ChunkState::DataEnd
+                    } else {
+                        ChunkState::Data(left)
+                    };
+                }
+                ChunkState::DataEnd => {
+                    if self.buf.is_empty() {
+                        return Ok(false);
+                    }
+                    if self.buf[0] == b'\r' {
+                        if self.buf.len() < 2 {
+                            return Ok(false);
+                        }
+                        if self.buf[1] != b'\n' {
+                            return Err(DownloadError::Exchange("invalid chunk terminator".into()));
+                        }
+                        self.buf.drain(..2);
+                        self.state = ChunkState::SizeLine;
+                    } else if self.buf[0] == b'\n' {
+                        self.buf.drain(..1);
+                        self.state = ChunkState::SizeLine;
+                    } else {
+                        return Err(DownloadError::Exchange("invalid chunk terminator".into()));
+                    }
+                }
+                ChunkState::Done => return Ok(true),
+            }
+        }
+    }
+}
+
+async fn follow_to_writer<W: Write>(
+    address: &url::Url,
+    route_for: RouteFor<'_>,
+    tls: &TlsSettings,
+    agent: &str,
+    max_bytes: u64,
+    writer: &mut W,
+) -> Result<(u64, String), DownloadError> {
+    let options = ConnectOptions {
+        connect_timeout: Duration::from_secs(15),
+        handshake_timeout: Duration::from_secs(20),
+    };
+    let mut url = address.clone();
+    let mut unused_plain = false;
+    for _ in 0..=MAX_HOPS {
+        let route = check_hop_route(&url, route_for, None, &mut unused_plain)?;
+        match stream_once(route.as_deref(), &url, tls, &options, agent, max_bytes, writer).await? {
+            StreamOutcome::Done(written, digest) => return Ok((written, digest)),
+            StreamOutcome::Redirect(location) => {
+                url = next_redirect(&url, location.as_deref(), 302)?;
+            }
+        }
+    }
+    Err(DownloadError::TooManyRedirects)
+}
+
+async fn stream_once<W: Write>(
+    upstream: Option<&Upstream>,
+    url: &url::Url,
+    tls: &TlsSettings,
+    options: &ConnectOptions,
+    agent: &str,
+    max_bytes: u64,
+    writer: &mut W,
+) -> Result<StreamOutcome, DownloadError> {
+    let host = url
+        .host_str()
+        .ok_or(DownloadError::NotSecure)?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let target = Target::new(host.clone(), port);
+    let origin_form = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    let host_header = &url[url::Position::BeforeHost..url::Position::AfterPort];
+
+    let stream = upstream::open_tunnel(upstream, &target, tls, options)
+        .await
+        .map_err(DownloadError::Connect)?
+        .0;
+    let handshake = tokio::time::timeout(options.handshake_timeout, tls.handshake(stream, &host))
+        .await
+        .map_err(|_| DownloadError::Tls("the server did not complete TLS in time".into()))?;
+    let mut stream = handshake.map_err(DownloadError::Tls)?;
+
+    let mut request = format!(
+        "GET {origin_form} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
+         Accept: */*\r\nConnection: close\r\n\r\n",
+        user_agent(agent),
+    )
+    .into_bytes();
+    let exchange =
+        |err: std::io::Error| DownloadError::Exchange(format!("the connection broke: {err}"));
+    let sent = stream.write_all(&request).await;
+    zeroize::Zeroize::zeroize(&mut request);
+    sent.map_err(exchange)?;
+    stream.flush().await.map_err(exchange)?;
+
+    let mut head_buf = Vec::with_capacity(2048);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let head_end = loop {
+        if let Some(end) = upstream::find_head_end(&head_buf) {
+            break end;
+        }
+        if head_buf.len() > upstream::MAX_HEAD_BYTES {
+            return Err(DownloadError::Exchange("the answer head is too large".into()));
+        }
+        let n = stream.read(&mut chunk).await.map_err(exchange)?;
+        if n == 0 {
+            return Err(DownloadError::Exchange(
+                "the connection closed without a complete answer".into(),
+            ));
+        }
+        head_buf.extend_from_slice(&chunk[..n]);
+    };
+    let status = upstream::parse_status_line(&head_buf[..head_end])
+        .ok_or_else(|| DownloadError::Exchange("the server sent an invalid status line".into()))?;
+    let head = String::from_utf8_lossy(&head_buf[..head_end]);
+    match status {
+        301 | 302 | 303 | 307 | 308 => {
+            let location = tester::header(&head, "location").map(str::to_string);
+            return Ok(StreamOutcome::Redirect(location));
+        }
+        200 => {}
+        other => return Err(DownloadError::Status(other)),
+    }
+
+    let is_chunked = tester::header(&head, "transfer-encoding")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let content_length = if is_chunked {
+        None
+    } else if let Some(raw) = tester::header(&head, "content-length") {
+        let len = raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DownloadError::Exchange("invalid Content-Length header".into()))?;
+        if len > max_bytes {
+            return Err(DownloadError::Exchange("the answer is too large".into()));
+        }
+        Some(len)
+    } else {
+        None
+    };
+
+    let mut written: u64 = 0;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut emit = |bytes: &[u8]| -> Result<(), DownloadError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let next = written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| DownloadError::Exchange("the answer is too large".into()))?;
+        if next > max_bytes {
+            return Err(DownloadError::Exchange("the answer is too large".into()));
+        }
+        hasher.update(bytes);
+        writer
+            .write_all(bytes)
+            .map_err(|err| DownloadError::Exchange(format!("could not write answer: {err}")))?;
+        written = next;
+        Ok(())
+    };
+
+    let initial = &head_buf[head_end..];
+    if is_chunked {
+        let mut decoder = StreamChunkedDecoder::default();
+        if decoder.push(initial, &mut emit)? {
+            return Ok(StreamOutcome::Done(written, digest_to_hex(hasher.finish())));
+        }
+        loop {
+            let n = stream.read(&mut chunk).await.map_err(exchange)?;
+            if n == 0 {
+                return Err(DownloadError::Exchange(
+                    "the connection closed without a complete answer".into(),
+                ));
+            }
+            if decoder.push(&chunk[..n], &mut emit)? {
+                return Ok(StreamOutcome::Done(written, digest_to_hex(hasher.finish())));
+            }
+        }
+    } else if let Some(expected) = content_length {
+        let mut remaining = expected;
+        let take = (initial.len() as u64).min(remaining) as usize;
+        emit(&initial[..take])?;
+        remaining -= take as u64;
+        while remaining > 0 {
+            let n = stream.read(&mut chunk).await.map_err(exchange)?;
+            if n == 0 {
+                return Err(DownloadError::Exchange(
+                    "the connection closed without a complete answer".into(),
+                ));
+            }
+            let take = (n as u64).min(remaining) as usize;
+            emit(&chunk[..take])?;
+            remaining -= take as u64;
+        }
+        Ok(StreamOutcome::Done(written, digest_to_hex(hasher.finish())))
+    } else {
+        emit(initial)?;
+        loop {
+            let n = stream.read(&mut chunk).await.map_err(exchange)?;
+            if n == 0 {
+                return Ok(StreamOutcome::Done(written, digest_to_hex(hasher.finish())));
+            }
+            emit(&chunk[..n])?;
+        }
+    }
+}
+
 async fn follow(
     address: &url::Url,
     route_for: RouteFor<'_>,
@@ -320,20 +751,7 @@ async fn follow(
     let mut url = address.clone();
     let mut plain = false;
     for _ in 0..=MAX_HOPS {
-        // Every hop is judged on its own: a redirect from a host the pin
-        // allows leads nowhere else without encryption.
-        let host = match (url.scheme(), url.host()) {
-            ("https", Some(host)) => host.to_string(),
-            ("http", Some(url::Host::Domain(host)))
-                if pin.is_some_and(|pin| pin.allows_plain(host)) =>
-            {
-                plain = true;
-                host.to_string()
-            }
-            _ => return Err(DownloadError::NotSecure),
-        };
-        let host = host.trim_matches(['[', ']']).to_string();
-        let route = route_for(&host).map_err(DownloadError::Blocked)?;
+        let route = check_hop_route(&url, route_for, pin, &mut plain)?;
         let fetched = tester::fetch(route.as_deref(), &url, tls, &options, &client)
             .await
             .map_err(from_fetch)?;
@@ -379,11 +797,7 @@ async fn follow(
                 });
             }
             301 | 302 | 303 | 307 | 308 => {
-                url = fetched
-                    .location
-                    .as_deref()
-                    .and_then(|location| url.join(location).ok())
-                    .ok_or(DownloadError::Status(fetched.status))?;
+                url = next_redirect(&url, fetched.location.as_deref(), fetched.status)?;
             }
             status => return Err(DownloadError::Status(status)),
         }
@@ -935,5 +1349,126 @@ mod tests {
             download(&address, &direct, &tls, "T", 1024, SECOND).await,
             Err(DownloadError::Status(204))
         );
+    }
+
+    #[tokio::test]
+    async fn download_to_file_streams_payload_and_cleans_up_on_errors() {
+        let payload = b"streamed installer payload";
+        let expected_hex = digest_to_hex(ring::digest::digest(&ring::digest::SHA256, payload));
+        let (origin, roots) = HttpOrigin::start_tls(
+            OriginBehavior::text("streamed installer payload"),
+            "localhost",
+        )
+        .await;
+        let tls = TlsSettings::with_roots(roots).unwrap();
+        let address =
+            url::Url::parse(&format!("https://localhost:{}/setup.exe", origin.port())).unwrap();
+
+        let temp_path = |label: &str| {
+            std::env::temp_dir().join(format!(
+                "velocity-dl-test-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ))
+        };
+
+        // Valid payload writes exact bytes and returns matching SHA-256 hex.
+        let ok_path = temp_path("ok");
+        let _ = std::fs::remove_file(&ok_path);
+        let (written, digest) =
+            download_to_file(&address, &direct, &tls, "Velocity-Test", 1024, SECOND, &ok_path)
+                .await
+                .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(digest, expected_hex);
+        assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+        std::fs::remove_file(&ok_path).unwrap();
+
+        // max_bytes overflow is rejected and removes the destination file.
+        let big_path = temp_path("overflow");
+        let _ = std::fs::remove_file(&big_path);
+        let err = download_to_file(
+            &address,
+            &direct,
+            &tls,
+            "Velocity-Test",
+            4,
+            SECOND,
+            &big_path,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DownloadError::Exchange(_)));
+        assert!(!big_path.exists());
+
+        // HTTP error status removes the destination file.
+        origin.set_behavior(OriginBehavior {
+            status: 404,
+            ..OriginBehavior::text("missing")
+        });
+        let err_path = temp_path("404");
+        let _ = std::fs::remove_file(&err_path);
+        assert_eq!(
+            download_to_file(&address, &direct, &tls, "T", 1024, SECOND, &err_path).await,
+            Err(DownloadError::Status(404))
+        );
+        assert!(!err_path.exists());
+
+        // Non-HTTPS URL fails closed and removes the destination file.
+        let plain_url =
+            url::Url::parse(&format!("http://localhost:{}/setup.exe", origin.port())).unwrap();
+        let plain_path = temp_path("plain");
+        let _ = std::fs::remove_file(&plain_path);
+        assert_eq!(
+            download_to_file(&plain_url, &direct, &tls, "T", 1024, SECOND, &plain_path).await,
+            Err(DownloadError::NotSecure)
+        );
+        assert!(!plain_path.exists());
+
+        // Existing file is never overwritten.
+        let existing_path = temp_path("existing");
+        std::fs::write(&existing_path, b"keep").unwrap();
+        assert!(matches!(
+            download_to_file(&address, &direct, &tls, "T", 1024, SECOND, &existing_path).await,
+            Err(DownloadError::Exchange(_))
+        ));
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"keep");
+        std::fs::remove_file(&existing_path).unwrap();
+    }
+
+    #[test]
+    fn stream_chunked_decoder_handles_split_chunks_extensions_and_limits() {
+        let mut decoder = StreamChunkedDecoder::default();
+        let mut out = Vec::new();
+        let mut emit = |bytes: &[u8]| -> Result<(), DownloadError> {
+            if out.len() + bytes.len() > 16 {
+                return Err(DownloadError::Exchange("the answer is too large".into()));
+            }
+            out.extend_from_slice(bytes);
+            Ok(())
+        };
+        assert!(!decoder.push(b"5;ext=1", &mut emit).unwrap());
+        assert!(!decoder.push(b"\r\nhel", &mut emit).unwrap());
+        assert!(!decoder.push(b"lo\r", &mut emit).unwrap());
+        assert!(!decoder.push(b"\n6\r\n world\r\n", &mut emit).unwrap());
+        assert!(decoder.push(b"0\r\n\r\n", &mut emit).unwrap());
+
+        let mut bad = StreamChunkedDecoder::default();
+        assert!(bad.push(b"zz\r\n", &mut emit).is_err());
+        assert_eq!(out, b"hello world");
+
+        let mut capped = StreamChunkedDecoder::default();
+        let mut tiny = Vec::new();
+        let mut tiny_emit = |bytes: &[u8]| -> Result<(), DownloadError> {
+            if tiny.len() + bytes.len() > 3 {
+                return Err(DownloadError::Exchange("the answer is too large".into()));
+            }
+            tiny.extend_from_slice(bytes);
+            Ok(())
+        };
+        assert!(matches!(
+            capped.push(b"5\r\nhello\r\n0\r\n\r\n", &mut tiny_emit),
+            Err(DownloadError::Exchange(_))
+        ));
     }
 }

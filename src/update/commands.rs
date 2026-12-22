@@ -4,10 +4,7 @@ use std::{sync::atomic::AtomicBool, time::Instant};
 
 use serde_json::{json, Value};
 
-use super::{
-    install::{launch_error, Request},
-    UpdateError, UpdateStatus,
-};
+use super::{install::Request, UpdateError, UpdateStatus};
 use crate::{
     app::shell::{state::Responder, Core, UserEvent},
     browser::{handlers::Handled, window::BrowserWindow},
@@ -195,8 +192,20 @@ fn fallback(events: &tao::event_loop::EventLoopProxy<UserEvent>, responder: Requ
     })));
 }
 
-/// Fetches the installer of the latest release, checks it against the
-/// published checksum, runs it, and quits so it can replace the files.
+fn temp_installer_path(name: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "velocity-update-{}-{}-{}",
+        std::process::id(),
+        seq,
+        installer_filename(name)
+    ))
+}
+
+/// Streams the installer of the latest release directly to an exclusive temp
+/// file, checks it against the published checksum, runs it, and quits so it
+/// can replace the files.
 fn install_with_installer(core: &mut Core, responder: Request) {
     let deadline = responder.deadline;
     if Instant::now() >= deadline {
@@ -205,55 +214,42 @@ fn install_with_installer(core: &mut Core, responder: Request) {
             UpdateError::Timeout,
         )));
     }
+    let dest = temp_installer_path("installer.exe");
     let events = core.events.clone();
     core.proxy
-        .fetch_update(deadline, move |result| match result {
-            Ok((name, bytes)) => {
-                // Stream to disk off both the UI loop and the async runtime.
-                // NOTE (Batch 5): once `proxy::download` supports streaming to
-                // a file/writer, avoid buffering up to 400 MB in `bytes` first.
-                let stage = move || {
-                    if Instant::now() >= deadline {
-                        return responder.send(Err(error(
-                            UpdateError::Timeout.code(),
-                            UpdateError::Timeout,
-                        )));
-                    }
-                    let staged = stage_installer(&name, &bytes);
-                    drop(bytes);
-                    let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-                        let staged = match staged {
-                            Ok(staged) => staged,
-                            Err(err) => {
-                                responder.send(Err(launch_error(err)));
-                                return;
-                            }
-                        };
-                        if !app.core.downloads_live.is_empty() {
-                            drop(staged);
-                            responder.send(Err(error(
-                                "downloads_active",
-                                "finish active downloads before installing an update",
-                            )));
-                            return;
-                        }
-                        if responder.launch(
-                            || launch_staged_installer(staged),
-                            json!({"launched": true}),
-                        ) {
-                            app.core.queue(crate::app::shell::state::AppAction::Quit);
-                        }
-                    })));
-                };
-                if std::thread::Builder::new()
-                    .name("velocity-update-stage".into())
-                    .spawn(stage)
-                    .is_err()
-                {
-                    tracing::warn!("could not spawn update staging thread");
+        .fetch_update_to_file(dest.clone(), deadline, move |result| {
+            let staged = match result {
+                Ok((_name, _written)) => StagedInstaller::new(dest),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&dest);
+                    responder.send(Err(error(err.code(), err)));
+                    return;
                 }
-            }
-            Err(err) => responder.send(Err(error(err.code(), err))),
+            };
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                if Instant::now() >= deadline {
+                    drop(staged);
+                    responder.send(Err(error(
+                        UpdateError::Timeout.code(),
+                        UpdateError::Timeout,
+                    )));
+                    return;
+                }
+                if !app.core.downloads_live.is_empty() {
+                    drop(staged);
+                    responder.send(Err(error(
+                        "downloads_active",
+                        "finish active downloads before installing an update",
+                    )));
+                    return;
+                }
+                if responder.launch(
+                    || launch_staged_installer(staged),
+                    json!({"launched": true}),
+                ) {
+                    app.core.queue(crate::app::shell::state::AppAction::Quit);
+                }
+            })));
         });
 }
 
@@ -388,6 +384,7 @@ impl Drop for StagedInstaller {
 /// Streams the already-verified installer bytes to a unique temporary file off
 /// the UI thread, re-verifying SHA-256 on the written stream and removing any
 /// partial file if writing fails.
+#[cfg_attr(not(test), allow(dead_code))]
 fn stage_installer(name: &str, bytes: &[u8]) -> std::io::Result<StagedInstaller> {
     // This process's id makes the path unpredictable: by the time it
     // exists, nothing could have pre-created or been watching it in
@@ -433,6 +430,7 @@ fn write_exclusively(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
 /// Creates `path` fresh (failing if anything is already there) and streams
 /// `reader` to it in 64 KiB chunks while hashing SHA-256. Any write/flush/sync
 /// error drops the file handle first and removes the partial file.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_exclusively_from_reader<R: std::io::Read>(
     path: &std::path::Path,
     reader: &mut R,
@@ -468,6 +466,7 @@ fn write_exclusively_from_reader<R: std::io::Read>(
 }
 
 #[cfg(windows)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn open_exclusive_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -478,6 +477,7 @@ fn open_exclusive_new(path: &std::path::Path) -> std::io::Result<std::fs::File> 
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn open_exclusive_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)

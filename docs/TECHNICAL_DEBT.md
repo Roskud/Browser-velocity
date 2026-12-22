@@ -134,12 +134,23 @@
     префикса `browser_download_url`.
   - `installer/velocity.nsi`: рекурсивная очистка `*.velocity-old` до глубины 3
     (с пропуском reparse points) при удалении, в пару к `src/update/delta.rs`.
-  - Стабильность, CEF, прокси и интерфейс (партии 1–2): журнал отката
-    дельта-обновлений, резервные копии и карантин БД, исправление
-    `guard_cef_gateway_dns`, `webrtc_guard.js`, `rutube.js`/`youtube.js`,
-    ограничение IPC в рендерере, маппинг разрешений CEF 158, фиксы прокси/VPN
-    и плавности интерфейса. Подтверждение полной Windows/CEF-сборки,
-    `cargo test` и `node --test tools/report-relay/worker.test.mjs` — в CI.
+  - Стабильность, CEF, прокси и интерфейс (партии 1–4): журнал отката
+    дельта-обновлений и синхронный `delta::recover_interrupted()` при запуске,
+    резервные копии и карантин БД с уведомлением `infobar.db_recovered`,
+    выделенный рабочий поток `velocity-data-gc` для удаления папок данных,
+    хелпер проверки отсоединяемой подписи Ed25519 `verify_release_signature`
+    (ожидает настройки ключа в CI), очистка зависших коллбэков
+    `evals`/`devtools` (`drain_stale_callbacks`), откат при ошибке `SetSites`
+    во время установки расширения, `TitleWriteDebouncer` для частых смен
+    заголовка вкладки, `ProxyService::on_network_change()` для сброса
+    простаивающих QUIC-сессий Hysteria 2 и перепроверки активных прокси,
+    исправление `guard_cef_gateway_dns`, `webrtc_guard.js`,
+    `rutube.js`/`youtube.js`, ограничение IPC в рендерере, маппинг разрешений
+    CEF 158, подсказки переполнения меню (`windows_more`/`proxies_more`),
+    `aria-activedescendant` и обратная связь при копировании заметок.
+  - Остаётся открытым: полная проверка ветки `swarm/v0.4.7` в Windows CEF 158
+    CI (`cef-engine`, `makensis`, `cargo test`, `node --test tools/report-relay/worker.test.mjs`),
+    так как локально отсутствуют `node` и предзагруженный CEF runtime.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что
