@@ -13,7 +13,7 @@ import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText, countryRows } from "../lib/route.js";
 import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
-import { profileName, profileInitial } from "../lib/profile.js";
+import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 import { evaluate, convert, formatNumber } from "../lib/smart.js";
 
 /** `text` cut to `limit` characters, with an ellipsis when cut. */
@@ -2040,7 +2040,7 @@ const views = {
             close();
           },
         },
-        h("span.avatar", { style: { background: profile.color }, text: profileInitial(profile) }),
+        h("span.avatar", { style: { background: profile.color, "--avatar-fg": profileContrastColor(profile.color) }, text: profileInitial(profile) }),
         h("span.name", { text: profileName(profile) }),
         profile.id === currentId ? h("span.meta", { text: t("profile.current") }) : null
       )

@@ -467,15 +467,12 @@ impl BrowserWindow {
             fixed
         };
 
-        // Show the (graphite) window before the WebViews exist so the user
-        // sees something immediately. `VELOCITY_STARTUP_HIDDEN` keeps it
-        // hidden until the views exist (a diagnostic switch).
+        // Defer showing the host window until the toolbar WebView exists so
+        // the window does not paint before `chrome_view_created` (which also
+        // avoids early compositor layout stalls on cold CI runners).
+        // `VELOCITY_STARTUP_HIDDEN` keeps it hidden until the first tab exists.
         let show_late = std::env::var_os("VELOCITY_STARTUP_HIDDEN").is_some();
         let awaiting_move = matches!(&options.tabs, InitialTabs::AwaitingMove);
-        if !show_late && !awaiting_move {
-            window.set_visible(true);
-            core.metrics.mark("window_visible");
-        }
 
         let chrome_height = CHROME_BASE_HEIGHT
             + if core.settings.show_bookmarks_bar {
@@ -504,6 +501,10 @@ impl BrowserWindow {
         core.metrics
             .record_webview_creation(started.elapsed().as_secs_f64() * 1000.0);
         core.metrics.mark("chrome_view_created");
+        if !show_late && !awaiting_move {
+            window.set_visible(true);
+            core.metrics.mark("window_visible");
+        }
         crate::app::shell::watchdog::stage("create_first_tab");
 
         let mut this = BrowserWindow {

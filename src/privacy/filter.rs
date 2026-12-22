@@ -186,7 +186,7 @@ pub const BUILTIN_NET_RULES: &[&str] = &[
     "||youtube.com/pcs/activeview^",
     "||youtube.com/get_video_info?*&adformat=",
     "||youtube.com/api/stats/qoe?*adformat=",
-    "||youtube.com/generate_204?*ad",
+    "||youtube.com/generate_204?*adformat=",
     "||youtube.com/youtubei/v1/log_event",
     "||googlevideo.com/initplayback?*&oad=",
     // Rutube: first-party ad/SSP/telemetry endpoints and AdFox video ads.
@@ -660,6 +660,12 @@ mod tests {
         assert!(blocks("https://www.youtube.com/pagead/adview?ai=1"));
         assert!(blocks("https://www.youtube.com/api/stats/ads?ver=2"));
         assert!(blocks("https://www.youtube.com/get_midroll_info?ei=1"));
+        assert!(blocks(
+            "https://www.youtube.com/generate_204?v=1&adformat=2_15_1"
+        ));
+        assert!(!blocks("https://www.youtube.com/generate_204?reload=1"));
+        assert!(!blocks("https://www.youtube.com/generate_204?read=1"));
+        assert!(!blocks("https://www.youtube.com/generate_204?header=1"));
         assert!(!blocks("https://www.youtube.com/youtubei/v1/player?key=1"));
         assert!(!blocks(
             "https://rr3---sn-a.googlevideo.com/videoplayback?id=1"

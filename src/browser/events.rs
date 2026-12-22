@@ -141,6 +141,12 @@ impl<W: Copy + Eq> AbortQueue<W> {
 thread_local! {
     static ABORT_QUEUE: std::cell::RefCell<AbortQueue<tao::window::WindowId>> =
         const { std::cell::RefCell::new(AbortQueue::new()) };
+    static EXTERNAL_PROMPT_LIMITER: std::cell::RefCell<crate::security::url_policy::ExternalPromptLimiter> =
+        std::cell::RefCell::new(crate::security::url_policy::ExternalPromptLimiter::default());
+}
+
+fn allow_external_prompt(origin: &str, user_initiated: bool) -> bool {
+    EXTERNAL_PROMPT_LIMITER.with(|limiter| limiter.borrow_mut().allow(origin, user_initiated))
 }
 
 fn schedule_abort_check(window: tao::window::WindowId, tab: TabId, due: Instant) {
@@ -853,8 +859,8 @@ impl BrowserWindow {
                 origin,
                 scheme,
                 app_name,
-                ..
-            } => self.on_external_protocol(core, id, &url, &origin, &scheme, &app_name),
+                user_initiated,
+            } => self.on_external_protocol(core, id, &url, &origin, &scheme, &app_name, user_initiated),
             ViewEvent::ContextMenu {
                 request,
                 x,
@@ -1689,6 +1695,7 @@ impl BrowserWindow {
     /// custom URI scheme. The engine's launch is already cancelled: the
     /// application is started here, once the user agrees (or has agreed for
     /// the site before).
+    #[allow(clippy::too_many_arguments)]
     fn on_external_protocol(
         &mut self,
         core: &mut Core,
@@ -1697,6 +1704,7 @@ impl BrowserWindow {
         origin: &str,
         scheme: &str,
         app_name: &str,
+        user_initiated: bool,
     ) {
         let meta = self.nav.entry(id).or_default();
         meta.external_uri_at = Some(Instant::now());
@@ -1715,6 +1723,16 @@ impl BrowserWindow {
                 self.launch_external(core, url, app_name);
                 return;
             }
+        }
+        let limiter_key = if site.is_empty() { scheme } else { site.as_str() };
+        if !allow_external_prompt(limiter_key, user_initiated) {
+            tracing::debug!(
+                origin = %site,
+                scheme,
+                user_initiated,
+                "external protocol prompt rate-limited"
+            );
+            return;
         }
         if self.infobars.ask_external(id, &site, scheme, app_name, url) {
             self.mark_dirty();
@@ -3326,5 +3344,12 @@ mod tests {
         assert!(queue.take_due(t0 + Duration::from_millis(400)).is_empty());
         assert_eq!(queue.take_due(t0 + Duration::from_millis(600)), vec![(1, 10)]);
         assert_eq!(queue.next_deadline(), None);
+    }
+
+    #[test]
+    fn external_prompt_limiter_blocks_repeated_non_gesture_prompts() {
+        let origin = "https://flood-test.example";
+        assert!(allow_external_prompt(origin, false));
+        assert!(!allow_external_prompt(origin, false));
     }
 }

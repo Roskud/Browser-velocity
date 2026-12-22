@@ -10,7 +10,7 @@ import { h, icon, mount, $, favicon } from "../lib/dom.js";
 import { t, localize, lang } from "../lib/i18n.js";
 import { applyUi, shownTheme, onThemeChange } from "../lib/appearance.js";
 import { routeName } from "../lib/route.js";
-import { profileName, profileInitial } from "../lib/profile.js";
+import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 
 const root = document.documentElement;
 const els = {
@@ -336,19 +336,6 @@ function captureCloseLayout() {
   closeMoves.clear();
   if (els.tabsLeft.classList.contains("hidden")) strip.classList.add("close-glide");
   return { origin, rects };
-}
-
-function contrastTextForHex(color) {
-  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || "").trim());
-  if (!m) return null;
-  let hex = m[1];
-  if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
-  const lum = [0, 2, 4]
-    .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
-    .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
-  const L = 0.2126 * lum[0] + 0.7152 * lum[1] + 0.0722 * lum[2];
-  // Compare contrast against #ffffff (L=1) vs #151515 (L=0.0075).
-  return (1.05 / (L + 0.05)) >= ((L + 0.05) / 0.0575) ? "#ffffff" : "#151515";
 }
 
 function animateCloseLayout({ rects }) {
@@ -997,9 +984,7 @@ function renderToolbar() {
   els.profile.title = `${t("chrome.profile")}: ${profileName(profile)}`;
   if (profile.color) {
     els.profile.style.background = profile.color;
-    const fg = contrastTextForHex(profile.color);
-    if (fg) els.profile.style.color = fg;
-    else els.profile.style.removeProperty("color");
+    els.profile.style.color = profileContrastColor(profile.color);
   } else {
     els.profile.style.removeProperty("color");
   }

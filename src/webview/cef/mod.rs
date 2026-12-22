@@ -464,9 +464,9 @@ fn hide_secondary_window(browser: &Browser) {
 /// A hidden window of an extension's that has shown nothing after a while
 /// (left on `about:blank`) is closed: kept, Chrome would show its own
 /// panels for it (downloads), over everything and with no window to go
-/// with them.
+/// with them. Give slow async extension popups a few seconds before closing.
 fn close_if_still_blank(id: i32) {
-    on_main_thread_after(Duration::from_secs(1), move || {
+    on_main_thread_after(Duration::from_secs(5), move || {
         let browser = SECONDARY_BROWSERS.with_borrow(|browsers| browsers.get(&id).cloned());
         let Some(browser) = browser else {
             return;

@@ -485,6 +485,7 @@ export default {
   "infobar.gpu_unstable": "The web engine's graphics process restarted several times. If pages show black areas or flicker, turn hardware acceleration off.",
   "infobar.gpu_unstable_settings": "Settings",
   "infobar.engine_restarted": "The web engine stopped unexpectedly and was started again. Your tabs are kept; the open page was loaded again.",
+  "infobar.db_recovered": "The profile database was corrupted and could not be opened. The damaged copy was backed up and a fresh database was created.",
   "infobar.engine_unstable": "The web engine stopped unexpectedly several times in a row. Pages are no longer reloaded automatically — restart Velocity. If this keeps happening, try turning hardware acceleration off.",
   "infobar.translating": "Translating the page…",
   "infobar.translated": "This page was translated by Google Translate.",

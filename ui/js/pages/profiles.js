@@ -3,7 +3,7 @@ import { call } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { initPage, dialog, notice, showError, toast } from "../lib/page.js";
-import { profileName, profileInitial } from "../lib/profile.js";
+import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 
 await initPage("page.profiles");
 
@@ -53,7 +53,7 @@ function card(profile) {
   return h(
     "div.profile-card",
     { class: isCurrent ? "current" : "" },
-    h("div.avatar", { style: { background: profile.color }, text: profileInitial(profile).toUpperCase() }),
+    h("div.avatar", { style: { background: profile.color, color: profileContrastColor(profile.color) }, text: profileInitial(profile).toUpperCase() }),
     h(
       "div.grow",
       // A long name is cut short; the whole of it shows on hover.
