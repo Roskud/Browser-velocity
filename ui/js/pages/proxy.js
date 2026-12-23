@@ -561,19 +561,23 @@ function proxyRow(proxy) {
       isSelected
         ? h("span.icon-btn-space")
         : h("button.icon-btn.use", { title: t("pm.use_hint"), attrs: { "aria-label": t("pm.use") }, onclick: () => activate(proxy) }, icon("plug")),
-      h("button.icon-btn", { title: t("pm.test"), onclick: () => test([proxy.id]) }, icon("activity")),
+      h("button.icon-btn", { title: t("pm.test"), attrs: { "aria-label": t("pm.test") }, onclick: () => test([proxy.id]) }, icon("activity")),
       h(
         "button.icon-btn.power",
         {
           class: off ? "" : "on",
           title: t(off ? "pm.enable" : "pm.disable"),
-          attrs: { "aria-pressed": String(!off), "data-action": off ? "proxy-enable" : "proxy-disable" },
+          attrs: {
+            "aria-label": t(off ? "pm.enable" : "pm.disable"),
+            "aria-pressed": String(!off),
+            "data-action": off ? "proxy-enable" : "proxy-disable",
+          },
           onclick: () => setEnabled([proxy.id], off),
         },
         icon("power")
       ),
-      h("button.icon-btn", { title: t("common.edit"), onclick: () => editProxy(proxy) }, icon("edit")),
-      h("button.icon-btn", { title: t("common.delete"), onclick: () => removeProxies([proxy.id]) }, icon("trash"))
+      h("button.icon-btn", { title: t("common.edit"), attrs: { "aria-label": t("common.edit") }, onclick: () => editProxy(proxy) }, icon("edit")),
+      h("button.icon-btn", { title: t("common.delete"), attrs: { "aria-label": t("common.delete") }, onclick: () => removeProxies([proxy.id]) }, icon("trash"))
     )
   );
   // The same actions on a right-click on the row (fields, links and
@@ -1035,7 +1039,7 @@ function batchPanel() {
       "div.pm-batch-head",
       h("strong", { text: finished ? t("pm.batch.done") : t("pm.batch.progress", { done, total }) }),
       finished
-        ? h("button.icon-btn", { title: t("common.close"), attrs: { "data-action": "batch-close" }, onclick: () => { batch = null; render(); } }, icon("close"))
+        ? h("button.icon-btn", { title: t("common.close"), attrs: { "aria-label": t("common.close"), "data-action": "batch-close" }, onclick: () => { batch = null; render(); } }, icon("close"))
         : null
     ),
     h("div.bar", h("span", { style: { transform: `scaleX(${total ? done / total : 0})` } })),
@@ -2583,20 +2587,21 @@ function ruleRow(rule, index, count) {
       "div.row-actions.always",
       h(
         "button.icon-btn",
-        { title: t("pm.rule.up"), disabled: index === 0, onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index - 1 }) },
+        { title: t("pm.rule.up"), attrs: { "aria-label": t("pm.rule.up") }, disabled: index === 0, onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index - 1 }) },
         icon("back", "rot90")
       ),
       h(
         "button.icon-btn",
         {
           title: t("pm.rule.down"),
+          attrs: { "aria-label": t("pm.rule.down") },
           disabled: index === count - 1,
           onclick: () => mutate("proxy.rule_move", { id: rule.id, index: index + 1 }),
         },
         icon("forward", "rot90")
       ),
-      h("button.icon-btn", { title: t("common.edit"), onclick: () => editRule(rule) }, icon("edit")),
-      h("button.icon-btn", { title: t("common.delete"), onclick: () => removeRule(rule) }, icon("trash"))
+      h("button.icon-btn", { title: t("common.edit"), attrs: { "aria-label": t("common.edit") }, onclick: () => editRule(rule) }, icon("edit")),
+      h("button.icon-btn", { title: t("common.delete"), attrs: { "aria-label": t("common.delete") }, onclick: () => removeRule(rule) }, icon("trash"))
     )
   );
   return withContextMenu(item, () => [

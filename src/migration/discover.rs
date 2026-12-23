@@ -505,6 +505,26 @@ fn modified_secs(file: &Path) -> Option<f64> {
     )
 }
 
+/// Resolves a Firefox `profiles.ini` entry relative to `base`, rejecting
+/// parent traversal (`..`) and drive-rooted components (e.g. `C:\...`) when
+/// `IsRelative=1`.
+fn resolve_firefox_profile_dir(base: &Path, path: &str, relative: bool) -> Option<PathBuf> {
+    if !relative {
+        return Some(PathBuf::from(path));
+    }
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|part| *part == ".." || part.contains(':')) {
+        return None;
+    }
+    let joined = parts
+        .into_iter()
+        .fold(base.to_path_buf(), |dir, part| dir.join(part));
+    joined.starts_with(base).then_some(joined)
+}
+
 /// The profiles of a Firefox data directory (the one with `profiles.ini`).
 fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
     let mut profiles: Vec<Source> = Vec::new();
@@ -559,20 +579,8 @@ fn firefox_profiles(known: &Known, base: &Path) -> Vec<Source> {
     // out to be a UNC share), the same way an unpacked extension's own
     // files are confined.
     for listed in read_profiles_ini(base) {
-        let dir = if listed.relative {
-            let parts: Vec<&str> = listed
-                .path
-                .split(['/', '\\'])
-                .filter(|part| !part.is_empty())
-                .collect();
-            if parts.contains(&"..") {
-                continue;
-            }
-            parts
-                .into_iter()
-                .fold(base.to_path_buf(), |dir, part| dir.join(part))
-        } else {
-            PathBuf::from(&listed.path)
+        let Some(dir) = resolve_firefox_profile_dir(base, &listed.path, listed.relative) else {
+            continue;
         };
         if dir.is_absolute() && stays_on_this_computer(&dir).is_ok() {
             add(dir, Some(clean_label(&listed.name)));
@@ -651,7 +659,7 @@ fn chromium_session(dir: &Path) -> Option<PathBuf> {
     }
     let entries = fs::read_dir(&sessions).ok()?;
     let mut best: Option<(Option<std::time::SystemTime>, String, PathBuf)> = None;
-    for entry in entries.flatten() {
+    for entry in entries.take(4 * MAX_DIR_ENTRIES).flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("Session_") {
             continue;
@@ -673,4 +681,30 @@ fn chromium_session(dir: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, _, path)| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_profiles_ini_cannot_escape_base_via_drive_or_dotdot() {
+        let base = if cfg!(windows) {
+            Path::new(r"C:\Users\me\AppData\Roaming\Mozilla\Firefox")
+        } else {
+            Path::new("/home/me/.mozilla/firefox")
+        };
+        assert!(resolve_firefox_profile_dir(base, "../outside", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, "Profiles/../../outside", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, r"C:\Windows\Temp", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, "D:other", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, "", true).is_none());
+
+        let ok = resolve_firefox_profile_dir(base, "Profiles/abc.default-release", true).unwrap();
+        assert!(ok.starts_with(base));
+        assert!(ok.ends_with("abc.default-release"));
+
+        let abs = resolve_firefox_profile_dir(base, r"C:\Custom\Profile", false).unwrap();
+        assert_eq!(abs, PathBuf::from(r"C:\Custom\Profile"));
+    }
 }

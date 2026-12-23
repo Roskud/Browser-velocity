@@ -77,10 +77,10 @@ function card(profile) {
               }
             },
           }),
-      h("button.icon-btn", { title: t("common.edit"), onclick: () => editProfile(profile) }, icon("edit")),
+      h("button.icon-btn", { title: t("common.edit"), attrs: { "aria-label": t("common.edit") }, onclick: () => editProfile(profile) }, icon("edit")),
       isCurrent || profile.running
         ? null
-        : h("button.icon-btn", { title: t("common.delete"), onclick: () => deleteProfile(profile) }, icon("trash"))
+        : h("button.icon-btn", { title: t("common.delete"), attrs: { "aria-label": t("common.delete") }, onclick: () => deleteProfile(profile) }, icon("trash"))
     )
   );
 }

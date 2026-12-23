@@ -177,7 +177,7 @@ pub fn read_limited(text: &str, allow_insecure: bool) -> KeysRead {
     let decoded;
     let text = match super::subformat::links(text) {
         Some(list) => {
-            decoded = list;
+            decoded = zeroize::Zeroizing::new(list);
             decoded.as_str()
         }
         None if text.contains("://") => text.trim(),

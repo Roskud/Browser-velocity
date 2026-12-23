@@ -254,9 +254,11 @@ pub fn handle(
                 .name("velocity-import-close".into())
                 .spawn(move || {
                     let closed = crate::app::shell::platform::close_file_holders(&files);
-                    // A browser that has just ended may take a moment to let
-                    // go of its files.
-                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    // Only wait when at least one holder was actually closed so
+                    // error/no-op cases return immediately.
+                    if matches!(&closed, Ok(apps) if !apps.is_empty()) {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                    }
                     responder.send(match closed {
                         Ok(apps) => Ok(json!({ "closed": apps })),
                         Err(err) => {

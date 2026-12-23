@@ -102,8 +102,10 @@ impl Args {
                 "--restart-of" => {
                     out.restart_of = Some(
                         value(&mut iter)?
-                            .parse()
-                            .map_err(|_| ArgsError::InvalidValue(key.clone()))?,
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|&pid| pid != 0)
+                            .ok_or_else(|| ArgsError::InvalidValue(key.clone()))?,
                     )
                 }
                 "--apply-update" => out.apply_update = true,
@@ -175,6 +177,10 @@ mod tests {
         );
         assert_eq!(
             Args::parse(["--restart-of", "abc"]),
+            Err(ArgsError::InvalidValue("--restart-of".into()))
+        );
+        assert_eq!(
+            Args::parse(["--restart-of", "0"]),
             Err(ArgsError::InvalidValue("--restart-of".into()))
         );
     }

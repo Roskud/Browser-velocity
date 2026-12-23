@@ -28,6 +28,13 @@ fn unavailable(why: &str) -> EngineReport {
     }
 }
 
+/// Whether a completed engine report should update persistent sync state,
+/// extension bridges, and surfaced problems (late or unavailable reports must
+/// not overwrite newer state or clear existing refusals).
+fn should_apply_report(report: &EngineReport) -> bool {
+    report.unavailable.is_none() && !report.late
+}
+
 /// Disables every entry of `wanted` while `held` - "never silently fall
 /// back to running extensions while a mandatory proxy's route is paused."
 /// The engine still keeps them (see `plan_extensions`'s own doc comment);
@@ -230,9 +237,10 @@ impl App {
         for (id, why) in &report.refused {
             tracing::warn!(context, id, why, "the engine did not take an extension");
         }
-        // A late answer is not written down: a later plan may have been told
-        // and have answered since.
-        if report.unavailable.is_none() && !report.late {
+        // A late or unavailable answer is not applied: a later plan may have
+        // been told and answered since, and an empty unavailable report must
+        // not clear previously reported refusals.
+        if should_apply_report(report) {
             if let Some(engine) = self.core.contexts.get(context) {
                 let previous = store::read_synced(&engine.data_dir);
                 store::write_synced(
@@ -240,31 +248,30 @@ impl App {
                     &store::synced_after(&previous, &report.given_before, given, report),
                 );
             }
-        }
-        if !report.late
-            && report.unavailable.is_none()
-            && self
+            if self
                 .core
                 .contexts
                 .get(context)
                 .is_some_and(|engine| engine.extensions)
-        {
-            // What runs there now: the extensions among these that open
-            // windows of their own get their bridge pages.
-            self.extension_bridges_wanted(context, &report.present);
-            // What the engine was told to do sets every extension's APIs
-            // again in its pages: Velocity's go back in their place.
-            self.extension_windows.apis_may_have_been_reset(context);
-        }
-        if context == DEFAULT_CONTEXT {
-            let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();
-            problems.extend(store::files_missing_problems(
-                &self.core.extensions_installed,
-                &self.core.extensions_wanted,
-            ));
-            if problems != self.core.extension_problems {
-                self.core.extension_problems = problems;
-                self.extensions_changed();
+            {
+                // What runs there now: the extensions among these that open
+                // windows of their own get their bridge pages.
+                self.extension_bridges_wanted(context, &report.present);
+                // What the engine was told to do sets every extension's APIs
+                // again in its pages: Velocity's go back in their place.
+                self.extension_windows.apis_may_have_been_reset(context);
+            }
+            if context == DEFAULT_CONTEXT {
+                let mut problems: HashMap<String, String> =
+                    report.refused.iter().cloned().collect();
+                problems.extend(store::files_missing_problems(
+                    &self.core.extensions_installed,
+                    &self.core.extensions_wanted,
+                ));
+                if problems != self.core.extension_problems {
+                    self.core.extension_problems = problems;
+                    self.extensions_changed();
+                }
             }
         }
         // A plan left while the engine was busy with this one has its turn.
@@ -298,5 +305,20 @@ mod tests {
         apply_held(&mut list, true);
         assert!(!list[0].enabled, "held must disable an extension too");
         assert!(!list[1].enabled);
+    }
+
+    #[test]
+    fn late_or_unavailable_reports_are_not_applied() {
+        assert!(should_apply_report(&EngineReport::default()));
+        assert!(!should_apply_report(&EngineReport {
+            late: true,
+            ..Default::default()
+        }));
+        assert!(!should_apply_report(&unavailable("engine busy")));
+        assert!(!should_apply_report(&EngineReport {
+            late: true,
+            unavailable: Some("engine busy".into()),
+            ..Default::default()
+        }));
     }
 }

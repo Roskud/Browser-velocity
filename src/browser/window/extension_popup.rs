@@ -471,15 +471,16 @@ impl Sizing {
             height.clamp(MIN_SIZE, largest.1),
         );
         let changed = (size.0 - self.size.0).abs() > 1.0 || (size.1 - self.size.1).abs() > 1.0;
-        self.size = size;
         if self.shown.is_some() {
             self.next_measure = Some(now + REMEASURE);
             return if changed {
+                self.size = size;
                 Measured::Resize(self.bounds(window))
             } else {
                 Measured::Nothing
             };
         }
+        self.size = size;
         if !self.sized {
             // The height was read at the largest width: it is read again at
             // the width the window has now - still at the least height.
@@ -739,7 +740,8 @@ impl BrowserWindow {
         // tab's view (`remove_view`) - instead of destroying it, and the
         // transfer with it, the moment anything else takes the focus.
         if open.view.has_active_downloads() {
-            self.detached_extension_popup = Some(open.view);
+            self.detached_extension_popups
+                .insert(open.view.id, open.view);
         } else {
             drop(open);
         }
@@ -790,15 +792,11 @@ impl BrowserWindow {
 
     /// The extension window's view with this id - open, or kept only to
     /// finish a download its page started after being closed (see
-    /// `close_extension_popup`, `detached_extension_popup`).
+    /// `close_extension_popup`, `detached_extension_popups`).
     pub fn extension_popup_view_by_id(&self, view: ViewId) -> Option<&ExtensionPopupView> {
         self.extension_popup_view()
             .filter(|popup| popup.id == view)
-            .or_else(|| {
-                self.detached_extension_popup
-                    .as_ref()
-                    .filter(|popup| popup.id == view)
-            })
+            .or_else(|| self.detached_extension_popups.get(&view))
     }
 
     /// The rectangle the extension's window was last given, and the button
@@ -1498,5 +1496,38 @@ mod tests {
         assert!(!dialog_open_is_active(Some(
             DIALOG_OPEN_MAX + Duration::from_secs(1)
         )));
+    }
+
+    #[test]
+    fn subpixel_changes_when_shown_do_not_drift_tracked_size() {
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let first = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(first, "[300, 200]", WINDOW, now),
+            Measured::MeasureAgain(_)
+        ));
+        let second = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(second, "[300, 200]", WINDOW, now),
+            Measured::Reveal(_)
+        ));
+        sizing.revealed(now);
+
+        // Two consecutive 0.6 px nudges must accumulate against the actual
+        // rendered size (200.0), not silently drift without resizing.
+        let third = sizing.ask(now);
+        assert_eq!(
+            sizing.answered(third, "[300, 200.6]", WINDOW, now),
+            Measured::Nothing
+        );
+        assert_eq!(sizing.size, (300.0, 200.0));
+
+        let fourth = sizing.ask(now);
+        assert!(matches!(
+            sizing.answered(fourth, "[300, 201.2]", WINDOW, now),
+            Measured::Resize(bounds) if (bounds.height - 201.2).abs() < 0.01
+        ));
+        assert_eq!(sizing.size, (300.0, 201.2));
     }
 }

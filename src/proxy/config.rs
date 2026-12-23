@@ -146,7 +146,12 @@ pub type CountryKey = (i64, String, i64);
 /// Parses a "HH:MM" schedule entry into minutes after local midnight.
 pub fn parse_schedule_time(value: &str) -> Option<u32> {
     let (h, m) = value.trim().split_once(':')?;
-    if h.is_empty() || m.len() != 2 || h.len() > 2 {
+    if h.is_empty()
+        || m.len() != 2
+        || h.len() > 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let h: u32 = h.parse().ok()?;
@@ -168,6 +173,8 @@ mod tests {
         assert_eq!(parse_schedule_time("12"), None);
         assert_eq!(parse_schedule_time("ab:cd"), None);
         assert_eq!(parse_schedule_time("12:5"), None);
+        assert_eq!(parse_schedule_time("+9:05"), None);
+        assert_eq!(parse_schedule_time("9:+5"), None);
     }
 
     #[test]

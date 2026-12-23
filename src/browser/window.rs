@@ -277,10 +277,11 @@ pub struct BrowserWindow {
     /// clicked, and when: a click on its own button right after does not
     /// open it again.
     extension_popup_closed: Option<(String, Instant)>,
-    /// A closed extension window whose own page started a download (its
-    /// "Export", say) - kept only until that finishes, exactly like a
-    /// closed tab's view (see `detached`).
-    pub(super) detached_extension_popup: Option<ExtensionPopupView>,
+    /// Closed extension windows whose own pages started downloads (an
+    /// "Export", say) - kept only until those finish, exactly like closed
+    /// tabs' views (see `detached`). Keyed by `ViewId` so a second closing
+    /// popup does not overwrite and abort an earlier popup's download.
+    pub(super) detached_extension_popups: HashMap<ViewId, ExtensionPopupView>,
     /// The browser's own actions offered by the page menu that is open, and
     /// the request and tab they belong to.
     pub(super) page_menu: Option<PageMenuState>,
@@ -527,7 +528,7 @@ impl BrowserWindow {
             extension_popup: None,
             extension_popup_last_close: None,
             extension_popup_closed: None,
-            detached_extension_popup: None,
+            detached_extension_popups: HashMap::new(),
             page_menu: None,
             strip: TabStrip::new(),
             views: HashMap::new(),
@@ -655,7 +656,7 @@ impl BrowserWindow {
         } else if let Some(tab) = self.view_tabs.get(&view) {
             Some(ViewRole::Tab(*tab))
         } else if self.detached.contains_key(&view)
-            || self.detached_extension_popup.as_ref().map(|v| v.id) == Some(view)
+            || self.detached_extension_popups.contains_key(&view)
         {
             Some(ViewRole::Detached)
         } else if self.extension_popup_view().map(|popup| popup.id) == Some(view) {
@@ -2586,7 +2587,7 @@ impl BrowserWindow {
         menu: super::context_menu::PageMenu,
     ) {
         let top = self.chrome_height();
-        let data = json!({ "request_id": request, "items": menu.rows });
+        let data = menu.to_overlay_json(request);
         self.page_menu = Some(PageMenuState {
             request,
             tab,
@@ -2829,11 +2830,11 @@ impl BrowserWindow {
             }
         }
         if self
-            .detached_extension_popup
-            .as_ref()
-            .is_some_and(|popup| popup.id == view && !popup.has_active_downloads())
+            .detached_extension_popups
+            .get(&view)
+            .is_some_and(|popup| !popup.has_active_downloads())
         {
-            self.detached_extension_popup = None;
+            self.detached_extension_popups.remove(&view);
         }
     }
 
@@ -2843,9 +2844,7 @@ impl BrowserWindow {
     /// `Finished` event would.
     pub fn drop_detached(&mut self, view: ViewId) {
         self.detached.remove(&view);
-        if self.detached_extension_popup.as_ref().map(|v| v.id) == Some(view) {
-            self.detached_extension_popup = None;
-        }
+        self.detached_extension_popups.remove(&view);
     }
 
     pub fn detached_view(&self, view: ViewId) -> Option<&ContentView> {
@@ -2867,9 +2866,9 @@ impl BrowserWindow {
                 .extension_popup_view()
                 .is_some_and(ExtensionPopupView::has_active_downloads)
             || self
-                .detached_extension_popup
-                .as_ref()
-                .is_some_and(ExtensionPopupView::has_active_downloads)
+                .detached_extension_popups
+                .values()
+                .any(ExtensionPopupView::has_active_downloads)
     }
 
     pub fn focus_content(&self) {

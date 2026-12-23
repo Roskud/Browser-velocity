@@ -48,7 +48,7 @@ jobs:
     name: Core (Linux) - fmt, clippy, tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Toolchain
         run: rustup show && rustup component add rustfmt clippy
@@ -70,8 +70,8 @@ jobs:
       run:
         working-directory: ui-tests
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Install
@@ -81,7 +81,7 @@ jobs:
       - name: Capture browser UI for documentation
         if: github.event_name == 'workflow_dispatch' && !inputs.publish_release
         run: node screenshots.js
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name == 'workflow_dispatch' && !inputs.publish_release
         with:
           name: velocity-ui-screenshots
@@ -97,7 +97,7 @@ jobs:
     name: Windows - clippy, unit tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Toolchain
         run: rustup show; rustup component add clippy
@@ -119,7 +119,7 @@ jobs:
     name: Windows - release build, CEF self-test, installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Toolchain
         run: rustup show
@@ -215,7 +215,7 @@ jobs:
       # The client of Artifact Signing for signtool runs on .NET 10.
       - name: Code signing - .NET runtime for Artifact Signing
         if: steps.signing.outputs.mode == 'azure'
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
@@ -906,7 +906,7 @@ jobs:
       # are what explain the failure.
       - name: Upload build
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: velocity-browser-windows-x64
           path: dist/
@@ -969,9 +969,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The build of this run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: velocity-browser-windows-x64
           path: dist

@@ -168,19 +168,26 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
         return Door::Challenge;
     };
     let mut credentials = None;
+    let mut saw_auth = false;
     let mut kept = String::with_capacity(text.len());
     for line in text.split_inclusive("\r\n") {
         let (name, value) = line.split_once(':').unwrap_or((line, ""));
         if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            if saw_auth {
+                return Door::Challenge;
+            }
+            saw_auth = true;
             credentials = basic(value.trim());
             continue;
         }
         kept.push_str(line);
     }
-    let Some((context, key)) = credentials else {
+    let Some((context, mut key)) = credentials else {
         return Door::Challenge;
     };
-    if !constant_time_eq(key.as_bytes(), secret.as_bytes()) {
+    let matched = constant_time_eq(key.as_bytes(), secret.as_bytes());
+    zeroize::Zeroize::zeroize(&mut key);
+    if !matched {
         return Door::Challenge;
     }
     let Some(&port) = routes.get(&context) else {
@@ -205,19 +212,24 @@ fn asks_for_primer(head: &str) -> bool {
         .next()
         .and_then(|line| line.split(' ').nth(1))
         .unwrap_or("");
-    let authority = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-        .unwrap_or(target);
-    let host = authority
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit_once(':')
-        .map_or(
-            authority.split(['/', '?', '#']).next().unwrap_or(""),
-            |(host, _)| host,
-        );
+    let authority = if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
+        &target[7..]
+    } else if target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://") {
+        &target[8..]
+    } else {
+        target
+    };
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        return false;
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host)
+    };
     host.eq_ignore_ascii_case(PRIMER_HOST)
 }
 
@@ -227,10 +239,12 @@ fn basic(value: &str) -> Option<(String, String)> {
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(token.trim())
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
+    let decoded = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(token.trim())
+            .ok()?,
+    );
+    let text = zeroize::Zeroizing::new(std::str::from_utf8(&decoded).ok()?.to_string());
     // Context names have colons ("proxy:7"); the secret has none.
     let (user, password) = text.rsplit_once(':')?;
     Some((user.to_string(), password.to_string()))
@@ -254,32 +268,32 @@ async fn open_gateway(
     secret: &str,
     routes: &Routes,
 ) -> std::io::Result<Option<TcpStream>> {
-    let mut head = Vec::with_capacity(1024);
-    let mut buffer = [0u8; 4096];
+    let mut head = zeroize::Zeroizing::new(Vec::with_capacity(1024));
+    let mut buffer = zeroize::Zeroizing::new([0u8; 4096]);
     let read = async {
+        let mut search_from = 0usize;
         loop {
-            if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                return Ok(());
+            if let Some(pos) = head[search_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                return Ok(search_from + pos + 4);
             }
             if head.len() > MAX_HEAD {
                 return Err(std::io::Error::other("request head too large"));
             }
-            let n = client.read(&mut buffer).await?;
+            let n = client.read(&mut *buffer).await?;
             if n == 0 {
                 return Err(std::io::Error::other("closed before its head"));
             }
+            search_from = head.len().saturating_sub(3);
             head.extend_from_slice(&buffer[..n]);
         }
     };
-    tokio::time::timeout(HEAD_TIMEOUT, read)
+    let end = tokio::time::timeout(HEAD_TIMEOUT, read)
         .await
         .map_err(|_| std::io::Error::other("no request head in time"))??;
     // The head, and what came after it in the same reads (a body's start).
-    let end = head
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|at| at + 4)
-        .unwrap_or(head.len());
     let (head_part, rest) = head.split_at(end);
     // Keep only the selected port and release the routing lock before I/O.
     let (decided, route_count) = routes
@@ -444,5 +458,23 @@ mod tests {
             decide(&head(Some("proxy:9:s3cret")), "s3cret", &routes()),
             Door::Challenge
         );
+    }
+
+    #[test]
+    fn duplicate_auth_headers_and_userinfo_primer_are_rejected() {
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode("default:wrong");
+        let good_b64 = base64::engine::general_purpose::STANDARD.encode("default:s3cret");
+        let dup = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\n\
+             Proxy-Authorization: Basic {bad_b64}\r\n\
+             Proxy-Authorization: Basic {good_b64}\r\n\r\n"
+        );
+        assert_eq!(decide(dup.as_bytes(), "s3cret", &routes()), Door::Challenge);
+
+        let userinfo = "GET http://evil.com@velocity-front.invalid/ HTTP/1.1";
+        assert!(!asks_for_primer(userinfo));
+        assert!(asks_for_primer(
+            "GET HTTP://velocity-front.invalid/ HTTP/1.1"
+        ));
     }
 }

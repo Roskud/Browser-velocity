@@ -486,35 +486,42 @@ fn clean_text(value: &str, max: usize, what: &'static str) -> Result<String, Mod
 
 impl ProxyInput {
     /// Validates the input into a draft that is safe to store and to use.
-    pub fn validate(self) -> Result<ProxyDraft, ModelError> {
-        let kind = self.kind.unwrap_or_default();
-        let host = normalize_host(&self.host)?;
-        let port = u16::try_from(self.port)
-            .ok()
-            .filter(|p| *p != 0)
-            .ok_or(ModelError::BadPort)?;
-        let username = self.username.trim().to_string();
-        validate_credentials(kind, &username, self.password.as_deref())?;
-        let password = match self.password {
-            None => PasswordChange::Keep,
-            Some(p) if p.is_empty() => PasswordChange::Clear,
-            Some(p) => PasswordChange::Set(Secret::new(p)),
-        };
-        let mut name = clean_text(&self.name, MAX_NAME, "name")?;
-        if name.is_empty() {
-            name = format_endpoint(&host, port);
+    pub fn validate(mut self) -> Result<ProxyDraft, ModelError> {
+        let mut password = self.password.take();
+        let result = (|| {
+            let kind = self.kind.unwrap_or_default();
+            let host = normalize_host(&self.host)?;
+            let port = u16::try_from(self.port)
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or(ModelError::BadPort)?;
+            let username = self.username.trim().to_string();
+            validate_credentials(kind, &username, password.as_deref())?;
+            let change = match password.take() {
+                None => PasswordChange::Keep,
+                Some(p) if p.is_empty() => PasswordChange::Clear,
+                Some(p) => PasswordChange::Set(Secret::new(p)),
+            };
+            let mut name = clean_text(&self.name, MAX_NAME, "name")?;
+            if name.is_empty() {
+                name = format_endpoint(&host, port);
+            }
+            Ok(ProxyDraft {
+                name,
+                kind,
+                host,
+                port,
+                username,
+                password: change,
+                group: clean_text(&self.group, MAX_GROUP, "group name")?,
+                favorite: self.favorite,
+                notes: clean_text(&self.notes, MAX_NOTES, "note")?,
+            })
+        })();
+        if let Some(mut leftover) = password {
+            zeroize::Zeroize::zeroize(&mut leftover);
         }
-        Ok(ProxyDraft {
-            name,
-            kind,
-            host,
-            port,
-            username,
-            password,
-            group: clean_text(&self.group, MAX_GROUP, "group name")?,
-            favorite: self.favorite,
-            notes: clean_text(&self.notes, MAX_NOTES, "note")?,
-        })
+        result
     }
 }
 

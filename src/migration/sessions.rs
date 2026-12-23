@@ -158,7 +158,8 @@ pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
         let url_len = usize::try_from(read_i32(p, &mut off)?).ok()?;
         let url_end = off.checked_add(url_len)?;
         let url = std::str::from_utf8(p.get(off..url_end)?).ok()?.to_string();
-        off = off.checked_add((url_len + 3) & !3)?;
+        let aligned_url = url_len.checked_add(3)? & !3;
+        off = off.checked_add(aligned_url)?;
 
         let title_units = usize::try_from(read_i32(p, &mut off)?).ok()?;
         let title_bytes = title_units.checked_mul(2)?;
@@ -199,13 +200,16 @@ pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
         if size == 0 {
             break;
         }
-        let Some(record) = bytes.get(off..off + size) else {
+        let Some(end) = off.checked_add(size) else {
+            return Err(Malformed);
+        };
+        let Some(record) = bytes.get(off..end) else {
             if records == 0 {
                 return Err(Malformed);
             }
             break;
         };
-        off += size;
+        off = end;
         records += 1;
 
         let cmd = record[0];
@@ -586,6 +590,22 @@ mod tests {
         ));
         bytes.extend_from_slice(&snss_nav_command(1, 0, "https://gone.example/", "Gone"));
         bytes.extend_from_slice(&snss_command(17, &5i32.to_le_bytes()));
+        let set = chromium_tabs(&bytes).unwrap();
+        assert_eq!(set, TabSet::default());
+    }
+
+    #[test]
+    fn chromium_snss_ignores_truncated_nav_pickle_and_negative_lengths() {
+        use crate::migration::testkit::snss_command;
+        let mut bytes = b"SNSS".to_vec();
+        bytes.extend_from_slice(&3i32.to_le_bytes());
+        // CMD_UPDATE_NAV (6) with negative url_len (-1).
+        let mut body = Vec::new();
+        body.extend_from_slice(&12u32.to_le_bytes()); // payload_len
+        body.extend_from_slice(&1i32.to_le_bytes()); // tab_id
+        body.extend_from_slice(&0i32.to_le_bytes()); // nav_index
+        body.extend_from_slice(&(-1i32).to_le_bytes()); // invalid url_len
+        bytes.extend_from_slice(&snss_command(6, &body));
         let set = chromium_tabs(&bytes).unwrap();
         assert_eq!(set, TabSet::default());
     }

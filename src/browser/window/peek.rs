@@ -268,7 +268,8 @@ impl BrowserWindow {
 
     /// Closes the preview: its page goes with its view.
     pub fn close_peek(&mut self, core: &mut Core, why: &'static str) {
-        if self.peek.take().is_some() {
+        if let Some(peek) = self.peek.take() {
+            peek.view.set_visible(false);
             tracing::debug!(why, "the link preview closed");
         }
         if self.overlay_kind() == Some(PEEK_POPUP) {
@@ -302,9 +303,7 @@ impl BrowserWindow {
         } else {
             InsertAt::AfterActive
         };
-        if let Some(icon) = core.favicon_for_url(&peek.url) {
-            tab.favicon = Some(icon.clone());
-        }
+        tab.favicon = core.favicon_for_url(&peek.url).cloned().or(peek.favicon);
         self.strip.insert(tab, at, false);
         core.metrics.count_tab_created();
         let loading = peek.loading;
@@ -367,6 +366,27 @@ impl BrowserWindow {
         true
     }
 
+    fn apply_peek_url(&mut self, core: &Core, url: &str, started_load: bool) {
+        let Some(peek) = self.peek.as_mut() else {
+            return;
+        };
+        let display = core.to_display_url(url);
+        let (changed, host_changed) =
+            peek_url_transition(&peek.url, peek.loading, &display, started_load);
+        if host_changed {
+            peek.favicon = core.favicon_for_url(&display).cloned();
+        }
+        if display != peek.url {
+            peek.url = display;
+        }
+        if started_load {
+            peek.loading = true;
+        }
+        if changed {
+            self.peek_changed();
+        }
+    }
+
     /// What the preview's page reports.
     pub(in crate::browser) fn on_peek_event(&mut self, core: &mut Core, event: ViewEvent) {
         let Some(peek) = self.peek.as_mut() else {
@@ -374,20 +394,13 @@ impl BrowserWindow {
         };
         match event {
             ViewEvent::TitleChanged(title) => {
-                if !title.is_empty() {
+                if !title.is_empty() && peek.title != title {
                     peek.title = title;
                     self.peek_changed();
                 }
             }
-            ViewEvent::UrlChanged { url } | ViewEvent::LoadStarted { url } => {
-                let display = core.to_display_url(&url);
-                if navigation::host_of(&display) != navigation::host_of(&peek.url) {
-                    peek.favicon = core.favicon_for_url(&display).cloned();
-                }
-                peek.url = display;
-                peek.loading = true;
-                self.peek_changed();
-            }
+            ViewEvent::UrlChanged { url } => self.apply_peek_url(core, &url, false),
+            ViewEvent::LoadStarted { url } => self.apply_peek_url(core, &url, true),
             // The page's own icon, fetched as a tab's is (not kept: the
             // preview is only a look).
             ViewEvent::Favicon {
@@ -398,9 +411,15 @@ impl BrowserWindow {
                 self.peek_changed();
             }
             ViewEvent::LoadFinished { url } => {
-                peek.url = core.to_display_url(&url);
+                let display = core.to_display_url(&url);
+                let changed = display != peek.url || peek.loading;
+                if display != peek.url {
+                    peek.url = display;
+                }
                 peek.loading = false;
-                self.peek_changed();
+                if changed {
+                    self.peek_changed();
+                }
             }
             // A link of the preview that opens a window: a tab, as a page's
             // popup would be, next to the tab the preview is over.
@@ -428,5 +447,82 @@ impl BrowserWindow {
             }
             _ => {}
         }
+    }
+}
+
+/// Returns `(changed, host_changed)` for a preview URL or load-start event.
+/// Same-document URL changes (`started_load == false`) keep the current
+/// loading state and avoid redundant `peek.state` updates when unchanged.
+fn peek_url_transition(
+    current_url: &str,
+    current_loading: bool,
+    next_url: &str,
+    started_load: bool,
+) -> (bool, bool) {
+    let url_changed = next_url != current_url;
+    let loading_changed = started_load && !current_loading;
+    let host_changed =
+        url_changed && navigation::host_of(next_url) != navigation::host_of(current_url);
+    (url_changed || loading_changed, host_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peek_url_transition;
+
+    #[test]
+    fn url_changed_without_load_start_does_not_force_update_when_identical() {
+        assert_eq!(
+            peek_url_transition(
+                "https://a.example/one",
+                false,
+                "https://a.example/one",
+                false
+            ),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn same_host_spa_url_change_updates_url_without_clearing_favicon() {
+        assert_eq!(
+            peek_url_transition(
+                "https://a.example/one",
+                false,
+                "https://a.example/two",
+                false
+            ),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn cross_host_navigation_marks_host_changed() {
+        assert_eq!(
+            peek_url_transition(
+                "https://a.example/one",
+                false,
+                "https://b.example/one",
+                true
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn load_started_on_same_url_only_notifies_when_not_already_loading() {
+        assert_eq!(
+            peek_url_transition(
+                "https://a.example/one",
+                false,
+                "https://a.example/one",
+                true
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            peek_url_transition("https://a.example/one", true, "https://a.example/one", true),
+            (false, false)
+        );
     }
 }

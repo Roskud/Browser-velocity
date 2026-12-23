@@ -21,7 +21,7 @@ jobs:
     name: Linux x86_64 - build, WebKitGTK self-test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The engine (WebKitGTK) and what the browser's window needs; a
       # virtual display and a window manager for the self-test.
@@ -98,7 +98,7 @@ jobs:
 
       - name: Upload build
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: velocity-browser-linux-x86_64
           path: dist/

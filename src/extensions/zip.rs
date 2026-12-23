@@ -119,14 +119,20 @@ impl<'a> Archive<'a> {
             .filter(|&end| end <= eocd)
             .ok_or(DAMAGED)?;
         let directory = &bytes[start..end];
+        if count > directory.len() / CENTRAL_LEN {
+            return Err(ZipError::Damaged("the directory does not fit the file"));
+        }
 
         let mut entries = Vec::with_capacity(count);
         let mut at = 0usize;
         let mut total = 0u64;
         let mut packed = 0u64;
         for _ in 0..count {
+            let header_end = at
+                .checked_add(CENTRAL_LEN)
+                .ok_or(ZipError::Damaged("an entry of the directory is cut short"))?;
             let header = directory
-                .get(at..at + CENTRAL_LEN)
+                .get(at..header_end)
                 .ok_or(ZipError::Damaged("an entry of the directory is cut short"))?;
             if u32_at(header, 0) != Some(CENTRAL_SIGNATURE) {
                 return Err(ZipError::Damaged("an entry of the directory is not one"));
@@ -142,11 +148,17 @@ impl<'a> Archive<'a> {
             let extra_len = usize::from(read16(30));
             let comment_len = usize::from(read16(32));
             let local_header = read32(42);
-            let name_start = at + CENTRAL_LEN;
-            let name = directory
-                .get(name_start..name_start + name_len)
+            let name_start = header_end;
+            let name_end = name_start
+                .checked_add(name_len)
                 .ok_or(ZipError::Damaged("a file name is cut short"))?;
-            at = name_start + name_len + extra_len + comment_len;
+            let name = directory
+                .get(name_start..name_end)
+                .ok_or(ZipError::Damaged("a file name is cut short"))?;
+            at = name_end
+                .checked_add(extra_len)
+                .and_then(|pos| pos.checked_add(comment_len))
+                .ok_or(ZipError::Damaged("an entry of the directory is cut short"))?;
             if at > directory.len() {
                 return Err(ZipError::Damaged("an entry of the directory is cut short"));
             }
@@ -168,10 +180,17 @@ impl<'a> Archive<'a> {
                         "a compression method other than deflate",
                     ));
                 }
+                if method == METHOD_STORED && compressed_size != size {
+                    return Err(ZipError::Damaged(
+                        "a stored file is not of the size its entry says",
+                    ));
+                }
                 if u64::from(size) > limits.max_file_bytes {
                     return Err(ZipError::TooLarge(limits.max_file_bytes));
                 }
-                total += u64::from(size);
+                total = total
+                    .checked_add(u64::from(size))
+                    .ok_or(ZipError::TooLarge(limits.max_total_bytes))?;
                 if total > limits.max_total_bytes {
                     return Err(ZipError::TooLarge(limits.max_total_bytes));
                 }
@@ -179,7 +198,9 @@ impl<'a> Archive<'a> {
                 // packed data of all files has to fit into the archive (so
                 // no two files share theirs), and packing does not make a
                 // file larger by more than a little.
-                packed += u64::from(compressed_size);
+                packed = packed
+                    .checked_add(u64::from(compressed_size))
+                    .ok_or(ZipError::Damaged("files that share their data"))?;
                 if packed > bytes.len() as u64 {
                     return Err(ZipError::Damaged("files that share their data"));
                 }
@@ -227,7 +248,11 @@ impl<'a> Archive<'a> {
         }
         let name_len = usize::from(u16_at(header, 26).unwrap_or(0));
         let extra_len = usize::from(u16_at(header, 28).unwrap_or(0));
-        let start = at + LOCAL_LEN + name_len + extra_len;
+        let start = at
+            .checked_add(LOCAL_LEN)
+            .and_then(|pos| pos.checked_add(name_len))
+            .and_then(|pos| pos.checked_add(extra_len))
+            .ok_or(ZipError::Damaged("a file lies outside the archive"))?;
         let compressed = usize::try_from(entry.compressed_size)
             .ok()
             .and_then(|length| self.bytes.get(start..start.checked_add(length)?))
@@ -635,5 +660,30 @@ mod tests {
             .unwrap();
         bytes[directory_name] = 0xFF;
         assert!(matches!(open(&bytes), Err(ZipError::Unsupported(_))));
+    }
+
+    #[test]
+    fn forged_entry_count_and_mismatched_stored_size_are_refused() {
+        // Minimal 22-byte EOCD claiming 100 entries with a 0-byte directory.
+        let mut eocd = [0u8; EOCD_LEN];
+        eocd[0..4].copy_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        eocd[8..10].copy_from_slice(&100u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&100u16.to_le_bytes());
+        assert_eq!(
+            open(&eocd).err(),
+            Some(ZipError::Damaged("the directory does not fit the file"))
+        );
+
+        // Stored entry declaring a different uncompressed size than its data.
+        let bad_stored = File {
+            declared_size: Some(10),
+            ..File::stored("raw.bin", b"hello")
+        };
+        assert_eq!(
+            open(&archive(&[bad_stored])).err(),
+            Some(ZipError::Damaged(
+                "a stored file is not of the size its entry says"
+            ))
+        );
     }
 }

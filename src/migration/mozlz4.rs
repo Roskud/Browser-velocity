@@ -92,7 +92,9 @@ fn lz4_block(input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
         if offset == 0 || offset > out.len() {
             return Err(Error::BadOffset);
         }
-        let matched = read_length(input, &mut pos, (token & 0x0f) as usize)? + 4;
+        let matched = read_length(input, &mut pos, (token & 0x0f) as usize)?
+            .checked_add(4)
+            .ok_or(Error::SizeMismatch)?;
         if out.len().saturating_add(matched) > size {
             return Err(Error::SizeMismatch);
         }
@@ -110,14 +112,19 @@ fn lz4_block(input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
 }
 
 /// A length whose nibble was `nibble`: 15 means that bytes follow, which are
-/// added up until one of them is less than 255.
+/// added up until one of them is less than 255. Stops early once the length
+/// exceeds [`MAX_OUTPUT`] so a crafted run of `0xFF` bytes never overflows or
+/// scans needlessly.
 fn read_length(input: &[u8], pos: &mut usize, nibble: usize) -> Result<usize, Error> {
     let mut length = nibble;
     if nibble == 15 {
         loop {
             let byte = *input.get(*pos).ok_or(Error::Truncated)?;
             *pos += 1;
-            length += byte as usize;
+            length = length.checked_add(byte as usize).ok_or(Error::TooLarge)?;
+            if length > MAX_OUTPUT {
+                return Err(Error::TooLarge);
+            }
             if byte != 255 {
                 break;
             }
@@ -247,5 +254,15 @@ mod tests {
         block.push(1);
         let bytes = file(10, &block);
         assert_eq!(decompress(&bytes), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn length_extension_exceeding_max_output_fails_early() {
+        let mut block = vec![0xf0];
+        // Exceed MAX_OUTPUT (8 MiB) without ever terminating the extension run.
+        let count = (MAX_OUTPUT / 255) + 4;
+        block.extend(std::iter::repeat_n(255u8, count));
+        let bytes = file(10, &block);
+        assert_eq!(decompress(&bytes), Err(Error::TooLarge));
     }
 }

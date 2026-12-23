@@ -281,6 +281,7 @@ impl Package {
             }
         };
         let mut files = Vec::new();
+        let mut seen = HashSet::new();
         let mut left_out = 0;
         for entry in archive.entries() {
             if entry.is_directory {
@@ -295,6 +296,9 @@ impl Package {
                 continue;
             }
             let path = safe_path(name).ok_or_else(|| PackageError::BadName(clip(name)))?;
+            if !seen.insert(path.to_lowercase()) {
+                return Err(PackageError::DuplicateName(clip(&path)));
+            }
             files.push((path, archive.read(entry)?));
         }
         let origin = if proven.is_some() {
@@ -463,7 +467,8 @@ impl Package {
         let rewritten = manifest.with_key(&key);
         for (path, content) in &mut files {
             if path.eq_ignore_ascii_case("manifest.json") {
-                *content = rewritten.clone();
+                *content = rewritten;
+                break;
             }
         }
         let total_bytes = files.iter().map(|(_, content)| content.len() as u64).sum();
@@ -530,7 +535,7 @@ pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PackageError> {
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
-        .take(limit + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(PackageError::TooLarge);
