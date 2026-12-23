@@ -491,6 +491,16 @@ fn held_error() -> CmdError {
     )
 }
 
+/// Whether another engine context besides `default` (e.g. `proxy:1`) has
+/// extensions enabled and may still be removing an uninstalled extension
+/// asynchronously (in which case deleting `root/<id>` immediately would strip
+/// `manifest.json` before its removal page opens, causing `ERR_FILE_NOT_FOUND`).
+fn has_other_extension_context<'a>(contexts: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
+    contexts
+        .into_iter()
+        .any(|(name, extensions)| name != crate::tabs::DEFAULT_CONTEXT && extensions)
+}
+
 /// Answers with the list after the engines have been told what changed.
 fn reply_with_list(app: &mut App, responder: Responder, extra: Value) {
     let state_after = |app: &App| ListState::of(&app.core);
@@ -977,27 +987,55 @@ pub fn handle(
             }
             let root = store::root_of(core.profile_paths.dir());
             let db = core.db.clone();
-            let events = core.events.clone();
-            // On a thread of its own: it waits for an install under way -
-            // the new version of this very extension, say - to be written
-            // and recorded, then deletes the files (see
-            // `store::remove_with`). Neither wait is the window's thread's
-            // or the database's.
-            let handed = on_own_thread("velocity-extension-remove", responder, move |responder| {
-                let id = remove.id;
-                let removed = store::remove_with(&root, &id, {
-                    let id = id.clone();
-                    move || db.call(move |conn| store::forget(conn, &id))
-                });
-                let _ = events.send_event(UserEvent::Task(Box::new(move |app| match removed {
-                    Ok(true) => reply_with_list(app, responder, json!({})),
+            let id = remove.id;
+            // Forget the row first and sync engines while `root/<id>` (and its
+            // `manifest.json`) is still on disk so Chromium's removal page can
+            // load without hitting `ERR_FILE_NOT_FOUND`. Delete the files only
+            // after `default` has synced (and only when no other extension
+            // context like `proxy:1` may still be removing it asynchronously;
+            // otherwise `store::collect_garbage` removes leftovers at next start).
+            let forget_id = id.clone();
+            core.db_then(
+                move |conn| store::forget(conn, &forget_id),
+                move |app, removed| match removed {
+                    Ok(true) => {
+                        app.sync_extensions(Box::new(move |app, _report: &EngineReport| {
+                            let defer_files = has_other_extension_context(
+                                app.core
+                                    .contexts
+                                    .iter()
+                                    .map(|(name, ctx)| (name.as_str(), ctx.extensions)),
+                            );
+                            if !defer_files {
+                                let root = root.clone();
+                                let db = db.clone();
+                                let id = id.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("velocity-extension-remove".into())
+                                    .spawn(move || {
+                                        // Re-check under `one_change_at_a_time` so a
+                                        // concurrent reinstall of the same id is never
+                                        // deleted out from under itself.
+                                        let _ = store::remove_with(&root, &id, {
+                                            let id = id.clone();
+                                            move || {
+                                                db.call(move |conn| {
+                                                    Ok(store::get(conn, &id)?.is_none())
+                                                })
+                                            }
+                                        });
+                                    });
+                            }
+                            let state = ListState::of(&app.core);
+                            app.core.db_reply(responder, move |conn| {
+                                Ok(list_of(&store::list(conn)?, &state))
+                            });
+                        }))
+                    }
                     Ok(false) => responder.send(Err(CmdError::not_found("no such extension"))),
                     Err(err) => responder.send(Err(err.into())),
-                })));
-            });
-            if let Err(responder) = handed {
-                responder.send(Err(no_thread()));
-            }
+                },
+            );
             None
         }
 
@@ -1247,5 +1285,19 @@ mod tests {
             list_of(&enabled, &state(true, false, &[]))["restart_needed"],
             false
         );
+    }
+
+    #[test]
+    fn other_extension_contexts_defer_immediate_file_deletion() {
+        assert!(!has_other_extension_context([("default", true)]));
+        assert!(!has_other_extension_context([
+            ("default", true),
+            ("private:1", false),
+        ]));
+        assert!(has_other_extension_context([
+            ("default", true),
+            ("proxy:1", true),
+        ]));
+        assert!(has_other_extension_context([("proxy:2", true)]));
     }
 }

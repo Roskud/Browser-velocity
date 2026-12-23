@@ -97,19 +97,19 @@ pub fn handle(
                     Err(err) => return Some(Err(err)),
                 }
             };
-            let (prefix, truncated) = crate::translate::selection_prefix(&text);
-            let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
-            let Some(address) =
-                crate::translate::translate_batch_url(&[prefix.to_owned()], None, &target)
-            else {
-                return Some(Err(CmdError::invalid("nothing to translate")));
-            };
             // Out by the route of the tab the text is in: a tab bound to a
             // proxy sends it through that proxy.
             let Some(tab) = active else {
                 return Some(Err(CmdError::invalid(
                     "the original selection is no longer active",
                 )));
+            };
+            let (prefix, truncated) = crate::translate::selection_prefix(&text);
+            let target = crate::app::shell::state::translate_target(&core.settings, &core.language);
+            let Some(address) =
+                crate::translate::translate_batch_url(&[prefix.to_owned()], None, &target)
+            else {
+                return Some(Err(CmdError::invalid("nothing to translate")));
             };
             let mut context = tab.context.clone();
             if tab.proxy_id().is_none() {
@@ -217,9 +217,13 @@ pub fn handle(
                 crate::widgets::WEATHER_MAX_ANSWER_BYTES,
                 crate::widgets::WEATHER_TIMEOUT,
                 move |answer| {
-                    let rate = answer
-                        .ok()
-                        .and_then(|bytes| crate::widgets::parse_rate(&from, &target, &bytes));
+                    let rate = match answer {
+                        Ok(bytes) => crate::widgets::parse_rate(&from, &target, &bytes),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "the exchange rates could not be reached");
+                            None
+                        }
+                    };
                     responder.send(match rate {
                         Some(rate) => Ok(json!({
                             "value": money.amount * rate,

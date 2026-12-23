@@ -20,7 +20,7 @@ const input = h("input.nt-input", {
 });
 const suggestions = h("div.nt-suggestions.hidden", { id: "nt-results", attrs: { role: "listbox" } });
 const submit = h("button.nt-submit", {
-  title: t("common.open"), disabled: true, onclick: event => go(input.value, event),
+  title: t("common.open"), attrs: { "aria-label": t("common.open") }, disabled: true, onclick: event => go(input.value, event),
 }, icon("forward"));
 const sites = h("div.nt-sites", { attrs: { role: "list", "aria-label": t("newtab.sites_label") } });
 
@@ -74,6 +74,7 @@ function renderSuggestions() {
 
 function dismissSuggestions() {
   seq++;
+  if (items.length === 0 && suggestions.childElementCount === 0) return;
   items = [];
   selected = -1;
   renderSuggestions();

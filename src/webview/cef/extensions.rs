@@ -45,6 +45,8 @@ use crate::extensions::{
 
 /// The engine ended a load before it was done (`net::ERR_ABORTED`).
 const ERR_ABORTED: i32 = -3;
+/// The engine could not find an extension file (`net::ERR_FILE_NOT_FOUND`).
+const ERR_FILE_NOT_FOUND: i32 = -6;
 
 /// Where the hidden pages are made: off every screen and one pixel large.
 /// CEF shows a page of Chrome's runtime whatever its window was made as,
@@ -173,6 +175,8 @@ struct Removal {
     file: PathBuf,
     made_folder: Option<PathBuf>,
     was_enabled: bool,
+    /// Whether `manifest.json` was present when opening the removal page.
+    has_manifest: bool,
     asked: Cell<bool>,
     /// Loads of its page the engine ended before they were done (the
     /// extension starting again just then), tried again so far.
@@ -280,6 +284,23 @@ fn primer_settled(event: &ViewEvent) -> Option<Result<(), &'static str>> {
 /// enabled to host its removal page).
 fn should_restore_disabled(was_enabled: bool, outcome: &Result<(), String>) -> bool {
     !was_enabled && outcome.is_err()
+}
+
+/// Whether a failed removal-page load should be retried: `ERR_ABORTED` always
+/// (extension restarting), and `ERR_FILE_NOT_FOUND` when a disabled extension
+/// whose `manifest.json` is still on disk was just re-enabled and Chromium may
+/// not have finished bringing up its extension URL loader yet.
+fn removal_page_should_retry(
+    code: i32,
+    has_manifest: bool,
+    was_enabled: bool,
+    asked: bool,
+    retries: u8,
+) -> bool {
+    if asked || retries >= 3 {
+        return false;
+    }
+    code == ERR_ABORTED || (code == ERR_FILE_NOT_FOUND && !was_enabled && has_manifest)
 }
 
 impl Job {
@@ -657,6 +678,7 @@ impl Job {
 
     fn open_removal(self: &Rc<Self>, id: String, folder: PathBuf, was_enabled: bool) {
         let made_folder = (!folder.exists()).then(|| folder.clone());
+        let has_manifest = folder.join("manifest.json").is_file();
         let file = folder.join(REMOVAL_PAGE);
         let written =
             std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, REMOVAL_DOCUMENT));
@@ -731,6 +753,7 @@ impl Job {
             file,
             made_folder,
             was_enabled,
+            has_manifest,
             asked: Cell::new(false),
             retries: Cell::new(0),
         };
@@ -747,16 +770,20 @@ impl Job {
         // The engine ended the page's load before it was done - the
         // extension (just installed or turned on) starting again: loaded
         // again a moment later, a few times.
-        if let ViewEvent::LoadFailed {
-            code: ERR_ABORTED, ..
-        } = &event
-        {
+        if let ViewEvent::LoadFailed { code, .. } = &event {
             let retry = {
                 let removal = self.removal.borrow();
                 let Some(removal) = removal.as_ref() else {
                     return;
                 };
-                (!removal.asked.get() && removal.retries.get() < 3).then(|| {
+                removal_page_should_retry(
+                    *code,
+                    removal.has_manifest,
+                    removal.was_enabled,
+                    removal.asked.get(),
+                    removal.retries.get(),
+                )
+                .then(|| {
                     let attempt = removal.retries.get() + 1;
                     removal.retries.set(attempt);
                     (removal.id.clone(), attempt)
@@ -924,5 +951,67 @@ mod tests {
         assert!(!should_restore_disabled(true, &Err("nope".into())));
         assert!(!should_restore_disabled(false, &Ok(())));
         assert!(should_restore_disabled(false, &Err("page failed".into())));
+    }
+
+    #[test]
+    fn removal_page_retry_policy_handles_aborted_and_just_enabled_file_not_found() {
+        assert!(removal_page_should_retry(
+            ERR_ABORTED,
+            false,
+            true,
+            false,
+            0
+        ));
+        assert!(removal_page_should_retry(
+            ERR_ABORTED,
+            true,
+            false,
+            false,
+            2
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_ABORTED,
+            true,
+            false,
+            false,
+            3
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_ABORTED,
+            true,
+            false,
+            true,
+            0
+        ));
+
+        assert!(removal_page_should_retry(
+            ERR_FILE_NOT_FOUND,
+            true,
+            false,
+            false,
+            0
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_FILE_NOT_FOUND,
+            false,
+            false,
+            false,
+            0
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_FILE_NOT_FOUND,
+            true,
+            true,
+            false,
+            0
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_FILE_NOT_FOUND,
+            true,
+            false,
+            false,
+            3
+        ));
+        assert!(!removal_page_should_retry(-1, true, false, false, 0));
     }
 }

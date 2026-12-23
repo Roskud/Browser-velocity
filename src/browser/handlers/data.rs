@@ -458,18 +458,24 @@ pub fn handle(
                 "Velocity-Browser",
                 crate::widgets::WEATHER_MAX_ANSWER_BYTES,
                 crate::widgets::WEATHER_TIMEOUT,
-                move |answer| match answer
-                    .ok()
-                    .and_then(|bytes| crate::widgets::parse_rates(&base, &bytes))
-                {
-                    Some(rates) => {
-                        crate::widgets::keep_rates(&rates);
-                        responder.send(to_value(rates));
+                move |answer| {
+                    let rates = match answer {
+                        Ok(bytes) => crate::widgets::parse_rates(&base, &bytes),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "the exchange rates could not be reached");
+                            None
+                        }
+                    };
+                    match rates {
+                        Some(rates) => {
+                            crate::widgets::keep_rates(&rates);
+                            responder.send(to_value(rates));
+                        }
+                        None => responder.send(Err(CmdError::new(
+                            "unreachable",
+                            "the exchange rates could not be had",
+                        ))),
                     }
-                    None => responder.send(Err(CmdError::new(
-                        "unreachable",
-                        "the exchange rates could not be had",
-                    ))),
                 },
             );
             None
@@ -580,9 +586,13 @@ pub fn handle(
                             crate::widgets::WEATHER_MAX_ANSWER_BYTES,
                             crate::widgets::WEATHER_TIMEOUT,
                             move |answer| {
-                                let weather = answer
-                                    .ok()
-                                    .and_then(|bytes| crate::widgets::parse_weather(place, &bytes));
+                                let weather = match answer {
+                                    Ok(bytes) => crate::widgets::parse_weather(place, &bytes),
+                                    Err(err) => {
+                                        tracing::debug!(error = %err, "the weather forecast could not be reached");
+                                        None
+                                    }
+                                };
                                 match weather {
                                     Some(weather) => {
                                         crate::widgets::keep_weather(&city, &weather);
@@ -1310,7 +1320,7 @@ pub fn handle(
                 recent: bool,
             }
             let list: List = parse!(raw);
-            let limit = if list.limit == 0 { 200 } else { list.limit };
+            let limit = downloads_list_limit(list.limit);
             // A window lists the downloads of its own kind: what was
             // downloaded in a private window is not shown in an ordinary one.
             let private = win.private;
@@ -1615,9 +1625,20 @@ fn shell_reply(opened: std::io::Result<()>, missing: &str) -> CmdResult {
     }
 }
 
+/// Caps `downloads.list` page size to match `history.query`.
+fn downloads_list_limit(requested: u32) -> u32 {
+    if requested == 0 {
+        200
+    } else {
+        requested.min(500)
+    }
+}
+
 #[cfg(test)]
 mod download_tests {
-    use super::{download_retry_target, download_to_open, remove_download, shell_reply};
+    use super::{
+        download_retry_target, download_to_open, downloads_list_limit, remove_download, shell_reply,
+    };
     use crate::{
         downloads::{self, DownloadState},
         storage::{open_memory_connection, PROFILE_SCHEMA},
@@ -1818,6 +1839,14 @@ mod download_tests {
         // Same-mode remove deletes the matching download.
         assert!(remove_download(&conn, normal_done, false).is_ok());
         assert!(downloads::get(&conn, normal_done).unwrap().is_none());
+    }
+
+    #[test]
+    fn downloads_list_limit_defaults_and_caps() {
+        assert_eq!(downloads_list_limit(0), 200);
+        assert_eq!(downloads_list_limit(101), 101);
+        assert_eq!(downloads_list_limit(500), 500);
+        assert_eq!(downloads_list_limit(u32::MAX), 500);
     }
 }
 

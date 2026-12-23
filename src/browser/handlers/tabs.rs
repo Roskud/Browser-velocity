@@ -534,7 +534,8 @@ fn bookmark_active(win: &mut BrowserWindow, core: &mut Core, responder: Responde
     let tab_id = tab.id;
     core.db_then(
         move |conn| {
-            let existing = bookmarks::find_by_url(conn, &url).unwrap_or_default();
+            let existing = bookmarks::find_by_url(conn, &url)
+                .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
             let (bookmark, created) = match existing.into_iter().next() {
                 Some(bookmark) => (bookmark, false),
                 None => {
@@ -666,7 +667,10 @@ fn omnibox_query(
     let principal = caller.principal;
     core.db_then(
         move |conn| {
-            let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_default();
+            let marks = bookmarks::search(conn, &search_text, 3).unwrap_or_else(|err| {
+                tracing::warn!(%err, "bookmark search failed during omnibox query");
+                Vec::new()
+            });
             let mut suggestions = history::suggest(conn, &search_text, now_ms(), 6)?;
             // Nothing in the history for it, and it reads as a site's name
             // typed on the Russian layout ("нщгегиу"): what that would be in
@@ -699,21 +703,22 @@ fn omnibox_query(
                 .collect();
             let mut autocomplete: Option<String> = None;
             for suggestion in &suggestions {
-                if autocomplete.is_none() && suggestion.host_prefix_match {
+                if suggestion.host_prefix_match {
                     // Offer the host (and path) for inline completion in the
                     // form the user is typing it: without scheme and "www.".
                     let short = navigation::display_url(&suggestion.url).short;
-                    let short = short.strip_prefix("www.").unwrap_or(&short).to_string();
-                    if short.to_lowercase().starts_with(&lower) {
-                        autocomplete = Some(short);
+                    if let Some(matched) = autocomplete_match(&short, &lower) {
+                        autocomplete = Some(matched);
+                        break;
                     }
                 }
             }
             for mark in marks {
                 let Some(url) = mark.url else { continue };
-                if !seen.insert(url.clone()) {
+                if seen.contains(&url) {
                     continue;
                 }
+                seen.insert(url.clone());
                 items.push(json!({
                     "type": "bookmark", "title": mark.title, "url": url,
                     "detail": navigation::display_url(&url).short,
@@ -721,9 +726,10 @@ fn omnibox_query(
                 }));
             }
             for suggestion in suggestions {
-                if !seen.insert(suggestion.url.clone()) {
+                if seen.contains(&suggestion.url) {
                     continue;
                 }
+                seen.insert(suggestion.url.clone());
                 let detail = navigation::display_url(&suggestion.url).short;
                 items.push(json!({
                     "type": "history",
@@ -743,9 +749,36 @@ fn omnibox_query(
     None
 }
 
+/// Returns the inline autocomplete candidate for a host-prefix suggestion
+/// without allocating when the suggestion does not match `lower_input`.
+fn autocomplete_match(short_url: &str, lower_input: &str) -> Option<String> {
+    let short = short_url.strip_prefix("www.").unwrap_or(short_url);
+    let matches = if short.is_ascii() && lower_input.is_ascii() {
+        short.len() >= lower_input.len()
+            && short.as_bytes()[..lower_input.len()].eq_ignore_ascii_case(lower_input.as_bytes())
+    } else {
+        short.to_lowercase().starts_with(lower_input)
+    };
+    matches.then(|| short.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autocomplete_match_strips_www_and_matches_case_insensitively() {
+        assert_eq!(
+            autocomplete_match("www.Example.org/docs", "exa"),
+            Some("Example.org/docs".to_string())
+        );
+        assert_eq!(autocomplete_match("www.example.org", "git"), None);
+        assert_eq!(
+            autocomplete_match("пример.рф/страница", "прим"),
+            Some("пример.рф/страница".to_string())
+        );
+        assert_eq!(autocomplete_match("ex", "example"), None);
+    }
 
     #[test]
     fn matches_folded_handles_ascii_and_unicode_case_insensitively() {

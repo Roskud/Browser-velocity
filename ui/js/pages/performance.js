@@ -289,7 +289,8 @@ function update(snapshot) {
         return { node: h("div.mark", h("span.mark-name", { text: named("perf.mark", mark.name) }), h("div.bar", fill), value), fill, value };
       },
       (row, mark) => {
-        row.fill.style.width = `${(mark.at_ms / timeline.scale_ms) * 100}%`;
+        const pct = timeline.scale_ms > 0 ? `${Math.min(100, (mark.at_ms / timeline.scale_ms) * 100)}%` : "0%";
+        if (row.fill.style.width !== pct) row.fill.style.width = pct;
         setText(row.value, formatMs(mark.at_ms));
       }
     );
