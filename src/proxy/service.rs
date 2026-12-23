@@ -172,8 +172,10 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PARALLEL_CHECKS: usize = 8;
 /// Coalesces bursts of OS interface-change notifications during Wi-Fi roaming
 /// or sleep/wake into one session reset and re-probe sweep.
+#[cfg(any(windows, test))]
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
 
+#[cfg(any(windows, test))]
 fn should_reset_network(last: &mut Option<Instant>, now: Instant) -> bool {
     if last.is_some_and(|prev| now.duration_since(prev) < NETWORK_CHANGE_DEBOUNCE) {
         return false;
@@ -194,6 +196,7 @@ struct Shared {
     /// Enabled proxy IDs mirrored for thread-safe network-change re-probing.
     enabled: RwLock<HashSet<i64>>,
     /// Timestamp of the last OS network-change reset (debounce guard).
+    #[cfg(windows)]
     last_network_reset: Mutex<Option<Instant>>,
     /// Name of the proxy that most recently went down.
     last_down: Mutex<Option<String>>,
@@ -615,6 +618,7 @@ impl ProxyService {
             names: RwLock::new(HashMap::new()),
             upstreams: RwLock::new(HashMap::new()),
             enabled: RwLock::new(HashSet::new()),
+            #[cfg(windows)]
             last_network_reset: Mutex::new(None),
             last_down: Mutex::new(None),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
