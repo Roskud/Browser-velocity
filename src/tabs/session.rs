@@ -371,18 +371,16 @@ pub fn begin_supervised_run(
 
 /// Merges per-window closed-tab lists (each newest-first) into a single
 /// newest-first list capped at [`CLOSED_TABS_LIMIT`]. Pass windows most
-/// recently focused first: stable sorting by `closed_at_ms` descending keeps
-/// intra-window recency order intact on timestamp ties.
+/// recently focused first: sorting references first avoids cloning entries
+/// that fall past the limit, and stable sorting by `closed_at_ms` descending
+/// keeps both intra-window recency order and focus order intact on ties.
 pub fn merge_closed_tabs<'a>(
     windows: impl IntoIterator<Item = impl IntoIterator<Item = &'a ClosedTab>>,
 ) -> Vec<ClosedTab> {
-    let mut merged: Vec<ClosedTab> = windows
-        .into_iter()
-        .flat_map(|iter| iter.into_iter().cloned())
-        .collect();
-    merged.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
-    merged.truncate(CLOSED_TABS_LIMIT);
-    merged
+    let mut refs: Vec<&'a ClosedTab> = windows.into_iter().flatten().collect();
+    refs.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
+    refs.truncate(CLOSED_TABS_LIMIT);
+    refs.into_iter().cloned().collect()
 }
 
 /// Saves the current window snapshot and recently closed tabs as one
@@ -1226,6 +1224,42 @@ mod tests {
         let capped = merge_closed_tabs([many.iter()]);
         assert_eq!(capped.len(), CLOSED_TABS_LIMIT);
         assert_eq!(capped[0].closed_at_ms, (CLOSED_TABS_LIMIT + 9) as i64);
+    }
+
+    #[test]
+    fn merge_closed_tabs_handles_empty_cross_window_ties_and_many_windows() {
+        let mk = |url: &str, ms: i64| ClosedTab {
+            url: url.into(),
+            title: url.into(),
+            pinned: false,
+            context: DEFAULT_CONTEXT.into(),
+            index: 0,
+            closed_at_ms: ms,
+        };
+        let empty: [ClosedTab; 0] = [];
+        assert!(merge_closed_tabs([empty.iter()]).is_empty());
+
+        // Focus order breaks cross-window ties (first window passed wins).
+        let focused = [mk("https://focused.example/", 500)];
+        let background = [mk("https://bg.example/", 500)];
+        let tied = merge_closed_tabs([focused.iter(), background.iter()]);
+        assert_eq!(tied[0].url, "https://focused.example/");
+        assert_eq!(tied[1].url, "https://bg.example/");
+
+        // 4 windows x 20 entries: only the newest CLOSED_TABS_LIMIT survive.
+        let windows: Vec<Vec<ClosedTab>> = (0..4)
+            .map(|w| {
+                (0..20)
+                    .map(|i| mk(&format!("https://w{w}-{i}.example/"), (w * 100 + i) as i64))
+                    .collect()
+            })
+            .collect();
+        let merged = merge_closed_tabs(windows.iter().map(|w| w.iter()));
+        assert_eq!(merged.len(), CLOSED_TABS_LIMIT);
+        assert_eq!(merged[0].closed_at_ms, 319);
+        assert!(merged
+            .windows(2)
+            .all(|p| p[0].closed_at_ms >= p[1].closed_at_ms));
     }
 }
 

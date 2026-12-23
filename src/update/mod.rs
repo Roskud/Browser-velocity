@@ -131,8 +131,14 @@ pub async fn fetch_and_verify_installer(
     };
     let sums_url = parse(sums)?;
     let installer_url = parse(installer)?;
-    let sums_txt =
-        String::from_utf8_lossy(&fetch(sums_url, MAX_METADATA_BYTES).await?).into_owned();
+    let sums_bytes = fetch(sums_url, MAX_METADATA_BYTES).await?;
+    let sig_bytes = fetch_sums_signature_if_configured(&release, route_for, tls, deadline).await?;
+    verify_release_signature_opt(
+        &sums_bytes,
+        sig_bytes.as_deref(),
+        RELEASE_SIGNING_PUBLIC_KEY,
+    )?;
+    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
     verify_installer_bytes(&sums_txt, installer, &bytes)?;
     Ok((installer.name.clone(), bytes))
@@ -176,8 +182,14 @@ pub async fn fetch_and_verify_installer_to_file(
     };
     let sums_url = parse(sums)?;
     let installer_url = parse(installer)?;
-    let sums_txt =
-        String::from_utf8_lossy(&fetch(sums_url, MAX_METADATA_BYTES).await?).into_owned();
+    let sums_bytes = fetch(sums_url, MAX_METADATA_BYTES).await?;
+    let sig_bytes = fetch_sums_signature_if_configured(&release, route_for, tls, deadline).await?;
+    verify_release_signature_opt(
+        &sums_bytes,
+        sig_bytes.as_deref(),
+        RELEASE_SIGNING_PUBLIC_KEY,
+    )?;
+    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
     let (written, digest) = download_to_file(
         &installer_url,
         route_for,
@@ -188,12 +200,9 @@ pub async fn fetch_and_verify_installer_to_file(
         dest,
     )
     .await
-    .map_err(|err| {
-        let _ = std::fs::remove_file(dest);
-        match err {
-            crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
-            _ => UpdateError::Network,
-        }
+    .map_err(|err| match err {
+        crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+        _ => UpdateError::Network,
     })?;
     if let Err(err) = verify_installer_digest(&sums_txt, installer, written, &digest) {
         let _ = std::fs::remove_file(dest);
@@ -260,8 +269,14 @@ pub async fn fetch_delta(
         }
         url::Url::parse(&asset.url).map_err(|_| UpdateError::BadAnswer)
     };
-    let sums_txt =
-        String::from_utf8_lossy(&fetch(parse(sums)?, MAX_METADATA_BYTES).await?).into_owned();
+    let sums_bytes = fetch(parse(sums)?, MAX_METADATA_BYTES).await?;
+    let sig_bytes = fetch_sums_signature_if_configured(&release, route_for, tls, deadline).await?;
+    verify_release_signature_opt(
+        &sums_bytes,
+        sig_bytes.as_deref(),
+        RELEASE_SIGNING_PUBLIC_KEY,
+    )?;
+    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
     let manifest_bytes = fetch(parse(manifest_asset)?, MAX_METADATA_BYTES).await?;
     if !checksum_matches(&sums_txt, delta::MANIFEST_FILE, &manifest_bytes) {
         return Err(UpdateError::ChecksumMismatch);
@@ -664,9 +679,51 @@ pub fn checksum_matches_reader<R: std::io::Read>(
     Ok(sha256_reader(reader)? == expected)
 }
 
+/// The detached Ed25519 signature asset name published alongside
+/// `SHA256SUMS.txt` once release signing keys are provisioned.
+pub const SUMS_SIG_FILE: &str = "SHA256SUMS.txt.sig";
+
+/// Fetches `SHA256SUMS.txt.sig` only when [`RELEASE_SIGNING_PUBLIC_KEY`] is
+/// provisioned. Returns `Ok(None)` while releases are unsigned.
+async fn fetch_sums_signature_if_configured(
+    release: &Release,
+    route_for: crate::proxy::download::RouteFor<'_>,
+    tls: &crate::proxy::upstream::TlsSettings,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, UpdateError> {
+    if RELEASE_SIGNING_PUBLIC_KEY.is_none() {
+        return Ok(None);
+    }
+    let Some(sig_asset) = release
+        .files
+        .iter()
+        .find(|asset| asset.name == SUMS_SIG_FILE)
+    else {
+        return Err(UpdateError::ChecksumMismatch);
+    };
+    if !is_allowed_download_url(&sig_asset.url) {
+        return Err(UpdateError::BadAnswer);
+    }
+    let url = url::Url::parse(&sig_asset.url).map_err(|_| UpdateError::BadAnswer)?;
+    let bytes = crate::proxy::download::download(
+        &url,
+        route_for,
+        tls,
+        "Velocity-Browser",
+        1024,
+        install::remaining(deadline, Instant::now())?,
+    )
+    .await
+    .map_err(|err| match err {
+        crate::proxy::download::DownloadError::Timeout => UpdateError::Timeout,
+        _ => UpdateError::Network,
+    })?;
+    Ok(Some(bytes))
+}
+
 /// Optional pinned Ed25519 public key (raw 32 bytes) used to verify detached
 /// release signatures over `SHA256SUMS.txt`. Remains `None` until release
-/// signing keys are provisioned, keeping unsigned `0.4.6` fetches working.
+/// signing keys are provisioned, keeping unsigned releases working.
 pub const RELEASE_SIGNING_PUBLIC_KEY: Option<&[u8; 32]> = None;
 
 /// Verifies a raw 64-byte Ed25519 detached `signature` over `payload` using a

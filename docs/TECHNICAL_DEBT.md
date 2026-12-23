@@ -113,7 +113,7 @@
 
 ## Улучшения, которые стоит сделать
 
-- (Ветка `swarm/v0.4.7`, ожидает прогона CI) Безопасность, отчёты и выпуск:
+- (В `main`, `v0.4.7`) Безопасность, отчёты, обновления и выпуск:
   - `scripts/prepare-release.py` берёт `LICENSES-THIRD-PARTY.txt` напрямую из
     проверенного портативного ZIP (устраняет расхождение CRLF/LF и SHA-256 с
     `update-manifest.json`), добавлен регрессионный тест в
@@ -122,35 +122,41 @@
     (fallback только при ошибке загрузки); `platforms.yml`: явные
     `permissions: contents: read`; `cef-codecs.yml`: убран мёртвый шаг с
     необъявленным `inputs.variables`.
+  - `.github/workflows/perf-stress.yml` и `scripts/perf-bench.py`: ручной
+    (`workflow_dispatch`) стенд масштабирования вкладок (`1..200`), циклов и
+    длительного прогона (30 мин / 1 ч / 3 ч+) со сбором метрик дерева процессов.
   - `src/report/mod.rs` и `commands.rs`: очистка многословных имён
     пользователей и токенов `Bearer`/секретных полей, безопасное по границам
     символов Unicode-сравнение без учёта регистра, чтение журнала в фоновом
     потоке.
   - `src/security/vault.rs`: проверка `u32::try_from` вместо `as u32` при
-    подготовке DPAPI-блоба; `src/security/url_policy.rs`: добавлен
-    `ExternalPromptLimiter` для последующего подключения в `events.rs`.
+    подготовке DPAPI-блоба; `src/security/url_policy.rs`: `ExternalPromptLimiter`
+    подключён в `src/browser/events.rs`.
   - `tools/report-relay/worker.mjs`: заголовок `Движок` вместо `WebView2`,
     потоковая проверка размера тела по UTF-8 байтам; `site/app.js`: проверка
     префикса `browser_download_url`.
   - `installer/velocity.nsi`: рекурсивная очистка `*.velocity-old` до глубины 3
     (с пропуском reparse points) при удалении, в пару к `src/update/delta.rs`.
-  - Стабильность, CEF, прокси и интерфейс (партии 1–4): журнал отката
-    дельта-обновлений и синхронный `delta::recover_interrupted()` при запуске,
-    резервные копии и карантин БД с уведомлением `infobar.db_recovered`,
-    выделенный рабочий поток `velocity-data-gc` для удаления папок данных,
-    хелпер проверки отсоединяемой подписи Ed25519 `verify_release_signature`
-    (ожидает настройки ключа в CI), очистка зависших коллбэков
-    `evals`/`devtools` (`drain_stale_callbacks`), откат при ошибке `SetSites`
-    во время установки расширения, `TitleWriteDebouncer` для частых смен
-    заголовка вкладки, `ProxyService::on_network_change()` для сброса
-    простаивающих QUIC-сессий Hysteria 2 и перепроверки активных прокси,
-    исправление `guard_cef_gateway_dns`, `webrtc_guard.js`,
-    `rutube.js`/`youtube.js`, ограничение IPC в рендерере, маппинг разрешений
-    CEF 158, подсказки переполнения меню (`windows_more`/`proxies_more`),
-    `aria-activedescendant` и обратная связь при копировании заметок.
-  - Остаётся открытым: полная проверка ветки `swarm/v0.4.7` в Windows CEF 158
-    CI (`cef-engine`, `makensis`, `cargo test`, `node --test tools/report-relay/worker.test.mjs`),
-    так как локально отсутствуют `node` и предзагруженный CEF runtime.
+  - `src/update/*`: потоковая загрузка установщика в файл (`fetch_update_to_file`),
+    журнал отката дельта-обновлений с сохранением журнала при неполном `undo()`,
+    удаление повреждённого журнала с предупреждением и возвратом `false`,
+    удаление чужого файла не выполняется при ошибке создания в `commands.rs`.
+    Проверка отсоединяемой подписи Ed25519 (`verify_release_signature_opt` /
+    `fetch_sums_signature_if_configured`) подключена во всех путях загрузки, но
+    `RELEASE_SIGNING_PUBLIC_KEY` остаётся `None` — релизы пока **не подписаны**.
+  - Стабильность, CEF, прокси и интерфейс: синхронный `delta::recover_interrupted()`
+    при запуске, резервные копии и карантин БД с уведомлением `infobar.db_recovered`,
+    выделенный рабочий поток `velocity-data-gc`, очистка зависших коллбэков
+    `evals`/`devtools` (`drain_stale_callbacks`), откат при ошибке `SetSites`,
+    `TitleWriteDebouncer`, `ProxyService::on_network_change()`, исправление
+    `guard_cef_gateway_dns`, `webrtc_guard.js`, `rutube.js`/`youtube.js`,
+    ограничение IPC в рендерере, маппинг разрешений CEF 158, подсказки
+    переполнения меню (`windows_more`/`proxies_more`), `aria-activedescendant`
+    и обратная связь при копировании заметок.
+  - Остаётся открытым: полная проверка в Windows CEF 158 CI (`cef-engine`,
+    `makensis`, `cargo test`, `node --test tools/report-relay/worker.test.mjs`),
+    так как локально отсутствуют `node` и предзагруженный CEF runtime;
+    также см. `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

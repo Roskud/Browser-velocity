@@ -45,7 +45,6 @@
   --accent-a: var(--accent-violet-a);
   --accent-b: var(--accent-violet-b);
   --accent: #7c5cff;
-  --accent-hover: #8f73ff;
   --accent-soft: rgba(124, 92, 255, 0.16);
   --accent-softer: rgba(124, 92, 255, 0.09);
   --accent-ring: rgba(124, 92, 255, 0.55);
@@ -154,7 +153,6 @@
   --accent: #3b82f6;
   --accent-fill: #205fca;
   --accent-text: #68a6ff;
-  --accent-hover: #5b98f8;
   --accent-soft: rgba(59, 130, 246, 0.17);
   --accent-softer: rgba(59, 130, 246, 0.09);
   --accent-ring: rgba(59, 130, 246, 0.55);
@@ -165,7 +163,6 @@
   --accent: #0ea5c4;
   --accent-fill: #006e84;
   --accent-text: #22d3ee;
-  --accent-hover: #22b8d6;
   --accent-soft: rgba(14, 165, 196, 0.17);
   --accent-softer: rgba(14, 165, 196, 0.09);
   --accent-ring: rgba(14, 165, 196, 0.55);
@@ -176,7 +173,6 @@
   --accent: #10a877;
   --accent-fill: #007552;
   --accent-text: #34d399;
-  --accent-hover: #22bd8b;
   --accent-soft: rgba(16, 168, 119, 0.17);
   --accent-softer: rgba(16, 168, 119, 0.09);
   --accent-ring: rgba(16, 168, 119, 0.55);
@@ -187,7 +183,6 @@
   --accent: #e39212;
   --accent-fill: #e39212;
   --accent-text: #fbbf24;
-  --accent-hover: #f0a52e;
   --accent-soft: rgba(227, 146, 18, 0.17);
   --accent-softer: rgba(227, 146, 18, 0.09);
   --accent-ring: rgba(227, 146, 18, 0.55);
@@ -199,7 +194,6 @@
   --accent: #ec3f73;
   --accent-fill: #b92756;
   --accent-text: #ff759b;
-  --accent-hover: #f15c88;
   --accent-soft: rgba(236, 63, 115, 0.17);
   --accent-softer: rgba(236, 63, 115, 0.09);
   --accent-ring: rgba(236, 63, 115, 0.55);

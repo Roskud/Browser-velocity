@@ -170,6 +170,17 @@ const BLACKHOLE_PORT: u16 = 9;
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Proxy checks running at the same time.
 const PARALLEL_CHECKS: usize = 8;
+/// Coalesces bursts of OS interface-change notifications during Wi-Fi roaming
+/// or sleep/wake into one session reset and re-probe sweep.
+const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+fn should_reset_network(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|prev| now.duration_since(prev) < NETWORK_CHANGE_DEBOUNCE) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
 
 struct Shared {
     router: Arc<Router>,
@@ -180,6 +191,10 @@ struct Shared {
     check_url: RwLock<String>,
     names: RwLock<HashMap<i64, String>>,
     upstreams: RwLock<HashMap<i64, Arc<Upstream>>>,
+    /// Enabled proxy IDs mirrored for thread-safe network-change re-probing.
+    enabled: RwLock<HashSet<i64>>,
+    /// Timestamp of the last OS network-change reset (debounce guard).
+    last_network_reset: Mutex<Option<Instant>>,
     /// Name of the proxy that most recently went down.
     last_down: Mutex<Option<String>>,
     checks: tokio::sync::Semaphore,
@@ -272,6 +287,158 @@ impl Shared {
             result: Box::new(result),
         });
     }
+
+    /// Closes stale pooled Hysteria 2 QUIC sessions after sleep/wake or a
+    /// network change and queues non-blocking re-probes for active proxies
+    /// (deduplicated against probes already in flight).
+    fn on_network_change(&self) {
+        let closed_hy2 = super::hysteria2::client::reset_all();
+        let status = self.router.status();
+        let traffic = self.router.traffic();
+        let ids = {
+            let enabled = self.enabled.read().ok();
+            let upstreams = self.upstreams.read().ok();
+            let in_flight = self.in_flight.lock().ok();
+            active_probe_ids(
+                &status,
+                &traffic,
+                |id| {
+                    enabled.as_ref().is_some_and(|set| set.contains(&id))
+                        && upstreams.as_ref().is_some_and(|map| map.contains_key(&id))
+                },
+                in_flight.as_deref(),
+            )
+        };
+        let queued = if let Ok(verify) = self.verify.lock() {
+            if let Some(tx) = verify.as_ref() {
+                let mut count = 0usize;
+                for id in ids {
+                    if tx.send(id).is_ok() {
+                        count += 1;
+                    }
+                }
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if closed_hy2 > 0 || queued > 0 {
+            tracing::info!(
+                closed_hy2,
+                queued,
+                "network changed; reset pooled sessions and queued re-probes"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+struct NetworkWatcher {
+    handle: windows::Win32::Foundation::HANDLE,
+    context: *mut Weak<Shared>,
+}
+
+// SAFETY: `NotifyIpInterfaceChange`'s handle is safe to cancel from any thread,
+// `Weak<Shared>` is `Send + Sync`, and `Drop` calls `CancelMibChangeNotify2`
+// (which waits for all in-flight callbacks to return) before freeing `context`.
+#[cfg(windows)]
+unsafe impl Send for NetworkWatcher {}
+
+#[cfg(windows)]
+type IpInterfaceChangeCallback = unsafe extern "system" fn(
+    caller_context: *const core::ffi::c_void,
+    row: *const core::ffi::c_void,
+    notification_type: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+);
+
+// Linked directly so we don't need to pull in the `Win32_NetworkManagement_Ndis`
+// feature solely for the unused `MIB_IPINTERFACE_ROW` parameter type.
+#[cfg(windows)]
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn NotifyIpInterfaceChange(
+        family: u16,
+        callback: Option<IpInterfaceChangeCallback>,
+        caller_context: *const core::ffi::c_void,
+        initial_notification: bool,
+        notification_handle: *mut *mut core::ffi::c_void,
+    ) -> u32;
+}
+
+#[cfg(windows)]
+impl NetworkWatcher {
+    fn start(shared: &Arc<Shared>) -> Option<Self> {
+        use windows::Win32::{
+            Foundation::{HANDLE, NO_ERROR},
+            Networking::WinSock::AF_UNSPEC,
+        };
+        let context = Box::into_raw(Box::new(Arc::downgrade(shared)));
+        let mut raw_handle: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: `context` stays alive until after `CancelMibChangeNotify2`
+        // completes in `Drop`, and `raw_handle` is valid out-memory on the stack.
+        let status = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC.0,
+                Some(on_ip_interface_change),
+                context.cast(),
+                false,
+                &mut raw_handle,
+            )
+        };
+        if status != NO_ERROR.0 || raw_handle.is_null() {
+            // SAFETY: registration failed so no callback can run; reclaim now.
+            unsafe { drop(Box::from_raw(context)) };
+            tracing::warn!(code = status, "cannot register OS network-change watcher");
+            return None;
+        }
+        Some(Self {
+            handle: HANDLE(raw_handle),
+            context,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NetworkWatcher {
+    fn drop(&mut self) {
+        use windows::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+        // SAFETY: `CancelMibChangeNotify2` waits for any running callback to
+        // finish before returning, so freeing `self.context` afterward is safe.
+        unsafe {
+            let _ = CancelMibChangeNotify2(self.handle);
+            drop(Box::from_raw(self.context));
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_ip_interface_change(
+    caller_context: *const core::ffi::c_void,
+    _row: *const core::ffi::c_void,
+    notification_type: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
+) {
+    use windows::Win32::NetworkManagement::IpHelper::MibInitialNotification;
+    if caller_context.is_null() || notification_type.0 == MibInitialNotification.0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `NetworkWatcher::start` created this `Box<Weak<Shared>>` and
+        // `Drop` waits for callbacks to finish before reclaiming it.
+        let weak = unsafe { &*(caller_context as *const Weak<Shared>) };
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let proceed = shared
+            .last_network_reset
+            .lock()
+            .ok()
+            .is_some_and(|mut last| should_reset_network(&mut last, Instant::now()));
+        if proceed {
+            shared.on_network_change();
+        }
+    }));
 }
 
 fn switch_reason(reason: SwitchReason) -> &'static str {
@@ -411,6 +578,8 @@ pub struct ProxyService {
     shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
     background: Vec<JoinHandle<()>>,
+    #[cfg(windows)]
+    network_watcher: Option<NetworkWatcher>,
     /// Gateways by network context name. `None`: could not be started.
     gateways: HashMap<String, Option<Gateway>>,
     /// A loopback listener this run holds open, bound once at [`Self::start`]
@@ -468,6 +637,8 @@ impl ProxyService {
             check_url: RwLock::new(crate::settings::DEFAULT_CHECK_URL.to_string()),
             names: RwLock::new(HashMap::new()),
             upstreams: RwLock::new(HashMap::new()),
+            enabled: RwLock::new(HashSet::new()),
+            last_network_reset: Mutex::new(None),
             last_down: Mutex::new(None),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             verify: Mutex::new(None),
@@ -530,6 +701,8 @@ impl ProxyService {
             shared,
             runtime: None,
             background: Vec::new(),
+            #[cfg(windows)]
+            network_watcher: None,
             gateways: HashMap::new(),
             blackhole: None,
             vault: None,
@@ -621,6 +794,14 @@ impl ProxyService {
         }
         if let Ok(mut upstreams) = self.shared.upstreams.write() {
             *upstreams = data.upstreams;
+        }
+        if let Ok(mut enabled) = self.shared.enabled.write() {
+            *enabled = self
+                .profiles
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.id)
+                .collect();
         }
         // Close cached Hysteria 2 QUIC sessions for deleted/disabled/rotated keys.
         let active_hy2: Vec<_> = self
@@ -842,6 +1023,10 @@ impl ProxyService {
                         gateway::STALE_IDLE,
                     ));
                     drop(_enter);
+                    #[cfg(windows)]
+                    if self.network_watcher.is_none() {
+                        self.network_watcher = NetworkWatcher::start(&self.shared);
+                    }
                     self.runtime = Some(runtime);
                 }
                 Err(err) => tracing::error!(%err, "cannot start the network runtime"),
@@ -993,47 +1178,14 @@ impl ProxyService {
     /// network change and queues non-blocking re-probes for active proxies
     /// (deduplicated against probes already in flight).
     pub fn on_network_change(&self) {
-        let closed_hy2 = super::hysteria2::client::reset_all();
-        let status = self.shared.router.status();
-        let traffic = self.shared.router.traffic();
-        let ids = {
-            let upstreams = self.shared.upstreams.read().ok();
-            let in_flight = self.shared.in_flight.lock().ok();
-            active_probe_ids(
-                &status,
-                &traffic,
-                |id| {
-                    self.is_enabled(id)
-                        && upstreams.as_ref().is_some_and(|map| map.contains_key(&id))
-                },
-                in_flight.as_deref(),
-            )
-        };
-        let queued = if let Ok(verify) = self.shared.verify.lock() {
-            if let Some(tx) = verify.as_ref() {
-                let mut count = 0usize;
-                for id in ids {
-                    if tx.send(id).is_ok() {
-                        count += 1;
-                    }
-                }
-                count
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if closed_hy2 > 0 || queued > 0 {
-            tracing::info!(
-                closed_hy2,
-                queued,
-                "network changed; reset pooled sessions and queued re-probes"
-            );
-        }
+        self.shared.on_network_change();
     }
 
     pub fn shutdown(&mut self) {
+        #[cfg(windows)]
+        {
+            self.network_watcher.take();
+        }
         self.shared.router.close_all_tunnels();
         for task in self.background.drain(..) {
             task.abort();
@@ -1063,6 +1215,13 @@ impl ProxyService {
     pub fn mark_enabled(&mut self, id: i64, enabled: bool) {
         if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
             profile.enabled = enabled;
+            if let Ok(mut set) = self.shared.enabled.write() {
+                if enabled {
+                    set.insert(id);
+                } else {
+                    set.remove(&id);
+                }
+            }
         }
     }
 
@@ -4035,5 +4194,34 @@ mod tests {
             got.push(id);
         }
         assert_eq!(got, vec![p2]);
+
+        // Disabling p2 immediately reflects in shared.enabled for OS callbacks.
+        fx.service.mark_enabled(p2, false);
+        fx.service.shared.in_flight.lock().unwrap().clear();
+        fx.service.on_network_change();
+        let mut got = Vec::new();
+        while let Ok(id) = rx.try_recv() {
+            got.push(id);
+        }
+        assert_eq!(got, vec![p1]);
+    }
+
+    #[test]
+    fn should_reset_network_debounces_rapid_interface_events() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(should_reset_network(&mut last, t0));
+        assert!(!should_reset_network(
+            &mut last,
+            t0 + Duration::from_millis(200)
+        ));
+        assert!(!should_reset_network(
+            &mut last,
+            t0 + Duration::from_millis(999)
+        ));
+        assert!(should_reset_network(
+            &mut last,
+            t0 + NETWORK_CHANGE_DEBOUNCE
+        ));
     }
 }

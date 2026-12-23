@@ -1382,7 +1382,8 @@ function actionLabel(bar, action) {
 
 function renderInfobars() {
   const bars = state.infobars || [];
-  const signature = JSON.stringify(bars);
+  if (bars.length === 0 && els.infobars.dataset.sig === "[]") return;
+  const signature = bars.length === 0 ? "[]" : JSON.stringify(bars);
   if (els.infobars.dataset.sig === signature) return;
   els.infobars.dataset.sig = signature;
   mount(

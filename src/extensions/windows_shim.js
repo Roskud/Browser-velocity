@@ -16,6 +16,7 @@
 
   const KEY = "__velocityWindows";
   const PORT = "velocity:windows";
+  const EXT_ORIGIN = api.runtime.getURL("");
   const BRIDGE = api.runtime.getURL("velocity/bridge.html");
   // The bridge page is opened when the extension starts; a call that only
   // Velocity can answer, made before it is there, waits for it this long.
@@ -327,7 +328,6 @@
           );
       const promise = Promise.all([theirs, ours]).then(([engineTabs, own]) => {
         const ownIds = new Set(own.map((tab) => tab.id));
-        const extOrigin = api.runtime.getURL("");
         const ownUrls = new Set(own.map((tab) => tab.url));
         // A page of Velocity's window the engine lists as well is told once,
         // as Velocity has it (with its window); never drop an unrelated web
@@ -336,7 +336,7 @@
           .filter(
             (tab) =>
               !ownIds.has(tab.id) &&
-              !(typeof tab.url === "string" && tab.url.startsWith(extOrigin) && ownUrls.has(tab.url)),
+              !(typeof tab.url === "string" && tab.url.startsWith(EXT_ORIGIN) && ownUrls.has(tab.url)),
           )
           .concat(own);
         if (!wantsCurrent || !here || !engineTabs.some((tab) => tab.url === here)) return merged;
@@ -376,9 +376,8 @@
             }
           }).then((found) => {
             const stripHash = (u) => (typeof u === "string" ? u.split("#")[0] : "");
-            const extOrigin = api.runtime.getURL("");
             const candidates = found.filter(
-              (tab) => tab.url !== here && !(typeof tab.url === "string" && tab.url.startsWith(extOrigin) && !active.url.startsWith(extOrigin)),
+              (tab) => tab.url !== here && !(typeof tab.url === "string" && tab.url.startsWith(EXT_ORIGIN) && !active.url.startsWith(EXT_ORIGIN)),
             );
             let same = candidates.filter((tab) => tab.url === active.url);
             if (!same.length) {
@@ -585,6 +584,14 @@
     if (api.permissions && api.permissions.onAdded) api.permissions.onAdded.addListener(reinstall);
     if (api.permissions && api.permissions.onRemoved) api.permissions.onRemoved.addListener(reinstall);
   } catch (error) {}
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      if (reinstallTimer) {
+        clearTimeout(reinstallTimer);
+        reinstallTimer = 0;
+      }
+    });
+  }
 
   function define(target, name, value) {
     // Marked as this script's, so that it is never wrapped by itself.

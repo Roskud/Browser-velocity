@@ -317,7 +317,7 @@ export function withContextMenu(node, items, always) {
 
 /** An icon button that opens `popupMenu` with what `items()` returns. */
 export function menuButton(title, items) {
-  const button = h("button.icon-btn", { title, attrs: { "aria-haspopup": "menu", "aria-expanded": "false", "data-action": "more" } }, icon("more"));
+  const button = h("button.icon-btn", { title, attrs: { "aria-label": title, "aria-haspopup": "menu", "aria-expanded": "false", "data-action": "more" } }, icon("more"));
   button.addEventListener("click", () => popupMenu(button, items()));
   return button;
 }

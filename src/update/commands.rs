@@ -221,7 +221,8 @@ fn install_with_installer(core: &mut Core, responder: Request) {
             let staged = match result {
                 Ok((_name, _written)) => StagedInstaller::new(dest),
                 Err(err) => {
-                    let _ = std::fs::remove_file(&dest);
+                    // `download_to_file` owns cleanup of any partial file it created;
+                    // removing here on error could delete a pre-existing file if creation failed.
                     responder.send(Err(error(err.code(), err)));
                     return;
                 }

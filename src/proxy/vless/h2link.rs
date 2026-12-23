@@ -255,13 +255,13 @@ async fn downlink(
     let mut body: RecvStream = response.into_body();
     let mut frames = Frames::default();
     let mut header = ResponseHeader::default();
-    while let Some(next) = body.data().await {
-        let Ok(chunk) = next else { return };
+    'read: while let Some(next) = body.data().await {
+        let Ok(chunk) = next else { break 'read };
         let _ = body.flow_control().release_capacity(chunk.len());
         match framing {
             Framing::Raw => {
                 if !write_payload(&mut header, &mut to_app, &chunk).await {
-                    return;
+                    break 'read;
                 }
             }
             Framing::Grpc => {
@@ -270,11 +270,11 @@ async fn downlink(
                     match frames.next_data() {
                         Ok(Some(data)) => {
                             if !write_payload(&mut header, &mut to_app, &data).await {
-                                return;
+                                break 'read;
                             }
                         }
                         Ok(None) => break,
-                        Err(_) => return,
+                        Err(_) => break 'read,
                     }
                 }
             }
@@ -418,5 +418,67 @@ mod tests {
         for server in servers {
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn downlink_shuts_down_on_malformed_grpc_frame_and_body_reset() {
+        // Case 1: compressed flag (0x01) is unsupported in gRPC VLESS framing.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let reply = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(reply, false).unwrap();
+                let _ = send.send_data(Bytes::from_static(&[1, 0, 0, 0, 1, 0]), true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/Tun")
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let mut stream = connect_with_fault(client, req, Framing::Grpc, b"REQ".to_vec(), None)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("stream shut down on malformed gRPC frame")
+            .unwrap();
+        assert_eq!(n, 0);
+        drop(stream);
+        server_task.abort();
+
+        // Case 2: mid-body RST after 200 OK still shuts down to_app cleanly.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let reply = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(reply, false).unwrap();
+                // Send valid empty VLESS response header [0, 0], then reset stream.
+                let _ = send.send_data(Bytes::from_static(&[0, 0]), false);
+                send.send_reset(h2::Reason::CANCEL);
+            }
+            while conn.accept().await.is_some() {}
+        });
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/Tun")
+            .version(http::Version::HTTP_2)
+            .body(())
+            .unwrap();
+        let mut stream = connect_with_fault(client, req, Framing::Raw, b"REQ".to_vec(), None)
+            .await
+            .unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("stream shut down on mid-body RST")
+            .unwrap();
+        assert_eq!(n, 0);
+        drop(stream);
+        server_task.abort();
     }
 }

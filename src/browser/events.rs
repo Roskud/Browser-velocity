@@ -238,6 +238,26 @@ impl TitleWriteDebouncer {
         }
         due
     }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let interval = self.interval;
+        self.entries
+            .values()
+            .filter(|entry| entry.pending_title.is_some())
+            .map(|entry| entry.last_persisted + interval)
+            .min()
+    }
+
+    fn take_all(&mut self) -> Vec<(String, String)> {
+        let mut pending = Vec::new();
+        for entry in self.entries.values_mut() {
+            if let Some(title) = entry.pending_title.take() {
+                pending.push((entry.url.clone(), title));
+            }
+        }
+        self.entries.clear();
+        pending
+    }
 }
 
 thread_local! {
@@ -447,9 +467,12 @@ impl BrowserWindow {
                     }
                     if !self.private && !is_error && history::should_record(&url) {
                         let now = Instant::now();
-                        let mut updates =
-                            TITLE_DEBOUNCER.with(|d| d.borrow_mut().record(id, &url, &title, now));
-                        updates.extend(TITLE_DEBOUNCER.with(|d| d.borrow_mut().take_due(now)));
+                        let updates = TITLE_DEBOUNCER.with(|d| {
+                            let mut debouncer = d.borrow_mut();
+                            let mut batch = debouncer.record(id, &url, &title, now);
+                            batch.extend(debouncer.take_due(now));
+                            batch
+                        });
                         if !updates.is_empty() {
                             self.session_dirty = true;
                             for (u, t) in updates {
@@ -1109,6 +1132,27 @@ impl BrowserWindow {
     /// Takes all aborted-navigation checks whose grace period has elapsed.
     pub(crate) fn take_due_aborts(now: Instant) -> Vec<(tao::window::WindowId, TabId)> {
         ABORT_QUEUE.with(|queue| queue.borrow_mut().take_due(now))
+    }
+
+    /// Next deadline for a debounced history title write, if any.
+    pub(crate) fn next_title_flush_deadline() -> Option<Instant> {
+        TITLE_DEBOUNCER.with(|d| d.borrow().next_deadline())
+    }
+
+    /// Takes all debounced history title writes whose interval has elapsed.
+    pub(crate) fn take_due_titles(now: Instant) -> Vec<(String, String)> {
+        TITLE_DEBOUNCER.with(|d| {
+            let mut debouncer = d.borrow_mut();
+            if debouncer.next_deadline().is_none_or(|due| due > now) {
+                return Vec::new();
+            }
+            debouncer.take_due(now)
+        })
+    }
+
+    /// Drains every pending debounced history title write (used during exit).
+    pub(crate) fn flush_all_pending_titles() -> Vec<(String, String)> {
+        TITLE_DEBOUNCER.with(|d| d.borrow_mut().take_all())
     }
 
     /// The grace period for an aborted navigation is over and no download
@@ -3505,11 +3549,13 @@ mod tests {
         assert!(debouncer
             .take_due(t0 + Duration::from_millis(1999))
             .is_empty());
+        assert_eq!(debouncer.next_deadline(), Some(t0 + Duration::from_secs(2)));
         // After interval elapses, only the latest title is flushed.
         assert_eq!(
             debouncer.take_due(t0 + Duration::from_secs(2)),
             vec![(url.to_string(), "(3) Chat".to_string())]
         );
+        assert_eq!(debouncer.next_deadline(), None);
         // Pending title flushes before navigating to a new URL.
         assert!(debouncer
             .record(1, url, "(4) Chat", t0 + Duration::from_millis(2500))
@@ -3523,5 +3569,14 @@ mod tests {
             ]
         );
         assert!(debouncer.take_pending(1).is_none());
+        // Exit drain flushes remaining pending titles even before interval.
+        assert!(debouncer
+            .record(1, next, "Updated Other", t0 + Duration::from_millis(2700))
+            .is_empty());
+        assert_eq!(
+            debouncer.take_all(),
+            vec![(next.to_string(), "Updated Other".to_string())]
+        );
+        assert_eq!(debouncer.next_deadline(), None);
     }
 }

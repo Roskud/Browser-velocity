@@ -202,7 +202,7 @@ textarea {
 }
 .btn:disabled {
   opacity: 0.5;
-  pointer-events: none;
+  cursor: default;
 }
 .btn.primary {
   border-color: transparent;
@@ -234,6 +234,25 @@ textarea {
   padding: 0 10px;
   font-size: var(--font-size-s);
   border-radius: calc(7px * var(--round));
+}
+/* After variant :hover rules so disabled buttons keep title tooltips without
+   showing hover/press feedback. */
+.btn:disabled:hover,
+.btn:disabled:active,
+.btn.primary:disabled:hover,
+.btn.primary:disabled:active,
+.btn.danger:disabled:hover,
+.btn.danger:disabled:active {
+  transform: none;
+  filter: none;
+}
+.btn:not(.primary):not(.danger):not(.ghost):disabled:hover,
+.btn:not(.primary):not(.danger):not(.ghost):disabled:active {
+  background: var(--bg-2);
+}
+.btn.ghost:disabled:hover,
+.btn.ghost:disabled:active {
+  background: transparent;
 }
 
 /* Inputs */

@@ -136,39 +136,122 @@ pub fn is_corruption_error(err: &Error) -> bool {
     )
 }
 
-/// Moves a corrupt database file (plus its `-wal` and `-shm` sidecars, if
-/// present) aside to `<path>.corrupt-<timestamp>`. Never overwrites an
-/// existing quarantine copy. Returns the quarantined main file path when one
-/// was moved.
-pub fn quarantine_corrupt_database(path: &Path) -> std::io::Result<Option<PathBuf>> {
+const SQLITE_SIDE_EXTS: [&str; 3] = ["-shm", "-wal", ""];
+
+fn path_with_suffix(path: &Path, ext: &str) -> PathBuf {
+    if ext.is_empty() {
+        return path.to_path_buf();
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(ext);
+    PathBuf::from(name)
+}
+
+/// Returns `true` if a filesystem entry (including a dangling symlink) exists
+/// at `path`, distinguishing `NotFound` from permission/I/O errors.
+fn path_present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn any_db_file_present(base: &Path) -> std::io::Result<bool> {
+    for ext in SQLITE_SIDE_EXTS {
+        if path_present(&path_with_suffix(base, ext))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pick_quarantine_target(path: &Path) -> std::io::Result<PathBuf> {
     let stamp = now_ms();
     let mut base = path.as_os_str().to_os_string();
     base.push(format!(".corrupt-{stamp}"));
-    let mut target = PathBuf::from(&base);
-    let mut suffix = 1u32;
-    while target.exists() {
-        let mut alt = base.clone();
-        alt.push(format!("-{suffix}"));
-        target = PathBuf::from(alt);
-        suffix += 1;
+    for suffix in 0u32..10_000 {
+        let candidate = if suffix == 0 {
+            PathBuf::from(&base)
+        } else {
+            let mut alt = base.clone();
+            alt.push(format!("-{suffix}"));
+            PathBuf::from(alt)
+        };
+        if !any_db_file_present(&candidate)? {
+            return Ok(candidate);
+        }
     }
-    let mut moved_any = false;
-    for ext in ["", "-wal", "-shm"] {
-        let mut src_name = path.as_os_str().to_os_string();
-        src_name.push(ext);
-        let src = PathBuf::from(src_name);
-        if !src.exists() {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a free corrupt-database quarantine name",
+    ))
+}
+
+fn rollback_renames<F>(moved: Vec<(PathBuf, PathBuf)>, rename: &mut F)
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    for (src, dst) in moved.into_iter().rev() {
+        if let Err(err) = rename(&dst, &src) {
+            tracing::error!(
+                from = %dst.display(),
+                to = %src.display(),
+                %err,
+                "failed to roll back partial database quarantine rename"
+            );
+        }
+    }
+}
+
+fn quarantine_with_rename<F>(path: &Path, mut rename: F) -> std::io::Result<Option<PathBuf>>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let target = pick_quarantine_target(path)?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(SQLITE_SIDE_EXTS.len());
+    // Move sidecars first and the main database file last: a hard crash mid-
+    // sequence leaves the original main file in place instead of exposing
+    // orphan `-wal`/`-shm` files with no database file.
+    for ext in SQLITE_SIDE_EXTS {
+        let src = path_with_suffix(path, ext);
+        if !path_present(&src)? {
             continue;
         }
-        let mut dst_name = target.as_os_str().to_os_string();
-        dst_name.push(ext);
-        match std::fs::rename(&src, PathBuf::from(dst_name)) {
-            Ok(()) => moved_any = true,
+        let dst = path_with_suffix(&target, ext);
+        match rename(&src, &dst) {
+            Ok(()) => moved.push((src, dst)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                rollback_renames(moved, &mut rename);
+                return Err(err);
+            }
         }
     }
-    Ok(moved_any.then_some(target))
+    // Fail closed if any main DB or sidecar still sits at the original path so
+    // a newly created database can never inherit stale WAL/SHM files.
+    if let Err(err) = any_db_file_present(path).and_then(|present| {
+        if present {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "database or sidecar file remained after quarantine",
+            ))
+        } else {
+            Ok(())
+        }
+    }) {
+        rollback_renames(moved, &mut rename);
+        return Err(err);
+    }
+    Ok((!moved.is_empty()).then_some(target))
+}
+
+/// Moves a corrupt database file (plus its `-wal` and `-shm` sidecars, if
+/// present) aside to `<path>.corrupt-<timestamp>`. Picks a target free across
+/// all three names, rolls back earlier moves on any partial rename failure,
+/// and verifies no original file or sidecar remains before returning `Ok`.
+pub fn quarantine_corrupt_database(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    quarantine_with_rename(path, |src, dst| std::fs::rename(src, dst))
 }
 
 /// Opens a private in-memory database (tests, private windows).
@@ -289,6 +372,21 @@ impl Db {
     /// Non-corruption errors (e.g. `SchemaTooNew`, `WrongDatabase`) are never
     /// quarantined.
     pub fn open_with_recovery(path: &Path, schema: &Schema) -> Result<(Db, Option<PathBuf>)> {
+        // Guard against orphan `-wal`/`-shm` sidecars left by a hard crash
+        // during a previous quarantine: never open a fresh DB on top of them.
+        if !path_present(path)?
+            && (path_present(&path_with_suffix(path, "-wal"))?
+                || path_present(&path_with_suffix(path, "-shm"))?)
+        {
+            let backup = quarantine_corrupt_database(path)?;
+            tracing::error!(
+                path = %path.display(),
+                backup = ?backup,
+                "orphan SQLite sidecars quarantined before creating fresh database"
+            );
+            let db = Db::open(path, schema)?;
+            return Ok((db, backup));
+        }
         match Db::open(path, schema) {
             Ok(db) => Ok((db, None)),
             Err(err) if is_corruption_error(&err) => {
@@ -622,5 +720,96 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .collect();
         assert_eq!(corrupt_copies.len(), 1);
+    }
+
+    #[test]
+    fn quarantine_rolls_back_all_moves_on_partial_rename_failure() {
+        for fail_on in [2usize, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("velocity.db");
+            let wal = path_with_suffix(&path, "-wal");
+            let shm = path_with_suffix(&path, "-shm");
+            std::fs::write(&path, b"main-data").unwrap();
+            std::fs::write(&wal, b"wal-data").unwrap();
+            std::fs::write(&shm, b"shm-data").unwrap();
+
+            let mut calls = 0usize;
+            let result = quarantine_with_rename(&path, |src, dst| {
+                // Only fail forward moves (into `.corrupt-*`), never rollback moves.
+                if dst.to_string_lossy().contains(".corrupt-") {
+                    calls += 1;
+                    if calls == fail_on {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated lock",
+                        ));
+                    }
+                }
+                std::fs::rename(src, dst)
+            });
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "fail_on={fail_on}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"main-data");
+            assert_eq!(std::fs::read(&wal).unwrap(), b"wal-data");
+            assert_eq!(std::fs::read(&shm).unwrap(), b"shm-data");
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .collect();
+            assert!(leftovers.is_empty(), "fail_on={fail_on}");
+        }
+    }
+
+    #[test]
+    fn quarantine_avoids_sidecar_name_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        std::fs::write(&path, b"main").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+
+        // Pre-occupy `<base>-wal` without `<base>` for the current millisecond.
+        let occupied = pick_quarantine_target(&path).unwrap();
+        let occupied_wal = path_with_suffix(&occupied, "-wal");
+        std::fs::write(&occupied_wal, b"previous-corrupt-wal").unwrap();
+
+        let next = pick_quarantine_target(&path).unwrap();
+        assert_ne!(next, occupied);
+        assert_eq!(
+            std::fs::read(&occupied_wal).unwrap(),
+            b"previous-corrupt-wal"
+        );
+    }
+
+    #[test]
+    fn open_with_recovery_quarantines_orphan_sidecars_before_creating_fresh_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        let shm = path_with_suffix(&path, "-shm");
+        // No main `velocity.db`, only stale sidecars from a crashed prior move.
+        std::fs::write(&wal, b"stale-wal-bytes").unwrap();
+        std::fs::write(&shm, b"stale-shm-bytes").unwrap();
+
+        let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
+        let backup = backup.expect("orphan sidecars should be quarantined");
+        assert!(!backup.exists());
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-wal")).unwrap(),
+            b"stale-wal-bytes"
+        );
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-shm")).unwrap(),
+            b"stale-shm-bytes"
+        );
+        assert_eq!(
+            db.call(|conn| migrations::schema_version(conn)).unwrap(),
+            PROFILE_SCHEMA.migrations.last().unwrap().version
+        );
+        assert!(db.close(Duration::from_secs(5)));
     }
 }

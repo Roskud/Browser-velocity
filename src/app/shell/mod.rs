@@ -1990,6 +1990,11 @@ impl App {
         #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
         crate::app::supervisor::disarm();
         if persist_user_state {
+            for (url, title) in BrowserWindow::flush_all_pending_titles() {
+                self.core.db.execute("update history title", move |conn| {
+                    crate::history::update_title(conn, &url, &title)
+                });
+            }
             self.save_session(true);
         }
         // The icon goes with the windows: one left behind would linger in
@@ -2092,6 +2097,17 @@ impl App {
         for (window, tab) in BrowserWindow::take_due_aborts(now) {
             if let Some(win) = self.windows.get_mut(&window) {
                 win.resolve_aborted_navigation(&mut self.core, tab);
+            }
+        }
+        let due_titles = BrowserWindow::take_due_titles(now);
+        if !due_titles.is_empty() {
+            for win in self.windows.values_mut().filter(|win| !win.private) {
+                win.session_dirty = true;
+            }
+            for (url, title) in due_titles {
+                self.core.db.execute("update history title", move |conn| {
+                    crate::history::update_title(conn, &url, &title)
+                });
             }
         }
 
@@ -2425,6 +2441,7 @@ impl App {
             self.focus_due,
             self.page_focus_due(),
             BrowserWindow::next_abort_deadline(),
+            BrowserWindow::next_title_flush_deadline(),
             self.core.next_deadline(),
             test_due,
         ]

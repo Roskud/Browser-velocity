@@ -381,14 +381,11 @@ impl Rule {
 }
 
 /// Canonical key for matching `$badfilter` rules against the rules they disable,
-/// independent of option order or load order.
+/// independent of option order or load order. `domains` and `not_domains` are
+/// pre-sorted and deduplicated during `parse()`.
 fn rule_key(rule: &Rule, exception: bool) -> Box<str> {
-    let mut domains: Vec<&str> = rule.domains.iter().map(Box::as_ref).collect();
-    domains.sort_unstable();
-    let mut not_domains: Vec<&str> = rule.not_domains.iter().map(Box::as_ref).collect();
-    not_domains.sort_unstable();
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+    let mut key = format!(
+        "{}|{}|{}|{}|{}|{}|{}|",
         u8::from(exception),
         rule.start as u8,
         u8::from(rule.end),
@@ -396,10 +393,21 @@ fn rule_key(rule: &Rule, exception: bool) -> Box<str> {
         rule.kinds,
         rule.party as u8,
         u8::from(rule.important),
-        domains.join(","),
-        not_domains.join(","),
-    )
-    .into_boxed_str()
+    );
+    for (i, d) in rule.domains.iter().enumerate() {
+        if i > 0 {
+            key.push(',');
+        }
+        key.push_str(d);
+    }
+    key.push('|');
+    for (i, d) in rule.not_domains.iter().enumerate() {
+        if i > 0 {
+            key.push(',');
+        }
+        key.push_str(d);
+    }
+    key.into_boxed_str()
 }
 
 /// Reads one line as a network rule. `Ok(None)` for a line that is not one.
@@ -528,6 +536,10 @@ fn parse(line: &str) -> Result<Option<(Rule, bool, bool)>, ()> {
     if start == Start::Anywhere && pattern.parse::<std::net::IpAddr>().is_ok() {
         return Err(());
     }
+    domains.sort_unstable();
+    domains.dedup();
+    not_domains.sort_unstable();
+    not_domains.dedup();
     Ok(Some((
         Rule {
             pattern: pattern.into(),
@@ -563,12 +575,14 @@ impl NetRules {
             Ok(None) => return Parsed::NotNetwork,
             Err(()) => return Parsed::Unsupported,
         };
-        if self.len() >= MAX_NET_RULES {
-            return Parsed::Unsupported;
-        }
+        // `$badfilter` disables an existing rule rather than adding one, so it
+        // must still be recorded even if the list has reached `MAX_NET_RULES`.
         if badfilter {
             self.badfilters.insert(rule_key(&rule, exception));
             return Parsed::Rule;
+        }
+        if self.len() >= MAX_NET_RULES {
+            return Parsed::Unsupported;
         }
         let token = best_token(&rule.pattern, rule.start, rule.end).map(Box::<str>::from);
         if exception && rule.kinds & Kind::Document as u16 != 0 {
@@ -1266,6 +1280,21 @@ mod tests {
             &r,
             "https://other.example/ad.js",
             "site.test",
+            Kind::Script
+        ));
+        // Duplicate domains in $domain= normalize identically.
+        assert_eq!(
+            r.add_line("||dup.example/ad.js$script,domain=a.test|a.test|b.test"),
+            Parsed::Rule
+        );
+        assert_eq!(
+            r.add_line("||dup.example/ad.js$script,domain=b.test|a.test,badfilter"),
+            Parsed::Rule
+        );
+        assert!(!blocked(
+            &r,
+            "https://dup.example/ad.js",
+            "a.test",
             Kind::Script
         ));
     }

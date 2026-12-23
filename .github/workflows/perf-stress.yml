@@ -1,0 +1,120 @@
+name: Performance & Soak Stress
+
+# Manual-only long-running stress & memory-retention benchmark for Velocity
+# Browser on Windows/CEF. Trigger via Actions -> Performance & Soak Stress.
+# Never trims working set or kills processes mid-run to hide leaks.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tab_counts:
+        description: "Comma-separated tab counts to benchmark (e.g. 1,3,5,10,20,50,100,200)"
+        type: string
+        default: "1,3,5,10,20,50,100"
+      cycles:
+        description: "Open-20 / switch / close-19 / settle cycles (0 to skip)"
+        type: string
+        default: "10"
+      soak_minutes:
+        description: "Idle/loaded soak duration in minutes"
+        type: choice
+        options: ["0", "30", "60", "180"]
+        default: "0"
+      sample_interval:
+        description: "Process-tree sampling interval in seconds"
+        type: string
+        default: "5"
+      allow_extensions:
+        description: "Pass --allow-extensions to velocity.exe"
+        type: boolean
+        default: false
+      use_cef_codecs:
+        description: "Build with CEF distribution from cef-build/DISTRIB.json (H.264/AAC)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-stress-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  stress-windows:
+    name: Windows CEF - tab scaling, cycles & soak
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Tools for CEF
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade cmake ninja
+          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $env:GITHUB_PATH
+
+      - name: CEF with codecs
+        if: inputs.use_cef_codecs
+        shell: bash
+        run: |
+          if [ ! -f cef-build/DISTRIB.json ]; then
+            echo "no cef-build/DISTRIB.json; using default CEF build"
+            exit 0
+          fi
+          read -r name url sum < <(python -c "import json; d = json.load(open('cef-build/DISTRIB.json')); print(d['name'], d['url'], d['sha256'])" | tr -d '\r')
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$name" "$url"
+          dir="$(python cef-build/use-distrib.py "$RUNNER_TEMP/$name" "$sum" "$RUNNER_TEMP/cef-codecs" | tail -n 1 | tr -d '\r')"
+          echo "CEF_PATH=$dir" >> "$GITHUB_ENV"
+
+      - name: Build release velocity.exe
+        shell: bash
+        run: cargo build --release --bin velocity
+
+      - name: Stage CEF runtime next to velocity.exe
+        shell: bash
+        run: |
+          if [ -n "${CEF_PATH:-}" ]; then
+            dll="$(cygpath -u "$CEF_PATH")/libcef.dll"
+          else
+            dll=$(find target -name libcef.dll -not -path "target/release/libcef.dll" | head -n 1)
+          fi
+          test -n "$dll"
+          from=$(dirname "$dll")
+          find "$from" -maxdepth 1 -type f ! -name "*.exe" ! -name "*.lib" ! -name "CMakeLists.txt" ! -name "archive.json" -exec cp -f {} target/release/ \;
+          rm -rf target/release/locales
+          mkdir -p target/release/locales
+          for pak in en-US.pak en-GB.pak ru.pak uk.pak; do
+            if [ -f "$from/locales/$pak" ]; then
+              cp -f "$from/locales/$pak" target/release/locales/
+            fi
+          done
+
+      - name: Run perf-bench stress suite
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\perf | Out-Null
+          $extFlag = @()
+          if ('${{ inputs.allow_extensions }}' -eq 'true') { $extFlag = @('--allow-extensions') }
+          python scripts\perf-bench.py `
+            --binary target\release\velocity.exe `
+            --output dist\perf\report.json `
+            --tab-counts '${{ inputs.tab_counts }}' `
+            --cycles '${{ inputs.cycles }}' `
+            --soak-minutes '${{ inputs.soak_minutes }}' `
+            --sample-interval '${{ inputs.sample_interval }}' `
+            --log-file dist\perf\velocity.log `
+            @extFlag
+
+      - name: Upload stress report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-perf-stress-report
+          path: dist/perf/
+          if-no-files-found: warn
+          retention-days: 30

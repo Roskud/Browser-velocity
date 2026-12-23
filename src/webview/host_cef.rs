@@ -577,6 +577,7 @@ impl UiView {
         );
         let deadline = std::time::Instant::now() + timeout;
         while !finished.get() && std::time::Instant::now() < deadline {
+            super::cef::schedule(std::time::Duration::ZERO);
             let _ = super::cef::pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -1133,6 +1134,7 @@ pub struct ContentView {
     _live: super::common::LiveView,
     state: Rc<TabState>,
     cache_dir: Option<std::path::PathBuf>,
+    last_bounds: std::cell::Cell<Option<Pixels>>,
     visible: std::cell::Cell<bool>,
     layout_epoch: std::cell::Cell<u64>,
     _private: Option<PrivateTab>,
@@ -1312,6 +1314,7 @@ fn page_owner(
                         _live: super::common::LiveView::new(&bp.live),
                         state: child_state,
                         cache_dir: bp.cache_dir.clone(),
+                        last_bounds: std::cell::Cell::new(None),
                         visible: std::cell::Cell::new(false),
                         layout_epoch: std::cell::Cell::new(0),
                         _private: bp.private.then(PrivateTab::new),
@@ -1325,6 +1328,11 @@ fn page_owner(
                         pending
                             .borrow_mut()
                             .insert(token, (host_view, std::time::Instant::now()));
+                    });
+                    super::cef::on_main_thread_after(PENDING_POPUP_TTL, || {
+                        PENDING_POPUPS.with(|pending| {
+                            prune_pending_popups(&mut pending.borrow_mut());
+                        });
                     });
                     popup_sink.send(ViewEvent::PopupAttached {
                         token,
@@ -1572,6 +1580,7 @@ fn create_page_view(
         _live: super::common::LiveView::new(&context.live),
         state,
         cache_dir,
+        last_bounds: std::cell::Cell::new(None),
         visible: std::cell::Cell::new(spec.visible),
         layout_epoch: std::cell::Cell::new(0),
         _private: spec.private.then(PrivateTab::new),
@@ -2009,6 +2018,28 @@ fn tab_event(
         }
         Cef::Closed => {
             state.page.take();
+            state.menus.borrow_mut().clear();
+            state.icon_requests.borrow_mut().reset();
+            if let Ok(mut blocked) = state.blocked.lock() {
+                blocked.clear();
+            }
+            let leftover_downloads = {
+                let mut downloads = state.downloads.borrow_mut();
+                let count = downloads.len() as u32;
+                downloads.clear();
+                count
+            };
+            if leftover_downloads > 0 {
+                shared.active_downloads.set(
+                    shared
+                        .active_downloads
+                        .get()
+                        .saturating_sub(leftover_downloads),
+                );
+            }
+            if state.clear_audible() {
+                sink.send(ViewEvent::Audio { audible: false });
+            }
         }
     }
 }
@@ -2213,10 +2244,11 @@ impl ContentView {
     }
 
     pub fn set_bounds(&self, bounds: Rect) {
-        self.view.set_bounds(Pixels::from_layout(
-            bounds,
-            scale_of(self.state.parent_hwnd.get()),
-        ));
+        let px = Pixels::from_layout(bounds, scale_of(self.state.parent_hwnd.get()));
+        if self.last_bounds.replace(Some(px)) == Some(px) {
+            return;
+        }
+        self.view.set_bounds(px);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -2627,6 +2659,8 @@ impl ContentView {
             unsafe { SetParent(HWND(hwnd as *mut _), Some(HWND(new_parent as *mut _))).is_ok() };
         if moved {
             self.state.parent_hwnd.set(new_parent);
+            self.state.menus.borrow_mut().clear();
+            self.last_bounds.set(None);
             self.layout_epoch.set(0);
         }
         moved
@@ -3221,5 +3255,64 @@ mod policy_tests {
             .iter()
             .any(|event| matches!(event, super::ViewEvent::ProcessFailed { .. })));
         assert!(!state.clear_audible());
+    }
+
+    #[test]
+    fn closed_tab_clears_stale_state_and_emits_silence() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let sink = super::ViewSink::new(move |event| seen.borrow_mut().push(event));
+        let shared = super::ContentShared {
+            current_url: std::cell::RefCell::new(String::new()),
+            pending_url: std::cell::RefCell::new(String::new()),
+            frame_navigations: crate::privacy::FrameNavigations::default(),
+            filter: std::sync::Arc::default(),
+            attribution: crate::security::attribution::Attribution::new(
+                UrlFlavor::CustomScheme,
+                None,
+            ),
+            focus_requested: std::cell::Cell::new(None),
+            file_urls_enabled: std::cell::Cell::new(false),
+            rejected_messages: std::cell::Cell::new(0),
+            denied_navigations: std::cell::Cell::new(0),
+            download_dir: std::rc::Rc::new(std::cell::RefCell::new(std::path::PathBuf::new())),
+            ask_download_location: std::rc::Rc::new(std::cell::Cell::new(false)),
+            active_downloads: std::cell::Cell::new(2),
+            flavor: UrlFlavor::CustomScheme,
+        };
+        let state = super::TabState::default();
+        state.downloads.borrow_mut().insert(1);
+        state.downloads.borrow_mut().insert(2);
+        assert_eq!(
+            state.update_audible("https://site.example/", true),
+            Some(true)
+        );
+        state.menus.borrow_mut().insert(
+            7,
+            super::cef_view::MenuTarget {
+                x: 1,
+                y: 2,
+                page_url: String::new(),
+                link_url: String::new(),
+                source_url: String::new(),
+                selection: String::new(),
+                editable: false,
+            },
+        );
+        super::tab_event(
+            &shared,
+            &state,
+            &sink,
+            0,
+            super::cef_view::ViewEvent::Closed,
+        );
+        assert!(state.menus.borrow().is_empty());
+        assert!(state.downloads.borrow().is_empty());
+        assert_eq!(shared.active_downloads.get(), 0);
+        assert!(!state.clear_audible());
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, super::ViewEvent::Audio { audible: false })));
     }
 }

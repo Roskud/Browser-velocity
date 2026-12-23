@@ -170,7 +170,7 @@ async function showNotes() {
               "button.icon-btn",
               {
                 title: t("common.delete"),
-                attrs: { "data-action": "note-delete" },
+                attrs: { "data-action": "note-delete", "aria-label": t("common.delete") },
                 onclick: () =>
                   call("notes.delete", { id: note.id })
                     .then(() => draw(notes.filter((other) => other.id !== note.id)))
@@ -2120,9 +2120,11 @@ const views = {
     const problemsLogged = new Set(); // ids whose failure went to the console
 
     const showPin = (button, pinned) => {
+      const label = t(pinned ? "extmenu.unpin" : "extmenu.pin");
       button.classList.toggle("active", pinned);
       button.setAttribute("aria-pressed", pinned ? "true" : "false");
-      button.title = t(pinned ? "extmenu.unpin" : "extmenu.pin");
+      button.setAttribute("aria-label", label);
+      button.title = label;
     };
     // Gives the focus to the control `action` of extension `id` - in its
     // row, its actions or the question about it - as drawn now. False if
@@ -2220,7 +2222,7 @@ const views = {
         {
           class: expanded ? "active" : "",
           title: t("extmenu.more"),
-          attrs: { "data-action": "more", "aria-expanded": String(expanded) },
+          attrs: { "data-action": "more", "aria-label": t("extmenu.more"), "aria-expanded": String(expanded) },
           onclick: () => {
             openId = expanded ? null : item.id;
             askingId = null;

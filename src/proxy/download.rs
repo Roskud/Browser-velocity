@@ -443,7 +443,7 @@ fn digest_to_hex(digest: ring::digest::Digest) -> String {
 
 enum StreamOutcome {
     Done(u64, String),
-    Redirect(Option<String>),
+    Redirect(u16, Option<String>),
 }
 
 enum ChunkState {
@@ -493,6 +493,9 @@ impl StreamChunkedDecoder {
                     let size_text = std::str::from_utf8(size_part)
                         .map_err(|_| DownloadError::Exchange("invalid chunk size".into()))?
                         .trim();
+                    if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(DownloadError::Exchange("invalid chunk size".into()));
+                    }
                     let size = u64::from_str_radix(size_text, 16)
                         .map_err(|_| DownloadError::Exchange("invalid chunk size".into()))?;
                     self.buf.drain(..=nl);
@@ -570,8 +573,8 @@ async fn follow_to_writer<W: Write>(
         .await?
         {
             StreamOutcome::Done(written, digest) => return Ok((written, digest)),
-            StreamOutcome::Redirect(location) => {
-                url = next_redirect(&url, location.as_deref(), 302)?;
+            StreamOutcome::Redirect(status, location) => {
+                url = next_redirect(&url, location.as_deref(), status)?;
             }
         }
     }
@@ -644,7 +647,7 @@ async fn stream_once<W: Write>(
     match status {
         301 | 302 | 303 | 307 | 308 => {
             let location = tester::header(&head, "location").map(str::to_string);
-            return Ok(StreamOutcome::Redirect(location));
+            return Ok(StreamOutcome::Redirect(status, location));
         }
         200 => {}
         other => return Err(DownloadError::Status(other)),
@@ -654,17 +657,29 @@ async fn stream_once<W: Write>(
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
     let content_length = if is_chunked {
         None
-    } else if let Some(raw) = tester::header(&head, "content-length") {
-        let len = raw
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| DownloadError::Exchange("invalid Content-Length header".into()))?;
-        if len > max_bytes {
+    } else {
+        let mut parsed: Option<u64> = None;
+        for raw in tester::header_values(&head, "content-length") {
+            let text = raw.trim();
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(DownloadError::Exchange(
+                    "invalid Content-Length header".into(),
+                ));
+            }
+            let len = text
+                .parse::<u64>()
+                .map_err(|_| DownloadError::Exchange("invalid Content-Length header".into()))?;
+            if parsed.is_some_and(|prev| prev != len) {
+                return Err(DownloadError::Exchange(
+                    "conflicting Content-Length headers".into(),
+                ));
+            }
+            parsed = Some(len);
+        }
+        if parsed.is_some_and(|len| len > max_bytes) {
             return Err(DownloadError::Exchange("the answer is too large".into()));
         }
-        Some(len)
-    } else {
-        None
+        parsed
     };
 
     let mut written: u64 = 0;
@@ -1448,6 +1463,19 @@ mod tests {
         );
         assert!(!plain_path.exists());
 
+        // HTTP redirect missing Location preserves exact status (307) and cleans up.
+        origin.set_behavior(OriginBehavior {
+            status: 307,
+            ..OriginBehavior::text("")
+        });
+        let redir_path = temp_path("307");
+        let _ = std::fs::remove_file(&redir_path);
+        assert_eq!(
+            download_to_file(&address, &direct, &tls, "T", 1024, SECOND, &redir_path).await,
+            Err(DownloadError::Status(307))
+        );
+        assert!(!redir_path.exists());
+
         // Existing file is never overwritten.
         let existing_path = temp_path("existing");
         std::fs::write(&existing_path, b"keep").unwrap();
@@ -1478,6 +1506,8 @@ mod tests {
 
         let mut bad = StreamChunkedDecoder::default();
         assert!(bad.push(b"zz\r\n", &mut emit).is_err());
+        let mut plus = StreamChunkedDecoder::default();
+        assert!(plus.push(b"+5\r\nhello\r\n0\r\n\r\n", &mut emit).is_err());
         assert_eq!(out, b"hello world");
 
         let mut capped = StreamChunkedDecoder::default();

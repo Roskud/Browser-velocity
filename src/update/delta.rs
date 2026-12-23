@@ -422,33 +422,39 @@ pub fn recover_interrupted(dir: &Path) -> bool {
     let Ok(bytes) = fs::read(&journal_path) else {
         return false;
     };
+    let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) else {
+        tracing::warn!(
+            path = %journal_path.display(),
+            "corrupt delta apply journal discarded without rollback"
+        );
+        let _ = fs::remove_file(&journal_path);
+        return false;
+    };
     let mut rolled_back_cleanly = true;
-    if let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) {
-        for step in journal.steps.into_iter().rev() {
-            match step {
-                JournalStep::Placed { path } if safe_relative_in_dir(&path) => {
-                    let full = local_path(dir, &path);
-                    if let Err(err) = fs::remove_file(&full) {
+    for step in journal.steps.into_iter().rev() {
+        match step {
+            JournalStep::Placed { path } if safe_relative_in_dir(&path) => {
+                let full = local_path(dir, &path);
+                if let Err(err) = fs::remove_file(&full) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        rolled_back_cleanly = false;
+                    }
+                }
+            }
+            JournalStep::MovedAside { from, to }
+                if safe_relative_in_dir(&from) && safe_relative_in_dir(&to) =>
+            {
+                let from_path = local_path(dir, &from);
+                let to_path = local_path(dir, &to);
+                if to_path.exists() && !from_path.exists() {
+                    if let Err(err) = fs::rename(&to_path, &from_path) {
                         if err.kind() != io::ErrorKind::NotFound {
                             rolled_back_cleanly = false;
                         }
                     }
                 }
-                JournalStep::MovedAside { from, to }
-                    if safe_relative_in_dir(&from) && safe_relative_in_dir(&to) =>
-                {
-                    let from_path = local_path(dir, &from);
-                    let to_path = local_path(dir, &to);
-                    if to_path.exists() && !from_path.exists() {
-                        if let Err(err) = fs::rename(&to_path, &from_path) {
-                            if err.kind() != io::ErrorKind::NotFound {
-                                rolled_back_cleanly = false;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
     if rolled_back_cleanly {
@@ -571,17 +577,27 @@ enum Done {
     Placed(PathBuf),
 }
 
-fn undo(done: Vec<Done>) {
+fn undo(done: Vec<Done>) -> bool {
+    let mut clean = true;
     for step in done.into_iter().rev() {
         match step {
             Done::Placed(path) => {
-                let _ = fs::remove_file(&path);
+                if let Err(err) = fs::remove_file(&path) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        clean = false;
+                    }
+                }
             }
             Done::MovedAside(from, to) => {
-                let _ = fs::rename(&to, &from);
+                if let Err(err) = fs::rename(&to, &from) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        clean = false;
+                    }
+                }
             }
         }
     }
+    clean
 }
 
 /// Puts the staged files of `dir` in place: each one checked once more,
@@ -654,8 +670,14 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             Ok(())
         })();
         if let Err(err) = step {
-            undo(done);
-            let _ = fs::remove_file(&journal_path);
+            if undo(done) {
+                let _ = fs::remove_file(&journal_path);
+            } else {
+                tracing::warn!(
+                    journal = %journal_path.display(),
+                    "delta rollback was incomplete; keeping apply journal for next startup"
+                );
+            }
             return Err(DeltaError::Io(format!("{}: {err}", file.path)));
         }
     }
@@ -1016,6 +1038,37 @@ mod tests {
         assert!(!new_extra.exists());
         assert!(!dir.0.join(JOURNAL_FILE).exists());
         assert!(!recover_interrupted(&dir.0));
+    }
+
+    #[test]
+    fn corrupt_journal_is_discarded_and_returns_false() {
+        let dir = TempDir::new("corrupt-journal");
+        let journal = dir.0.join(JOURNAL_FILE);
+        fs::write(&journal, b"{not valid json").unwrap();
+        assert!(!recover_interrupted(&dir.0));
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn undo_reports_clean_and_incomplete_rollback() {
+        let dir = TempDir::new("undo-status");
+        let original = dir.0.join("a.dll");
+        let moved = dir.0.join("a.dll.velocity-old");
+        let placed = dir.0.join("b.dll");
+        fs::write(&moved, b"old").unwrap();
+        fs::write(&placed, b"new").unwrap();
+        assert!(undo(vec![
+            Done::MovedAside(original.clone(), moved.clone()),
+            Done::Placed(placed.clone()),
+        ]));
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert!(!placed.exists());
+
+        // Missing `.velocity-old` is treated as already gone (NotFound), while
+        // a directory blocking `remove_file` on `Placed` marks rollback incomplete.
+        let blocker = dir.0.join("blocker");
+        fs::create_dir(&blocker).unwrap();
+        assert!(!undo(vec![Done::Placed(blocker)]));
     }
 
     #[test]

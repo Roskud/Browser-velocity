@@ -696,6 +696,14 @@ pub(super) fn retire_manager(view: ContentView) {
     }
 }
 
+/// Whether a Chromium download interrupt reason is terminal/non-resumable so
+/// the held manager window and download callbacks can be released.
+/// Network/server errors (20..=23, 30..=39) are kept resumable so cut-short
+/// downloads can continue in place (see `cut_short_download_can_be_resumed`).
+fn is_terminal_interrupt(reason: i32) -> bool {
+    matches!(reason, 1..=3 | 5..=7 | 11..=15 | 24 | 40 | 50)
+}
+
 fn revisit_manager() {
     if HELD_MANAGER.with_borrow(Option::is_some) {
         // Never close from inside a CEF callback. Recheck in case another
@@ -1195,7 +1203,8 @@ wrap_download_handler! {
             } else {
                 PathBuf::from(path)
             };
-            if complete || canceled {
+            let terminal_interrupt = interrupted && is_terminal_interrupt(reason as i32);
+            if complete || canceled || terminal_interrupt {
                 self.shared.download_targets.borrow_mut().remove(&id);
                 self.shared.downloads.borrow_mut().remove(&id);
                 revisit_manager();
@@ -2856,6 +2865,22 @@ mod tests {
             adopt_popup: None,
         };
         ContentView::prepare(owner, false)
+    }
+
+    #[test]
+    fn terminal_download_interrupts_are_distinguished_from_transient_ones() {
+        for terminal in [1, 2, 3, 5, 6, 7, 11, 12, 13, 14, 15, 24, 40, 50] {
+            assert!(
+                is_terminal_interrupt(terminal),
+                "reason {terminal} should be terminal"
+            );
+        }
+        for resumable in [0, 10, 20, 21, 22, 23, 30, 31, 36, 37, 38] {
+            assert!(
+                !is_terminal_interrupt(resumable),
+                "reason {resumable} should remain resumable"
+            );
+        }
     }
 
     #[test]
