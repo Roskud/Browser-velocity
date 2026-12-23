@@ -732,11 +732,31 @@ pub fn read_synced(engine_dir: &Path) -> std::collections::HashMap<String, Strin
 
 /// Records what an engine has been given. The engine's data directory is
 /// made if it is not there yet: the first plan of an engine is written down
-/// before the engine has started and made it.
+/// before the engine has started and made it. Written via a sibling temp file
+/// and renamed into place so a crash mid-write cannot leave a truncated file.
 pub fn write_synced(engine_dir: &Path, synced: &std::collections::HashMap<String, String>) {
-    if let Ok(text) = serde_json::to_vec(synced) {
-        let _ = fs::create_dir_all(engine_dir);
-        let _ = fs::write(engine_dir.join(SYNCED_FILE), text);
+    use io::Write;
+    let Ok(text) = serde_json::to_vec(synced) else {
+        return;
+    };
+    let _ = fs::create_dir_all(engine_dir);
+    let path = engine_dir.join(SYNCED_FILE);
+    let tmp = engine_dir.join(format!("{SYNCED_FILE}.tmp"));
+    let written = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(&text)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -1507,6 +1527,13 @@ mod tests {
             [("a".repeat(32), "1.0-abcd".to_string())].into();
         write_synced(dir.path(), &given);
         assert_eq!(read_synced(dir.path()), given);
+        assert!(!dir.path().join(format!("{SYNCED_FILE}.tmp")).exists());
+        // Overwriting replaces the previous record atomically with no temp file left behind.
+        let updated: std::collections::HashMap<String, String> =
+            [("b".repeat(32), "2.0-ef01".to_string())].into();
+        write_synced(dir.path(), &updated);
+        assert_eq!(read_synced(dir.path()), updated);
+        assert!(!dir.path().join(format!("{SYNCED_FILE}.tmp")).exists());
         // A file that makes no sense is nothing known.
         fs::write(dir.path().join(SYNCED_FILE), b"[1, 2").unwrap();
         assert!(read_synced(dir.path()).is_empty());

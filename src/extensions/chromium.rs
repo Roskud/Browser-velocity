@@ -105,7 +105,7 @@ pub fn sites_of(value: Option<&Value>) -> super::sync::Sites {
 /// The host of a match pattern the browser gave (`*://host/*`).
 fn host_of_pattern(pattern: &str) -> Option<String> {
     let rest = pattern.split_once("://")?.1;
-    Some(rest.split('/').next()?.to_string()).filter(|host| !host.is_empty())
+    Some(rest.split('/').next()?.to_ascii_lowercase()).filter(|host| !host.is_empty())
 }
 
 /// The pattern an extension is let onto `host` with.
@@ -140,12 +140,13 @@ pub fn set_host_access(id: &str, policy: &super::sync::SitePolicy) -> String {
                 .collect::<Vec<_>>());
             script(&format!(
                 "const dp = chrome.developerPrivate; const id = {id}; const wanted = {wanted}; \
-                 const hostOf = p => {{ const i = p.indexOf('://'); if (i < 0) return ''; return p.slice(i + 3).split('/')[0]; }}; \
+                 const hostOf = p => {{ const i = p.indexOf('://'); if (i < 0) return ''; return p.slice(i + 3).split('/')[0].toLowerCase(); }}; \
                  const wantedHosts = new Set(wanted.map(hostOf).filter(Boolean)); \
                  await dp.updateExtensionConfiguration({{extensionId: id, hostAccess: 'ON_SPECIFIC_SITES'}}); \
                  const info = await dp.getExtensionInfo(id); \
-                 const have = ((info.permissions.runtimeHostPermissions || {{}}).hosts || []) \
-                   .filter(h => h.granted).map(h => h.host); \
+                 const perms = info && info.permissions && info.permissions.runtimeHostPermissions; \
+                 const have = (perms && Array.isArray(perms.hosts) ? perms.hosts : []) \
+                   .filter(h => h && h.granted && typeof h.host === 'string').map(h => h.host); \
                  const haveHosts = new Set(have.map(hostOf).filter(Boolean)); \
                  for (const pattern of have) if (!wantedHosts.has(hostOf(pattern))) await dp.removeHostPermission(id, pattern); \
                  for (const pattern of wanted) if (!haveHosts.has(hostOf(pattern))) await dp.addHostPermission(id, pattern); \
@@ -218,7 +219,7 @@ mod tests {
             sites_of(Some(&json!({"hostAccess": "ON_SPECIFIC_SITES", "hosts": [
                 {"host": "*://a.example/*", "granted": true},
                 {"host": "*://b.example/*", "granted": false},
-                {"host": "https://*.c.example/*", "granted": true},
+                {"host": "https://*.C.Example/*", "granted": true},
             ]}))),
             Sites::Only(vec!["a.example".into(), "*.c.example".into()])
         );
@@ -228,6 +229,10 @@ mod tests {
         );
         let script = set_sites("abc", Some(&["a.example".to_string()]));
         assert!(script.contains(r#"const wanted = ["*://a.example/*"]"#));
+        assert!(script.contains(".toLowerCase()"));
+        assert!(
+            script.contains("info && info.permissions && info.permissions.runtimeHostPermissions")
+        );
         assert!(set_sites("abc", None).contains("ON_ALL_SITES"));
         let on_click = set_sites(
             "abc",

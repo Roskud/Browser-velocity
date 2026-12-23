@@ -1,10 +1,20 @@
-# Velocity Browser — Swarm Status (`main`, v0.4.7)
+# Velocity Browser — Swarm Status (`main`, v0.4.7 released)
 
-Single source of truth for the active engineering state on **`main`** starting
-from baseline commit **`e79eb2c37e2d880517a347891bf78dc6850e7404`** (`v0.4.7`).
-All work proceeds exclusively on `main` (no `swarm/*` branch references).
+Single source of truth for the active engineering state on **`main`**.
+- **Official release `v0.4.7`**: **RELEASED & GREEN** — GitHub Actions run
+  `51143267593` (baseline commit **`e79eb2c37e2d880517a347891bf78dc6850e7404`**),
+  published `2026-12-22T19:41:53Z` (`5` release assets):
+  - `Windows - clippy, unit tests` (`157944445493`): **PASS** (`3m20s`)
+  - `Core (Linux) - fmt, clippy, tests` (`157944445900`): **PASS** (`1m22s`)
+  - `UI (Chromium) - interface tests` (`157944446273`): **PASS** (`6m48s`)
+  - `Windows - release build, CEF self-test, installer` (`157944446396`):
+    **PASS** (`37m42s`; default self-test `86` steps `ok: true`, `0` stalls)
+  - `Publish the release` (`157972860255`): **PASS** (`2m51s`)
+- **Wave 1 commit on `main`**: **`f439bb0`** (all Wave 1 changes landed and
+  verified by `@verifier`).
+- All work proceeds exclusively on `main` (no `swarm/*` branch references).
 
-## Completed Fixes (in `main` at `e79eb2c3` + current Wave 1)
+## Completed Fixes (in `main`: `v0.4.7` at `e79eb2c3` + Wave 1 at `f439bb0`)
 
 ### Updates, Release Integrity & Packaging
 - `scripts/prepare-release.py` extracts `LICENSES-THIRD-PARTY.txt` directly from
@@ -59,8 +69,9 @@ All work proceeds exclusively on `main` (no `swarm/*` branch references).
 | `python scripts/check-ipc-args.py` | **PASS** | `171 commands used by the UI, 0 suspicious` |
 | `python scripts/test-release-packaging.py` | **PASS** | `25 tests OK` (incl. CRLF/LF parity test) |
 | `python scripts/perf-bench.py --dry-run` | **Verified in Wave 1** | Validates CLI args, HTTP fixture, JSON schema |
-| `cargo check --lib --no-default-features --tests` | **Baseline clean** | `cef-engine`-only errors remain on Windows without CEF |
-| Full Windows CEF 158 CI (`cef-engine`, `makensis`, `node`) | **Pending CI** | Required because `node`, `makensis`, and CEF runtime aren't local |
+| `cargo check --lib --no-default-features --tests` | **Wave 1 PASS (`f439bb0`)** | 0 errors & 0 warnings in Wave 1 files (baseline CEF-only errors remain without CEF) |
+| Official `v0.4.7` Windows CEF 158 CI (run `51143267593`) | **PASS (5/5 GREEN)** | Published `2026-12-22T19:41:53Z`; default self-test `86` steps `ok: true`, `0` stalls |
+| Wave 1 (`f439bb0`) + Wave 2 full CEF 158 CI | **Pending CI** | Required because `node`, `makensis`, and CEF runtime aren't local |
 
 ## Open Risks & Limitations
 
@@ -74,16 +85,24 @@ All work proceeds exclusively on `main` (no `swarm/*` branch references).
 4. **Long-running 50–100+ tab / soak tests not yet executed** — workflow and
    script are ready for manual dispatch; note `perf-bench.py` currently opens
    tabs via single-instance IPC and settles without an automated close-tab CLI.
-5. **Startup `ShowWindow` deferral & `navigate_to_web_page` stall** (CI run
-   `50865016932`: `2263 ms` visible vs `578 ms` hidden) — monitor next Windows
-   CI runs to verify the fix eliminates transient stalls rather than shifting
-   visibility.
+5. **`v0.4.7` CI job `157944446396` `::notice::` (`with-extensions`)**:
+   `real_sites_load_without_a_stall` failed solely on `news.ycombinator.com`
+   (`expected page content missing`, `8237 ms` vs `208 ms` in `default`) while
+   two `proxy:1` extensions logged `ERR_FILE_NOT_FOUND`
+   (`fmmliiphiglhdmpjfebmbciodpjgdede`, `ibkahgjibcgblceeiaigjmlnfffighmj`).
+   `the_browser_never_stood_still` **passed** in both runs; see
+   `docs/TECHNICAL_DEBT.md` for Wave 3 action items.
+6. **GitHub Actions Node.js 20 deprecation warning**: `actions/checkout@v4` and
+   `actions/upload-artifact@v4` are forced onto Node.js 24 by runners.
 
 ## Next Concrete Tasks
 
-1. Dispatch `.github/workflows/ci.yml` on `main` to verify all Wave 1 changes
-   under full Windows CEF 158 (`cargo clippy`, `cargo test`, `makensis`,
-   `node --test tools/report-relay/worker.test.mjs`).
+1. Dispatch `.github/workflows/ci.yml` on `main` to verify Wave 1 (`f439bb0`)
+   and Wave 2 under full Windows CEF 158 (`cargo clippy`, `cargo test`,
+   `makensis`, `node --test tools/report-relay/worker.test.mjs`).
+2. Investigate the two `proxy:1` `ERR_FILE_NOT_FOUND` extension warnings and
+   `with-extensions` `news.ycombinator.com` check failure from job
+   `157944446396` (Wave 3), plus upgrade actions for Node.js 24.
 2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
    10 cycles, 30–60m soak) and analyze retained private bytes / handles.
 3. Add a controlled test-only tab-close hook (or self-test mode) so

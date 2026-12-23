@@ -149,8 +149,7 @@
 
   const host = document.createElement("velocity-reader");
   const shadow = host.attachShadow({ mode: "closed" });
-  const style = document.createElement("style");
-  style.textContent = `
+  const css = `
 :host { all: initial; position: fixed; inset: 0; z-index: 2147483647; display: block; }
 .scroll { position: absolute; inset: 0; overflow-y: auto; background: var(--bg); color: var(--fg);
   font: var(--size)/1.7 Georgia, "Times New Roman", serif; transition: background .2s, color .2s; }
@@ -181,7 +180,9 @@ td, th { border: 1px solid var(--line); padding: 4px 8px; }
 @media (prefers-reduced-motion: reduce) { .scroll { transition: none; } }
 `;
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-  const saved = window.__velocityReaderPrefs || (window.__velocityReaderPrefs = {});
+  const saved = window.__velocityReaderPrefs && typeof window.__velocityReaderPrefs === "object"
+    ? window.__velocityReaderPrefs
+    : (window.__velocityReaderPrefs = {});
   let size = Math.min(26, Math.max(14, Number(saved.size) || 19));
   let theme = ["light", "sepia", "dark"].includes(saved.theme) ? saved.theme : dark ? "dark" : "light";
   const scroll = document.createElement("div");
@@ -248,7 +249,21 @@ td, th { border: 1px solid var(--line); padding: 4px 8px; }
   meta.textContent = [author && author.content.trim(), STRINGS.minutes.replace("{n}", String(minutes))].filter(Boolean).join(" · ");
   article.append(h1, meta, body);
   scroll.append(bar, article);
-  shadow.append(style, scroll);
+  let adopted = false;
+  try {
+    if ("adoptedStyleSheets" in shadow && typeof CSSStyleSheet === "function") {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      shadow.adoptedStyleSheets = [sheet];
+      adopted = true;
+    }
+  } catch (e) {}
+  if (!adopted) {
+    const style = document.createElement("style");
+    style.textContent = css;
+    shadow.append(style);
+  }
+  shadow.append(scroll);
   apply();
 
   // The page under it does not scroll, and Escape closes the view.

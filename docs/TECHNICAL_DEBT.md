@@ -70,11 +70,10 @@
   песочница Chromium отключена (`no_sandbox: 1`). Включение требует отдельного
   проектирования загрузки sandbox helper / `cef_sandbox.lib` в Windows-сборке
   и проверки дочерних процессов в CI.
-- **Ограничение всплывающих запросов внешних схем**: в
-  `src/security/url_policy.rs` добавлен `ExternalPromptLimiter` (скользящее
-  окно по источнику, более строгий лимит для запросов без действия
-  пользователя), но подключение к местам вызова (`src/browser/events.rs:1711`,
-  `1792`) вынесено в следующую партию правок.
+- **Ограничение всплывающих запросов внешних схем**: выполнено —
+  `ExternalPromptLimiter` из `src/security/url_policy.rs` подключён в
+  `src/browser/events.rs` (скользящее окно по источнику, более строгий лимит
+  для запросов без действия пользователя).
 
 ## Отсутствующие проверки
 
@@ -92,15 +91,35 @@
   (docs/PERFORMANCE.md, «Когда памяти мало»).
 - **Linux dev-оболочка** (`linux-dev-shell`) в CI не собирается; её код
   проверяется только при ручной сборке.
-- **Сбой `the_browser_never_stood_still` в CI run `50865016932` (v0.4.6)**:
-  на обычном (видимом) запуске `navigate_to_web_page` занял `2993 мс`, а
-  `"the engine's work"` заблокировал поток окна на `2263 мс` (`chrome_visible_layout`
-  пришёл на `4367 мс` вместо `810 мс`, `window_visible` сработал до
-  `chrome_view_created`). Повторный прогон `hidden-startup` (`VELOCITY_STARTUP_HIDDEN=1`)
-  прошёл без единого зависания (`navigate_to_web_page` — `578 мс`, exit 0).
-  Релиз v0.4.6 был опубликован параллельным `workflow_dispatch` run `50865017321`.
-  Требуется отложить показ главного окна до готовности панели, чтобы CEF не
-  конкурировал с DWM/программным рендерером во время первого запуска.
+- **Сбой `the_browser_never_stood_still` в CI run `50865016932` (v0.4.6) —
+  подтверждено исправленным в v0.4.7**: на видимом запуске v0.4.6
+  `navigate_to_web_page` занял `2993 мс`, а `"the engine's work"` заблокировал
+  поток окна на `2263 мс`. В официальном релизе **v0.4.7** (run `51143267593`,
+  коммит `e79eb2c3`, все 5 задач **GREEN**, публикация `2026-12-22T19:41:53Z`)
+  шаг `the_browser_never_stood_still` прошёл без зависаний как в прогоне
+  `default` (`ok: true`, `86` шагов), так и в прогоне `with-extensions`.
+- **Замечание в v0.4.7 CI job `157944446396` (`with-extensions`) — для Wave 3**:
+  точное сообщение `::notice::`:
+  `the run that installs the user's extensions to keep reported failures after their step (see above)`
+  (код выхода `1`, но шаг намеренно неблокирующий — проверяется следующий запуск
+  с уже установленными расширениями). Единственный упавший шаг из `86` —
+  `real_sites_load_without_a_stall` (`status=fail`):
+  `news.ycombinator.com expected page content missing` (загрузка заняла
+  `8237 мс` при `208 мс` в `default`, тогда как `en.wikipedia.org` — `905 мс`,
+  `www.youtube.com` — `3363 мс`, `github.com` — `6813 мс`, `www.reddit.com` —
+  `493 мс`, `developer.mozilla.org` — `699 мс`). Параллельно в хвосте журнала
+  `with-extensions` зафиксированы два предупреждения
+  `velocity_browser::extensions::engine` (`context="proxy:1"`):
+  `fmmliiphiglhdmpjfebmbciodpjgdede` и `ibkahgjibcgblceeiaigjmlnfffighmj`
+  (`why="its page did not open: ERR_FILE_NOT_FOUND"`). Также отмечены
+  предупреждения GitHub Actions об устаревании Node.js 20 в
+  `actions/checkout@v4` и `actions/upload-artifact@v4` (принудительный запуск на
+  Node.js 24).
+  **Что нужно в Wave 3**: проверить, почему два расширения в `proxy:1` дают
+  `ERR_FILE_NOT_FOUND`, и разделить в `real_sites_load_without_a_stall`
+  реальную потерю контента от фоновой нагрузки стартовых вкладок / компиляции
+  списков фильтров при `VELOCITY_SELFTEST_KEEP_EXTENSIONS=1`; обновить actions
+  до версий с поддержкой Node.js 24.
 - **Подпись настоящим сертификатом** ещё не выполнялась: в CI проверяется
   одноразовым самоподписанным сертификатом на копиях файлов; выпускаемые
   сборки остаются неподписанными.
@@ -153,10 +172,12 @@
     ограничение IPC в рендерере, маппинг разрешений CEF 158, подсказки
     переполнения меню (`windows_more`/`proxies_more`), `aria-activedescendant`
     и обратная связь при копировании заметок.
-  - Остаётся открытым: полная проверка в Windows CEF 158 CI (`cef-engine`,
-    `makensis`, `cargo test`, `node --test tools/report-relay/worker.test.mjs`),
-    так как локально отсутствуют `node` и предзагруженный CEF runtime;
-    также см. `docs/SWARM-STATUS.md`.
+  - Остаётся открытым: полная проверка Wave 1 (`f439bb0`) и Wave 2 в Windows
+    CEF 158 CI (`cef-engine`, `makensis`, `cargo test`,
+    `node --test tools/report-relay/worker.test.mjs`), так как локально
+    отсутствуют `node` и предзагруженный CEF runtime; релиз `v0.4.7` (`e79eb2c3`)
+    уже подтверждён зелёным прогоном `51143267593`. Также см.
+    `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

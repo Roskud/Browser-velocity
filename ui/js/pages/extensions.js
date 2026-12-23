@@ -332,7 +332,7 @@ function pageLinks(extension) {
 
 function card(extension) {
   const usable = !extension.files_missing && data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
-  const unusableWhy = inPrivate ? t("ext.private") : "";
+  const unusableWhy = inPrivate ? t("ext.private") : data.held ? t("error.extension_held") : "";
   const open = expanded.has(extension.id);
   // What it may do and where it came from: shown on request.
   const details = h(
@@ -416,6 +416,7 @@ function repairNotice(extension) {
   return notice("danger", t("ext.missing_files"), h("button.btn.small", {
     attrs: { "data-action": "repair" },
     disabled: !!busy || !!data.held || inPrivate,
+    title: inPrivate ? t("ext.private") : data.held ? t("error.extension_held") : "",
     text: t(store ? "ext.repair" : "ext.add.file"),
     onclick: async () => {
       if (!store) return filePicker.click();
@@ -435,6 +436,7 @@ function updateNotice(extension) {
     h("button.btn.small.primary", {
       attrs: { "data-action": "update" },
       disabled: !!busy || !!data.held,
+      title: data.held ? t("error.extension_held") : "",
       text: t("ext.update"),
       onclick: async () => {
         await fetchAndOffer(extension.id, extension.source || "chrome_web_store", true);
@@ -529,7 +531,7 @@ function recommendedCard(item) {
     h("div.grow", h("div.ext-name", { text: item.name }), h("p.ext-description", { text: t(item.note) })),
     h(
       "button.btn",
-      { class: installing ? "busy" : "", disabled: !!data.held || !!busy, attrs: { "data-action": "install-recommended" }, onclick: () => installRecommended(item).catch(showError) },
+      { class: installing ? "busy" : "", disabled: !!data.held || !!busy, title: data.held ? t("error.extension_held") : "", attrs: { "data-action": "install-recommended" }, onclick: () => installRecommended(item).catch(showError) },
       installing ? h("span.spinner") : null,
       t(installing ? "ext.recommended.installing" : "ext.recommended.install")
     )

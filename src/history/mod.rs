@@ -627,26 +627,33 @@ fn delete_visits(
     }
     affected.sort_unstable();
     affected.dedup();
-    let mut stats = conn.prepare_cached(
-        "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN transition = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(MAX(visit_time), 0)
-         FROM history_visits
-         WHERE url_id = ?1",
-    )?;
-    let mut update_url = conn.prepare_cached(
-        "UPDATE history_urls SET visit_count = ?2, typed_count = ?3, last_visit = ?4 WHERE id = ?1",
-    )?;
-    let mut delete_url = conn.prepare_cached("DELETE FROM history_urls WHERE id = ?1")?;
-    for url_id in affected {
-        let (visits, typed, last_visit): (i64, i64, i64) =
-            stats.query_row([url_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        if visits == 0 {
-            delete_url.execute([url_id])?;
-        } else {
-            update_url.execute(params![url_id, visits, typed, last_visit])?;
-        }
-    }
+    let affected_json = selection_json(&affected)?;
+    // 1. Remove affected addresses left with no visits (1 SQL statement).
+    conn.prepare_cached(
+        "DELETE FROM history_urls
+         WHERE id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM history_visits v WHERE v.url_id = history_urls.id)",
+    )?
+    .execute([&affected_json])?;
+    // 2. Recompute counters for affected addresses that still have visits
+    //    (1 SQL statement, avoiding N+1 round-trips on large range deletes).
+    conn.prepare_cached(
+        "UPDATE history_urls
+         SET visit_count = s.visits,
+             typed_count = s.typed,
+             last_visit = s.last_visit
+         FROM (
+             SELECT v.url_id AS url_id,
+                    COUNT(*) AS visits,
+                    COALESCE(SUM(CASE WHEN v.transition = 1 THEN 1 ELSE 0 END), 0) AS typed,
+                    COALESCE(MAX(v.visit_time), 0) AS last_visit
+             FROM history_visits v
+             WHERE v.url_id IN (SELECT value FROM json_each(?1))
+             GROUP BY v.url_id
+         ) AS s
+         WHERE history_urls.id = s.url_id",
+    )?
+    .execute([&affected_json])?;
     // Also clean up any zero-visit reload-only URLs using `history_urls_rank`
     // in O(log N) without scanning visited rows.
     conn.prepare_cached(
@@ -861,16 +868,16 @@ fn clear_history(tx: &Connection) -> Result<()> {
             kept.insert(host?);
         }
     }
-    let hosts: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT host FROM favicons")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    {
-        let mut delete_icon = tx.prepare_cached("DELETE FROM favicons WHERE host = ?1")?;
-        for host in hosts.iter().filter(|host| !kept.contains(*host)) {
-            delete_icon.execute([host])?;
-        }
+    if kept.is_empty() {
+        tx.execute("DELETE FROM favicons", [])?;
+    } else {
+        let kept_hosts: Vec<&str> = kept.iter().map(String::as_str).collect();
+        let kept_json = serde_json::to_string(&kept_hosts)
+            .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+        tx.prepare_cached(
+            "DELETE FROM favicons WHERE host NOT IN (SELECT value FROM json_each(?1))",
+        )?
+        .execute([&kept_json])?;
     }
     Ok(())
 }
@@ -2688,5 +2695,97 @@ mod tests {
         assert!(find_url(&conn, "https://site0.example/").unwrap().is_none());
         assert!(find_url(&conn, "https://site5.example/").unwrap().is_some());
         assert_eq!(counts(&conn).unwrap(), (495, 495));
+    }
+
+    #[test]
+    fn batch_delete_visits_and_clear_history_favicons_preserve_unmatched_rows() {
+        let mut conn = conn();
+        // Imported URL with inflated count that must not be touched by deleting other rows.
+        merge_imported(
+            &conn,
+            &[ImportedPage {
+                url: "https://imported.example/".into(),
+                title: "Imported".into(),
+                visit_count: 500,
+                typed_count: 50,
+                last_visit: 90_000,
+            }],
+        )
+        .unwrap();
+        // Two URLs: one emptied by range delete, one partially retained.
+        record_visit(
+            &conn,
+            "https://drop.example/",
+            "Drop",
+            1_000,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://keep.example/",
+            "Keep",
+            1_000,
+            Transition::Link,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://keep.example/",
+            "Keep",
+            5_000,
+            Transition::Typed,
+        )
+        .unwrap();
+
+        assert_eq!(delete_range(&mut conn, 500, 2_000).unwrap(), 2);
+        assert!(find_url(&conn, "https://drop.example/").unwrap().is_none());
+        let kept = find_url(&conn, "https://keep.example/").unwrap().unwrap();
+        assert_eq!(
+            (kept.visit_count, kept.typed_count, kept.last_visit),
+            (1, 1, 5_000)
+        );
+        let imported = find_url(&conn, "https://imported.example/")
+            .unwrap()
+            .unwrap();
+        assert_eq!((imported.visit_count, imported.typed_count), (500, 50));
+
+        // Favicons: keep only bookmarked and newtab-site hosts on clear().
+        crate::bookmarks::add(
+            &conn,
+            crate::bookmarks::BAR_ID,
+            "BM",
+            Some("https://bm.example/"),
+            None,
+        )
+        .unwrap();
+        add_newtab_site(&conn, "NT", "https://nt.example/", 1).unwrap();
+        for host in ["bm.example", "nt.example", "gone1.example", "gone2.example"] {
+            conn.execute(
+                "INSERT INTO favicons (host, data, updated_at) VALUES (?1, 'icon', 1)",
+                [host],
+            )
+            .unwrap();
+        }
+        clear(&mut conn).unwrap();
+        let mut remaining: Vec<String> = conn
+            .prepare("SELECT host FROM favicons ORDER BY host")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        remaining.sort();
+        assert_eq!(remaining, vec!["bm.example", "nt.example"]);
+
+        // Clearing with no bookmarks/newtab sites wipes all remaining favicons.
+        conn.execute("DELETE FROM bookmarks WHERE id > 2", [])
+            .unwrap();
+        conn.execute("DELETE FROM newtab_sites", []).unwrap();
+        clear(&mut conn).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM favicons", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

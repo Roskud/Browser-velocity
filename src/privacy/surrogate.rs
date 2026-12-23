@@ -154,7 +154,7 @@ const TAG_MANAGER: &str = r#"(function () {
     layer.hide.end = null;
   }
   var root = document.documentElement;
-  if (root && root.className) root.className = root.className.replace(/\basync-hide\b/g, '');
+  if (root && typeof root.className === 'string') root.className = root.className.replace(/\basync-hide\b/g, '');
   window.google_tag_manager = window.google_tag_manager || {};
 })();"#;
 
@@ -163,10 +163,28 @@ const TAG_MANAGER: &str = r#"(function () {
 const YANDEX_METRIKA: &str = r#"(function () {
   'use strict';
   var noop = function () {};
+  var callOpts = function (opts) {
+    if (opts && typeof opts === 'object' && typeof opts.callback === 'function') {
+      try { opts.callback.call(opts.ctx || null); } catch (e) {}
+      return true;
+    }
+    return false;
+  };
+  var callGoal = function (target, params, cb, ctx) {
+    if (typeof cb === 'function') { try { cb.call(ctx || null); } catch (e) {} return; }
+    if (typeof params === 'function') { try { params(); } catch (e) {} return; }
+    var last = arguments[arguments.length - 1];
+    if (typeof last === 'function') { try { last(); } catch (e) {} }
+  };
   var metrika = function () {
     return {
-      reachGoal: noop, hit: noop, params: noop, userParams: noop,
-      extLink: noop, file: noop, notBounce: noop,
+      reachGoal: callGoal,
+      hit: function (url, opts) { callOpts(opts); },
+      params: noop,
+      userParams: noop,
+      extLink: function (url, opts) { callOpts(opts); },
+      file: function (url, opts) { callOpts(opts); },
+      notBounce: function (opts) { callOpts(opts); },
       getClientID: function (cb) {
         if (typeof cb === 'function') { try { cb('0'); } catch (e) {} }
         return '0';
@@ -178,15 +196,17 @@ const YANDEX_METRIKA: &str = r#"(function () {
   window.Ya.Metrika2 = window.Ya.Metrika2 || metrika;
   var invoke = function (args) {
     if (!args || !args.length) return;
-    if (args[1] === 'reachGoal') {
+    var method = args[1];
+    if (method === 'reachGoal') {
       if (typeof args[4] === 'function') { try { args[4].call(args[5] || null); } catch (e) {} return; }
-    } else if (args[2] && typeof args[2] === 'object' && typeof args[2].callback === 'function') {
-      try { args[2].callback.call(args[2].ctx || null); } catch (e) {}
+    } else if (method === 'hit' || method === 'extLink' || method === 'file') {
+      if (callOpts(args[3])) return;
+    } else if (callOpts(args[2])) {
       return;
     }
     var last = args[args.length - 1];
     if (typeof last === 'function') {
-      try { args[1] === 'getClientID' ? last('0') : last(); } catch (e) {}
+      try { method === 'getClientID' ? last('0') : last(); } catch (e) {}
     }
   };
   var queued = window.ym && window.ym.a;
@@ -629,5 +649,14 @@ mod tests {
                 assert!(!script.contains(word), "{word}");
             }
         }
+    }
+
+    #[test]
+    fn yandex_metrika_surrogate_invokes_legacy_and_ym_callbacks() {
+        assert!(YANDEX_METRIKA.contains("reachGoal: callGoal"));
+        assert!(YANDEX_METRIKA
+            .contains("method === 'hit' || method === 'extLink' || method === 'file'"));
+        assert!(YANDEX_METRIKA.contains("callOpts(args[3])"));
+        assert!(YANDEX_METRIKA.contains("getClientID: function (cb)"));
     }
 }

@@ -34,12 +34,15 @@ const clear = h(
       if (!ok) return;
       clear.disabled = true;
       try {
-        await call("downloads.clear");
-      } catch (error) {
-        showError(error);
+        try {
+          await call("downloads.clear");
+        } catch (error) {
+          showError(error);
+        }
+        await load();
+      } finally {
+        clear.disabled = false;
       }
-      await load();
-      clear.disabled = false;
     },
   },
   icon("trash"),
@@ -172,18 +175,18 @@ function itemRow(item) {
     h(
       "div.row-actions.always",
       item.state === "in_progress" && !finalizing(item)
-        ? h("button.icon-btn", { title: t("dl.pause"), attrs: { "data-action": "pause-resume" }, onclick: () => act("downloads.pause", item.id) }, icon("pause"))
+        ? h("button.icon-btn", { title: t("dl.pause"), attrs: { "aria-label": t("dl.pause"), "data-action": "pause-resume" }, onclick: () => act("downloads.pause", item.id) }, icon("pause"))
         : null,
       item.state === "paused"
-        ? h("button.icon-btn", { title: t("dl.resume"), attrs: { "data-action": "pause-resume" }, onclick: () => act("downloads.resume", item.id) }, icon("play"))
+        ? h("button.icon-btn", { title: t("dl.resume"), attrs: { "aria-label": t("dl.resume"), "data-action": "pause-resume" }, onclick: () => act("downloads.resume", item.id) }, icon("play"))
         : null,
-      active ? h("button.icon-btn", { title: t("common.cancel"), onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
-      done ? h("button.icon-btn", { title: t("dl.show"), onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
+      active ? h("button.icon-btn", { title: t("common.cancel"), attrs: { "aria-label": t("common.cancel") }, onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
+      done ? h("button.icon-btn", { title: t("dl.show"), attrs: { "aria-label": t("dl.show") }, onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
       // A failed or cancelled download from the web can be started again.
       !active && !done && /^https?:/i.test(item.url || "")
         ? h(
             "button.icon-btn",
-            { title: t("dl.retry"), attrs: { "data-action": "retry" }, onclick: retryHandler(item.id, () => act("downloads.retry", item.id)) },
+            { title: t("dl.retry"), attrs: { "aria-label": t("dl.retry"), "data-action": "retry" }, onclick: retryHandler(item.id, () => act("downloads.retry", item.id)) },
             icon("reload")
           )
         : null,
@@ -193,7 +196,7 @@ function itemRow(item) {
             "button.icon-btn",
             {
               title: t("dl.remove"),
-              attrs: { "data-action": "remove" },
+              attrs: { "aria-label": t("dl.remove"), "data-action": "remove" },
               onclick: async () => {
                 if ((await act("downloads.remove", item.id)) === "done") toast(t("dl.removed"));
               },

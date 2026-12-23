@@ -20,7 +20,7 @@ use super::store::Installed;
 /// How extensions stand in this run of the browser.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineState {
-    /// This build has an engine that runs extensions (WebView2).
+    /// This build has an engine that runs extensions.
     pub supported: bool,
     /// The engine of this run was started with extensions.
     pub running: bool,

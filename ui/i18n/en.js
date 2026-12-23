@@ -1100,7 +1100,6 @@ export default {
   "set.native_frame.desc": "Instead of Velocity's own top bar.",
   "set.tray": "Keep running in the tray when closed",
   "set.tray.desc": "Closing the last window hides Velocity in the notification area: tabs, downloads and the proxy keep working. Click the icon to bring it back; right-click it to exit.",
-  "set.customization": "Customization & effects",
   "set.appearance.motion": "Animations",
   "set.appearance.layout": "Interface & look",
   "set.appearance.newtab": "New tab",

@@ -1110,7 +1110,6 @@ export default {
   "set.native_frame.desc": "Вместо верхней панели Velocity.",
   "set.tray": "Сворачивать в трей при закрытии",
   "set.tray.desc": "Закрытие последнего окна прячет Velocity в область уведомлений: вкладки, загрузки и прокси продолжают работать. Щелчок по значку вернёт окно, правый щелчок — выход.",
-  "set.customization": "Кастомизация и эффекты",
   "set.appearance.motion": "Анимации",
   "set.appearance.layout": "Интерфейс и оформление",
   "set.appearance.newtab": "Новая вкладка",

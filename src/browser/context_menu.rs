@@ -315,6 +315,25 @@ pub struct PageMenu {
     pub proxies_more: usize,
 }
 
+impl PageMenu {
+    /// Builds the JSON payload sent to the `page_menu` overlay.
+    /// Omits `proxies_more` when zero so existing payloads stay compact.
+    pub fn to_overlay_json(&self, request: u64) -> serde_json::Value {
+        if self.proxies_more > 0 {
+            serde_json::json!({
+                "request_id": request,
+                "items": self.rows,
+                "proxies_more": self.proxies_more,
+            })
+        } else {
+            serde_json::json!({
+                "request_id": request,
+                "items": self.rows,
+            })
+        }
+    }
+}
+
 /// Engine entries that are not shown: the browser has its own way of
 /// opening a link elsewhere, and the rest are features of another product
 /// (sharing, screenshots, QR codes) that would lead outside this browser.
@@ -391,8 +410,13 @@ fn action_icon(action: &ContextAction) -> &'static str {
 /// Builds the page menu: the browser's entries for this target first, then
 /// what the engine offers (without the entries the browser replaces).
 pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
+    let has_link = target.link_url.as_deref().is_some_and(is_web_url);
     let mut menu = PageMenu {
-        proxies_more: config.proxies.len().saturating_sub(MAX_PROXIES),
+        proxies_more: if has_link {
+            config.proxies.len().saturating_sub(MAX_PROXIES)
+        } else {
+            0
+        },
         ..PageMenu::default()
     };
     let add_action = |menu: &mut PageMenu,
@@ -1015,7 +1039,13 @@ mod tests {
             .unwrap()
             .children;
         assert_eq!(proxies.len(), MAX_PROXIES);
-        assert_eq!(build(&target, &config, &[]).proxies_more, 18);
+        let built = build(&target, &config, &[]);
+        assert_eq!(built.proxies_more, 18);
+        assert_eq!(built.to_overlay_json(7)["proxies_more"], 18);
+        // Non-link menus omit the proxy submenu and must not report overflow.
+        let plain = build(&ContextTarget::default(), &config, &[]);
+        assert_eq!(plain.proxies_more, 0);
+        assert!(plain.to_overlay_json(7).get("proxies_more").is_none());
         assert!(proxies
             .iter()
             .all(|p| !p.label.contains('\n') && p.label.chars().count() <= PROXY_NAME_CHARS + 1));

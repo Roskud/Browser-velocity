@@ -347,56 +347,33 @@ struct NetworkWatcher {
 unsafe impl Send for NetworkWatcher {}
 
 #[cfg(windows)]
-type IpInterfaceChangeCallback = unsafe extern "system" fn(
-    caller_context: *const core::ffi::c_void,
-    row: *const core::ffi::c_void,
-    notification_type: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
-);
-
-// Linked directly so we don't need to pull in the `Win32_NetworkManagement_Ndis`
-// feature solely for the unused `MIB_IPINTERFACE_ROW` parameter type.
-#[cfg(windows)]
-#[link(name = "iphlpapi")]
-extern "system" {
-    fn NotifyIpInterfaceChange(
-        family: u16,
-        callback: Option<IpInterfaceChangeCallback>,
-        caller_context: *const core::ffi::c_void,
-        initial_notification: bool,
-        notification_handle: *mut *mut core::ffi::c_void,
-    ) -> u32;
-}
-
-#[cfg(windows)]
 impl NetworkWatcher {
     fn start(shared: &Arc<Shared>) -> Option<Self> {
         use windows::Win32::{
             Foundation::{HANDLE, NO_ERROR},
+            NetworkManagement::IpHelper::NotifyIpInterfaceChange,
             Networking::WinSock::AF_UNSPEC,
         };
         let context = Box::into_raw(Box::new(Arc::downgrade(shared)));
-        let mut raw_handle: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut handle = HANDLE::default();
         // SAFETY: `context` stays alive until after `CancelMibChangeNotify2`
-        // completes in `Drop`, and `raw_handle` is valid out-memory on the stack.
+        // completes in `Drop`, and `handle` is valid out-memory on the stack.
         let status = unsafe {
             NotifyIpInterfaceChange(
-                AF_UNSPEC.0,
+                AF_UNSPEC,
                 Some(on_ip_interface_change),
-                context.cast(),
+                Some(context.cast()),
                 false,
-                &mut raw_handle,
+                &mut handle,
             )
         };
-        if status != NO_ERROR.0 || raw_handle.is_null() {
+        if status.0 != NO_ERROR.0 || handle.0.is_null() {
             // SAFETY: registration failed so no callback can run; reclaim now.
             unsafe { drop(Box::from_raw(context)) };
-            tracing::warn!(code = status, "cannot register OS network-change watcher");
+            tracing::warn!(code = status.0, "cannot register OS network-change watcher");
             return None;
         }
-        Some(Self {
-            handle: HANDLE(raw_handle),
-            context,
-        })
+        Some(Self { handle, context })
     }
 }
 
@@ -416,7 +393,7 @@ impl Drop for NetworkWatcher {
 #[cfg(windows)]
 unsafe extern "system" fn on_ip_interface_change(
     caller_context: *const core::ffi::c_void,
-    _row: *const core::ffi::c_void,
+    _row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
     notification_type: windows::Win32::NetworkManagement::IpHelper::MIB_NOTIFICATION_TYPE,
 ) {
     use windows::Win32::NetworkManagement::IpHelper::MibInitialNotification;
@@ -1515,6 +1492,9 @@ impl ProxyService {
     /// Fetches and verifies the installer of the latest release (see
     /// [`crate::update`]), by the same route as ordinary tabs. `done` hears
     /// the installer's name and bytes, or why it could not be had.
+    ///
+    /// Superseded in production by [`Self::fetch_update_to_file`] (which
+    /// streams directly to disk); retained for compatibility.
     pub fn fetch_update(
         &mut self,
         deadline: Instant,

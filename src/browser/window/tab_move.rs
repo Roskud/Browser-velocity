@@ -23,14 +23,16 @@ use crate::{
 type SaveQueue = VecDeque<(ViewId, u64, PathBuf)>;
 
 fn transfer_saves(source: &mut SaveQueue, destination: &mut SaveQueue, view: ViewId) {
-    source.retain(|entry| {
-        if entry.0 == view {
-            destination.push_back(entry.clone());
-            false
+    let mut i = 0;
+    while i < source.len() {
+        if source[i].0 == view {
+            if let Some(entry) = source.remove(i) {
+                destination.push_back(entry);
+            }
         } else {
-            true
+            i += 1;
         }
-    });
+    }
 }
 
 impl BrowserWindow {
@@ -129,13 +131,14 @@ impl BrowserWindow {
     pub fn tab_index_at(&self, x: f64) -> usize {
         let count = self.strip.len();
         // Where the toolbar said the tabs are, while it still names the
-        // strip's tabs in their order.
+        // strip's tabs in their order (O(1) per slot instead of O(N) index_of).
+        let tabs = self.strip.tabs();
         let told = self.tab_middles.len() == count
             && self
                 .tab_middles
                 .iter()
-                .enumerate()
-                .all(|(index, (id, _))| self.strip.index_of(*id) == Some(index));
+                .zip(tabs.iter())
+                .all(|((id, _), tab)| tab.id == *id);
         if told {
             return self
                 .tab_middles

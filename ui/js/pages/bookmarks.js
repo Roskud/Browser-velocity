@@ -216,8 +216,8 @@ function itemRow(item) {
       ? null
       : h(
           "div.row-actions",
-          h("button.icon-btn", { title: t("common.edit"), onclick: () => edit(item, item.is_folder) }, icon("edit")),
-          h("button.icon-btn", { title: t("common.delete"), onclick: () => remove(item) }, icon("trash"))
+          h("button.icon-btn", { title: t("common.edit"), attrs: { "aria-label": t("common.edit") }, onclick: () => edit(item, item.is_folder) }, icon("edit")),
+          h("button.icon-btn", { title: t("common.delete"), attrs: { "aria-label": t("common.delete") }, onclick: () => remove(item) }, icon("trash"))
         )
   );
 }

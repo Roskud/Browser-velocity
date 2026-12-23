@@ -117,12 +117,16 @@ fn child_count(conn: &Connection, parent_id: i64) -> Result<i64> {
 }
 
 /// Runs `body` inside a SQLite savepoint so mutations are atomic whether or not
-/// the caller already opened a transaction.
+/// the caller already opened a transaction. Rolls back cleanly even if
+/// `RELEASE` itself fails.
 fn with_savepoint<T>(conn: &Connection, name: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
     conn.execute_batch(&format!("SAVEPOINT {name}"))?;
     let outcome = body();
     if outcome.is_ok() {
-        conn.execute_batch(&format!("RELEASE {name}"))?;
+        if let Err(err) = conn.execute_batch(&format!("RELEASE {name}")) {
+            let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+            return Err(err.into());
+        }
     } else {
         let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
     }
@@ -342,13 +346,9 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
     }
     // A savepoint is a transaction when none is open (move_to called
     // directly, e.g. from the bookmarks.move command) and part of the open
-    // one otherwise (through edit) - see history::merge_imported's own
-    // comment on the same idiom. Without it, a failure partway through
-    // detach/renumber/reinsert (SQLITE_BUSY, disk full, the process killed)
-    // leaves the bookmark detached with parent_id = NULL, which neither
-    // tree() nor children() will ever show again.
-    conn.execute_batch("SAVEPOINT bookmark_move")?;
-    let outcome = (|| {
+    // one otherwise (through edit). Without it, a failure partway through
+    // detach/renumber/reinsert leaves the bookmark orphaned with parent_id = NULL.
+    with_savepoint(conn, "bookmark_move", || {
         // Detach, close the gap, then insert at the requested slot.
         conn.execute(
             "UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1",
@@ -366,13 +366,7 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
             params![id, new_parent, position],
         )?;
         Ok(())
-    })();
-    if outcome.is_ok() {
-        conn.execute_batch("RELEASE bookmark_move")?;
-    } else {
-        let _ = conn.execute_batch("ROLLBACK TO bookmark_move; RELEASE bookmark_move");
-    }
-    outcome
+    })
 }
 
 pub fn children(conn: &Connection, parent_id: i64) -> Result<Vec<Bookmark>> {

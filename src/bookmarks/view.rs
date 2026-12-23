@@ -205,11 +205,14 @@ fn ancestors(conn: &Connection, id: i64) -> Result<Vec<Folder>> {
         path.push(Folder {
             id: key,
             title,
-            depth: parents.len(),
+            depth: 0,
         });
         next = parent;
     }
     path.reverse();
+    for (depth, folder) in path.iter_mut().enumerate() {
+        folder.depth = depth;
+    }
     Ok(path)
 }
 
@@ -449,5 +452,15 @@ mod tests {
             assert!(bytes < old);
             eprintln!("{n} archived links: tree {old}, visible page {bytes}");
         }
+    }
+
+    #[test]
+    fn ancestors_depths_remain_zero_based_from_root() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let a = add(&db, BAR_ID, "A", None, None).unwrap();
+        let b = add(&db, a, "B", None, None).unwrap();
+        let path = ancestors(&db, b).unwrap();
+        let depths: Vec<(i64, usize)> = path.iter().map(|f| (f.id, f.depth)).collect();
+        assert_eq!(depths, vec![(BAR_ID, 0), (a, 1), (b, 2)]);
     }
 }

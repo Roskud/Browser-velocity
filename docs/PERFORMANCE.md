@@ -432,3 +432,27 @@ cargo test --locked --lib history_delete_timing -- --ignored --nocapture
 ```sh
 (cd ui-tests && npm test -- pages.spec.js -g 'progress patches')
 ```
+
+## Замеры реальных сайтов в v0.4.7 (CEF 158.0.8127.108)
+
+Данные из официального релизного прогона GitHub Actions `51143267593`
+(коммит `e79eb2c3`, задача `157944446396`, `windows-latest`, все 5 задач
+успешны; `the_browser_never_stood_still` — **pass** в обоих прогонах):
+
+| Сайт | `default` (86 шагов, `ok: true`) | `with-extensions` (подготовка профиля) |
+| --- | ---: | ---: |
+| `en.wikipedia.org` | 407 мс | 905 мс |
+| `www.youtube.com` | 1597 мс | 3363 мс |
+| `github.com` | 1082 мс | 6813 мс |
+| `www.reddit.com` | 163 мс (запрос проверки человека, шаг `skip`) | 493 мс |
+| `developer.mozilla.org` | 412 мс | 699 мс |
+| `news.ycombinator.com` | 208 мс | 8237 мс (ожидаемый контент отсутствовал, шаг `fail`) |
+
+В прогоне `with-extensions` расширения параллельно открывают приветственные
+вкладки и компилируют списки фильтров; подробный разбор и предупреждения
+`ERR_FILE_NOT_FOUND` в `proxy:1` зафиксированы в
+[TECHNICAL_DEBT.md](TECHNICAL_DEBT.md).
+
+Длительные замеры масштабирования на `50–200` вкладках и многочасовых
+прогонах ещё **не выполнялись**; ручной стенд готов в
+`.github/workflows/perf-stress.yml` и `scripts/perf-bench.py`.
