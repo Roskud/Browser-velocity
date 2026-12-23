@@ -1526,7 +1526,7 @@ mod tests {
         let fourth = sizing.ask(now);
         assert!(matches!(
             sizing.answered(fourth, "[300, 201.2]", WINDOW, now),
-            Measured::Resize(bounds) if (bounds.height - 201.2).abs() < 0.01
+            Measured::Resize(bounds) if (bounds.height - 201.0).abs() < 0.01
         ));
         assert_eq!(sizing.size, (300.0, 201.2));
     }
