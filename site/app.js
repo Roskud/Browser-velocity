@@ -100,6 +100,8 @@
     "shot.prev": "Previous screenshot",
     "shot.next": "Next screenshot",
     "shot.zoom": "Full size",
+    "shot.close": "Close",
+    "shot.magnify": "Zoom",
     "shot.newtab": "New tab",
     "shot.proxy": "Proxies",
     "shot.privacy": "Privacy",
@@ -715,6 +717,13 @@
   const image = document.querySelector(".gallery-img");
   const urlLabel = document.querySelector(".frame-url");
   const tabs = [...seg.querySelectorAll("button")];
+  for (const tab of tabs) {
+    const thumbnail = document.createElement("img");
+    thumbnail.alt = "";
+    thumbnail.loading = "lazy";
+    thumbnail.src = `img/screenshot-${tab.dataset.shot}.png${revision}`;
+    tab.prepend(thumbnail);
+  }
   let shot = "newtab";
   const placeThumb = () => {
     const active = tabs.find((tab) => tab.dataset.shot === shot);
@@ -733,6 +742,7 @@
       if (selected && focus) tab.focus();
     }
     placeThumb();
+    document.querySelector(".gallery-preview").setAttribute("aria-labelledby", "shot-" + name);
     const [page, ruNote, enNote] = shots[name];
     urlLabel.textContent = "velocity://" + page;
     document.querySelector(".shot-note").textContent = lang === "ru" ? ruNote : enNote;
@@ -741,8 +751,10 @@
     const counter = document.createElement("small");
     counter.textContent = (tabs.findIndex(tab => tab.dataset.shot === name) + 1) + " / " + tabs.length;
     document.querySelector(".shot-current").replaceChildren(image.alt, counter);
-    if (image.getAttribute("src") === url) return;
-    image.src = url;
+    const changed = image.getAttribute("src") !== url;
+    if (changed) image.src = url;
+    if (viewer.open) showLarge();
+    if (!changed) return;
     for (const link of document.querySelectorAll(".frame-body, .full-size")) link.href = url;
     if (!reduced) image.animate([{ opacity: 0.3, transform: "scale(.985)" }, { opacity: 1, transform: "scale(1)" }], { duration: 280 });
   }
@@ -761,17 +773,114 @@
   }
   document.querySelector(".shot-controls .previous").onclick = () => moveShot(-1, false);
   document.querySelector(".shot-controls .next").onclick = () => moveShot(1, false);
-  let start;
-  image.addEventListener("touchstart", event => {
-    start = event.touches.length === 1 ? event.touches[0] : null;
-  }, { passive: true });
-  image.addEventListener("touchend", event => {
-    if (!start) return;
-    const dx = event.changedTouches[0].clientX - start.clientX;
-    const dy = event.changedTouches[0].clientY - start.clientY;
-    start = null;
-    if (Math.abs(dx) > Math.max(50, Math.abs(dy) * 2)) moveShot(dx < 0 ? 1 : -1, false);
+  // Keep the large view and the inline gallery on the same screenshot.
+  const viewer = document.querySelector(".viewer");
+  const stage = viewer.querySelector(".viewer-stage");
+  const large = viewer.querySelector(".viewer-image");
+  const zoom = viewer.querySelector(".viewer-zoom");
+  const dots = tabs.map((tab) => {
+    const dot = document.createElement("button");
+    dot.type = "button";
+    dot.append(tab.querySelector("img").cloneNode());
+    dot.addEventListener("click", () => selectShot(tab.dataset.shot, false));
+    viewer.querySelector(".viewer-dots").append(dot);
+    return dot;
   });
+
+  function setZoom(on, x = 0.5, y = 0.5) {
+    zoom.setAttribute("aria-pressed", String(on));
+    stage.classList.toggle("zoomed", on);
+    if (!on) return;
+    stage.scrollLeft = large.offsetWidth * x - stage.clientWidth / 2;
+    stage.scrollTop = large.offsetHeight * y - stage.clientHeight / 2;
+  }
+  function showLarge() {
+    setZoom(false);
+    const position = tabs.findIndex(tab => tab.dataset.shot === shot);
+    viewer.querySelector("#viewer-title").textContent = image.alt;
+    viewer.querySelector(".viewer-index").textContent = `${position + 1} / ${tabs.length}`;
+    dots.forEach((dot, i) => {
+      dot.setAttribute("aria-label", t("shot." + tabs[i].dataset.shot));
+      dot.setAttribute("aria-current", String(i === position));
+    });
+    viewer.querySelector(".viewer-caption").textContent = document.querySelector(".shot-note").textContent;
+    large.alt = image.alt;
+    large.src = image.src;
+    if (!reduced) large.animate([{opacity: .45, scale: ".985"}, {opacity: 1, scale: "1"}], {duration: 210});
+  }
+  for (const link of document.querySelectorAll(".frame-body, .full-size")) {
+    if (!viewer.showModal) break;
+    link.setAttribute("aria-haspopup", "dialog");
+    link.addEventListener("click", event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
+      event.preventDefault();
+      showLarge();
+      viewer.showModal();
+    });
+  }
+  viewer.querySelector(".viewer-close").onclick = () => viewer.close();
+  viewer.querySelector(".viewer-prev").onclick = () => moveShot(-1, false);
+  viewer.querySelector(".viewer-next").onclick = () => moveShot(1, false);
+  zoom.onclick = () => setZoom(!stage.classList.contains("zoomed"));
+  viewer.addEventListener("keydown", event => {
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      if (stage.classList.contains("zoomed") && event.target === stage) return;
+      moveShot(event.key === "ArrowLeft" ? -1 : 1, false);
+    } else if (event.key === "+" || event.key === "=" || event.key === "-") {
+      setZoom(event.key !== "-");
+    } else return;
+    event.preventDefault();
+  });
+  viewer.addEventListener("click", event => {
+    if (event.target === viewer || event.target === stage) viewer.close();
+  });
+  large.addEventListener("click", event => {
+    const rect = large.getBoundingClientRect();
+    setZoom(!stage.classList.contains("zoomed"), (event.clientX - rect.left) / rect.width,
+            (event.clientY - rect.top) / rect.height);
+  });
+
+  // One-finger swipes change slides. At higher magnification the image
+  // scrolls natively on touchscreens and can be dragged with the mouse.
+  function enableSwipe(target) {
+    let drag;
+    let suppressClick = false;
+    target.addEventListener("pointerdown", event => {
+      drag = null;
+      suppressClick = false;
+      if (!event.isPrimary || event.button !== 0 || event.ctrlKey || event.metaKey) return;
+      const pan = target === large && stage.classList.contains("zoomed");
+      if (pan && event.pointerType === "touch") return;
+      drag = { x: event.clientX, y: event.clientY, pan, left: stage.scrollLeft, top: stage.scrollTop };
+      target.setPointerCapture(event.pointerId);
+    });
+    target.addEventListener("pointermove", event => {
+      if (!drag) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (Math.hypot(dx, dy) > 8) suppressClick = true;
+      if (drag.pan) stage.scrollTo(drag.left - dx, drag.top - dy);
+    });
+    target.addEventListener("pointerup", event => {
+      if (!drag) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (!drag.pan && Math.abs(dx) > Math.max(42, Math.abs(dy) * 1.6)) {
+        suppressClick = true;
+        moveShot(dx < 0 ? 1 : -1, false);
+      }
+      drag = null;
+    });
+    target.addEventListener("pointercancel", () => { drag = null; });
+    target.addEventListener("click", event => {
+      if (suppressClick && event.detail) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      suppressClick = false;
+    }, true);
+  }
+  enableSwipe(image);
+  enableSwipe(large);
   seg.setAttribute("aria-orientation", "vertical");
   addEventListener("resize", placeThumb);
   listeners.push(() => selectShot(shot, false));

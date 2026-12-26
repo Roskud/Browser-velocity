@@ -78,10 +78,11 @@
       </div>
 
       <div class="hero-art rise" aria-hidden="true">
-        <div class="orbit"></div>
+        <div class="orbit"><i></i><i></i></div>
         <div class="orb glass" data-liquid="orb">
           <div class="reflection"></div>
           <i class="glint"></i>
+          <i class="caustic"></i>
           <img class="orb-logo" src="logo.png" alt="" width="512" height="512">
         </div>
         <i class="drop drop-a"></i><i class="drop drop-b"></i><i class="drop drop-c"></i>
@@ -121,7 +122,7 @@
     <!-- --------------------------------------------------------- screens -->
     <section class="section" id="screens">
       <header class="head rise">
-        <h2 data-i18n="screens.title">Velocity изнутри</h2>
+        <h2 id="gallery-title" data-i18n="screens.title">Velocity изнутри</h2>
       </header>
       <div class="gallery rise">
         <div class="shot-controls glass">
@@ -129,19 +130,19 @@
           <div class="shot-current" aria-live="polite"></div>
           <button type="button" class="next" aria-label="Следующий скриншот" data-i18n-label="shot.next">›</button>
         </div>
-        <div class="seg glass" role="tablist">
-          <button type="button" role="tab" data-shot="newtab" data-i18n="shot.newtab">Новая вкладка</button>
-          <button type="button" role="tab" data-shot="proxy" data-i18n="shot.proxy">Прокси</button>
-          <button type="button" role="tab" data-shot="rules" data-i18n="shot.rules">Правила сайтов</button>
-          <button type="button" role="tab" data-shot="privacy" data-i18n="shot.privacy">Приватность</button>
-          <button type="button" role="tab" data-shot="extensions" data-i18n="shot.extensions">Расширения</button>
-          <button type="button" role="tab" data-shot="settings" data-i18n="shot.settings">Настройки</button>
-          <button type="button" role="tab" data-shot="performance" data-i18n="shot.performance">Производительность</button>
+        <div class="seg glass" role="tablist" aria-labelledby="gallery-title">
+          <button type="button" role="tab" data-shot="newtab" id="shot-newtab" aria-controls="preview"><span data-i18n="shot.newtab">Новая вкладка</span></button>
+          <button type="button" role="tab" data-shot="proxy" id="shot-proxy" aria-controls="preview"><span data-i18n="shot.proxy">Прокси</span></button>
+          <button type="button" role="tab" data-shot="rules" id="shot-rules" aria-controls="preview"><span data-i18n="shot.rules">Правила сайтов</span></button>
+          <button type="button" role="tab" data-shot="privacy" id="shot-privacy" aria-controls="preview"><span data-i18n="shot.privacy">Приватность</span></button>
+          <button type="button" role="tab" data-shot="extensions" id="shot-extensions" aria-controls="preview"><span data-i18n="shot.extensions">Расширения</span></button>
+          <button type="button" role="tab" data-shot="settings" id="shot-settings" aria-controls="preview"><span data-i18n="shot.settings">Настройки</span></button>
+          <button type="button" role="tab" data-shot="performance" id="shot-performance" aria-controls="preview"><span data-i18n="shot.performance">Производительность</span></button>
         </div>
-        <div class="gallery-preview">
+        <div id="preview" class="gallery-preview" role="tabpanel">
           <div class="frame glass">
             <div class="frame-bar"><span></span><span></span><span></span><em class="frame-url">velocity://newtab</em></div>
-            <a class="frame-body" href="img/screenshot-newtab.png" target="_blank" rel="noopener"><img class="gallery-img" src="img/screenshot-newtab.png" alt="Новая вкладка" width="1180" height="760"></a>
+            <a class="frame-body" draggable="false" href="img/screenshot-newtab.png" target="_blank" rel="noopener"><img class="gallery-img" draggable="false" src="img/screenshot-newtab.png" alt="Новая вкладка" width="1180" height="760"></a>
           </div>
           <div class="gallery-info">
             <p aria-live="polite" class="shot-note">Выберите город, валюты и сайты для быстрого доступа.</p>
@@ -363,6 +364,34 @@
       </div>
     </section>
   </main>
+
+  <dialog class="viewer" aria-labelledby="viewer-title">
+    <div class="viewer-bar">
+      <div class="viewer-heading" aria-live="polite">
+        <b id="viewer-title"></b>
+        <span class="viewer-index"></span>
+      </div>
+      <button class="viewer-zoom" type="button" aria-pressed="false" aria-label="Увеличение" data-i18n-label="shot.magnify">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5M7 10.5h7"/><path class="zoom-plus" d="M10.5 7v7"/></svg>
+      </button>
+      <button class="viewer-close" type="button" aria-label="Закрыть" data-i18n-label="shot.close" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="viewer-stage" tabindex="0" role="group" aria-labelledby="viewer-title">
+      <img class="viewer-image" alt="" draggable="false">
+      <p class="viewer-caption"></p>
+    </div>
+    <div class="viewer-controls">
+      <button class="viewer-prev" type="button" aria-label="Предыдущий скриншот" data-i18n-label="shot.prev">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>
+      </button>
+      <div class="viewer-dots"></div>
+      <button class="viewer-next" type="button" aria-label="Следующий скриншот" data-i18n-label="shot.next">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"/></svg>
+      </button>
+    </div>
+  </dialog>
 
   <footer class="footer">
     <a class="brand" href="#top" aria-label="Velocity Browser"><img src="logo.png" alt="" width="28" height="28"><span>Velocity Browser</span></a>
