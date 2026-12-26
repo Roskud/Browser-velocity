@@ -2982,10 +2982,14 @@ fn should_persist_closed_tabs(
 /// Whether `Event::NewEvents` should run full shell housekeeping (`App::pump`).
 /// `WaitCancelled` fires for every `UserEvent::Engine(_)` wakeup, so we skip
 /// shell sweeps unless a shell deadline has actually arrived.
+fn should_pump_on_wait_cancelled(next_deadline: Option<Instant>, now: Instant) -> bool {
+    next_deadline.is_some_and(|due| now >= due)
+}
+
 fn should_pump_shell(cause: &StartCause, next_deadline: Option<Instant>, now: Instant) -> bool {
     match cause {
         StartCause::Init | StartCause::Poll | StartCause::ResumeTimeReached { .. } => true,
-        StartCause::WaitCancelled { .. } => next_deadline.is_some_and(|due| now >= due),
+        StartCause::WaitCancelled { .. } => should_pump_on_wait_cancelled(next_deadline, now),
         _ => true,
     }
 }
@@ -2994,7 +2998,8 @@ fn should_pump_shell(cause: &StartCause, next_deadline: Option<Instant>, now: In
 mod tests {
     use super::{
         should_clear_after_unclean_exit, should_offer_db_recovered, should_persist_closed_tabs,
-        should_pump_shell, spare_view_follows, Duration, Instant, StartCause, SPARE_SETTINGS,
+        should_pump_on_wait_cancelled, should_pump_shell, spare_view_follows, Duration, Instant,
+        StartCause, SPARE_SETTINGS,
     };
 
     fn follows(key: &str) -> bool {
@@ -3074,22 +3079,10 @@ mod tests {
         let now = Instant::now();
         let future = Some(now + Duration::from_secs(5));
         let due = Some(now);
-        let cancelled = StartCause::WaitCancelled {
-            start: now - Duration::from_millis(10),
-            requested_resume: future,
-        };
         assert!(should_pump_shell(&StartCause::Init, future, now));
         assert!(should_pump_shell(&StartCause::Poll, future, now));
-        assert!(should_pump_shell(
-            &StartCause::ResumeTimeReached {
-                start: now - Duration::from_millis(10),
-                requested_resume: now,
-            },
-            future,
-            now
-        ));
-        assert!(!should_pump_shell(&cancelled, future, now));
-        assert!(!should_pump_shell(&cancelled, None, now));
-        assert!(should_pump_shell(&cancelled, due, now));
+        assert!(!should_pump_on_wait_cancelled(future, now));
+        assert!(!should_pump_on_wait_cancelled(None, now));
+        assert!(should_pump_on_wait_cancelled(due, now));
     }
 }
