@@ -82,6 +82,10 @@ pub enum UserEvent {
     /// CEF asks for a turn of its work after this delay.
     #[cfg(feature = "cef-engine")]
     Engine(Duration),
+    /// The shell's engine waker reached CEF's next deadline (fallback or
+    /// maintenance turn) without triggering a shell sweep.
+    #[cfg(feature = "cef-engine")]
+    EnginePump,
 }
 
 /// How often background tabs are checked against the sleep/discard policy.
@@ -791,7 +795,9 @@ impl App {
             UserEvent::Tray(_) => watchdog::note_static("the tray icon"),
             UserEvent::Wake => watchdog::note_static("a deadline"),
             #[cfg(feature = "cef-engine")]
-            UserEvent::Engine(_) => watchdog::note_static("the engine's work"),
+            UserEvent::Engine(_) | UserEvent::EnginePump => {
+                watchdog::note_static("the engine's work")
+            }
         }
         match event {
             // A tab moved to another window posts its events under the
@@ -881,6 +887,8 @@ impl App {
             UserEvent::Tray(tray::TrayCommand::Shutdown) => self.begin_exit(0),
             #[cfg(feature = "cef-engine")]
             UserEvent::Engine(delay) => crate::webview::cef::schedule(delay),
+            #[cfg(feature = "cef-engine")]
+            UserEvent::EnginePump => {}
         }
     }
 
@@ -2728,6 +2736,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         let _ = wake.send_event(UserEvent::Wake);
     }));
     #[cfg(feature = "cef-engine")]
+    let engine_waker = {
+        let wake = app.core.events.clone();
+        waker::Waker::start(move || {
+            let _ = wake.send_event(UserEvent::EnginePump);
+        })
+    };
+    #[cfg(feature = "cef-engine")]
     if let Err(err) = start_engine(&mut app.core) {
         return fatal(&format!("The web engine could not start: {err}"));
     }
@@ -2797,6 +2812,11 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 pump_cef = true;
             }
             #[cfg(feature = "cef-engine")]
+            Event::UserEvent(UserEvent::EnginePump) => {
+                engine_waker.fired();
+                pump_cef = true;
+            }
+            #[cfg(feature = "cef-engine")]
             Event::UserEvent(event @ UserEvent::Engine(_)) => {
                 // This notification only schedules CEF work. The shell's
                 // timers are serviced on NewEvents (when due), and events CEF
@@ -2863,8 +2883,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 let (requested, fallback) = crate::webview::cef::pump_counts();
                 format!("the engine's turns so far: {requested} asked for, {fallback} fallback")
             });
-            if let (Some(engine_due), ControlFlow::WaitUntil(due)) = (engine_due, *control_flow) {
-                *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
+            if let Some(engine_due) = engine_due {
+                engine_waker.arm(engine_due);
+                if let ControlFlow::WaitUntil(due) = *control_flow {
+                    *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
+                } else if matches!(*control_flow, ControlFlow::Wait) {
+                    *control_flow = ControlFlow::WaitUntil(engine_due);
+                }
             }
         }
     })
