@@ -524,7 +524,9 @@ mod tests {
     fn storage_error_and_offer_constants_stay_bounded() {
         let err = storage_error(passwords::Error::Unreadable);
         assert!(matches!(err, crate::storage::Error::Invalid(_)));
-        assert!(ACCOUNTS_SHOWN >= 1 && ACCOUNTS_SHOWN <= 10);
-        assert!(SUBMIT_INTERVAL >= Duration::from_millis(100));
+        let accounts_shown = std::hint::black_box(ACCOUNTS_SHOWN);
+        let submit_interval = std::hint::black_box(SUBMIT_INTERVAL);
+        assert!((1..=10).contains(&accounts_shown));
+        assert!(submit_interval >= Duration::from_millis(100));
     }
 }
