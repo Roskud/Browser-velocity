@@ -101,9 +101,10 @@ const AT_ONCE: Duration = Duration::from_millis(1);
 
 /// Minimum spacing between back-to-back immediate (`<= 1 ms`) CEF pump turns.
 /// Even while a slow page or iframe stays `LOADING`, spinning Chromium's
-/// external pump at 300–450 Hz burns 50%+ of a core in the browser process.
-/// User/window events still pump immediately without delay.
-const MIN_LOADING_PUMP_GAP: Duration = Duration::from_millis(8);
+/// external pump at 100–450 Hz burns 40–50%+ of a core in the browser process;
+/// 16 ms caps background spin bursts at ~60 Hz while user/window events and
+/// delayed timers still pump immediately without delay.
+const MIN_LOADING_PUMP_GAP: Duration = Duration::from_millis(16);
 const MIN_IDLE_PUMP_GAP: Duration = Duration::from_millis(16);
 
 fn min_immediate_gap(loading: usize) -> Duration {
