@@ -99,10 +99,20 @@ static LAST_PUMP_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Up to this much ahead, a turn asked for counts as one asked for at once.
 const AT_ONCE: Duration = Duration::from_millis(1);
 
-/// Minimum spacing between back-to-back immediate (`<= 1 ms`) CEF pump turns
-/// while no page is loading. User/window events still pump immediately, and
-/// loading pages run unthrottled (`LOADING_COUNT > 0`).
-const MIN_IDLE_PUMP_GAP: Duration = Duration::from_millis(8);
+/// Minimum spacing between back-to-back immediate (`<= 1 ms`) CEF pump turns.
+/// Even while a slow page or iframe stays `LOADING`, spinning Chromium's
+/// external pump at 300–450 Hz burns 50%+ of a core in the browser process.
+/// User/window events still pump immediately without delay.
+const MIN_LOADING_PUMP_GAP: Duration = Duration::from_millis(8);
+const MIN_IDLE_PUMP_GAP: Duration = Duration::from_millis(16);
+
+fn min_immediate_gap(loading: usize) -> Duration {
+    if loading > 0 {
+        MIN_LOADING_PUMP_GAP
+    } else {
+        MIN_IDLE_PUMP_GAP
+    }
+}
 
 fn wake_immediately_once(wake: &Wake) {
     if !IMMEDIATE_WAKE_QUEUED.swap(true, Ordering::AcqRel) {
@@ -210,25 +220,18 @@ fn stop_pump_timer() {
 
 /// Schedules a CEF pump turn after `delay`: immediate (`<= 1 ms`) wakes the
 /// UI loop at once (coalesced if one is already queued, and paced to
-/// [`MIN_IDLE_PUMP_GAP`] when no page is loading); delayed work arms the
-/// background timer without waking the UI thread prematurely.
+/// [`min_immediate_gap`] so back-to-back requests cannot busy-spin at 300+ Hz);
+/// delayed work arms the background timer without waking the UI thread prematurely.
 fn schedule_from_cef(wake: &Wake, delay: Duration) {
     let now = Instant::now();
     let effective_at = if delay <= AT_ONCE {
-        if LOADING_COUNT.load(Ordering::Acquire) == 0 {
-            if let Some(last) = LAST_PUMP_AT.lock().ok().and_then(|g| *g) {
-                let earliest = last + MIN_IDLE_PUMP_GAP;
-                if earliest > now {
-                    Some(earliest)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        let gap = min_immediate_gap(LOADING_COUNT.load(Ordering::Acquire));
+        LAST_PUMP_AT
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|last| last + gap)
+            .filter(|earliest| *earliest > now)
     } else {
         Some(now + delay)
     };
@@ -1339,6 +1342,11 @@ mod pump_tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take_due();
         IMMEDIATE_WAKE_QUEUED.store(false, Ordering::Release);
+        if let Ok(mut last) = LAST_PUMP_AT.lock() {
+            *last = None;
+        }
+        assert_eq!(min_immediate_gap(0), MIN_IDLE_PUMP_GAP);
+        assert_eq!(min_immediate_gap(1), MIN_LOADING_PUMP_GAP);
         let wakes = Arc::new(AtomicUsize::new(0));
         let seen = wakes.clone();
         let wake: Wake = Arc::new(move |_| {
