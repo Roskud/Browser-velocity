@@ -581,4 +581,32 @@ mod tests {
         );
         assert_eq!(view.begin(&recent), BROWSER);
     }
+
+    #[test]
+    fn history_step_and_confirm_reject_mismatched_origins_and_double_confirm() {
+        let view = Attribution::new(WIN, Some(NEWTAB));
+        view.set_kind_reported();
+        assert_eq!(view.begin(NEWTAB), BROWSER);
+        view.expect_history_step();
+        assert_eq!(view.begin("https://other.example/"), PAGE);
+        // A consumed history step cannot be reused for a later internal navigation.
+        assert_eq!(view.begin(NEWTAB), Verdict::AwaitKind);
+        assert_eq!(
+            view.confirm(NEWTAB, NavKind::Unknown, false),
+            Some((NEWTAB.to_string(), false))
+        );
+        // Confirming again does nothing.
+        assert_eq!(view.confirm(NEWTAB, NavKind::BackOrForward, false), None);
+    }
+
+    #[test]
+    fn backwards_clock_does_not_panic_or_keep_unannounced_page_privileged() {
+        let view = Attribution::new(WIN, None);
+        let later = Instant::now() + Duration::from_secs(10);
+        let earlier = later.checked_sub(Duration::from_secs(5)).unwrap();
+        view.expect_at(SETTINGS, later);
+        assert_eq!(view.begin_at(SETTINGS, earlier), BROWSER);
+        // Unannounced navigation stays Page even with backwards clock.
+        assert_eq!(view.begin_at(SETTINGS, earlier), PAGE);
+    }
 }

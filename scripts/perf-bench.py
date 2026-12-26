@@ -15,8 +15,10 @@ server, and the output JSON schema without launching `velocity.exe`.
 from __future__ import annotations
 
 import argparse
+import html
 import http.server
 import json
+import math
 import os
 import pathlib
 import platform
@@ -30,9 +32,249 @@ import time
 from typing import Any
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ALLOWED_TAB_COUNT_MIN = 1
 ALLOWED_TAB_COUNT_MAX = 250
+DEFAULT_LEAK_SLOPE_MB_PER_MIN = 1.0
+TRACKED_METRICS = (
+    "private_bytes",
+    "working_set_bytes",
+    "cpu_ms",
+    "thread_count",
+    "handle_count",
+    "process_count",
+)
+LEAK_METRICS = (
+    "private_bytes",
+    "working_set_bytes",
+    "handle_count",
+    "thread_count",
+    "process_count",
+)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def compute_percentiles(values: list[float | int]) -> dict[str, Any]:
+    """Compute min/max/mean/p50/p95/p99 using linear interpolation (pure stdlib)."""
+    cleaned = sorted(float(v) for v in values if _is_finite_number(v))
+    count = len(cleaned)
+    if count == 0:
+        return {
+            "count": 0,
+            "min": None,
+            "max": None,
+            "mean": None,
+            "p50": None,
+            "p95": None,
+            "p99": None,
+        }
+
+    def _pct(p: float) -> float:
+        if count == 1:
+            return cleaned[0]
+        rank = (p / 100.0) * (count - 1)
+        lo = int(math.floor(rank))
+        hi = int(math.ceil(rank))
+        if lo == hi:
+            return cleaned[lo]
+        frac = rank - lo
+        return cleaned[lo] + (cleaned[hi] - cleaned[lo]) * frac
+
+    return {
+        "count": count,
+        "min": round(cleaned[0], 3),
+        "max": round(cleaned[-1], 3),
+        "mean": round(sum(cleaned) / count, 3),
+        "p50": round(_pct(50.0), 3),
+        "p95": round(_pct(95.0), 3),
+        "p99": round(_pct(99.0), 3),
+    }
+
+
+def summarize_metric_series(samples: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    """Return percentile stats for a single numeric metric field across samples."""
+    values = [s[field] for s in samples if isinstance(s, dict) and field in s and _is_finite_number(s[field])]
+    return compute_percentiles(values)
+
+
+def summarize_metrics(samples: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Summarize all tracked metrics across a sample series."""
+    return {field: summarize_metric_series(samples, field) for field in TRACKED_METRICS}
+
+
+def detect_leak_slope(
+    samples: list[dict[str, Any]],
+    field: str = "private_bytes",
+    threshold_per_minute: float = 0.0,
+) -> dict[str, Any]:
+    """Fit an OLS linear slope for `field` over elapsed seconds in `samples`.
+
+    Uses sample `ts` timestamps when they span a positive interval; falls back
+    to uniform sample indices (1 s apart) only when timestamps are missing or
+    all identical. Never hides negative or flat trends.
+    """
+    valid: list[tuple[float | None, float]] = []
+    for sample in samples:
+        if not isinstance(sample, dict) or field not in sample:
+            continue
+        raw_val = sample[field]
+        if not _is_finite_number(raw_val):
+            continue
+        raw_ts = sample.get("ts")
+        ts = float(raw_ts) if _is_finite_number(raw_ts) else None
+        valid.append((ts, float(raw_val)))
+
+    n = len(valid)
+    if n < 2:
+        return {
+            "field": field,
+            "sample_count": n,
+            "duration_s": 0.0,
+            "slope_per_second": 0.0,
+            "slope_per_minute": 0.0,
+            "r_squared": 0.0,
+            "intercept": round(valid[0][1], 3) if n == 1 else None,
+            "delta": 0.0,
+            "threshold_per_minute": threshold_per_minute,
+            "regressed": False,
+        }
+
+    all_ts = [t for t, _ in valid]
+    if all(t is not None for t in all_ts):
+        t0 = all_ts[0]
+        assert t0 is not None
+        xs = [t - t0 for t in all_ts if t is not None]
+        # Degenerate timestamps -> fall back to sample indices.
+        if max(xs) - min(xs) <= 0.0:
+            xs = [float(i) for i in range(n)]
+    else:
+        xs = [float(i) for i in range(n)]
+    ys = [y for _, y in valid]
+
+    duration = max(xs) - min(xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    ss_xx = sum((x - mean_x) ** 2 for x in xs)
+    ss_xy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    ss_yy = sum((y - mean_y) ** 2 for y in ys)
+
+    slope_s = (ss_xy / ss_xx) if ss_xx > 0.0 else 0.0
+    intercept = mean_y - slope_s * mean_x
+    if ss_yy > 0.0:
+        r_sq = ((ss_xy ** 2) / (ss_xx * ss_yy)) if ss_xx > 0.0 else 0.0
+    else:
+        r_sq = 1.0 if abs(slope_s) == 0.0 else 0.0
+    slope_min = slope_s * 60.0
+    delta = ys[-1] - ys[0]
+    regressed = bool(threshold_per_minute > 0.0 and slope_min > threshold_per_minute)
+    return {
+        "field": field,
+        "sample_count": n,
+        "duration_s": round(duration, 3),
+        "slope_per_second": round(slope_s, 6),
+        "slope_per_minute": round(slope_min, 3),
+        "r_squared": round(max(0.0, min(1.0, r_sq)), 4),
+        "intercept": round(intercept, 3),
+        "delta": round(delta, 3),
+        "threshold_per_minute": threshold_per_minute,
+        "regressed": regressed,
+    }
+
+
+def analyze_leaks(
+    samples: list[dict[str, Any]],
+    private_mb_per_min: float = DEFAULT_LEAK_SLOPE_MB_PER_MIN,
+) -> dict[str, dict[str, Any]]:
+    """Compute leak-slope diagnostics across memory, handle, thread, and process counts."""
+    bytes_threshold = max(0.0, private_mb_per_min) * 1024.0 * 1024.0
+    thresholds = {
+        "private_bytes": bytes_threshold,
+        "working_set_bytes": bytes_threshold * 2.0,
+        "handle_count": 5.0,
+        "thread_count": 1.0,
+        "process_count": 0.25,
+    }
+    return {
+        field: detect_leak_slope(samples, field=field, threshold_per_minute=thresholds[field])
+        for field in LEAK_METRICS
+    }
+
+
+def summarize_startup_timings(selftest_report: dict[str, Any]) -> dict[str, Any]:
+    """Summarize startup milestones from a Velocity `--self-test` JSON report.
+
+    Supports both flat `{milestone: ms}` dicts and `{"milestones": [{"name": ..., "ms": ...}]}`
+    shapes, plus derives `cef_init_ms` when both `cef_runtime_start` and
+    `cef_runtime_ready` are present.
+    """
+    startup = selftest_report.get("startup") if isinstance(selftest_report, dict) else None
+    milestones: dict[str, float] = {}
+    if isinstance(startup, dict):
+        nested = startup.get("milestones") or startup.get("marks")
+        if isinstance(nested, list):
+            for item in nested:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name") or item.get("mark")
+                val = item.get("ms") if "ms" in item else item.get("elapsed_ms")
+                if isinstance(name, str) and _is_finite_number(val) and float(val) >= 0.0:
+                    milestones[name] = round(float(val), 3)
+        else:
+            for key, val in startup.items():
+                if isinstance(key, str) and _is_finite_number(val) and float(val) >= 0.0:
+                    milestones[key] = round(float(val), 3)
+
+    ordered = sorted(milestones.items(), key=lambda kv: (kv[1], kv[0]))
+    cef_init_ms: float | None = None
+    if "cef_runtime_start" in milestones and "cef_runtime_ready" in milestones:
+        diff = milestones["cef_runtime_ready"] - milestones["cef_runtime_start"]
+        if diff >= 0.0:
+            cef_init_ms = round(diff, 3)
+
+    return {
+        "count": len(ordered),
+        "milestones": [{"name": name, "ms": ms} for name, ms in ordered],
+        "cef_init_ms": cef_init_ms,
+        "total_startup_ms": ordered[-1][1] if ordered else None,
+    }
+
+
+def compare_against_baseline(
+    current: dict[str, Any],
+    baseline: dict[str, Any],
+    max_growth_pct: float = 15.0,
+) -> dict[str, Any]:
+    """Compare numeric metric maps against a baseline report, flagging growth above budget."""
+    regressions: list[dict[str, Any]] = []
+    comparisons: dict[str, dict[str, Any]] = {}
+    for key, cur_val in current.items():
+        base_val = baseline.get(key)
+        if not (_is_finite_number(cur_val) and _is_finite_number(base_val)):
+            continue
+        cur_f = float(cur_val)
+        base_f = float(base_val)
+        delta = cur_f - base_f
+        pct = (delta / base_f * 100.0) if base_f > 0.0 else None
+        regressed = bool(pct is not None and pct > max_growth_pct)
+        entry = {
+            "baseline": round(base_f, 3),
+            "current": round(cur_f, 3),
+            "delta": round(delta, 3),
+            "delta_pct": round(pct, 2) if pct is not None else None,
+            "regressed": regressed,
+        }
+        comparisons[key] = entry
+        if regressed:
+            regressions.append({"metric": key, **entry})
+    return {
+        "max_growth_pct": max_growth_pct,
+        "comparisons": comparisons,
+        "regressions": regressions,
+        "ok": len(regressions) == 0,
+    }
 
 
 def parse_tab_counts(raw: str) -> list[int]:
@@ -54,7 +296,8 @@ def parse_tab_counts(raw: str) -> list[int]:
 
 class _QuietHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        page_id = self.path.lstrip("/") or "index"
+        raw_page_id = self.path.lstrip("/") or "index"
+        page_id = html.escape(raw_page_id, quote=True)
         body = (
             "<!doctype html><html><head><meta charset='utf-8'>"
             f"<title>Velocity Bench {page_id}</title>"
@@ -298,9 +541,10 @@ def _run_cycles_and_soak(
     allow_extensions: bool,
     log_copy: pathlib.Path | None,
     dry_run: bool,
+    leak_slope_mb_per_min: float = DEFAULT_LEAK_SLOPE_MB_PER_MIN,
 ) -> dict[str, Any]:
     if cycles <= 0 and soak_minutes <= 0:
-        return {"skipped": True, "samples": [], "retention": {}}
+        return {"skipped": True, "samples": [], "retention": {}, "metrics_summary": {}, "leak_analysis": {}}
     if dry_run:
         return {
             "skipped": False,
@@ -316,6 +560,8 @@ def _run_cycles_and_soak(
                 "thread_count_delta": 0,
                 "process_count_delta": 0,
             },
+            "metrics_summary": summarize_metrics([]),
+            "leak_analysis": analyze_leaks([], private_mb_per_min=leak_slope_mb_per_min),
         }
     temp_dir = pathlib.Path(tempfile.mkdtemp(prefix="velocity-perf-soak-"))
     proc = subprocess.Popen(
@@ -379,6 +625,8 @@ def _run_cycles_and_soak(
                 "thread_count_delta": final["thread_count"] - baseline["thread_count"],
                 "process_count_delta": final["process_count"] - baseline["process_count"],
             },
+            "metrics_summary": summarize_metrics(samples),
+            "leak_analysis": analyze_leaks(samples, private_mb_per_min=leak_slope_mb_per_min),
         }
     finally:
         _stop_tree(proc)
@@ -401,6 +649,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--settle-seconds", type=float, default=6.0, help="Base settle wait (s)")
     parser.add_argument("--allow-extensions", action="store_true", help="Pass --allow-extensions")
     parser.add_argument("--log-file", type=pathlib.Path, default=None, help="Copy browser log here")
+    parser.add_argument(
+        "--selftest-report",
+        type=pathlib.Path,
+        default=None,
+        help="Optional Velocity --self-test JSON report to extract startup timing summary from",
+    )
+    parser.add_argument(
+        "--leak-slope-mb-per-min",
+        type=float,
+        default=DEFAULT_LEAK_SLOPE_MB_PER_MIN,
+        help="Linear private-bytes leak threshold in MB/min (default: 1.0)",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -442,7 +702,13 @@ def main(argv: list[str] | None = None) -> int:
             args.allow_extensions,
             args.log_file,
             args.dry_run,
+            leak_slope_mb_per_min=args.leak_slope_mb_per_min,
         )
+
+    startup_summary = None
+    if args.selftest_report is not None:
+        raw_st = json.loads(args.selftest_report.read_text(encoding="utf-8"))
+        startup_summary = summarize_startup_timings(raw_st)
 
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -461,7 +727,9 @@ def main(argv: list[str] | None = None) -> int:
             "cycle_tabs": args.cycle_tabs,
             "soak_minutes": args.soak_minutes,
             "sample_interval": args.sample_interval,
+            "leak_slope_mb_per_min": args.leak_slope_mb_per_min,
         },
+        "startup_summary": startup_summary,
         "tab_scaling": scaling,
         "cycles_and_soak": soak,
     }

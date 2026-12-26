@@ -164,8 +164,10 @@ function dropTarget(row, target, siblings, parent) {
     if (!dragged || dragged.id === target.id) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
+    const cls = `drop-${dropSpot(event, row, target)}`;
+    if (row.classList.contains(cls)) return;
     clearDropMarks();
-    row.classList.add(`drop-${dropSpot(event, row, target)}`);
+    row.classList.add(cls);
   });
   row.addEventListener("dragleave", (event) => {
     if (!row.contains(event.relatedTarget)) row.classList.remove("drop-before", "drop-after", "drop-into");

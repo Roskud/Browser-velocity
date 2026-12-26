@@ -91,11 +91,14 @@ impl SearchEngine {
     /// if the stored choice is unusable.
     pub fn from_settings(settings: &Settings) -> SearchEngine {
         if settings.search_engine == "custom" && settings.custom_search_url.contains("%s") {
-            return SearchEngine {
-                id: "custom".into(),
-                name: crate::navigation::host_of(&settings.custom_search_url.replace("%s", "q")),
-                template: settings.custom_search_url.clone(),
-            };
+            let probe = settings.custom_search_url.replace("%s", "q");
+            if crate::navigation::is_web_url(&probe) {
+                return SearchEngine {
+                    id: "custom".into(),
+                    name: crate::navigation::host_of(&probe),
+                    template: settings.custom_search_url.clone(),
+                };
+            }
         }
         SearchEngine::builtin(&settings.search_engine)
             .or_else(|| SearchEngine::builtin(BUILTIN_ENGINES[0]))
@@ -163,6 +166,24 @@ mod tests {
         );
         settings.search_engine = "does-not-exist".into();
         assert_eq!(SearchEngine::from_settings(&settings).id, "duckduckgo");
+        // Malformed, non-web, or reserved custom search URLs fall back safely.
+        settings.search_engine = "custom".into();
+        for bad in [
+            "javascript:alert('%s')",
+            "data:text/html,%s",
+            "file:///C:/search.html?q=%s",
+            "https://velocity-internal.localhost/?q=%s",
+            "https://velocity-ui.localhost/?q=%s",
+            "not a url %s",
+            "https://search.example/no-placeholder",
+        ] {
+            settings.custom_search_url = bad.into();
+            assert_eq!(
+                SearchEngine::from_settings(&settings).id,
+                "duckduckgo",
+                "{bad}"
+            );
+        }
     }
 
     /// The names of ui/i18n/*.js (`set.search.name.*`): one name per engine

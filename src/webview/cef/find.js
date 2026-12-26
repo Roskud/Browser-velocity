@@ -137,8 +137,11 @@
 
   function show() {
     if (!supported || state.ranges.length === 0) return;
-    const others = state.ranges.filter((_, i) => i !== state.active);
-    CSS.highlights.set("velocity-find", new Highlight(...others));
+    const all = new Highlight();
+    for (let i = 0; i < state.ranges.length; i++) {
+      if (i !== state.active) all.add(state.ranges[i]);
+    }
+    CSS.highlights.set("velocity-find", all);
     const active = state.ranges[state.active];
     if (active) {
       CSS.highlights.set("velocity-find-active", new Highlight(active));

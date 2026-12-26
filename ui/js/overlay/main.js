@@ -526,11 +526,11 @@ function zoomControls(initial, withFullscreen) {
   return h(
     "div.menu-zoom",
     h("span.label", icon("zoom-in"), t("menu.zoom")),
-    h("button.icon-btn", { title: t("menu.zoom_out"), onclick: () => change("out") }, icon("minus")),
+    h("button.icon-btn", { title: t("menu.zoom_out"), attrs: { "aria-label": t("menu.zoom_out") }, onclick: () => change("out") }, icon("minus")),
     value,
-    h("button.icon-btn", { title: t("menu.zoom_in"), onclick: () => change("in") }, icon("plus")),
+    h("button.icon-btn", { title: t("menu.zoom_in"), attrs: { "aria-label": t("menu.zoom_in") }, onclick: () => change("in") }, icon("plus")),
     withFullscreen
-      ? h("button.icon-btn", { title: t("menu.fullscreen"), onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
+      ? h("button.icon-btn", { title: t("menu.fullscreen"), attrs: { "aria-label": t("menu.fullscreen") }, onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
       : h("button.btn.small", { text: t("zoom.reset"), onclick: reset })
   );
 }

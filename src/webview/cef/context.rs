@@ -263,16 +263,21 @@ pub fn unix_time(cef_us: i64) -> i64 {
 
 /// The address a cookie belongs to, as CEF's `set_cookie` wants it.
 pub fn cookie_url(cookie: &Cookie) -> String {
-    let host = cookie.host.trim_start_matches('.');
+    let raw_host = cookie.host.trim_start_matches('.');
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{raw_host}]")
+    } else {
+        raw_host.to_string()
+    };
     let scheme = if cookie.secure { "https" } else { "http" };
-    format!(
-        "{scheme}://{host}{}",
-        if cookie.path.is_empty() {
-            "/"
-        } else {
-            &cookie.path
-        }
-    )
+    let path = if cookie.path.is_empty() {
+        "/"
+    } else if cookie.path.starts_with('/') {
+        &cookie.path
+    } else {
+        return format!("{scheme}://{host}/{}", cookie.path);
+    };
+    format!("{scheme}://{host}{path}")
 }
 
 fn same_site(value: SameSite) -> sys::cef_cookie_same_site_t {
@@ -429,11 +434,13 @@ mod tests {
     fn times_go_both_ways() {
         assert_eq!(unix_time(cef_time(1_700_000_000)), 1_700_000_000);
         assert_eq!(unix_time(cef_time(0)), 0);
+        assert!(cef_time(i64::MAX) == i64::MAX);
+        assert!(unix_time(0) < 0);
     }
 
     #[test]
     fn a_cookie_is_set_for_its_own_address() {
-        let cookie = Cookie {
+        let mut cookie = Cookie {
             host: ".example.com".into(),
             name: "a".into(),
             value: "b".into(),
@@ -444,5 +451,14 @@ mod tests {
             same_site: SameSite::Lax,
         };
         assert_eq!(cookie_url(&cookie), "https://example.com/");
+        cookie.path = "app".into();
+        cookie.secure = false;
+        assert_eq!(cookie_url(&cookie), "http://example.com/app");
+        cookie.host = "::1".into();
+        cookie.path = "/api".into();
+        cookie.secure = true;
+        assert_eq!(cookie_url(&cookie), "https://[::1]/api");
+        cookie.host = "[2001:db8::1]".into();
+        assert_eq!(cookie_url(&cookie), "https://[2001:db8::1]/api");
     }
 }

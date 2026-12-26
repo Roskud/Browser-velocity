@@ -100,8 +100,13 @@ fn split_content_type(value: &str) -> (&str, Option<&str>) {
     let mut parts = value.split(';');
     let mime = parts.next().unwrap_or_default().trim();
     let charset = parts
-        .filter_map(|part| part.trim().strip_prefix("charset="))
-        .map(|charset| charset.trim_matches('"'))
+        .filter_map(|part| {
+            let (name, val) = part.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| val.trim().trim_matches('"').trim())
+                .filter(|charset| !charset.is_empty())
+        })
         .next();
     (mime, charset)
 }
@@ -210,6 +215,14 @@ mod tests {
         assert_eq!(
             split_content_type("text/html; charset=utf-8"),
             ("text/html", Some("utf-8"))
+        );
+        assert_eq!(
+            split_content_type(r#"text/html; CHARSET = "UTF-8""#),
+            ("text/html", Some("UTF-8"))
+        );
+        assert_eq!(
+            split_content_type(r#"text/html; charset="""#),
+            ("text/html", None)
         );
         assert_eq!(split_content_type("image/png"), ("image/png", None));
     }

@@ -111,11 +111,16 @@ pub async fn read_answer<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Answer,
     if padding_length > MAX_PADDING_BYTES as u64 {
         return Err(FrameError::TooLong(padding_length));
     }
-    let mut skipped = vec![0u8; padding_length as usize];
-    reader
-        .read_exact(&mut skipped)
-        .await
-        .map_err(|_| FrameError::Truncated)?;
+    let mut remaining = padding_length as usize;
+    let mut discard = [0u8; 512];
+    while remaining > 0 {
+        let take = remaining.min(discard.len());
+        reader
+            .read_exact(&mut discard[..take])
+            .await
+            .map_err(|_| FrameError::Truncated)?;
+        remaining -= take;
+    }
     Ok(if status == 0 {
         Answer::Connected
     } else {
@@ -217,6 +222,24 @@ mod tests {
         let mut huge = vec![0u8];
         push_varint(&mut huge, MAX_MESSAGE_BYTES as u64 + 1);
         let mut reader = &huge[..];
+        assert!(matches!(
+            read_answer(&mut reader).await,
+            Err(FrameError::TooLong(_))
+        ));
+
+        // Max valid padding (4096 bytes) drains cleanly across 512-byte chunks.
+        let mut max_pad = vec![0u8, 0u8];
+        push_varint(&mut max_pad, MAX_PADDING_BYTES as u64);
+        max_pad.extend(std::iter::repeat_n(0xaa, MAX_PADDING_BYTES));
+        max_pad.extend_from_slice(b"OK");
+        let mut reader = &max_pad[..];
+        assert_eq!(read_answer(&mut reader).await.unwrap(), Answer::Connected);
+        assert_eq!(reader, b"OK");
+
+        // Oversized padding is refused before reading.
+        let mut over_pad = vec![0u8, 0u8];
+        push_varint(&mut over_pad, MAX_PADDING_BYTES as u64 + 1);
+        let mut reader = &over_pad[..];
         assert!(matches!(
             read_answer(&mut reader).await,
             Err(FrameError::TooLong(_))

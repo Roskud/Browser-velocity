@@ -598,7 +598,7 @@ test("history: the next page begins after the last visit shown, by its time and 
   const errors = await open(page, "history", { overrides: { "history.query": visits } });
   await page.getByRole("button", { name: "Show earlier" }).click();
   await expect.poll(() => count(page, "history.query")).toBe(2);
-  expect(await last(page, "history.query")).toEqual({ text: "", before: visits[149].visit_time, before_id: 851, limit: 150 });
+  expect(await last(page, "history.query")).toEqual({ text: "", before: visits[149].visit_time, before_id: 851, limit: 150, grouped_icons: true });
   expect(errors).toEqual([]);
 });
 

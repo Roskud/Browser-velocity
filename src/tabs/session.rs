@@ -150,13 +150,15 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
         });
     }
     let active = active.or_else(|| {
-        let saved_indices: std::collections::HashMap<_, _> = strip
+        let mut saved_indices = std::collections::HashMap::with_capacity(tabs.len());
+        for (index, tab) in strip
             .tabs()
             .iter()
             .filter(|tab| is_restorable(&tab.url) || tab.pinned)
             .enumerate()
-            .map(|(index, tab)| (tab.id, index))
-            .collect();
+        {
+            saved_indices.insert(tab.id, index);
+        }
         strip
             .mru()
             .iter()
@@ -1260,6 +1262,81 @@ mod tests {
         assert!(merged
             .windows(2)
             .all(|p| p[0].closed_at_ms >= p[1].closed_at_ms));
+    }
+
+    #[test]
+    fn two_hundred_tab_multi_window_session_roundtrips_with_mru_and_bad_zoom() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut strip = TabStrip::new();
+        for i in 0..200 {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, format!("https://site-{i}.example/item/{i}"));
+            tab.title = format!("Item {i}");
+            tab.pinned = i < 15;
+            tab.context = if i % 10 == 0 {
+                format!("proxy:{}", i / 10 + 1)
+            } else {
+                DEFAULT_CONTEXT.into()
+            };
+            tab.zoom = match i {
+                5 => f64::NAN,
+                6 => -1.0,
+                7 => 99.0,
+                _ => 1.0,
+            };
+            tab.last_active_ms = 5_000 + i as i64;
+            strip.insert(tab, InsertAt::End, false);
+        }
+        let ids = strip.ids();
+        // Activate a restorable tab, then open a newtab and make it active so
+        // snapshot_window falls back to MRU instead of the trailing timestamp.
+        strip.activate(ids[42]);
+        let blank_id = strip.allocate_id();
+        strip.insert(Tab::new(blank_id, "velocity://newtab"), InsertAt::End, true);
+
+        let window = snapshot_window(&strip, None);
+        assert_eq!(window.tabs.len(), 200);
+        assert_eq!(
+            window.tabs[window.active].url,
+            "https://site-42.example/item/42"
+        );
+
+        let session = Session {
+            windows: vec![window.clone(), window],
+            saved_at_ms: 99_999,
+            clean_exit: true,
+            ..Default::default()
+        };
+        let closed: Vec<ClosedTab> = (0..40)
+            .map(|i| ClosedTab {
+                url: format!("https://closed-{i}.example/"),
+                title: format!("Closed {i}"),
+                pinned: false,
+                context: DEFAULT_CONTEXT.into(),
+                index: i,
+                closed_at_ms: 10_000 + i as i64,
+            })
+            .collect();
+        save_current_with_closed_tabs(&mut conn, &session, &closed).unwrap();
+        let loaded = load(&conn, "current").unwrap().unwrap();
+        assert_eq!(loaded.tab_count(), 400);
+        assert_eq!(load_closed_tabs(&conn).unwrap().len(), CLOSED_TABS_LIMIT);
+
+        let restored = restore_window(&loaded.windows[0]);
+        assert_eq!(restored.len(), 200);
+        assert!(restored.tabs()[..15].iter().all(|t| t.pinned));
+        assert_eq!(
+            restored.active().unwrap().url,
+            "https://site-42.example/item/42"
+        );
+        assert_eq!(restored.tabs()[5].zoom, 1.0);
+        assert_eq!(restored.tabs()[6].zoom, 1.0);
+        assert_eq!(restored.tabs()[7].zoom, 1.0);
+        assert_eq!(restored.tabs()[0].context, "proxy:1");
+        assert!(restored
+            .tabs()
+            .iter()
+            .all(|t| t.state == crate::tabs::TabState::Unloaded));
     }
 }
 

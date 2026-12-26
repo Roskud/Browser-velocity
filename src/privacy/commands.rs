@@ -43,7 +43,7 @@ fn valid_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return !address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+        return address.parse::<std::net::Ipv6Addr>().is_ok();
     }
     host.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
@@ -637,6 +637,8 @@ mod tests {
             "a/b",
             "a b",
             "[::1]]",
+            "[:::]",
+            "[1:2:3:4:5:6:7:8:9]",
         ] {
             assert!(!valid_host(host), "{host}");
         }

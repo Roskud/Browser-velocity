@@ -44,12 +44,15 @@ pub(crate) fn region(name: &str) -> Option<String> {
             .collect();
         return (!matches!(code.as_str(), "EU" | "UN")).then_some(code);
     }
-    let prefix = name
-        .trim_start_matches('[')
-        .split(|c: char| !c.is_alphabetic())
-        .next()?;
+    let trimmed = name.trim_start_matches('[');
+    let prefix = trimmed.split(|c: char| !c.is_alphabetic()).next()?;
+    let delimited = trimmed
+        .as_bytes()
+        .get(prefix.len())
+        .is_some_and(|b| matches!(b, b'-' | b'_' | b']' | b'0'..=b'9'));
+    let upper = prefix.to_ascii_uppercase();
     if matches!(
-        prefix,
+        upper.as_str(),
         "DE" | "FR"
             | "FI"
             | "NL"
@@ -84,8 +87,9 @@ pub(crate) fn region(name: &str) -> Option<String> {
             | "TW"
             | "IL"
             | "PT"
-    ) {
-        return Some(prefix.into());
+    ) && (prefix == upper || delimited)
+    {
+        return Some(upper);
     }
     let first = name
         .split(|c: char| !c.is_alphabetic())
@@ -386,6 +390,14 @@ mod tests {
         );
         assert_eq!(region("DE-04").as_deref(), Some("DE"));
         assert_eq!(region("[DE] 04").as_deref(), Some("DE"));
+        assert_eq!(region("de-01").as_deref(), Some("DE"));
+        assert_eq!(region("[gb] London").as_deref(), Some("GB"));
+        assert_eq!(region("nl_ams").as_deref(), Some("NL"));
+        assert_eq!(region("us2").as_deref(), Some("US"));
+        // Lowercase prose words that happen to match ISO codes must not trigger.
+        assert_eq!(region("no limit"), None);
+        assert_eq!(region("in europe"), None);
+        assert_eq!(region("it server"), None);
         assert_eq!(region("🇳🇱 Сервер для торрентов"), None);
         assert_eq!(region("server-45"), None);
         assert_eq!(region("Germany 3").as_deref(), Some("DE"));

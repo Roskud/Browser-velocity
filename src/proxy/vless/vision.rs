@@ -149,7 +149,7 @@ impl Traffic {
             // cipher suite and the TLS 1.3 marker are looked for in what
             // has been seen of it so far, not only in this one packet.
             let take = (self.remaining_server_hello as usize).min(packet.len());
-            self.remaining_server_hello -= packet.len() as i32;
+            self.remaining_server_hello = self.remaining_server_hello.saturating_sub(take as i32);
             self.hello.extend_from_slice(&packet[..take]);
             if self.cipher == 0 {
                 // Record header (5), handshake header (4), version (2),

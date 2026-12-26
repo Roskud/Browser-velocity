@@ -119,8 +119,11 @@ fn split_host_port(text: &str) -> Option<(&str, &str, Option<&str>)> {
 }
 
 fn parse_port(text: &str) -> Result<u16, LineError> {
-    text.trim()
-        .parse::<u16>()
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LineError::Invalid(ModelError::BadPort));
+    }
+    text.parse::<u16>()
         .ok()
         .filter(|port| *port != 0)
         .ok_or(LineError::Invalid(ModelError::BadPort))
@@ -803,5 +806,17 @@ mod tests {
         assert_eq!(report.accepted.len(), 1);
         assert_eq!(report.accepted[0].username, "us:er");
         assert_eq!(password(&report.accepted[0]).as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn port_with_plus_sign_is_rejected() {
+        let report = parse_list(
+            "10.0.0.1:+8080\n10.0.0.2:8080\n",
+            &options(ListFormat::HostPort),
+        );
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].host, "10.0.0.2");
+        assert_eq!(report.rejected.len(), 1);
+        assert_eq!(report.rejected[0].code, "bad_port");
     }
 }

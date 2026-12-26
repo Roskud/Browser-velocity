@@ -45,18 +45,34 @@ pub struct NavContext<'a> {
     pub flavor: UrlFlavor,
 }
 
+fn trim_whatwg(url: &str) -> &str {
+    url.trim_matches(|c: char| c <= ' ')
+}
+
 fn scheme_of(url: &str) -> Option<String> {
+    let url = trim_whatwg(url);
     let colon = url.find(':')?;
-    let scheme = &url[..colon];
-    let mut chars = scheme.chars();
-    let first = chars.next()?;
-    (first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
-    .then(|| scheme.to_ascii_lowercase())
+    let mut scheme = String::with_capacity(colon);
+    for c in url[..colon].chars() {
+        // WHATWG URL parsing ignores ASCII tab/LF/CR anywhere in the scheme.
+        if matches!(c, '\t' | '\n' | '\r') {
+            continue;
+        }
+        if scheme.is_empty() {
+            if !c.is_ascii_alphabetic() {
+                return None;
+            }
+        } else if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
+            return None;
+        }
+        scheme.push(c.to_ascii_lowercase());
+    }
+    (!scheme.is_empty()).then_some(scheme)
 }
 
 /// Decides whether a tab may navigate its top-level document to `target`.
 pub fn decide_navigation(target: &str, ctx: &NavContext<'_>) -> NavDecision {
+    let target = trim_whatwg(target);
     // Internal origins first: on Windows they are ordinary https:// URLs.
     match classify_origin(ctx.flavor, target) {
         OriginKind::Ui => return NavDecision::Deny(DenyReason::UiOrigin),
@@ -622,5 +638,78 @@ mod tests {
         assert!(limiter.allow_at("https://b.example", false, start + Duration::from_secs(4)));
         // After the window expires for all three timestamps (t=0, 2, 3), prompts are allowed again.
         assert!(limiter.allow_at("https://a.example", false, start + Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn scheme_of_and_policies_handle_leading_controls_and_embedded_tabs() {
+        for tricky in [
+            " javascript:alert(1)",
+            "\x01javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "java\r\nscript:alert(1)",
+            "\t\nvbscript:msgbox(1)",
+        ] {
+            assert_eq!(
+                decide_navigation(tricky, &ctx(WEB, false)),
+                NavDecision::Deny(DenyReason::ScriptUrl),
+                "{tricky:?}"
+            );
+            assert_eq!(
+                decide_external(tricky, true),
+                ExternalDecision::Block,
+                "{tricky:?}"
+            );
+        }
+        for tricky_internal in [
+            "  https://velocity-internal.localhost/pages/settings.html",
+            "\x09https://velocity-ui.localhost/chrome.html",
+        ] {
+            assert!(
+                matches!(
+                    decide_navigation(tricky_internal, &ctx(WEB, false)),
+                    NavDecision::Deny(_)
+                ),
+                "{tricky_internal:?}"
+            );
+        }
+        for tricky_ext in ["  ms-msdt:/id x", "m\ts-msdt:/id x", "\nsearch-ms:query=x"] {
+            assert_eq!(
+                decide_external(tricky_ext, true),
+                ExternalDecision::Block,
+                "{tricky_ext:?}"
+            );
+        }
+        assert_eq!(
+            decide_navigation("  data:text/html,hi", &ctx(WEB, false)),
+            NavDecision::Deny(DenyReason::DataUrl)
+        );
+        assert_eq!(
+            decide_navigation("\tfile:///C:/secret.txt", &ctx(WEB, false)),
+            NavDecision::Deny(DenyReason::LocalFile)
+        );
+    }
+
+    #[test]
+    fn external_prompt_limiter_bounds_tracked_origins_and_evicts_expired() {
+        use std::time::{Duration, Instant};
+
+        let mut limiter = ExternalPromptLimiter::new(2, Duration::from_secs(5));
+        let start = Instant::now();
+        for i in 0..ExternalPromptLimiter::MAX_TRACKED_ORIGINS {
+            let origin = format!("https://o{i}.example");
+            assert!(limiter.allow_at(&origin, false, start));
+        }
+        // Full map rejects new origin while all entries are still active.
+        assert!(!limiter.allow_at(
+            "https://overflow.example",
+            false,
+            start + Duration::from_secs(1)
+        ));
+        // Once the window expires, eviction frees space for the new origin.
+        assert!(limiter.allow_at(
+            "https://overflow.example",
+            false,
+            start + Duration::from_secs(6)
+        ));
     }
 }

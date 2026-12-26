@@ -101,7 +101,7 @@ function createTabNode(id) {
   const iconBox = h("span.tab-icon");
   const title = h("span.tab-title");
   const audio = h("button.tab-audio.hidden", { tabIndex: -1 });
-  const close = h("button.tab-close", { tabIndex: -1, title: t("chrome.close_tab") }, icon("close"));
+  const close = h("button.tab-close", { tabIndex: -1, title: t("chrome.close_tab"), attrs: { "aria-label": t("chrome.close_tab") } }, icon("close"));
   const node = h("div.tab", { role: "tab", dataset: { id } }, iconBox, title, audio, close);
   node.parts = { iconBox, title, audio, close };
 
@@ -873,9 +873,25 @@ function routeNotice(proxy) {
   return notice;
 }
 
+function proxySignature(proxy, notice) {
+  return [
+    proxy.status || "",
+    proxy.paused ? "1" : "0",
+    proxy.proxied ? "1" : "0",
+    proxy.via || "",
+    proxy.label_kind || "",
+    proxy.label || "",
+    proxy.pool_size || "",
+    proxy.tooltip || "",
+    proxy.kill_switch ? "1" : "0",
+    proxy.country || "",
+    notice,
+  ].join("\x1f");
+}
+
 function renderProxy(proxy) {
   const notice = routeNotice(proxy);
-  const signature = JSON.stringify(proxy) + notice;
+  const signature = proxySignature(proxy, notice);
   if (els.proxy.dataset.sig === signature) return;
   els.proxy.dataset.sig = signature;
   // The chip says what happens, not what is selected: a route that is not in
@@ -1336,10 +1352,17 @@ function renderFind() {
 
 // -------------------------------------------------------------- info bars --
 
+let languageNames = null;
+let languageNamesLocale = "";
+
 /** The name of a language in the language of the interface. */
 function languageName(code) {
   try {
-    return new Intl.DisplayNames([lang], { type: "language" }).of(code) || code;
+    if (!languageNames || languageNamesLocale !== lang) {
+      languageNames = new Intl.DisplayNames([lang], { type: "language" });
+      languageNamesLocale = lang;
+    }
+    return languageNames.of(code) || code;
   } catch {
     return code;
   }
@@ -1453,7 +1476,7 @@ function renderInfobars() {
         ),
         h(
           "button.icon-btn",
-          { title: t("common.dismiss"), onclick: () => sendAction("dismiss") },
+          { title: t("common.dismiss"), attrs: { "aria-label": t("common.dismiss") }, onclick: () => sendAction("dismiss") },
           icon("close")
         )
       );

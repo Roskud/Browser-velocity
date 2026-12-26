@@ -224,7 +224,7 @@ fn parse_userinfo(info: &str) -> SubscriptionMeta {
             v.trim()
                 .parse::<f64>()
                 .ok()
-                .filter(|f| *f >= 0.0)
+                .filter(|f| f.is_finite() && *f >= 0.0)
                 .map(|f| f as u64)
         }) else {
             continue;
@@ -1233,5 +1233,14 @@ mod tests {
         let trusted = TlsSettings::with_roots(roots).unwrap();
         fetch(&address, None, &trusted, None, None).await.unwrap();
         assert_eq!(origin.requests().len(), 1);
+    }
+
+    #[test]
+    fn parse_userinfo_ignores_non_finite_floats() {
+        let meta = parse_userinfo("upload=12.0; download=inf; total=NaN; expire=100");
+        assert_eq!(meta.upload, Some(12));
+        assert_eq!(meta.download, None);
+        assert_eq!(meta.total, None);
+        assert_eq!(meta.expire, Some(100));
     }
 }

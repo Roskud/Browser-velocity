@@ -161,7 +161,7 @@ impl ListsState {
             .filter(|id| {
                 self.meta
                     .get(*id)
-                    .is_none_or(|meta| now_ms - meta.updated_ms >= REFRESH_AFTER_MS)
+                    .is_none_or(|meta| now_ms.saturating_sub(meta.updated_ms) >= REFRESH_AFTER_MS)
             })
             .cloned()
             .collect()
@@ -195,15 +195,26 @@ pub fn looks_like_list(text: &str) -> bool {
 
 /// Keeps a fetched list (whole, or not at all).
 pub fn store(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let path = file(dir, id);
     let temporary = path.with_extension("txt.part");
-    std::fs::write(&temporary, text)?;
-    if let Err(err) = std::fs::rename(&temporary, &path) {
+    let written = (|| -> std::io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)?;
+        out.write_all(text.as_bytes())?;
+        out.flush()?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temporary, &path)
+    })();
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        return Err(err);
     }
-    Ok(())
+    written
 }
 
 /// The kept text of the lists given, those there are. Reads at most
@@ -213,10 +224,9 @@ pub fn read(dir: &Path, ids: &[String]) -> Vec<(String, String)> {
     ids.iter()
         .filter_map(|id| {
             let file = std::fs::File::open(file(dir, id)).ok()?;
-            let cap = file
-                .metadata()
-                .ok()
-                .map_or(0, |m| (m.len() as usize).min(MAX_LIST_BYTES));
+            let cap = file.metadata().ok().map_or(0, |m| {
+                usize::try_from(m.len().min(MAX_LIST_BYTES as u64)).unwrap_or(MAX_LIST_BYTES)
+            });
             let mut bytes = Vec::with_capacity(cap);
             file.take(MAX_LIST_BYTES as u64)
                 .read_to_end(&mut bytes)
@@ -436,5 +446,28 @@ mod tests {
         assert!(loaded[0].1.contains("||ads.example^"));
         assert!(loaded[0].1.contains("||bad.example^"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_replaces_list_atomically_and_stale_handles_backwards_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        store(dir.path(), "easylist", "||first.example^\n").unwrap();
+        assert!(!dir.path().join("easylist.txt.part").exists());
+        store(dir.path(), "easylist", "||second.example^\n").unwrap();
+        assert!(!dir.path().join("easylist.txt.part").exists());
+        assert_eq!(
+            read(dir.path(), &["easylist".to_string()])[0].1,
+            "||second.example^\n"
+        );
+
+        let mut state = ListsState::default();
+        state.meta.insert(
+            "easylist".into(),
+            ListMeta {
+                updated_ms: i64::MAX,
+                ..Default::default()
+            },
+        );
+        assert!(!state.stale(i64::MIN).iter().any(|id| id == "easylist"));
     }
 }

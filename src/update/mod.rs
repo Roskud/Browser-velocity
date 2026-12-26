@@ -476,12 +476,17 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
-/// Whether `raw` is an HTTPS GitHub release/asset URL without embedded credentials.
+/// Whether `raw` is an HTTPS GitHub release/asset URL without embedded
+/// credentials or non-default ports.
 pub fn is_allowed_download_url(raw: &str) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
         return false;
     }
     url.host_str().is_some_and(|host| {
@@ -504,7 +509,7 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
             .to_string()
     };
     let tag = string("tag_name");
-    if tag.is_empty() {
+    if tag.is_empty() || tag.len() > 128 || tag.chars().any(char::is_control) {
         return Err(UpdateError::BadAnswer);
     }
     let mut installer = None;
@@ -534,8 +539,14 @@ pub fn parse_latest(json: &[u8]) -> Result<Release, UpdateError> {
                 size,
             };
             if is_installer(name) {
+                if installer.is_some() {
+                    return Err(UpdateError::BadAnswer);
+                }
                 installer = Some(asset);
             } else if name == SUMS_FILE {
+                if sums.is_some() {
+                    return Err(UpdateError::BadAnswer);
+                }
                 sums = Some(asset);
             } else {
                 files.push(asset);
@@ -587,33 +598,33 @@ pub fn is_installer(name: &str) -> bool {
 }
 
 /// Is `latest` a higher version than `current`? Versions are dotted numbers
-/// (`0.1.7`); a part that is not a number ends the comparison there. A
-/// release that is not a higher number - the same, or older - is not an
-/// update.
+/// (`0.1.7`); a non-digit character stops parsing that segment. A release that
+/// is not a higher number - the same, or older - is not an update.
 pub fn is_newer(current: &str, latest: &str) -> bool {
-    let parts = |v: &str| -> Vec<u64> {
-        v.split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .unwrap_or(0)
-            })
-            .collect()
-    };
-    let (a, b) = (parts(current), parts(latest));
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        if y != x {
-            return y > x;
+    fn parse_segment(part: &str) -> u64 {
+        let mut acc = 0u64;
+        for b in part.bytes() {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+        }
+        acc
+    }
+    let mut a = current.split('.');
+    let mut b = latest.split('.');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return false,
+            (left, right) => {
+                let x = left.map_or(0, parse_segment);
+                let y = right.map_or(0, parse_segment);
+                if y != x {
+                    return y > x;
+                }
+            }
         }
     }
-    false
 }
 
 /// The checksum published for `filename` in a `SHA256SUMS.txt`, lower-case
@@ -625,9 +636,12 @@ pub fn published_checksum(sums_txt: &str, filename: &str) -> Option<String> {
             continue;
         };
         let name = name.trim().trim_start_matches('*');
-        let hex = hex.trim().to_ascii_lowercase();
-        if name == filename && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(hex);
+        if name != filename {
+            continue;
+        }
+        let hex = hex.trim();
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hex.to_ascii_lowercase());
         }
     }
     None
@@ -1169,5 +1183,45 @@ mod tests {
         );
         assert!(verify_release_signature_opt(payload, Some(sig.as_ref()), Some(&pub_a)).is_ok());
         assert_eq!(RELEASE_SIGNING_PUBLIC_KEY, None);
+    }
+
+    #[test]
+    fn is_newer_saturates_huge_segments_without_overflow_or_wraparound() {
+        assert!(is_newer("0.4.8", "999999999999999999999999999.0.0"));
+        assert!(!is_newer("999999999999999999999999999.0.0", "1.0.0"));
+        assert!(is_newer("0.4", "0.4.1"));
+        assert!(!is_newer("0.4.1", "0.4"));
+        assert!(is_newer("0.4.8-rc1", "0.4.9"));
+    }
+
+    #[test]
+    fn download_urls_reject_non_default_ports_and_duplicate_sums_assets() {
+        assert!(is_allowed_download_url(
+            "https://github.com:443/Roskud/Browser-velocity/releases/download/v0.4.9/SHA256SUMS.txt"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com:8443/Roskud/Browser-velocity/releases/download/v0.4.9/SHA256SUMS.txt"
+        ));
+        let dup_sums = br#"{
+            "tag_name": "v99.0.0",
+            "assets": [
+                { "name": "SHA256SUMS.txt", "size": 64,
+                  "browser_download_url": "https://github.com/a/SHA256SUMS.txt" },
+                { "name": "SHA256SUMS.txt", "size": 64,
+                  "browser_download_url": "https://github.com/b/SHA256SUMS.txt" }
+            ]
+        }"#;
+        assert_eq!(parse_latest(dup_sums), Err(UpdateError::BadAnswer));
+    }
+
+    #[test]
+    fn published_checksum_handles_crlf_uppercase_and_missing_entries() {
+        let hex = "A".repeat(64);
+        let sums = format!("not-a-sum\r\n{hex}\t*velocity.exe  \r\n");
+        assert_eq!(
+            published_checksum(&sums, "velocity.exe").as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(published_checksum(&sums, "missing.exe"), None);
     }
 }

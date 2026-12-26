@@ -437,4 +437,28 @@ mod tests {
         assert_eq!(vault.unprotect(&blob).unwrap().expose(), "s3cr3t");
         assert!(!blob.windows(6).any(|w| w == b"s3cr3t"));
     }
+
+    #[test]
+    fn memory_vault_rejects_truncated_and_oversized_blobs() {
+        let vault = MemoryVault::new();
+        let blob = vault.protect(&Secret::new("abc")).unwrap();
+        assert_eq!(blob.len(), 20);
+        assert_eq!(vault.unprotect(&blob[..19]), Err(VaultError::Unavailable));
+        let mut oversized = blob.clone();
+        oversized.push(0);
+        assert_eq!(vault.unprotect(&oversized), Err(VaultError::Unavailable));
+        let mut bad_magic = blob;
+        bad_magic[0] = b'X';
+        assert_eq!(vault.unprotect(&bad_magic), Err(VaultError::Unavailable));
+    }
+
+    #[test]
+    fn secret_default_is_empty_and_zeroize_clears_buffer() {
+        let mut s = Secret::default();
+        assert!(s.is_empty());
+        s = Secret::new("top-secret-value");
+        assert!(!s.is_empty());
+        s.0.zeroize();
+        assert!(s.is_empty());
+    }
 }

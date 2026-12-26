@@ -686,11 +686,13 @@ html[data-surfaces="on"] .ob-overlay {
   :root[data-nt-background="aurora"] .page-newtab .nt::before,
   :root[data-nt-background="aurora"] .page-newtab .nt::after {
     animation: none;
+    will-change: auto;
   }
 }
 :root[data-animations="off"][data-nt-background="aurora"] .page-newtab .nt::before,
 :root[data-animations="off"][data-nt-background="aurora"] .page-newtab .nt::after {
   animation: none;
+  will-change: auto;
 }
 
 /* ---- Clock and greeting (Settings - Appearance - Look) ------------------- */

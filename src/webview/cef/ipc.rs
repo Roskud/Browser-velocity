@@ -146,13 +146,15 @@ wrap_render_process_handler! {
             let (Some(browser), Some(extra_info)) = (browser, extra_info) else {
                 return;
             };
-            let Some(list) = extra_info.list(Some(&cef(DOCUMENT_SCRIPTS))) else {
-                return;
-            };
-            let scripts: Vec<String> = (0..list.size())
-                .map(|index| CefString::from(&list.string(index)).to_string())
-                .filter(|script| !script.is_empty())
-                .collect();
+            let scripts: Vec<String> = extra_info
+                .list(Some(&cef(DOCUMENT_SCRIPTS)))
+                .map(|list| {
+                    (0..list.size())
+                        .map(|index| CefString::from(&list.string(index)).to_string())
+                        .filter(|script| !script.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let players = extra_info.list(Some(&cef(PLAYER_EXCEPTIONS))).map(|sites| {
                 (0..sites.size()).map(|i| CefString::from(&sites.string(i)).to_string()).collect()
             });

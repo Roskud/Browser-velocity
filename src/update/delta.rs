@@ -86,6 +86,35 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
 }
 
+fn is_windows_reserved_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or(part);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Is `path` a plain relative path inside the browser's folder - nothing
 /// that could lead out of it or name something odd?
 pub fn safe_path(path: &str) -> bool {
@@ -101,6 +130,7 @@ pub fn safe_path(path: &str) -> bool {
                 && !part.starts_with('.')
                 && !part.ends_with('.')
                 && !part.ends_with(OLD_SUFFIX)
+                && !is_windows_reserved_name(part)
                 && part
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -241,8 +271,8 @@ pub fn central_directory(tail: &[u8], total: u64) -> Result<(u64, u64), DeltaErr
 pub fn central_items(directory: &[u8]) -> Result<Vec<ZipItem>, DeltaError> {
     let bad = |why: &str| DeltaError::Archive(why.to_string());
     let mut items = Vec::new();
-    let mut at = 0;
-    while at + 46 <= directory.len() {
+    let mut at = 0usize;
+    while at.checked_add(46).is_some_and(|end| end <= directory.len()) {
         if directory[at..at + 4] != [0x50, 0x4b, 0x01, 0x02] {
             return Err(bad("a directory entry is damaged"));
         }
@@ -256,8 +286,14 @@ pub fn central_items(directory: &[u8]) -> Result<Vec<ZipItem>, DeltaError> {
         let extra_len = usize::from(field(30)?);
         let comment_len = usize::from(field(32)?);
         let local_offset = u64::from(long(42)?);
+        let name_start = at
+            .checked_add(46)
+            .ok_or_else(|| bad("directory overflow"))?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| bad("directory overflow"))?;
         let name = directory
-            .get(at + 46..at + 46 + name_len)
+            .get(name_start..name_end)
             .ok_or_else(|| bad("a name runs past the directory"))?;
         let name = String::from_utf8_lossy(name).replace('\\', "/");
         if flags & 1 != 0 {
@@ -266,6 +302,14 @@ pub fn central_items(directory: &[u8]) -> Result<Vec<ZipItem>, DeltaError> {
         if compressed_size == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
             return Err(bad("ZIP64 entries are not read"));
         }
+        if method == 0 && compressed_size != size {
+            return Err(bad("stored entry size mismatch"));
+        }
+        let next = name_end
+            .checked_add(extra_len)
+            .and_then(|n| n.checked_add(comment_len))
+            .filter(|&n| n <= directory.len())
+            .ok_or_else(|| bad("directory entry runs past end"))?;
         items.push(ZipItem {
             name,
             method,
@@ -273,7 +317,7 @@ pub fn central_items(directory: &[u8]) -> Result<Vec<ZipItem>, DeltaError> {
             size,
             local_offset,
         });
-        at += 46 + name_len + extra_len + comment_len;
+        at = next;
     }
     Ok(items)
 }
@@ -287,13 +331,19 @@ pub fn local_data_start(header: &[u8]) -> Result<usize, DeltaError> {
     }
     let name_len = usize::from(u16_at(header, 26).ok_or_else(|| bad("short local header"))?);
     let extra_len = usize::from(u16_at(header, 28).ok_or_else(|| bad("short local header"))?);
-    Ok(30 + name_len + extra_len)
+    30usize
+        .checked_add(name_len)
+        .and_then(|n| n.checked_add(extra_len))
+        .ok_or_else(|| bad("local header overflow"))
 }
 
 /// How many bytes to fetch for an entry: its local header (with room for
 /// a name and an extra field) and its data.
 pub fn entry_fetch_len(item: &ZipItem) -> u64 {
-    30 + item.name.len() as u64 + 1024 + item.compressed_size
+    30u64
+        .saturating_add(item.name.len() as u64)
+        .saturating_add(1024)
+        .saturating_add(item.compressed_size)
 }
 
 /// Unpacks one entry from the bytes fetched for it (starting at its local
@@ -816,6 +866,9 @@ mod tests {
             "velocity.exe.velocity-old",
             "a/b/c/d",
             "con.",
+            "CON",
+            "nul.dll",
+            "com1.txt",
             "name with space.dll",
         ] {
             assert!(!safe_path(bad), "{bad}");
@@ -1179,6 +1232,64 @@ mod tests {
         assert!(matches!(
             free_old_name_with_limit(&target, 1),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists
+        ));
+    }
+
+    #[test]
+    fn central_items_rejects_mismatched_stored_size_and_truncated_extra() {
+        let mut entry_bytes = vec![0u8; 46];
+        entry_bytes[..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        // method=0 (stored)
+        entry_bytes[10..12].copy_from_slice(&0u16.to_le_bytes());
+        // compressed_size=5, size=6 -> mismatch
+        entry_bytes[20..24].copy_from_slice(&5u32.to_le_bytes());
+        entry_bytes[24..28].copy_from_slice(&6u32.to_le_bytes());
+        entry_bytes[28..30].copy_from_slice(&1u16.to_le_bytes());
+        entry_bytes.push(b'a');
+        assert!(matches!(
+            central_items(&entry_bytes),
+            Err(DeltaError::Archive(_))
+        ));
+
+        // matching sizes but extra_len runs past directory
+        entry_bytes[24..28].copy_from_slice(&5u32.to_le_bytes());
+        entry_bytes[30..32].copy_from_slice(&100u16.to_le_bytes());
+        assert!(matches!(
+            central_items(&entry_bytes),
+            Err(DeltaError::Archive(_))
+        ));
+
+        assert_eq!(
+            entry_fetch_len(&ZipItem {
+                name: "a".into(),
+                method: 0,
+                compressed_size: u64::MAX,
+                size: u64::MAX,
+                local_offset: 0,
+            }),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn parse_manifest_enforces_max_files_and_max_file_bytes() {
+        let mut too_many = Vec::with_capacity(MAX_FILES + 1);
+        too_many.push(entry(exe_name(), b"e"));
+        for i in 0..MAX_FILES {
+            too_many.push(entry(&format!("f{i}.dll"), b"x"));
+        }
+        let m = manifest(too_many);
+        assert!(matches!(
+            parse_manifest(&serde_json::to_vec(&m).unwrap()),
+            Err(DeltaError::Manifest(_))
+        ));
+
+        let mut huge = entry(exe_name(), b"e");
+        huge.size = MAX_FILE_BYTES + 1;
+        let m = manifest(vec![huge]);
+        assert!(matches!(
+            parse_manifest(&serde_json::to_vec(&m).unwrap()),
+            Err(DeltaError::Manifest(_))
         ));
     }
 }

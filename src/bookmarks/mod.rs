@@ -350,21 +350,17 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
     // detach/renumber/reinsert leaves the bookmark orphaned with parent_id = NULL.
     with_savepoint(conn, "bookmark_move", || {
         // Detach, close the gap, then insert at the requested slot.
-        conn.execute(
-            "UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1",
-            [id],
-        )?;
+        conn.prepare_cached("UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1")?
+            .execute([id])?;
         renumber(conn, old_parent)?;
         let count = child_count(conn, new_parent)?;
         let position = position.map_or(count, |p| p.clamp(0, count));
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
-            params![new_parent, position],
-        )?;
-        conn.execute(
-            "UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1",
-            params![id, new_parent, position],
-        )?;
+        )?
+        .execute(params![new_parent, position])?;
+        conn.prepare_cached("UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1")?
+            .execute(params![id, new_parent, position])?;
         Ok(())
     })
 }
@@ -938,5 +934,57 @@ mod tests {
         for (idx, item) in items.iter().enumerate() {
             assert_eq!(item.position, idx as i64);
         }
+    }
+
+    #[test]
+    fn move_to_clamps_positions_and_keeps_contiguous_order() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        let b = add(&conn, BAR_ID, "B", Some("https://b.example/"), None).unwrap();
+        let c = add(&conn, BAR_ID, "C", Some("https://c.example/"), None).unwrap();
+        let d = add(&conn, BAR_ID, "D", Some("https://d.example/"), None).unwrap();
+
+        move_to(&conn, d, BAR_ID, Some(-99)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["D", "A", "B", "C"]);
+        move_to(&conn, a, BAR_ID, Some(999)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["D", "B", "C", "A"]);
+        move_to(&conn, b, BAR_ID, Some(2)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["D", "C", "B", "A"]);
+        move_to(&conn, c, BAR_ID, Some(0)).unwrap();
+        assert_eq!(titles(&conn, BAR_ID), ["C", "D", "B", "A"]);
+        let positions: Vec<i64> = children(&conn, BAR_ID)
+            .unwrap()
+            .iter()
+            .map(|row| row.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn append_rolls_back_all_entries_on_mid_batch_error() {
+        let conn = conn();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_third_append BEFORE INSERT ON bookmarks
+             WHEN NEW.url = 'https://fail.example/'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let entries = [
+            NewBookmark {
+                title: "One",
+                url: Some("https://one.example/"),
+            },
+            NewBookmark {
+                title: "Two",
+                url: Some("https://two.example/"),
+            },
+            NewBookmark {
+                title: "Boom",
+                url: Some("https://fail.example/"),
+            },
+        ];
+        assert!(append(&conn, BAR_ID, &entries).is_err());
+        assert_eq!(count(&conn).unwrap(), 0);
+        assert!(children(&conn, BAR_ID).unwrap().is_empty());
     }
 }

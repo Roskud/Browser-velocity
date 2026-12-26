@@ -95,6 +95,10 @@ impl Default for Metrics {
     }
 }
 
+fn valid_elapsed_ms(elapsed_ms: f64) -> Option<f64> {
+    (elapsed_ms.is_finite() && elapsed_ms >= 0.0).then_some(elapsed_ms)
+}
+
 impl Metrics {
     /// Starts measuring; call as early in `main` as possible.
     pub fn new() -> Metrics {
@@ -151,6 +155,9 @@ impl Metrics {
     }
 
     pub fn record_navigation(&self, host: &str, duration_ms: f64, success: bool) {
+        let Some(duration_ms) = valid_elapsed_ms(duration_ms) else {
+            return;
+        };
         self.with(|inner| {
             if inner.navigations.len() >= NAV_HISTORY {
                 inner.navigations.pop_front();
@@ -213,6 +220,9 @@ impl Metrics {
     }
 
     pub fn record_webview_creation(&self, elapsed_ms: f64) {
+        let Some(elapsed_ms) = valid_elapsed_ms(elapsed_ms) else {
+            return;
+        };
         self.with(|inner| {
             inner.webview_creations.0 += 1;
             inner.webview_creations.1 += elapsed_ms;
@@ -222,6 +232,9 @@ impl Metrics {
 
     /// A tab got its view from the one prepared ahead of need.
     pub fn record_prepared_view_used(&self, elapsed_ms: f64) {
+        let Some(elapsed_ms) = valid_elapsed_ms(elapsed_ms) else {
+            return;
+        };
         self.with(|inner| {
             inner.prepared_views_used.0 += 1;
             inner.prepared_views_used.1 += elapsed_ms;
@@ -231,6 +244,9 @@ impl Metrics {
     /// The user switched to a tab whose view already existed; `elapsed_ms`
     /// is how long the window was busy making it the visible one.
     pub fn record_tab_switch(&self, elapsed_ms: f64) {
+        let Some(elapsed_ms) = valid_elapsed_ms(elapsed_ms) else {
+            return;
+        };
         self.with(|inner| {
             inner.tab_switches.0 += 1;
             inner.tab_switches.1 += elapsed_ms;
@@ -566,5 +582,28 @@ mod tests {
     #[test]
     fn unknown_process_yields_none() {
         assert!(process_usage(u32::MAX - 7).is_none());
+    }
+
+    #[test]
+    fn non_finite_and_negative_timings_do_not_poison_metrics() {
+        let metrics = Metrics::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
+            metrics.record_navigation("bad.example", bad, true);
+            metrics.record_webview_creation(bad);
+            metrics.record_prepared_view_used(bad);
+            metrics.record_tab_switch(bad);
+        }
+        assert!(metrics.navigations().is_empty());
+        assert_eq!(metrics.counters().webviews_created, 0);
+        assert_eq!(metrics.counters().prepared_views_used, 0);
+        assert_eq!(metrics.counters().tab_switches, 0);
+
+        for i in 1..=200 {
+            metrics.record_tab_switch(i as f64);
+        }
+        let counters = metrics.counters();
+        assert_eq!(counters.tab_switches, 200);
+        assert_eq!(counters.tab_switch_avg_ms, 100.5);
+        assert_eq!(counters.tab_switch_max_ms, 200.0);
     }
 }

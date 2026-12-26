@@ -10,6 +10,7 @@
 
 use serde::Serialize;
 
+#[cfg(windows)]
 const MIB: u64 = 1024 * 1024;
 
 /// The memory of the whole system, in MiB.
@@ -87,7 +88,7 @@ fn parse_meminfo(text: &str) -> Option<SystemMemory> {
         text.lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
             .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
-            .map(|kib| kib * 1024 / MIB)
+            .map(|kib| kib / 1024)
     };
     let commit_limit_mb = field("CommitLimit").unwrap_or(0);
     Some(SystemMemory {

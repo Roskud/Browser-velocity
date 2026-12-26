@@ -95,9 +95,9 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if host.contains(['\r', '\n']) || path.contains(['\r', '\n']) {
+    if host.chars().any(char::is_control) || path.chars().any(char::is_control) {
         return Err(failed(
-            "the WebSocket host or path contains a disallowed line break",
+            "the WebSocket host or path contains a disallowed control character",
         ));
     }
     let mut nonce = [0u8; 16];
@@ -115,22 +115,29 @@ where
     // The answer head; what follows it already belongs to the stream.
     let mut received = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
-    let head_end = loop {
-        if let Some(end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end + 4;
+    let head_end = {
+        let mut search_from = 0usize;
+        loop {
+            if let Some(pos) = received[search_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                break search_from + pos + 4;
+            }
+            if received.len() > MAX_HEAD {
+                return Err(failed(
+                    "the server's answer to the WebSocket request is too long",
+                ));
+            }
+            let read = io.read(&mut chunk).await.map_err(broke)?;
+            if read == 0 {
+                return Err(failed(
+                    "the server closed the connection instead of opening the WebSocket",
+                ));
+            }
+            search_from = received.len().saturating_sub(3);
+            received.extend_from_slice(&chunk[..read]);
         }
-        if received.len() > MAX_HEAD {
-            return Err(failed(
-                "the server's answer to the WebSocket request is too long",
-            ));
-        }
-        let read = io.read(&mut chunk).await.map_err(broke)?;
-        if read == 0 {
-            return Err(failed(
-                "the server closed the connection instead of opening the WebSocket",
-            ));
-        }
-        received.extend_from_slice(&chunk[..read]);
     };
     let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
     let status = head
@@ -219,9 +226,11 @@ async fn uplink<IO: AsyncWrite + Unpin>(
     server: Arc<Mutex<WriteHalf<IO>>>,
     mut from_app: impl AsyncRead + Unpin,
     mode: Mode,
-    header: Vec<u8>,
+    mut header: Vec<u8>,
 ) {
-    if send(&server, mode, 0x2, &header).await.is_err() {
+    let sent = send(&server, mode, 0x2, &header).await;
+    zeroize::Zeroize::zeroize(&mut header);
+    if sent.is_err() {
         return;
     }
     let mut buffer = vec![0u8; CHUNK];
@@ -616,6 +625,13 @@ mod tests {
         .await
         .err()
         .expect("CRLF in path must be rejected");
+        assert_eq!(err.kind, FailureKind::Protocol);
+
+        let (client, _server) = tokio::io::duplex(256);
+        let err = connect(client, "a.example\0", "/ws", Mode::Framed, Vec::new())
+            .await
+            .err()
+            .expect("NUL in host must be rejected");
         assert_eq!(err.kind, FailureKind::Protocol);
     }
 }

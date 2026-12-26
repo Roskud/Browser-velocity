@@ -344,9 +344,10 @@ function siteTile(site, index) {
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
     const box = tile.getBoundingClientRect();
-    const after = event.clientX > box.left + box.width / 2;
+    const cls = event.clientX > box.left + box.width / 2 ? "drop-after" : "drop-before";
+    if (tile.classList.contains(cls)) return;
     clearDropMarks();
-    tile.classList.add(after ? "drop-after" : "drop-before");
+    tile.classList.add(cls);
   });
   tile.addEventListener("dragleave", () => tile.classList.remove("drop-before", "drop-after"));
   tile.addEventListener("drop", (event) => {
@@ -529,9 +530,17 @@ function ratesCard() {
   const card = h("section.nt-widget.nt-rates", { attrs: { "data-widget": "rates", "aria-busy": "true" } });
   const head = () => h("div.nt-widget-head", icon("activity"), h("span", { text: t("widgets.rates") }));
   mount(card, head(), h("div.nt-widget-body.muted", { text: t("widgets.loading") }));
+  const moneyFormats = new Map();
   const money = (value, currency) => {
     try {
-      return new Intl.NumberFormat(lang, { style: "currency", currency, maximumFractionDigits: value < 10 ? 3 : 2 }).format(value);
+      const digits = value < 10 ? 3 : 2;
+      const key = `${currency}:${digits}`;
+      let format = moneyFormats.get(key);
+      if (!format) {
+        format = new Intl.NumberFormat(lang, { style: "currency", currency, maximumFractionDigits: digits });
+        moneyFormats.set(key, format);
+      }
+      return format.format(value);
     } catch (error) {
       return `${value.toFixed(2)} ${currency}`;
     }

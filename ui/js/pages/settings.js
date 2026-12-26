@@ -1846,9 +1846,16 @@ function searchEngineRows() {
 
 const TRANSLATE_LANGUAGES = ["ru", "en", "uk", "be", "kk", "de", "fr", "es", "it", "pt", "pl", "tr", "zh", "ja", "ko", "ar"];
 
+let languageNames = null;
+let languageNamesLocale = "";
+
 function languageName(code) {
   try {
-    const name = new Intl.DisplayNames([lang], { type: "language" }).of(code) || code;
+    if (!languageNames || languageNamesLocale !== lang) {
+      languageNames = new Intl.DisplayNames([lang], { type: "language" });
+      languageNamesLocale = lang;
+    }
+    const name = languageNames.of(code) || code;
     return name.charAt(0).toLocaleUpperCase(lang) + name.slice(1);
   } catch {
     return code;
@@ -1886,7 +1893,7 @@ function translationRows() {
                   "button.icon-btn",
                   {
                     title: t("set.translate.never.remove", { name: languageName(code) }),
-                    attrs: { "data-lang": code },
+                    attrs: { "data-lang": code, "aria-label": t("set.translate.never.remove", { name: languageName(code) }) },
                     onclick: () => set("translate_never", never.filter((other) => other !== code)),
                   },
                   icon("close")
@@ -1921,7 +1928,7 @@ function neverSaveRows() {
               "button.icon-btn",
               {
                 title: t("set.passwords.never.remove", { site: siteName(site) }),
-                attrs: { "data-site": site },
+                attrs: { "data-site": site, "aria-label": t("set.passwords.never.remove", { site: siteName(site) }) },
                 onclick: () => set("password_never_save", never.filter((other) => other !== site)),
               },
               icon("close")
@@ -3125,8 +3132,13 @@ function render() {
   if (place !== lastPlace) {
     lastPlace = place;
     pane.classList.remove("section-enter");
-    void pane.offsetWidth;
-    pane.classList.add("section-enter");
+    if (
+      document.documentElement.dataset.animations === "on" &&
+      !matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      void pane.offsetWidth;
+      pane.classList.add("section-enter");
+    }
   }
   redrawing = true;
   try {

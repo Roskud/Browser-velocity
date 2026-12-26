@@ -638,7 +638,7 @@ pub fn create_pre_migration_backup(
     let mut backup_name = db_path.as_os_str().to_os_string();
     backup_name.push(format!(".bak-v{from_version}"));
     let backup = PathBuf::from(backup_name);
-    if backup.exists() {
+    if backup.symlink_metadata().is_ok() {
         return Ok(backup);
     }
     let mut tmp_name = backup.as_os_str().to_os_string();
@@ -1152,5 +1152,26 @@ mod tests {
             .query_row("SELECT highest FROM download_id_seq", [], |r| r.get(0))
             .unwrap();
         assert_eq!(highest, 42);
+    }
+
+    #[test]
+    fn create_pre_migration_backup_skips_existing_and_cleans_tmp_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("velocity.db");
+        let existing = dir.path().join("velocity.db.bak-v3");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let returned = create_pre_migration_backup(&conn, &db_path, 3).unwrap();
+        assert_eq!(returned, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        // Pointing at a missing parent directory fails VACUUM INTO without leaving `.tmp`.
+        let missing_dir_db = dir.path().join("no_such_dir").join("velocity.db");
+        assert!(create_pre_migration_backup(&conn, &missing_dir_db, 1).is_err());
+        assert!(!dir
+            .path()
+            .join("no_such_dir")
+            .join("velocity.db.bak-v1.tmp")
+            .exists());
     }
 }

@@ -385,7 +385,7 @@ fn presentable_failed_url(failed_url: &str) -> bool {
     match url::Url::parse(failed_url) {
         Ok(parsed) => match parsed.scheme() {
             "http" | "https" => parsed.host_str().is_some_and(|host| !host.is_empty()),
-            "file" => true,
+            "file" => super::is_local_file_url(failed_url),
             _ => false,
         },
         Err(_) => false,
@@ -651,6 +651,20 @@ mod tests {
         // A local file that failed to open is still the address of the tab.
         let url = error_page_url(WIN, "file:///C:/missing.html", "not_found", "");
         assert_eq!(platform_to_display(WIN, &url), "file:///C:/missing.html");
+        // Remote SMB / network-share file URLs must not be presented either.
+        for remote in [
+            "file://server/share/page.html",
+            "file:////server/share/page.html",
+            "file:///%5C%5Cserver%5Cshare",
+            "file://localhost/C:/page.html",
+        ] {
+            let url = error_page_url(WIN, remote, "not_found", "");
+            assert_eq!(
+                platform_to_display(WIN, &url),
+                "velocity://error",
+                "{remote}"
+            );
+        }
         // Anything else is not an address a tab can be at. It must not reach
         // the address bar or the saved session, from where it would be loaded
         // again on the browser's own authority.

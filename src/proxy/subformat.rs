@@ -127,17 +127,21 @@ pub fn xray_pools(text: &str) -> Vec<XrayPool> {
     let text = if text.starts_with(['{', '[']) {
         text
     } else if let Some(value) = decode_base64(text) {
-        decoded = value;
+        decoded = zeroize::Zeroizing::new(value);
         decoded.trim_start_matches('\u{feff}').trim()
     } else {
         return Vec::new();
     };
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let configs = value
-        .as_array()
-        .map_or_else(|| std::slice::from_ref(&value), Vec::as_slice);
+    let mut configs = Vec::new();
+    for document in serde_json::Deserializer::from_str(text).into_iter::<Value>() {
+        let Ok(value) = document else {
+            return Vec::new();
+        };
+        match value {
+            Value::Array(items) => configs.extend(items),
+            other => configs.push(other),
+        }
+    }
     let mut pools = Vec::new();
     let mut total_members = 0;
     for config in configs {
@@ -216,7 +220,7 @@ pub fn body_meta(text: &str) -> BodyMeta {
     } else {
         match decode_base64(text) {
             Some(inner) => {
-                decoded = inner;
+                decoded = zeroize::Zeroizing::new(inner);
                 decoded.as_str()
             }
             None => text,
@@ -1314,5 +1318,35 @@ mod tests {
         assert!(text.contains("security=tls"));
         assert!(text.contains("allowInsecure=1"));
         assert!(crate::proxy::keys::read(&text, false)[0].outcome.is_err());
+    }
+
+    #[test]
+    fn xray_pools_parses_ndjson_and_rejects_broken_trailing_document() {
+        let cfg = |remarks: &str, tag: &str, host: &str| {
+            serde_json::json!({
+                "remarks": remarks,
+                "outbounds": [{
+                    "tag": "node-1",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": ID}]}]},
+                    "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "example.com", "publicKey": PBK}}
+                }],
+                "routing": {"balancers": [{"tag": tag, "selector": ["node-"]}]}
+            })
+        };
+        let ndjson = format!(
+            "{}\n{}\n",
+            cfg("Sub A", "auto-a", "198.51.100.1"),
+            cfg("Sub B", "auto-b", "198.51.100.2"),
+        );
+        let pools = xray_pools(&ndjson);
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0].remarks, "Sub A");
+        assert_eq!(pools[0].tag, "auto-a");
+        assert_eq!(pools[1].remarks, "Sub B");
+        assert_eq!(pools[1].tag, "auto-b");
+
+        let broken = format!("{ndjson}{{\"unterminated\":");
+        assert!(xray_pools(&broken).is_empty());
     }
 }

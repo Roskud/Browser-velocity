@@ -19,10 +19,10 @@
   const throughProxy = (url) => {
     if (typeof url !== "string") return false;
     const trimmed = url.trim();
-    if (/^turns:/i.test(trimmed)) return !/[?&]transport=udp(?:&|$)/i.test(trimmed);
+    if (/^turns:/i.test(trimmed)) return !/[?&]transport=udp(?:&|#|$)/i.test(trimmed);
     if (/^turn:/i.test(trimmed)) {
-      if (/[?&]transport=udp(?:&|$)/i.test(trimmed)) return false;
-      return /[?&]transport=tcp(?:&|$)/i.test(trimmed);
+      if (/[?&]transport=udp(?:&|#|$)/i.test(trimmed)) return false;
+      return /[?&]transport=tcp(?:&|#|$)/i.test(trimmed);
     }
     return false;
   };

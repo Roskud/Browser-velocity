@@ -107,6 +107,11 @@
       // a look: a press of the mouse before the preview is asked for
       // cancels it.
       listen(document, "mousedown", cancel, true);
+      listen(window, "pagehide", () => {
+        cancel();
+        hovered = null;
+        sent = "";
+      });
     }
 
     // ---------------------------------------------------- Smart Selection --
@@ -196,6 +201,7 @@
       listen(document, "mousedown", (e) => {
         if (e.button === 0) hide();
       }, true);
+      listen(window, "pagehide", hide);
     }
   } catch (e) {}
 })();

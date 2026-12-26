@@ -3,6 +3,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use super::{Error, Result};
 use crate::{
@@ -32,6 +33,25 @@ pub fn list(conn: &Connection) -> Result<Vec<SavedPassword>> {
             username: row.get(2)?,
             created_ms: row.get(3)?,
         })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Every saved password along with its protected vault blob, in display order,
+/// read in one SQL query for consistent-snapshot exports.
+pub(crate) fn list_with_secrets(
+    conn: &Connection,
+) -> Result<Vec<(String, String, Zeroizing<Vec<u8>>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT site, username, secret FROM saved_passwords
+         ORDER BY site, username COLLATE NOCASE, id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            Zeroizing::new(row.get::<_, Vec<u8>>(2)?),
+        ))
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -73,12 +93,13 @@ pub fn add_if_new(
         }
     }
     let secret = vault.protect(password).map_err(write_error)?;
-    if stored.is_some() {
+    if let Some(old_blob) = &stored {
         conn.prepare_cached(
             "UPDATE saved_passwords SET secret = ?3, created_ms = ?4
              WHERE site = ?1 AND username = ?2",
         )?
         .execute(params![site, username, secret, now_ms()])?;
+        vault.forget(old_blob);
     } else {
         conn.prepare_cached(
             "INSERT INTO saved_passwords (site, username, secret, created_ms)
@@ -706,5 +727,66 @@ mod tests {
         conn.execute_batch("DROP TRIGGER fail_pw_delete").unwrap();
         assert!(delete(&conn, &vault, id).unwrap());
         assert_eq!(vault.forgotten.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn add_if_new_forgets_replaced_unreadable_blob() {
+        let conn = db();
+        let vault = Forgets::default();
+        add_if_new(
+            &conn,
+            &vault,
+            "https://a.example",
+            "user",
+            &Secret::new("old"),
+        )
+        .unwrap();
+        let corrupt = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        conn.execute(
+            "UPDATE saved_passwords SET secret = ?1",
+            [corrupt.as_slice()],
+        )
+        .unwrap();
+        assert!(add_if_new(
+            &conn,
+            &vault,
+            "https://a.example",
+            "user",
+            &Secret::new("fresh"),
+        )
+        .unwrap());
+        assert_eq!(*vault.forgotten.lock().unwrap(), vec![corrupt]);
+        let id = list(&conn).unwrap()[0].id;
+        assert_eq!(reveal(&conn, &vault, id).unwrap().expose(), "fresh");
+    }
+
+    #[test]
+    fn list_with_secrets_returns_rows_in_display_order() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        save(&conn, &vault, "https://b.example", "zoe", &Secret::new("3")).unwrap();
+        save(&conn, &vault, "https://a.example", "bob", &Secret::new("2")).unwrap();
+        save(
+            &conn,
+            &vault,
+            "https://a.example",
+            "Alice",
+            &Secret::new("1"),
+        )
+        .unwrap();
+        let rows = list_with_secrets(&conn).unwrap();
+        let keys: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(site, user, _)| (site.as_str(), user.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("https://a.example", "Alice"),
+                ("https://a.example", "bob"),
+                ("https://b.example", "zoe"),
+            ]
+        );
+        assert_eq!(vault.unprotect(&rows[0].2).unwrap().expose(), "1");
     }
 }

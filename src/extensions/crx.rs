@@ -81,6 +81,9 @@ impl<'a> Reader<'a> {
         for shift in (0..64).step_by(7) {
             let (&byte, rest) = self.bytes.split_first()?;
             self.bytes = rest;
+            if shift == 63 && (byte & 0x7E) != 0 {
+                return None;
+            }
             value |= u64::from(byte & 0x7F) << shift;
             if byte & 0x80 == 0 {
                 return Some(value);
@@ -633,5 +636,24 @@ mod tests {
             open(&bytes),
             Err(CrxError::Damaged("the header is too large"))
         ));
+    }
+
+    #[test]
+    fn overlong_and_overflowing_varints_are_rejected() {
+        let max_bytes: Vec<u8> = [0xFF; 9].into_iter().chain([0x01]).collect();
+        let mut max_ok = Reader { bytes: &max_bytes };
+        assert_eq!(max_ok.varint(), Some(u64::MAX));
+
+        // 10th byte sets bits above bit 63 (0x02 << 63 would overflow u64).
+        let overflowing: Vec<u8> = [0xFF; 9].into_iter().chain([0x02]).collect();
+        let mut reader = Reader {
+            bytes: &overflowing,
+        };
+        assert_eq!(reader.varint(), None);
+
+        // 11 bytes (continuation bit still set on 10th byte).
+        let too_long: Vec<u8> = [0xFF; 10].into_iter().chain([0x00]).collect();
+        let mut reader = Reader { bytes: &too_long };
+        assert_eq!(reader.varint(), None);
     }
 }

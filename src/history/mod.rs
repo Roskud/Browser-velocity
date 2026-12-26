@@ -282,19 +282,29 @@ fn merge_pages(conn: &Connection, pages: &[ImportedPage]) -> Result<MergeStats> 
                 stats.added += 1;
             }
             Some((id, own_title, own_visits, own_typed, own_last)) => {
-                let title = if own_title.is_empty() {
-                    title
+                let merged_title = if own_title.is_empty() {
+                    &title
                 } else {
-                    own_title
+                    &own_title
                 };
-                update.execute(params![
-                    id,
-                    title,
-                    search_text(&page.url, &title),
-                    own_visits.max(visits),
-                    own_typed.max(typed),
-                    own_last.max(page.last_visit)
-                ])?;
+                let merged_visits = own_visits.max(visits);
+                let merged_typed = own_typed.max(typed);
+                let merged_last = own_last.max(page.last_visit);
+                // Avoid rewriting untouched rows when re-importing the same history.
+                if merged_title != &own_title
+                    || merged_visits != own_visits
+                    || merged_typed != own_typed
+                    || merged_last != own_last
+                {
+                    update.execute(params![
+                        id,
+                        merged_title,
+                        search_text(&page.url, merged_title),
+                        merged_visits,
+                        merged_typed,
+                        merged_last
+                    ])?;
+                }
                 if page.last_visit > own_last {
                     add_visit.execute(params![id, page.last_visit, Transition::Link as i64])?;
                 }
@@ -519,6 +529,23 @@ fn best_suggestions(mut rows: Vec<Suggestion>, limit: usize) -> Vec<Suggestion> 
     rows
 }
 
+/// Deduplicates and bounds extra omnibox query terms so pasting a long
+/// paragraph cannot trigger unbounded `json_each` * `instr` work per keystroke.
+fn suggest_remaining_words<'a>(first: &str, rest: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    const MAX_EXTRA_WORDS: usize = 16;
+    let mut out = Vec::new();
+    for word in rest {
+        if word == first || out.contains(&word) {
+            continue;
+        }
+        out.push(word);
+        if out.len() >= MAX_EXTRA_WORDS {
+            break;
+        }
+    }
+    out
+}
+
 /// Address-bar suggestions for `text`, best first.
 pub fn suggest(
     conn: &Connection,
@@ -533,16 +560,21 @@ pub fn suggest(
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let words: Vec<&str> = needle.split_whitespace().collect();
-    let pattern = format!("%{}%", escape_like(words[0]));
-    let rows = suggestion_candidates(conn, &pattern, &words[1..])?;
+    let mut split = needle.split_whitespace();
+    let Some(first_word) = split.next() else {
+        return Ok(Vec::new());
+    };
+    let remaining_words = suggest_remaining_words(first_word, split);
+    let word_count = 1 + remaining_words.len();
+    let pattern = format!("%{}%", escape_like(first_word));
+    let rows = suggestion_candidates(conn, &pattern, &remaining_words)?;
     let typed_prefix = strip_url_prefix(&needle).to_string();
     let mut suggestions = Vec::new();
     for (url, title, visits, typed, last_visit) in rows {
         let url_lower = url.to_lowercase();
         let stripped = strip_url_prefix(&url_lower);
         let host_prefix_match =
-            words.len() == 1 && !typed_prefix.is_empty() && stripped.starts_with(&typed_prefix);
+            word_count == 1 && !typed_prefix.is_empty() && stripped.starts_with(&typed_prefix);
         let frequency = (visits as f64 + 2.0 * typed as f64).max(1.0);
         let mut score = frequency.ln_1p() * 10.0 * recency_weight(now_ms - last_visit);
         if host_prefix_match {
@@ -1113,7 +1145,7 @@ pub fn favicons_of(
 
 /// Hosts of all bookmarked addresses.
 pub fn bookmarked_hosts(conn: &Connection) -> Result<std::collections::HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
+    let mut stmt = conn.prepare_cached("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut hosts = std::collections::HashSet::new();
     for url in rows {
@@ -2808,5 +2840,92 @@ mod tests {
         assert_eq!(fold("Ёжик и ёлка"), "ежик и елка");
         assert_eq!(fold("ПРИВЕТ, Мир!"), "привет, мир!");
         assert_eq!(fold(""), "");
+    }
+
+    #[test]
+    fn suggest_deduplicates_and_bounds_long_multi_word_queries() {
+        let extra = suggest_remaining_words(
+            "rust",
+            [
+                "rust", "book", "book", "w01", "w02", "w03", "w04", "w05", "w06", "w07", "w08",
+                "w09", "w10", "w11", "w12", "w13", "w14", "w15", "w16", "w17",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(extra.len(), 16);
+        assert_eq!(extra[0], "book");
+        assert!(!extra.contains(&"rust"));
+        assert!(!extra.contains(&"w16"));
+
+        let conn = conn();
+        record_visit(
+            &conn,
+            "https://doc.rust-lang.org/",
+            "The Rust Book",
+            1000,
+            Transition::Typed,
+        )
+        .unwrap();
+        let hits = suggest(&conn, "rust rust book book", 1500, 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://doc.rust-lang.org/");
+    }
+
+    #[test]
+    fn merge_imported_skips_redundant_updates_and_rolls_back_on_error() {
+        let conn = conn();
+        let pages = vec![ImportedPage {
+            url: "https://example.org/a".into(),
+            title: "Alpha".into(),
+            visit_count: 5,
+            typed_count: 2,
+            last_visit: 1000,
+        }];
+        let first = merge_imported(&conn, &pages).unwrap();
+        assert_eq!(
+            first,
+            MergeStats {
+                added: 1,
+                merged: 0,
+                skipped: 0
+            }
+        );
+        let before = conn.total_changes();
+        let second = merge_imported(&conn, &pages).unwrap();
+        assert_eq!(
+            second,
+            MergeStats {
+                added: 0,
+                merged: 1,
+                skipped: 0
+            }
+        );
+        assert_eq!(conn.total_changes(), before);
+
+        // Trigger fails mid-batch: no partial rows should remain.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_merge_second BEFORE INSERT ON history_urls
+             WHEN NEW.url = 'https://example.org/boom'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let batch = vec![
+            ImportedPage {
+                url: "https://example.org/ok".into(),
+                title: "OK".into(),
+                visit_count: 1,
+                typed_count: 0,
+                last_visit: 2000,
+            },
+            ImportedPage {
+                url: "https://example.org/boom".into(),
+                title: "Boom".into(),
+                visit_count: 1,
+                typed_count: 0,
+                last_visit: 2000,
+            },
+        ];
+        assert!(merge_imported(&conn, &batch).is_err());
+        assert!(find_url(&conn, "https://example.org/ok").unwrap().is_none());
     }
 }

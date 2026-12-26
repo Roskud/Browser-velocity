@@ -356,15 +356,20 @@ const FAVICON_CACHE_LIMIT: usize = 512;
 /// Remembers `data_url` for `host` in `favicons`, evicting the least
 /// recently remembered entry from `order` first if it is already at
 /// `limit` - a host already in `favicons` is moved to the back of `order`
-/// instead of being evicted. Returns what `host` held before, if anything.
+/// instead of being evicted. Returns `true` when the entry is new or changed;
+/// identical updates refresh recency without reallocating `data_url`.
 fn remember_in_favicon_cache(
     favicons: &mut HashMap<String, String>,
     order: &mut VecDeque<String>,
     limit: usize,
     host: &str,
     data_url: &str,
-) -> Option<String> {
-    let exists = favicons.contains_key(host);
+) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let unchanged = favicons.get(host).map(String::as_str) == Some(data_url);
+    let exists = unchanged || favicons.contains_key(host);
     let already_newest = exists && order.back().map(String::as_str) == Some(host);
     if !already_newest {
         if exists {
@@ -376,7 +381,11 @@ fn remember_in_favicon_cache(
         }
         order.push_back(host.to_string());
     }
-    favicons.insert(host.to_string(), data_url.to_string())
+    if unchanged {
+        return false;
+    }
+    favicons.insert(host.to_string(), data_url.to_string());
+    true
 }
 
 /// As [`remember_in_favicon_cache`], but never overwrites a `host` already
@@ -389,7 +398,7 @@ fn remember_in_favicon_cache_if_absent(
     host: String,
     data_url: String,
 ) {
-    if favicons.contains_key(&host) {
+    if limit == 0 || favicons.contains_key(&host) {
         return;
     }
     if favicons.len() >= limit {
@@ -875,14 +884,13 @@ impl Core {
         if host.is_empty() || data_url.len() > 200_000 {
             return (false, false);
         }
-        let previous = remember_in_favicon_cache(
+        let changed = remember_in_favicon_cache(
             &mut self.favicons,
             &mut self.favicon_order,
             FAVICON_CACHE_LIMIT,
             host,
             data_url,
         );
-        let changed = previous.as_deref() != Some(data_url);
         // A site on the bookmarks bar has a new icon: the bar is sent again,
         // by every window that shows it (see `BrowserWindow::flush`).
         let bar_changed = changed
@@ -1276,5 +1284,67 @@ mod tests {
         remember_in_favicon_cache_if_absent(&mut favicons, &mut order, 3, "b".into(), "2".into());
         assert_eq!(favicons.get("b"), Some(&"2".to_string()));
         assert_eq!(favicons.len(), 2);
+    }
+
+    #[test]
+    fn favicon_cache_identical_update_reports_unchanged_and_refreshes_recency() {
+        let mut favicons = HashMap::new();
+        let mut order = VecDeque::new();
+        assert!(remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            3,
+            "a",
+            "1"
+        ));
+        assert!(remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            3,
+            "b",
+            "2"
+        ));
+        assert!(remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            3,
+            "c",
+            "3"
+        ));
+        assert!(!remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            3,
+            "a",
+            "1"
+        ));
+        assert!(remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            3,
+            "d",
+            "4"
+        ));
+        assert!(favicons.contains_key("a"));
+        assert!(!favicons.contains_key("b"));
+        assert_eq!(favicons.len(), order.len());
+
+        let mut empty = HashMap::new();
+        let mut empty_order = VecDeque::new();
+        assert!(!remember_in_favicon_cache(
+            &mut empty,
+            &mut empty_order,
+            0,
+            "a",
+            "1"
+        ));
+        remember_in_favicon_cache_if_absent(
+            &mut empty,
+            &mut empty_order,
+            0,
+            "a".into(),
+            "1".into(),
+        );
+        assert!(empty.is_empty() && empty_order.is_empty());
     }
 }

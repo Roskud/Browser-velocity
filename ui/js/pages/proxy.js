@@ -521,10 +521,11 @@ function proxyRow(proxy) {
     (proxy.username ? ` · ${proxy.username}` : "") +
     (proxy.detail ? ` · ${keyDetail(proxy.detail)}` : "") +
     (proxy.group ? ` · ${proxy.group}` : "");
-  const check = h("input.check", { type: "checkbox", checked: selected.has(proxy.id) });
+  const check = h("input.check", { type: "checkbox", checked: selected.has(proxy.id), attrs: { "aria-label": proxy.name } });
   check.addEventListener("change", () => {
     if (check.checked) selected.add(proxy.id);
     else selected.delete(proxy.id);
+    syncProxySelectAll();
     renderBulkBar();
   });
   const tr = h(
@@ -538,6 +539,7 @@ function proxyRow(proxy) {
         {
           class: proxy.favorite ? "on" : "",
           title: t(proxy.favorite ? "pm.unfavorite" : "pm.favorite"),
+          attrs: { "aria-label": t(proxy.favorite ? "pm.unfavorite" : "pm.favorite"), "aria-pressed": String(!!proxy.favorite) },
           onclick: () => mutate("proxy.set_favorite", { ids: [proxy.id], favorite: !proxy.favorite }),
         },
         icon("star")
@@ -612,6 +614,18 @@ function proxyRow(proxy) {
   ]);
 }
 
+function syncProxySelectAll() {
+  const table = main.querySelector(".proxy-table");
+  if (!table) return;
+  const header = table.querySelector("thead input.check");
+  if (!header) return;
+  const boxes = table.querySelectorAll("tbody input.check");
+  let checked = 0;
+  for (const box of boxes) if (box.checked) checked++;
+  header.checked = boxes.length > 0 && checked === boxes.length;
+  header.indeterminate = checked > 0 && checked < boxes.length;
+}
+
 const bulkBar = h("div.bulk-bar");
 
 function renderBulkBar() {
@@ -638,7 +652,14 @@ function renderBulkBar() {
       text: t("pm.clear_selection"),
       onclick: () => {
         selected.clear();
-        render();
+        const table = main.querySelector(".proxy-table");
+        if (table) {
+          for (const box of table.querySelectorAll("input.check")) {
+            box.checked = false;
+            box.indeterminate = false;
+          }
+        }
+        renderBulkBar();
       },
     })
   );
@@ -812,6 +833,7 @@ function proxiesView() {
     type: "search",
     placeholder: t("pm.search"),
     dataset: { keep: "search" },
+    attrs: { "aria-label": t("pm.search") },
     value: filter.text,
     oninput: debounce(() => {
       filter.text = search.value;
@@ -836,13 +858,20 @@ function proxiesView() {
     } else if (rows.length === 0) {
       mount(table, emptyState("search", t("pm.no_match"), ""));
     } else {
-      const all = h("input.check", { type: "checkbox", checked: rows.every((proxy) => selected.has(proxy.id)) });
+      const picked = rows.reduce((count, proxy) => count + (selected.has(proxy.id) ? 1 : 0), 0);
+      const all = h("input.check", {
+        type: "checkbox",
+        checked: picked === rows.length,
+        attrs: { "aria-label": t("edit.select_all") },
+      });
+      all.indeterminate = picked > 0 && picked < rows.length;
       all.addEventListener("change", () => {
         for (const proxy of rows) {
           if (all.checked) selected.add(proxy.id);
           else selected.delete(proxy.id);
         }
-        renderTable();
+        all.indeterminate = false;
+        for (const box of table.querySelectorAll("tbody input.check")) box.checked = all.checked;
         renderBulkBar();
       });
       mount(
@@ -3107,6 +3136,7 @@ function rotationView() {
           "button.icon-btn",
           {
             title: t("common.remove"),
+            attrs: { "aria-label": `${t("common.remove")} ${time}` },
             onclick: () => update({ schedule: rotation.schedule.filter((_, other) => other !== index) }),
           },
           icon("close")
@@ -3114,7 +3144,7 @@ function rotationView() {
       )
     )
   );
-  const timeInput = h("input.input.time", { type: "time" });
+  const timeInput = h("input.input.time", { type: "time", attrs: { "aria-label": t("pm.rot.schedule") } });
   return [
     h(
       "div.page-header",

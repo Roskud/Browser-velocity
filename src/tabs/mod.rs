@@ -460,10 +460,21 @@ impl TabStrip {
     /// its pinned/unpinned region. Returns the final index.
     pub fn move_tab(&mut self, id: TabId, to: usize) -> Option<usize> {
         let from = self.index_of(id)?;
-        let tab = self.tabs.remove(from);
-        let index = self.clamp_index(to, tab.pinned, self.tabs.len());
-        self.tabs.insert(index, tab);
-        Some(index)
+        let pinned_count = self.pinned_count();
+        let target = if self.tabs[from].pinned {
+            to.min(pinned_count.saturating_sub(1))
+        } else {
+            to.clamp(pinned_count, self.tabs.len() - 1)
+        };
+        if target == from {
+            return Some(from);
+        }
+        if from < target {
+            self.tabs[from..=target].rotate_left(1);
+        } else {
+            self.tabs[target..=from].rotate_right(1);
+        }
+        Some(target)
     }
 
     /// Pins or unpins a tab, moving it to the boundary of the pinned region.
@@ -472,11 +483,19 @@ impl TabStrip {
         if self.tabs[from].pinned == pinned {
             return Some(from);
         }
-        let mut tab = self.tabs.remove(from);
-        tab.pinned = pinned;
-        let index = self.pinned_count();
-        self.tabs.insert(index, tab);
-        Some(index)
+        let pinned_count = self.pinned_count();
+        self.tabs[from].pinned = pinned;
+        let target = if pinned {
+            pinned_count
+        } else {
+            pinned_count - 1
+        };
+        if from < target {
+            self.tabs[from..=target].rotate_left(1);
+        } else if from > target {
+            self.tabs[target..=from].rotate_right(1);
+        }
+        Some(target)
     }
 
     /// Neighbor of the active tab in strip order, wrapping around.
@@ -530,6 +549,9 @@ impl TabStrip {
     }
 
     pub fn duplicates(&self, keep: TabId) -> Vec<TabId> {
+        if self.tabs.len() < 2 {
+            return Vec::new();
+        }
         self.get(keep)
             .map(|tab| self.duplicate_ids(tab).collect())
             .unwrap_or_default()
@@ -1080,5 +1102,84 @@ mod tests {
             }
         }
         assert_eq!(all.len(), 1000);
+    }
+
+    #[test]
+    fn two_hundred_tab_strip_preserves_invariants_across_pin_move_and_close() {
+        let (mut strip, ids) = strip_with(200);
+        // Pin 20 tabs scattered across the strip, keeping boundary invariant.
+        for i in (0..200).step_by(10) {
+            let idx = strip.set_pinned(ids[i], true).unwrap();
+            assert_eq!(idx, i / 10);
+        }
+        assert_eq!(strip.pinned_count(), 20);
+        assert!(strip.tabs()[..20].iter().all(|t| t.pinned));
+        assert!(strip.tabs()[20..].iter().all(|t| !t.pinned));
+
+        // No-op moves and pinned/unpinned clamping.
+        assert_eq!(strip.move_tab(ids[0], 0), Some(0));
+        assert_eq!(strip.move_tab(ids[0], 199), Some(19));
+        assert_eq!(strip.move_tab(ids[1], 0), Some(20));
+        assert_eq!(strip.move_tab(ids[1], 20), Some(20));
+
+        // Already-at-boundary pin/unpin flips in place without shifting.
+        let last_pinned = strip.tabs()[19].id;
+        assert_eq!(strip.set_pinned(last_pinned, false), Some(19));
+        assert_eq!(strip.pinned_count(), 19);
+        assert_eq!(strip.set_pinned(last_pinned, true), Some(19));
+        assert_eq!(strip.pinned_count(), 20);
+
+        // Close others skips all 20 pinned tabs and the kept tab.
+        let keep = ids[51];
+        let others = strip.others(keep);
+        assert_eq!(others.len(), 179);
+        assert!(!others.contains(&keep));
+
+        // Unpin every pinned tab and verify order stays strictly consistent.
+        for i in (0..200).step_by(10) {
+            assert!(strip.set_pinned(ids[i], false).is_some());
+        }
+        assert_eq!(strip.pinned_count(), 0);
+        assert_eq!(strip.len(), 200);
+
+        // Closing 100 tabs caps closed history at CLOSED_TABS_LIMIT.
+        for id in ids.iter().take(100) {
+            strip.close(*id, 1000 + *id as i64).unwrap();
+        }
+        assert_eq!(strip.len(), 100);
+        assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT);
+        assert_eq!(strip.duplicates(999_999).len(), 0);
+    }
+
+    #[test]
+    fn duplicate_detection_at_two_hundred_tabs_respects_containers_and_protection() {
+        let (mut strip, ids) = strip_with(200);
+        for (i, tab) in strip.tabs.iter_mut().enumerate() {
+            let group = i % 20;
+            tab.url = format!("https://group{group}.example/page");
+            if i >= 100 {
+                tab.url.push_str("#section");
+            }
+            if i % 40 == 0 {
+                tab.pinned = true;
+            }
+            if i % 40 == 1 {
+                tab.context = "proxy:7".into();
+            }
+            if i % 40 == 2 {
+                tab.input_check = InputCheck::Unsaved;
+            }
+            if i % 40 == 3 {
+                tab.loading = true;
+            }
+        }
+        strip.activate(ids[4]);
+        let dups = strip.duplicates(ids[4]);
+        assert!(!dups.is_empty());
+        assert!(!dups.contains(&ids[4]));
+        for id in &dups {
+            let tab = strip.get(*id).unwrap();
+            assert!(!tab.pinned && !tab.loading && tab.input_check != InputCheck::Unsaved);
+        }
     }
 }

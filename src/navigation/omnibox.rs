@@ -114,14 +114,19 @@ fn split_scheme(text: &str) -> Option<(String, &str)> {
 }
 
 fn is_ipv4(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.len() <= 3
-                && p.chars().all(|c| c.is_ascii_digit())
-                && p.parse::<u16>().map(|n| n <= 255).unwrap_or(false)
-        })
+    let mut count = 0usize;
+    for part in host.split('.') {
+        count += 1;
+        if count > 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || part.parse::<u8>().is_err()
+        {
+            return false;
+        }
+    }
+    count == 4
 }
 
 fn valid_label(label: &str) -> bool {
@@ -340,10 +345,14 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                 _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
             },
             "view-source" => match resolve_input(rest, engine, options) {
-                NavTarget::Url { url, .. } if url.starts_with("http") => NavTarget::Url {
-                    url: format!("view-source:{url}"),
-                    https_upgraded: false,
-                },
+                NavTarget::Url { url, .. }
+                    if url.starts_with("http://") || url.starts_with("https://") =>
+                {
+                    NavTarget::Url {
+                        url: format!("view-source:{url}"),
+                        https_upgraded: false,
+                    }
+                }
                 _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
             },
             "javascript" | "vbscript" => NavTarget::Blocked(BlockReason::JavascriptUrl),
@@ -961,5 +970,32 @@ mod tests {
         assert_eq!(resolve("[::1]:8080"), url("http://[::1]:8080/", false));
         assert!(matches!(resolve("[::1]:0"), NavTarget::Search { .. }));
         assert!(matches!(resolve("[::1]:99999"), NavTarget::Search { .. }));
+        assert!(matches!(resolve("[::1]:65536"), NavTarget::Search { .. }));
+        assert_eq!(resolve("[::1]:65535"), url("http://[::1]:65535/", false));
+    }
+
+    #[test]
+    fn ipv4_boundaries_and_view_source_edge_cases() {
+        assert!(is_ipv4("0.0.0.0"));
+        assert!(is_ipv4("255.255.255.255"));
+        assert!(!is_ipv4("256.0.0.1"));
+        assert!(!is_ipv4("1.2.3"));
+        assert!(!is_ipv4("1.2.3.4.5"));
+        assert!(!is_ipv4("1.2..4"));
+        assert!(!is_ipv4("1.2.3.+4"));
+        assert!(!is_ipv4(""));
+        assert!(matches!(
+            resolve("view-source:view-source:https://example.com/"),
+            NavTarget::Blocked(BlockReason::UnsupportedScheme(_))
+        ));
+        assert!(matches!(
+            resolve("view-source:file:///C:/a.html"),
+            NavTarget::Blocked(BlockReason::UnsupportedScheme(_))
+        ));
+        assert_eq!(resolve("edge://version/"), url("chrome://version", false));
+        assert!(matches!(
+            resolve("chrome://gpu?x=1"),
+            NavTarget::Blocked(BlockReason::UnsupportedScheme(_))
+        ));
     }
 }

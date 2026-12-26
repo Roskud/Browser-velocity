@@ -912,7 +912,7 @@ pub fn handle(
                     responder.send(result.map_err(CmdError::from).map(|visits| {
                         if grouped_icons {
                             let mut icons = serde_json::Map::new();
-                            let items = visits
+                            let items: Vec<Value> = visits
                                 .into_iter()
                                 .map(|(stamp, visit)| {
                                     if !visit.host.is_empty() && !icons.contains_key(&visit.host) {

@@ -113,4 +113,37 @@ mod tests {
             eprintln!("{n} tabs: old {plain} bytes ({icons} with icons), new {compact}");
         }
     }
+
+    #[test]
+    fn two_hundred_tab_report_keeps_exact_counts_and_omits_icons() {
+        let tabs: Vec<Tab> = (0..200)
+            .map(|i| {
+                let mut tab = Tab::new(i + 1, format!("https://site-{i}.example/"));
+                tab.title = format!("Site {i}");
+                tab.state = match i % 4 {
+                    0 => TabState::Live,
+                    1 => TabState::Sleeping,
+                    2 => TabState::Unloaded,
+                    _ => TabState::Crashed,
+                };
+                tab.pinned = i < 10;
+                tab.favicon = Some(format!("data:image/png;base64,{}", "B".repeat(1024)));
+                tab
+            })
+            .collect();
+        let report = json!(TabReport::collect(&tabs, |tab| !tab.pinned));
+        assert_eq!(report["live"], 50);
+        assert_eq!(report["asleep"], 50);
+        assert_eq!(report["unloaded"], 50);
+        let rows = report["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 200);
+        assert!(rows.iter().all(|row| row.get("favicon").is_none()));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["can_unload"].as_bool() == Some(true))
+                .count(),
+            // Unloaded tabs (50) cannot unload; pinned tabs 0..10 have 7 non-unloaded (0,1,3,4,5,7,8,9 = 8).
+            150 - 8
+        );
+    }
 }

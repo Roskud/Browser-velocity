@@ -121,15 +121,20 @@
         reload: noop,
       };
     }
-    const cb = (window.yaContextCb = window.yaContextCb || []);
-    cb.push = (fn) => {
+    const existing = Array.isArray(window.yaContextCb) ? window.yaContextCb.slice() : [];
+    const cb = (window.yaContextCb = []);
+    const run = (fn) => {
       if (typeof fn === "function") {
         try {
           fn();
         } catch (error) {}
       }
+    };
+    cb.push = (...fns) => {
+      for (const fn of fns) run(fn);
       return cb.length;
     };
+    for (const fn of existing) run(fn);
   } catch (error) {}
 
   // 3. Hide ad banners/overlays & auto-skip any confirmed in-player ad
@@ -178,7 +183,10 @@
     let skipClicked = false;
     const buttons = playerRoot.querySelectorAll("button, [role='button']");
     for (const btn of buttons) {
-      if (btn.offsetParent === null) continue;
+      if (btn.offsetParent === null) {
+        const st = getComputedStyle(btn);
+        if (st.position !== "fixed" || st.display === "none" || st.visibility === "hidden") continue;
+      }
       const label = (btn.textContent || btn.getAttribute("aria-label") || "").trim();
       const inAd = Boolean(btn.closest(AD_CONTAINER));
       if ((label && SKIP_AD_TEXT.test(label)) || (inAd && /пропустить|skip/i.test(label))) {

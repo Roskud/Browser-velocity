@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use serde::Serialize;
 
-use super::{add, append, children, is_allowed_url, NewBookmark, Result, BAR_ID, OTHER_ID};
+use super::{add, append, is_allowed_url, NewBookmark, Result, BAR_ID, OTHER_ID};
 
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportStats {
@@ -79,13 +79,57 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn write_folder(conn: &Connection, parent: i64, depth: usize, out: &mut String) -> Result<()> {
+struct ExportItem {
+    id: i64,
+    is_folder: bool,
+    title: String,
+    url: Option<String>,
+    created_at: i64,
+}
+
+fn load_export_map(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<Option<i64>, Vec<ExportItem>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, is_folder, title, url, created_at
+         FROM bookmarks
+         ORDER BY parent_id IS NOT NULL, parent_id, position, id",
+    )?;
+    let mut by_parent: std::collections::HashMap<Option<i64>, Vec<ExportItem>> =
+        std::collections::HashMap::new();
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, Option<i64>>(1)?,
+            ExportItem {
+                id: row.get(0)?,
+                is_folder: row.get::<_, i64>(2)? != 0,
+                title: row.get(3)?,
+                url: row.get(4)?,
+                created_at: row.get(5)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (parent, item) = row?;
+        by_parent.entry(parent).or_default().push(item);
+    }
+    Ok(by_parent)
+}
+
+fn write_folder(
+    by_parent: &mut std::collections::HashMap<Option<i64>, Vec<ExportItem>>,
+    parent: i64,
+    depth: usize,
+    out: &mut String,
+) {
     // Limit whitespace, not the contents of the backup. Keep the traversal on
-    // the heap so deeply nested folders do not grow the call stack.
+    // the heap so deeply nested folders do not grow the call stack, and remove
+    // each folder's children when entered so a corrupt cycle cannot loop.
     const MAX_INDENT_LEVELS: usize = 64;
     let spaces = "    ".repeat(MAX_INDENT_LEVELS);
     let indent = |level: usize| &spaces[..4 * level.min(MAX_INDENT_LEVELS)];
-    let mut stack = vec![children(conn, parent)?.into_iter()];
+    let initial = by_parent.remove(&Some(parent)).unwrap_or_default();
+    let mut stack = vec![initial.into_iter()];
     while !stack.is_empty() {
         let level = depth + stack.len() - 1;
         let Some(item) = stack.last_mut().and_then(Iterator::next) else {
@@ -103,7 +147,8 @@ fn write_folder(conn: &Connection, parent: i64, depth: usize, out: &mut String) 
                 "{indent}<DT><H3 ADD_DATE=\"{added}\">{}</H3>\n{indent}<DL><p>\n",
                 escape(&item.title)
             ));
-            stack.push(children(conn, item.id)?.into_iter());
+            let nested = by_parent.remove(&Some(item.id)).unwrap_or_default();
+            stack.push(nested.into_iter());
         } else if let Some(url) = &item.url {
             out.push_str(&format!(
                 "{indent}<DT><A HREF=\"{}\" ADD_DATE=\"{added}\">{}</A>\n",
@@ -112,11 +157,11 @@ fn write_folder(conn: &Connection, parent: i64, depth: usize, out: &mut String) 
             ));
         }
     }
-    Ok(())
 }
 
-/// Serializes all bookmarks as a Netscape bookmark file.
+/// Serializes all bookmarks as a Netscape bookmark file using a single SQL query.
 pub fn export_html(conn: &Connection) -> Result<String> {
+    let mut by_parent = load_export_map(conn)?;
     let mut out = String::from(
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
          <!-- This is an automatically generated file. -->\n\
@@ -124,38 +169,73 @@ pub fn export_html(conn: &Connection) -> Result<String> {
          <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
     out.push_str("    <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n    <DL><p>\n");
-    write_folder(conn, BAR_ID, 2, &mut out)?;
+    write_folder(&mut by_parent, BAR_ID, 2, &mut out);
     out.push_str("    </DL><p>\n");
-    write_folder(conn, OTHER_ID, 1, &mut out)?;
+    write_folder(&mut by_parent, OTHER_ID, 1, &mut out);
     out.push_str("</DL><p>\n");
     Ok(out)
 }
 
 /// Value of an attribute inside a tag's source text (case-insensitive name).
+/// Tokenizes attributes sequentially so text inside another attribute's quotes
+/// (e.g. `TITLE="foo href=bar" HREF="https://real.example/"`) is never matched.
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut search_from = 0;
-    while let Some(found) = lower[search_from..].find(name) {
-        let start = search_from + found;
-        let before_ok = start == 0 || lower.as_bytes()[start - 1].is_ascii_whitespace();
-        let after = &tag[start + name.len()..];
-        let after_trim = after.trim_start();
-        if before_ok && after_trim.starts_with('=') {
-            let value = after_trim[1..].trim_start();
-            return Some(match value.chars().next() {
-                Some(quote @ ('"' | '\'')) => {
-                    let inner = &value[1..];
-                    unescape(&inner[..inner.find(quote).unwrap_or(inner.len())])
-                }
-                _ => unescape(
-                    value
-                        .split(|c: char| c.is_ascii_whitespace() || c == '>')
-                        .next()
-                        .unwrap_or(""),
-                ),
-            });
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    // Skip the tag name itself.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
         }
-        search_from = start + name.len();
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if key_start == i {
+            i += 1;
+            continue;
+        }
+        let key = &tag[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &tag[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                Some(&tag[val_start..i])
+            }
+        } else {
+            None
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return value.map(unescape);
+        }
     }
     None
 }
@@ -329,7 +409,7 @@ fn strip_tags(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        bookmarks::{count, tree},
+        bookmarks::{children, count, tree},
         storage::{open_memory_connection, PROFILE_SCHEMA},
     };
 
@@ -629,5 +709,94 @@ mod tests {
         assert!(import_html(&conn, html, OTHER_ID).is_err());
         assert_eq!(count(&conn).unwrap(), 0);
         assert!(children(&conn, OTHER_ID).unwrap().is_empty());
+    }
+
+    #[test]
+    fn attribute_ignores_names_inside_quoted_values() {
+        assert_eq!(
+            attribute(
+                r#"A TITLE="see href=https://evil.example/" HREF="https://real.example/?a=1&amp;b=2""#,
+                "href"
+            )
+            .as_deref(),
+            Some("https://real.example/?a=1&b=2")
+        );
+        assert_eq!(
+            attribute(
+                r#"A DATA-HREF='https://wrong.example/' hReF = 'https://single.example/'"#,
+                "href"
+            )
+            .as_deref(),
+            Some("https://single.example/")
+        );
+        assert_eq!(
+            attribute(r#"A NOHREF HREF=https://bare.example/"#, "href").as_deref(),
+            Some("https://bare.example/")
+        );
+        assert_eq!(
+            attribute(r#"A TITLE="href=https://fake.example/""#, "href"),
+            None
+        );
+        assert_eq!(
+            attribute(
+                r#"H3 PERSONAL_TOOLBAR_FOLDER="true""#,
+                "personal_toolbar_folder"
+            )
+            .as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn export_html_handles_corrupt_folder_cycle_without_looping() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "Folder A", None, None).unwrap();
+        let b = add(&conn, a, "Folder B", None, None).unwrap();
+        add(&conn, b, "Leaf", Some("https://leaf.example/"), None).unwrap();
+        // Inject a corrupt cycle: Folder A -> parent is Folder B (B -> A -> B).
+        conn.execute("UPDATE bookmarks SET parent_id = ?2 WHERE id = ?1", [a, b])
+            .unwrap();
+        let exported = export_html(&conn).unwrap();
+        assert!(exported.contains("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        // Terminates cleanly even with a cycle under BAR_ID.
+        assert!(!exported.contains("infinite"));
+    }
+
+    #[test]
+    fn export_html_roundtrips_many_folders_preserving_order() {
+        let source = conn();
+        for f in 0..40 {
+            let folder = add(&source, BAR_ID, &format!("F{f:02}"), None, None).unwrap();
+            let items: Vec<NewBookmark<'_>> = vec![
+                NewBookmark {
+                    title: "One",
+                    url: Some("https://one.example/"),
+                },
+                NewBookmark {
+                    title: "Two",
+                    url: Some("https://two.example/"),
+                },
+            ];
+            append(&source, folder, &items).unwrap();
+        }
+        let exported = export_html(&source).unwrap();
+        let target = conn();
+        let stats = import_html(&target, &exported, OTHER_ID).unwrap();
+        assert_eq!(
+            (stats.folders, stats.bookmarks, stats.truncated),
+            (40, 80, false)
+        );
+        let top = children(&target, BAR_ID).unwrap();
+        assert_eq!(top.len(), 40);
+        assert_eq!(top[0].title, "F00");
+        assert_eq!(top[39].title, "F39");
+        assert_eq!(
+            children(&target, top[15].id)
+                .unwrap()
+                .iter()
+                .map(|b| b.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Two"]
+        );
     }
 }

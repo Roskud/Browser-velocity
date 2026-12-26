@@ -685,23 +685,33 @@ pub fn list_before(
     Ok(found)
 }
 
-/// Keep long transfers within reach in the small toolbar menu. Use the
-/// live id set to retrieve missing rows instead of sorting the entire table.
+/// Keep long transfers within reach in the small toolbar menu. Fetch any
+/// missing live IDs in a single `json_each` query instead of per-ID lookups.
 pub fn recent(conn: &Connection, private: bool, live: &[i64]) -> Result<Vec<Download>> {
     const N: usize = 8;
     let mut rows = list(conn, "", N as u32, 0, private)?;
     if live.is_empty() {
         return Ok(rows);
     }
+    let mut missing: Vec<i64> = Vec::new();
     for &id in live {
-        if rows.iter().any(|row| row.id == id) {
-            continue;
+        if !rows.iter().any(|row| row.id == id) && !missing.contains(&id) {
+            missing.push(id);
         }
-        if let Some(item) =
-            get(conn, id)?.filter(|row| row.private == private && row.state.is_active())
-        {
-            rows.push(item);
-        }
+    }
+    if !missing.is_empty() {
+        let missing_json = serde_json::to_string(&missing)
+            .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM downloads
+             WHERE id IN (SELECT value FROM json_each(?1))
+               AND private = ?2
+               AND state IN ('in_progress', 'paused')"
+        ))?;
+        let extra = stmt
+            .query_map(params![missing_json, private], row_to_download)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(extra);
     }
     rows.sort_unstable_by_key(|row| {
         std::cmp::Reverse((row.state.is_active(), row.started_at, row.id))
@@ -1847,5 +1857,120 @@ mod tests {
 
         let third = insert(&conn, "https://a.example/3", "3.bin", "", 30, false).unwrap();
         assert_eq!(third, second + 1);
+    }
+
+    #[test]
+    fn recent_batches_missing_live_downloads_without_duplicates_or_private_leaks() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let old_pub = insert(
+            &conn,
+            "https://a.example/old.zip",
+            "old.zip",
+            "",
+            100,
+            false,
+        )
+        .unwrap();
+        let old_priv = insert(
+            &conn,
+            "https://a.example/priv.zip",
+            "priv.zip",
+            "",
+            100,
+            true,
+        )
+        .unwrap();
+        let old_done = insert(
+            &conn,
+            "https://a.example/done.zip",
+            "done.zip",
+            "",
+            100,
+            false,
+        )
+        .unwrap();
+        finish(&conn, old_done, DownloadState::Completed, None, None).unwrap();
+        conn.execute(
+            "UPDATE downloads SET started_at = ?2 WHERE id = ?1",
+            params![old_pub, 10i64],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE downloads SET started_at = ?2 WHERE id = ?1",
+            params![old_priv, 11i64],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE downloads SET started_at = ?2 WHERE id = ?1",
+            params![old_done, 12i64],
+        )
+        .unwrap();
+        for i in 0..10 {
+            let id = insert(
+                &conn,
+                &format!("https://a.example/new{i}.zip"),
+                &format!("new{i}.zip"),
+                "",
+                10,
+                false,
+            )
+            .unwrap();
+            finish(&conn, id, DownloadState::Completed, None, None).unwrap();
+            conn.execute(
+                "UPDATE downloads SET started_at = ?2 WHERE id = ?1",
+                params![id, 1000i64 + i],
+            )
+            .unwrap();
+        }
+        let items = recent(&conn, false, &[old_pub, old_pub, old_priv, old_done, 9999]).unwrap();
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].id, old_pub);
+        assert!(!items.iter().any(|item| item.id == old_priv));
+        assert!(!items.iter().any(|item| item.id == old_done));
+        assert_eq!(items.iter().filter(|item| item.id == old_pub).count(), 1);
+    }
+
+    #[test]
+    fn list_before_cursor_paginates_same_millisecond_rows_without_gaps_or_duplicates() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut inserted = Vec::new();
+        for i in 0..5 {
+            let id = insert(
+                &conn,
+                &format!("https://a.example/f{i}.bin"),
+                &format!("f{i}.bin"),
+                "",
+                i,
+                false,
+            )
+            .unwrap();
+            conn.execute("UPDATE downloads SET started_at = 5000 WHERE id = ?1", [id])
+                .unwrap();
+            inserted.push(id);
+        }
+        inserted.reverse();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = list_before(&conn, "", 2, 0, false, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            let last = page.last().unwrap();
+            cursor = Some((last.started_at, last.id));
+            seen.extend(page.into_iter().map(|d| d.id));
+        }
+        assert_eq!(seen, inserted);
+    }
+
+    #[test]
+    fn sanitize_filename_handles_bidi_device_names_and_utf16_truncation() {
+        assert_eq!(sanitize_filename("report\u{202E}fdp.exe"), "report_fdp.exe");
+        assert_eq!(sanitize_filename("CON .log"), "_CON .log");
+        assert_eq!(sanitize_filename("   ...  "), "download");
+        let long = format!("{}.tar.gz", "ж".repeat(200));
+        let clean = sanitize_filename(&long);
+        assert!(clean.ends_with(".gz"));
+        assert!(clean.encode_utf16().count() <= 150);
     }
 }

@@ -1021,4 +1021,65 @@ mod tests {
         }
         assert!(checked > 40, "the scan found too few commands ({checked})");
     }
+
+    #[test]
+    fn principal_for_rejects_ui_document_suffix_and_traversal_tricks() {
+        for bad in [
+            "https://velocity-ui.localhost/chrome.html.evil",
+            "https://velocity-ui.localhost/chrome.html/extra",
+            "https://velocity-ui.localhost/../chrome.html",
+            "https://velocity-ui.localhost/chrome.html\\",
+            "https://velocity-ui.localhost/overlay.html",
+            "https://velocity-ui.localhost:8443/chrome.html",
+            "HTTPS://VELOCITY-UI.LOCALHOST/chrome.html",
+        ] {
+            assert_eq!(
+                principal_for(ViewKind::Chrome, bad, WIN),
+                Principal::Web,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            principal_for(
+                ViewKind::Chrome,
+                "https://velocity-ui.localhost/chrome.html?v=1#top",
+                WIN
+            ),
+            Principal::Chrome
+        );
+        assert_eq!(
+            principal_for(
+                ViewKind::Overlay,
+                "https://velocity-ui.localhost/chrome.html",
+                WIN
+            ),
+            Principal::Web
+        );
+        assert_eq!(
+            principal_for(
+                ViewKind::Content,
+                "https://velocity-ui.localhost/chrome.html",
+                WIN
+            ),
+            Principal::Web
+        );
+        assert_eq!(
+            principal_for(ViewKind::Chrome, "velocity-ui://localhost/chrome.html", KIT),
+            Principal::Chrome
+        );
+    }
+
+    #[test]
+    fn is_valid_command_name_enforces_length_and_charset_boundaries() {
+        let exact_64 = format!("a.{}", "b".repeat(62));
+        assert_eq!(exact_64.len(), 64);
+        assert!(is_valid_command_name(&exact_64));
+        let too_long = format!("a.{}", "b".repeat(63));
+        assert_eq!(too_long.len(), 65);
+        assert!(!is_valid_command_name(&too_long));
+        assert!(is_valid_command_name("a1_b.c2_d.e3"));
+        for bad in ["a.b-c", "a.B", "a.β", "a.", ".b", "a..b", "single", ""] {
+            assert!(!is_valid_command_name(bad), "{bad:?}");
+        }
+    }
 }

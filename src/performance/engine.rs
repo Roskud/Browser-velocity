@@ -321,25 +321,45 @@ fn inspect_process(pid: u32, _need_kind: bool) -> Option<(&'static str, ProcessU
 }
 
 // Keep OS enumeration order within each level, including ties on memory.
-// Carry the name with each match instead of scanning the OS table per pid.
+// Index children by parent once instead of rescanning the OS process table on
+// every level, and sort each level's indices to preserve original table order.
 fn descendants(table: &[(u32, u32, String)], own: u32) -> Vec<(u32, &str)> {
-    let mut seen = std::collections::HashSet::from([own]);
+    use std::collections::{HashMap, HashSet};
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, (_, parent, _)) in table.iter().enumerate() {
+        if *parent != 0 {
+            children.entry(*parent).or_default().push(idx);
+        }
+    }
+    let mut seen = HashSet::from([own]);
     let mut found = Vec::new();
     let mut frontier = vec![own];
-    let mut next = Vec::new();
-    for _ in 0..16 {
-        for (pid, parent, name) in table {
-            if frontier.binary_search(parent).is_ok() && seen.insert(*pid) {
-                found.push((*pid, name.as_str()));
-                next.push(*pid);
+    let mut next_indices = Vec::new();
+    let mut next_frontier = Vec::new();
+    for depth in 0..16 {
+        for parent in &frontier {
+            if let Some(list) = children.get(parent) {
+                next_indices.extend_from_slice(list);
             }
         }
-        if next.is_empty() {
+        if next_indices.is_empty() {
             break;
         }
-        next.sort_unstable();
-        std::mem::swap(&mut frontier, &mut next);
-        next.clear();
+        if depth > 0 {
+            next_indices.sort_unstable();
+        }
+        for idx in next_indices.drain(..) {
+            let (pid, _, name) = &table[idx];
+            if seen.insert(*pid) {
+                found.push((*pid, name.as_str()));
+                next_frontier.push(*pid);
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+        next_frontier.clear();
     }
     found
 }
@@ -438,6 +458,35 @@ mod tests {
         );
         let chain: Vec<_> = (1..=25).map(|id| (id, id - 1, String::new())).collect();
         assert_eq!(descendants(&chain, 0).len(), 16);
+    }
+
+    #[test]
+    fn descendants_preserve_table_order_across_interleaved_parents_and_large_tables() {
+        // Parent 10 has children 101 and 102; parent 20 has children 201 and 202.
+        // At depth 2, table order is [201, 101, 202, 102], not grouped by parent.
+        let mut table: Vec<(u32, u32, String)> = vec![
+            (201, 20, "201".into()),
+            (10, 1, "10".into()),
+            (101, 10, "101".into()),
+            (20, 1, "20".into()),
+            (202, 20, "202".into()),
+            (102, 10, "102".into()),
+        ];
+        // Add 500 unrelated processes to confirm scaling stays clean.
+        for pid in 1000..1500 {
+            table.push((pid, 999, "unrelated".into()));
+        }
+        assert_eq!(
+            descendants(&table, 1),
+            [
+                (10, "10"),
+                (20, "20"),
+                (201, "201"),
+                (101, "101"),
+                (202, "202"),
+                (102, "102"),
+            ]
+        );
     }
 
     #[test]

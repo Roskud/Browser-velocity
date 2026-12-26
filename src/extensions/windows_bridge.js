@@ -24,12 +24,23 @@
         port.postMessage({ [KEY]: "answer", error: "only the extension's own pages may ask for windows" });
         return;
       }
+      if (typeof message.method !== "string" || !message.method) {
+        port.postMessage({ [KEY]: "answer", error: "missing windows method" });
+        return;
+      }
       const id = next++;
       waiting.set(id, port);
       port.postMessage({ [KEY]: "taken" });
-      window.ipc.postMessage(
-        JSON.stringify({ windows: { id, method: String(message.method), args: message.args || [], from: sender.url } }),
-      );
+      try {
+        window.ipc.postMessage(
+          JSON.stringify({ windows: { id, method: message.method, args: message.args || [], from: sender.url } }),
+        );
+      } catch (error) {
+        waiting.delete(id);
+        try {
+          port.postMessage({ [KEY]: "answer", error: String(error && error.message || error) });
+        } catch (_) {}
+      }
     });
     port.onDisconnect.addListener(() => {
       for (const [id, waitingPort] of waiting) if (waitingPort === port) waiting.delete(id);

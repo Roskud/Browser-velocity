@@ -755,4 +755,41 @@ mod tests {
         assert_eq!(fallback_title("velocity://settings"), "Settings");
         assert_eq!(fallback_title(""), "");
     }
+
+    #[test]
+    fn idn_edge_cases_uppercase_trailing_dot_and_greek() {
+        // Uppercase ASCII punycode stays punycode (never decoded into a lookalike).
+        assert_eq!(display_host("XN--80AK6AA92E.COM"), "XN--80AK6AA92E.COM");
+        // Trailing dot still checks the TLD script correctly.
+        assert_eq!(display_host("xn--e1afmkfd.xn--p1ai."), "пример.рф.");
+        // Greek lookalike under .com stays punycode; Greek under Greek TLD is allowed.
+        let greek_com = idna::domain_to_ascii("αpple.com").unwrap();
+        assert_eq!(display_host(&greek_com), greek_com);
+        let greek_only_com = idna::domain_to_ascii("αβγ.com").unwrap();
+        assert_eq!(display_host(&greek_only_com), greek_only_com);
+        let greek_tld = idna::domain_to_ascii("παράδειγμα.ελ").unwrap();
+        assert_eq!(display_host(&greek_tld), "παράδειγμα.ελ");
+        // Icelandic letters outside `.is` stay punycode.
+        let icelandic_com = idna::domain_to_ascii("þjóð.com").unwrap();
+        assert_eq!(display_host(&icelandic_com), icelandic_com);
+    }
+
+    #[test]
+    fn origin_and_host_handle_ipv6_and_default_ports() {
+        assert_eq!(host_of("http://[::1]:8080/api"), "[::1]");
+        assert_eq!(
+            origin_of("https://EXAMPLE.COM:443/path").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            origin_of("http://EXAMPLE.COM:80/path").as_deref(),
+            Some("http://example.com")
+        );
+        assert_eq!(
+            origin_of("http://[::1]:8080/api").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(origin_of("velocity://settings"), None);
+        assert_eq!(origin_of("javascript:alert(1)"), None);
+    }
 }

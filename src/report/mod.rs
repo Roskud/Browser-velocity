@@ -469,12 +469,17 @@ fn redact_bearer_tokens(line: &str) -> String {
 }
 
 const SECRET_KEYS: &[&str] = &[
+    "proxy-authorization",
     "access_token",
     "refresh_token",
     "client_secret",
     "private_key",
     "authorization",
     "set-cookie",
+    "auth_token",
+    "session_id",
+    "sessionid",
+    "x-api-key",
     "id_token",
     "password",
     "api_key",
@@ -488,6 +493,9 @@ const SECRET_KEYS: &[&str] = &[
 ];
 
 fn redact_secret_fields(line: &str) -> String {
+    if !line.contains(['=', ':']) {
+        return line.to_string();
+    }
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while !rest.is_empty() {
@@ -524,21 +532,17 @@ fn redact_secret_fields(line: &str) -> String {
         let val_src = &after_delim[ws_len..];
         out.push_str(&after[..1 + ws_len]);
         // Keep the scheme prefix intact for `Authorization: Bearer <redacted>`.
-        let (val_src, remainder_after_scheme) =
-            if let Some((_, scheme_end)) = find_range_ignoring_case(val_src, "bearer") {
-                if val_src[..scheme_end].len() == 6
-                    && val_src[6..].starts_with(|c: char| c.is_whitespace())
-                {
-                    let scheme_ws = val_src[6..]
-                        .find(|c: char| !c.is_whitespace())
-                        .unwrap_or(val_src[6..].len());
-                    (&val_src[6 + scheme_ws..], true)
-                } else {
-                    (val_src, false)
-                }
-            } else {
-                (val_src, false)
-            };
+        let (val_src, remainder_after_scheme) = if val_src.len() >= 7
+            && val_src[..6].eq_ignore_ascii_case("bearer")
+            && val_src[6..].starts_with(|c: char| c.is_whitespace())
+        {
+            let scheme_ws = val_src[6..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(val_src[6..].len());
+            (&val_src[6 + scheme_ws..], true)
+        } else {
+            (val_src, false)
+        };
         if remainder_after_scheme {
             out.push_str("Bearer ");
         }
@@ -988,5 +992,61 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
             sanitize(home_line, Some("c:\\users\\i\u{307}van")),
             "failed at %USERPROFILE%\\app.log"
         );
+    }
+
+    #[test]
+    fn redacts_proxy_auth_session_and_api_key_headers() {
+        assert_eq!(
+            sanitize("Proxy-Authorization: Bearer secret_token_12345", None),
+            "Proxy-Authorization: Bearer <redacted>"
+        );
+        assert_eq!(
+            sanitize("X-Api-Key: sk_live_1234567890 session_id=abc123def", None),
+            "X-Api-Key: <redacted> session_id=<redacted>"
+        );
+        assert_eq!(
+            sanitize("auth_token=tok987654", None),
+            "auth_token=<redacted>"
+        );
+        // Non-leading "bearer" inside a value does not confuse prefix handling.
+        assert_eq!(
+            sanitize("token=mysecret bearer later", None),
+            "token=<redacted> bearer later"
+        );
+        // Fast path leaves lines without '=' or ':' unchanged.
+        assert_eq!(
+            sanitize("plain warning without delimiters", None),
+            "plain warning without delimiters"
+        );
+    }
+
+    #[test]
+    fn defuse_fenced_table_cell_and_relay_from_behave_safely() {
+        assert_eq!(
+            defuse("hi @alice see #12"),
+            "hi @\u{200B}alice see #\u{200B}12"
+        );
+        let block = fenced("a ``` b");
+        assert!(block.starts_with("````text\n"));
+        assert!(block.ends_with("\n````\n"));
+        assert_eq!(table_cell("a|b\nc\r\nd"), "a/b c  d");
+        assert!(relay_from(None).is_none());
+        assert!(relay_from(Some("http://relay.example/report")).is_none());
+        assert!(relay_from(Some("https://")).is_none());
+        assert_eq!(
+            relay_from(Some("  https://relay.example/report  "))
+                .unwrap()
+                .as_str(),
+            "https://relay.example/report"
+        );
+    }
+
+    #[test]
+    fn issue_url_respects_limit_with_multibyte_comment() {
+        let mut r = Report::new(&sources(Kind::Manual));
+        r = r.with_comment(&"Д".repeat(COMMENT_CHARS));
+        let url = r.issue_url();
+        assert!(url.starts_with(&format!("https://github.com/{REPO}/issues/new?title=")));
+        assert!(url.len() <= ISSUE_URL_LIMIT);
     }
 }

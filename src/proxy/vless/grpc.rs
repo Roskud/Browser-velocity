@@ -103,7 +103,8 @@ fn hunk_data(message: &[u8]) -> Result<Vec<u8>, FrameError> {
         match key & 7 {
             // Length-delimited.
             2 => {
-                let length = read_varint(message, &mut position)? as usize;
+                let length = usize::try_from(read_varint(message, &mut position)?)
+                    .map_err(|_| FrameError::NotHunk)?;
                 let end = position
                     .checked_add(length)
                     .filter(|end| *end <= message.len())
@@ -138,6 +139,10 @@ fn read_varint(message: &[u8], position: &mut usize) -> Result<u64, FrameError> 
     for shift in (0..70).step_by(7) {
         let byte = *message.get(*position).ok_or(FrameError::NotHunk)?;
         *position += 1;
+        // On the 10th byte (shift 63) only bit 0 fits in u64.
+        if shift == 63 && byte > 0x01 {
+            return Err(FrameError::NotHunk);
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(value);
@@ -284,5 +289,18 @@ mod tests {
         assert_eq!(frames.next_data().unwrap(), None);
         assert!(frames.buffer.is_empty());
         assert_eq!(frames.offset, 0);
+    }
+
+    #[test]
+    fn overlong_10th_byte_varint_is_rejected() {
+        let mut pos = 0;
+        let max_valid = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(read_varint(&max_valid, &mut pos), Ok(u64::MAX));
+        let mut pos = 0;
+        let overflowing = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+        assert_eq!(
+            read_varint(&overflowing, &mut pos),
+            Err(FrameError::NotHunk)
+        );
     }
 }

@@ -36,8 +36,11 @@
     collect(document);
     for (const root of seen) {
       if (root.pictureInPictureElement) {
-        await root.exitPictureInPicture();
-        return "closed";
+        const ownerDoc = root.ownerDocument || root;
+        if (typeof ownerDoc.exitPictureInPicture === "function") {
+          await ownerDoc.exitPictureInPicture();
+          return "closed";
+        }
       }
     }
     const videos = found.filter((video) => video.readyState > 0 || video.currentSrc);

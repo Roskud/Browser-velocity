@@ -234,6 +234,24 @@ mod net_error_tests {
             classify_web_error(web_error_status_of_net_error(-3)),
             NavErrorKind::Cancelled
         );
+        for cert_err in -213..=-199 {
+            assert_eq!(
+                classify_web_error(web_error_status_of_net_error(cert_err)),
+                NavErrorKind::Certificate,
+                "{cert_err}"
+            );
+        }
+        for proxy_auth in [-115, -127] {
+            assert_eq!(
+                classify_web_error(web_error_status_of_net_error(proxy_auth)),
+                NavErrorKind::ProxyAuth,
+                "{proxy_auth}"
+            );
+        }
+        assert_eq!(
+            classify_web_error(web_error_status_of_net_error(-310)),
+            NavErrorKind::RedirectLoop
+        );
         assert!(answered_by_the_site(
             web_error_status_of_net_error(-379),
             404

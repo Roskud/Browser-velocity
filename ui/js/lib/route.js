@@ -39,14 +39,21 @@ export function routeText(route) {
   return has(`route.${route.kind}`) ? t(`route.${route.kind}`) : "";
 }
 
+let regionNames = null;
+let regionNamesLocale = "";
+
 // A country is scoped to one subscription. Keep equal names from different
 // providers distinct, even if both providers call their list "VPN".
 export function countryRows(groups = []) {
   if (!groups.length) return [];
-  const names = new Intl.DisplayNames([document.documentElement.lang || "en"], { type: "region" });
+  const locale = document.documentElement.lang || "en";
+  if (!regionNames || regionNamesLocale !== locale) {
+    regionNames = new Intl.DisplayNames([locale], { type: "region" });
+    regionNamesLocale = locale;
+  }
   return groups.map(group => {
     const [, code] = group.country;
-    const label = group.provider_pool ? group.pool_name : names.of(code) || code;
+    const label = group.provider_pool ? group.pool_name : regionNames.of(code) || code;
     return { ...group, code: group.provider_pool ? "" : code, name: group.suffix ? label + " · " + group.suffix : label };
-  }).sort((a, b) => a.name.localeCompare(b.name, document.documentElement.lang || "en"));
+  }).sort((a, b) => a.name.localeCompare(b.name, locale));
 }

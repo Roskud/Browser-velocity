@@ -25,7 +25,15 @@ pub struct Exported {
 fn field(out: &mut String, value: &str) {
     if value.contains([',', '"', '\n', '\r']) || value.starts_with([' ', '=', '+', '-', '@']) {
         out.push('"');
-        out.push_str(&value.replace('"', "\"\""));
+        // Stream directly into the caller's Zeroizing buffer so passwords
+        // containing quotes never create an unzeroized heap copy.
+        let mut rest = value;
+        while let Some(pos) = rest.find('"') {
+            out.push_str(&rest[..pos]);
+            out.push_str("\"\"");
+            rest = &rest[pos + 1..];
+        }
+        out.push_str(rest);
         out.push('"');
     } else {
         out.push_str(value);
@@ -40,25 +48,24 @@ fn name_of(site: &str) -> String {
         .unwrap_or_else(|| site.to_string())
 }
 
-/// Every saved password the vault can read, as CSV text.
+/// Every saved password the vault can read, as CSV text, fetched in one query.
 pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported> {
     let mut text = Zeroizing::new(String::from("name,url,username,password\r\n"));
     let mut count = 0;
     let mut unreadable = 0;
-    for entry in store::list(conn)? {
-        let password = match store::reveal(conn, vault, entry.id) {
+    for (site, username, blob) in store::list_with_secrets(conn)? {
+        let password = match vault.unprotect(&blob) {
             Ok(password) => password,
-            Err(super::Error::Unreadable) => {
+            Err(_) => {
                 unreadable += 1;
                 continue;
             }
-            Err(err) => return Err(err),
         };
-        field(&mut text, &name_of(&entry.site));
+        field(&mut text, &name_of(&site));
         text.push(',');
-        field(&mut text, &entry.site);
+        field(&mut text, &site);
         text.push(',');
-        field(&mut text, &entry.username);
+        field(&mut text, &username);
         text.push(',');
         field(&mut text, password.expose());
         text.push_str("\r\n");
@@ -72,7 +79,8 @@ pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported
 }
 
 /// Writes `text` to a new file `<stem>-<time>.csv` in `folder`, never over
-/// an existing file.
+/// an existing file. Syncs the file before returning and removes the partial
+/// file if writing or syncing fails.
 pub fn write_new_file(
     folder: &std::path::Path,
     stem: &str,
@@ -88,13 +96,23 @@ pub fn write_new_file(
             format!("{stem}-{stamp}-{attempt}.csv")
         };
         let path = folder.join(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(mut file) => {
-                file.write_all(text.as_bytes())?;
+                if let Err(err) = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -164,5 +182,48 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(std::fs::read_to_string(&one).unwrap(), "a");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_csv_skips_unreadable_entries_and_quotes_quotes_and_formulas() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let old_vault = MemoryVault::new();
+        let vault = MemoryVault::new();
+        store::save(
+            &conn,
+            &old_vault,
+            "https://unreadable.example",
+            "old",
+            &Secret::new("lost"),
+        )
+        .unwrap();
+        store::save(
+            &conn,
+            &vault,
+            "https://quoted.example",
+            "=cmd",
+            &Secret::new("a\"b\"\"c"),
+        )
+        .unwrap();
+        let exported = export_csv(&conn, &vault).unwrap();
+        assert_eq!(exported.count, 1);
+        assert_eq!(exported.unreadable, 1);
+        assert!(exported
+            .text
+            .contains("quoted.example,https://quoted.example,\"=cmd\",\"a\"\"b\"\"\"\"c\"\r\n"));
+        assert!(!exported.text.contains("unreadable.example"));
+    }
+
+    #[test]
+    fn write_new_file_persists_content_cleanly_in_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_new_file(dir.path(), "velocity-passwords", "h,u\r\na,b\r\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "h,u\r\na,b\r\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

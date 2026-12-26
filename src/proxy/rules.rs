@@ -175,6 +175,9 @@ impl Pattern {
                 .trim_matches(['[', ']'])
                 .parse()
                 .map_err(|_| invalid())?;
+            if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
             let bits: u8 = bits.parse().map_err(|_| invalid())?;
             let max = if ip.is_ipv4() { 32 } else { 128 };
             if bits > max {
@@ -821,5 +824,12 @@ mod tests {
         assert!(!net.matches("2001:db8::1"));
         assert!(is_loopback_destination("::ffff:127.0.0.1"));
         assert!(!is_loopback_destination("::ffff:10.0.0.1"));
+        assert!(Pattern::parse("10.0.0.0/+24").is_err());
+        assert!(Pattern::parse("fd00::/+64").is_err());
+        // Adversarial glob pattern completes quickly without exponential backtracking.
+        assert!(!glob_match(
+            b"*a*a*a*a*a*a*a*a*b",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
     }
 }

@@ -119,7 +119,10 @@ fn is_database_busy(err: &Error) -> bool {
     matches!(
         err,
         Error::Sqlite(rusqlite::Error::SqliteFailure(e, _))
-            if e.code == rusqlite::ErrorCode::DatabaseBusy
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
     )
 }
 
@@ -897,5 +900,23 @@ mod tests {
         let res: Result<()> = db.call(|_| panic!("simulated db worker panic"));
         assert!(matches!(res, Err(Error::Closed)));
         assert!(!db.close(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn is_database_busy_matches_busy_and_locked_but_not_corruption() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let err = Error::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ));
+            assert!(is_database_busy(&err));
+            assert!(!is_corruption_error(&err));
+        }
+        let corrupt = Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+        assert!(!is_database_busy(&corrupt));
+        assert!(is_corruption_error(&corrupt));
     }
 }
