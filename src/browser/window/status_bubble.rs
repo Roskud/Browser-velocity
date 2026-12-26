@@ -309,3 +309,21 @@ unsafe extern "system" fn procedure(
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_colors_match_graphite_tokens() {
+        let (dark_bg, dark_fg, dark_border) = colors(true);
+        assert_eq!(dark_bg, COLORREF(0x25 | (0x25 << 8) | (0x25 << 16)));
+        assert_eq!(dark_fg, COLORREF(0xc7 | (0xc7 << 8) | (0xc7 << 16)));
+        assert_eq!(dark_border, COLORREF(0x39 | (0x39 << 8) | (0x39 << 16)));
+
+        let (light_bg, light_fg, light_border) = colors(false);
+        assert_eq!(light_bg, COLORREF(0xff | (0xff << 8) | (0xff << 16)));
+        assert_eq!(light_fg, COLORREF(0x48 | (0x48 << 8) | (0x48 << 16)));
+        assert_eq!(light_border, COLORREF(0xda | (0xda << 8) | (0xd8 << 16)));
+    }
+}

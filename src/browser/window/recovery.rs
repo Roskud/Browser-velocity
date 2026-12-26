@@ -329,4 +329,19 @@ mod tests {
         assert!(restart_is_calm(&mut history, later));
         assert_eq!(history.len(), 1);
     }
+
+    #[test]
+    fn backwards_clock_keeps_recent_failures_counted() {
+        let base = Instant::now() + Duration::from_secs(60);
+        let mut history = Vec::new();
+        for i in 0..MAX_CALM_RESTARTS as u64 {
+            assert!(restart_is_calm(&mut history, base + Duration::from_secs(i)));
+        }
+        // Earlier timestamp must not expire existing entries or allow unbounded restarts.
+        assert!(!restart_is_calm(
+            &mut history,
+            base - Duration::from_secs(10)
+        ));
+        assert_eq!(history.len(), MAX_CALM_RESTARTS + 1);
+    }
 }

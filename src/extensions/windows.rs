@@ -105,12 +105,18 @@ pub fn wants_windows(dir: &Path) -> bool {
                 pending.push(path);
                 continue;
             }
-            if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
+                })
+            {
                 continue;
             }
             files += 1;
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            bytes += size;
+            bytes = bytes.saturating_add(size);
             if files > MAX_SCANNED_FILES || bytes > MAX_SCANNED_BYTES {
                 return false;
             }
@@ -160,7 +166,7 @@ pub fn equip(dir: &Path) -> io::Result<Equipped> {
     if !wants_windows(dir) {
         return Ok(Equipped::NotWanted);
     }
-    if dir.join(DIR).exists() {
+    if dir.join(DIR).symlink_metadata().is_ok() {
         return Ok(Equipped::NameTaken);
     }
     let Some(background) = manifest.get_mut("background") else {
@@ -192,8 +198,23 @@ pub fn equip(dir: &Path) -> io::Result<Equipped> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     // Whole or not at all: a manifest cut short would break the extension.
     let fresh = dir.join("manifest.json.velocity");
-    fs::write(&fresh, text)?;
-    fs::rename(&fresh, &manifest_path)?;
+    let written = (|| -> io::Result<()> {
+        use io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&fresh)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&fresh, &manifest_path)
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&fresh);
+        return Err(err);
+    }
     Ok(Equipped::Yes)
 }
 
@@ -234,7 +255,11 @@ fn is_plain_path(path: &str) -> bool {
     let path = path.strip_prefix('/').unwrap_or(path);
     !path.is_empty()
         && path.split('/').all(|part| {
-            !part.is_empty() && part != "." && part != ".." && !part.contains(['\\', ':', '\0'])
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.contains(['\\', ':', '\0'])
+                && !part.chars().any(char::is_control)
         })
 }
 
@@ -275,10 +300,29 @@ fn worker_script(original: &str, module: bool) -> String {
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> io::Result<()> {
+    use io::Write;
     if fs::read(path).is_ok_and(|old| old == content) {
         return Ok(());
     }
-    fs::write(path, content)
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".velocity.tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let written = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Where an address an extension asks a window for may go.
@@ -1324,5 +1368,43 @@ mod tests {
         assert!(!glob_matches("abc", "abcd"));
         assert!(glob_matches("abc", "abc"));
         assert!(!glob_matches("a*bc", "abc*"));
+    }
+
+    #[test]
+    fn mjs_workers_are_detected_and_control_chars_in_worker_paths_refused() {
+        let dir = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version": 3, "name": "x", "version": "1", "background": {"service_worker": "sw.mjs", "type": "module"}}"#,
+            ),
+            ("sw.mjs", "chrome.windows.create({});"),
+        ]);
+        assert!(wants_windows(dir.path()));
+        assert_eq!(equip(dir.path()).unwrap(), Equipped::Yes);
+        assert!(!dir.path().join("manifest.json.velocity").exists());
+        assert!(!dir
+            .path()
+            .join(format!("{SHIM_FILE}.velocity.tmp"))
+            .exists());
+        assert!(!is_plain_path("sw\n.js"));
+        assert!(!is_plain_path("dir/sw\t.js"));
+        assert!(is_plain_path("dir/sw.mjs"));
+    }
+
+    #[test]
+    fn uppercase_js_and_protocol_relative_targets_are_handled_safely() {
+        let dir = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version": 3, "name": "x", "version": "1", "background": {"service_worker": "BG.JS"}}"#,
+            ),
+            ("BG.JS", "chrome.windows.getAll({});"),
+        ]);
+        assert!(wants_windows(dir.path()));
+        assert_eq!(target_of("//evil.example/popup.html", ID), Target::Refused);
+        assert_eq!(
+            target_of("https://example.com/ok?a=1", ID),
+            Target::Site("https://example.com/ok?a=1".into())
+        );
     }
 }

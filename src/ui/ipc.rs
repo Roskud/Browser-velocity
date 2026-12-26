@@ -130,15 +130,15 @@ impl From<serde_json::Error> for CmdError {
 
 pub type CmdResult = Result<Value, CmdError>;
 
-/// Deserializes command arguments into a typed struct.
+/// Deserializes command arguments into a typed struct without cloning the JSON tree.
 pub fn args<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, CmdError> {
     // Commands without arguments may send `null`; treat it as `{}`.
-    let value = if value.is_null() {
-        json!({})
+    if value.is_null() {
+        T::deserialize(Value::Object(serde_json::Map::new()))
     } else {
-        value.clone()
-    };
-    serde_json::from_value(value).map_err(|err| CmdError::invalid(err.to_string()))
+        T::deserialize(value)
+    }
+    .map_err(|err| CmdError::invalid(err.to_string()))
 }
 
 /// The start of every script the host evaluates in a view to deliver a reply
@@ -347,5 +347,14 @@ mod tests {
             x: Option<u32>,
         }
         assert_eq!(args::<Empty>(&Value::Null).unwrap(), Empty::default());
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Large {
+            html: String,
+            items: Vec<u64>,
+        }
+        let payload = json!({"html": "x".repeat(4096), "items": [1, 2, 3]});
+        let parsed = args::<Large>(&payload).unwrap();
+        assert_eq!(parsed.html.len(), 4096);
+        assert_eq!(parsed.items, vec![1, 2, 3]);
     }
 }

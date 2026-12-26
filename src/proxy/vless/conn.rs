@@ -82,6 +82,19 @@ const CHUNK: usize = 16 * 1024;
 /// The longest TLS record: header, payload and the room encryption takes.
 const MAX_RECORD: usize = 5 + 16384 + 256;
 
+/// Resolves the HTTP `Host`/`:authority` value for inner VLESS transports,
+/// bracketing bare IPv6 fallback literals so `https://[::1]/...` stays valid.
+fn authority_or_host(explicit: Option<&str>, config: &VlessConfig) -> String {
+    let raw = explicit
+        .or_else(|| config.server_name())
+        .unwrap_or(&config.host);
+    if raw.contains(':') && !raw.starts_with('[') {
+        format!("[{raw}]")
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Opens a stream to `target` through the server of `config`.
 pub async fn connect(
     config: &VlessConfig,
@@ -102,8 +115,13 @@ pub async fn connect_with_fault(
     on_fault: Option<super::h2link::FaultHook>,
 ) -> Result<(BoxIo, Timings), ConnectError> {
     let started = Instant::now();
-    let request = codec::request(&config.id, config.flow, &target.host, target.port)
-        .map_err(|err| ConnectError::new(FailureKind::Protocol, Stage::Target, err.to_string()))?;
+    // Keep the VLESS request header (contains the user UUID) zeroized on any
+    // early connection, TLS, or transport failure before handing it off.
+    let mut request = zeroize::Zeroizing::new(
+        codec::request(&config.id, config.flow, &target.host, target.port).map_err(|err| {
+            ConnectError::new(FailureKind::Protocol, Stage::Target, err.to_string())
+        })?,
+    );
     let mut socket = connect_tcp(
         &config.host,
         config.port,
@@ -150,9 +168,8 @@ pub async fn connect_with_fault(
         authority,
     } = &config.transport
     {
-        let authority = authority
-            .clone()
-            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let authority = authority_or_host(authority.as_deref(), config);
+        let req = std::mem::take(&mut *request);
         let stream = match outer {
             Some(layer) => {
                 let secured = OuterIo::new(socket, layer, inbound);
@@ -163,7 +180,7 @@ pub async fn connect_with_fault(
                         "https",
                         &authority,
                         service_name,
-                        request,
+                        req,
                         on_fault,
                     ),
                     "gRPC",
@@ -178,7 +195,7 @@ pub async fn connect_with_fault(
                         "http",
                         &authority,
                         service_name,
-                        request,
+                        req,
                         on_fault,
                     ),
                     "gRPC",
@@ -201,9 +218,7 @@ pub async fn connect_with_fault(
         no_grpc_header,
     } = &config.transport
     {
-        let authority = host
-            .clone()
-            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let authority = authority_or_host(host.as_deref(), config);
         let Some(layer) = outer else {
             return Err(ConnectError::new(
                 FailureKind::Protocol,
@@ -211,17 +226,11 @@ pub async fn connect_with_fault(
                 "XHTTP needs TLS or REALITY, which this link does not have",
             ));
         };
+        let req = std::mem::take(&mut *request);
         let secured = OuterIo::new(socket, layer, inbound);
         let stream = finish_transport(
             options.handshake_timeout,
-            xhttp::connect_with_fault(
-                secured,
-                &authority,
-                path,
-                *no_grpc_header,
-                request,
-                on_fault,
-            ),
+            xhttp::connect_with_fault(secured, &authority, path, *no_grpc_header, req, on_fault),
             "XHTTP",
         )
         .await?;
@@ -241,15 +250,14 @@ pub async fn connect_with_fault(
         } else {
             ws::Mode::Raw
         };
-        let host = host
-            .clone()
-            .unwrap_or_else(|| config.server_name().unwrap_or(&config.host).to_string());
+        let host = authority_or_host(host.as_deref(), config);
+        let req = std::mem::take(&mut *request);
         let stream = match outer {
             Some(layer) => {
                 let secured = OuterIo::new(socket, layer, inbound);
                 finish_transport(
                     options.handshake_timeout,
-                    ws::connect(secured, &host, path, mode, request),
+                    ws::connect(secured, &host, path, mode, req),
                     "WebSocket",
                 )
                 .await?
@@ -257,7 +265,7 @@ pub async fn connect_with_fault(
             None => {
                 finish_transport(
                     options.handshake_timeout,
-                    ws::connect(socket, &host, path, mode, request),
+                    ws::connect(socket, &host, path, mode, req),
                     "WebSocket",
                 )
                 .await?
@@ -276,7 +284,8 @@ pub async fn connect_with_fault(
     let (read, write) = socket.into_split();
     let link = Arc::new(Link::new(outer, write, config.id));
     let vision = (config.flow == Flow::Vision).then_some(config.id);
-    tokio::spawn(carry(link, ours, read, inbound, request, vision));
+    let req = std::mem::take(&mut *request);
+    tokio::spawn(carry(link, ours, read, inbound, req, vision));
     Ok((
         Box::new(theirs),
         Timings {
@@ -695,8 +704,9 @@ pub(super) async fn uplink(
     };
     let mut chunk = vec![0u8; CHUNK];
     // The request does not travel alone if it can be helped: alone, its
-    // size tells what it is.
-    let mut out = request;
+    // size tells what it is. Wrap in `Zeroizing` so the VLESS UUID is wiped
+    // even if reading the first bytes fails or the task is cancelled.
+    let mut initial = zeroize::Zeroizing::new(request);
     let mut open = true;
     let first = match wait {
         Some(wait) => tokio::time::timeout(wait, app.read(&mut chunk)).await,
@@ -705,18 +715,18 @@ pub(super) async fn uplink(
     match first {
         Ok(Ok(0)) => open = false,
         Ok(Ok(read)) => {
-            frame(Some(&chunk[..read]), &mut out);
+            frame(Some(&chunk[..read]), &mut initial);
         }
         Ok(Err(err)) => return Err(err),
         Err(_) => {
-            frame(None, &mut out);
+            frame(None, &mut initial);
         }
     }
-    let sent = link.send(&out, Via::Outer).await;
-    // `out` carries the VLESS request header (including the user UUID).
-    zeroize::Zeroize::zeroize(&mut out);
+    let sent = link.send(&initial, Via::Outer).await;
+    drop(initial);
     sent?;
     if open {
+        let mut out = Vec::new();
         loop {
             let read = app.read(&mut chunk).await?;
             if read == 0 {
@@ -1560,5 +1570,31 @@ mod tests {
             assert!(client_hello.windows(2).any(|w| w == b"h2"));
             assert!(!client_hello.windows(8).any(|w| w == b"http/1.1"));
         }
+    }
+
+    #[test]
+    fn authority_or_host_brackets_bare_ipv6_fallback() {
+        let v6_cfg = VlessConfig {
+            id: ID,
+            host: "2001:db8::1".into(),
+            port: 443,
+            flow: Flow::Plain,
+            security: Security::None,
+            transport: Transport::Tcp,
+            name: String::new(),
+        };
+        assert_eq!(authority_or_host(None, &v6_cfg), "[2001:db8::1]");
+        assert_eq!(
+            authority_or_host(Some("cdn.example"), &v6_cfg),
+            "cdn.example"
+        );
+        assert_eq!(
+            authority_or_host(Some("2001:db8::2"), &v6_cfg),
+            "[2001:db8::2]"
+        );
+        assert_eq!(
+            authority_or_host(Some("[2001:db8::2]"), &v6_cfg),
+            "[2001:db8::2]"
+        );
     }
 }

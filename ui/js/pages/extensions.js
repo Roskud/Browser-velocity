@@ -538,11 +538,19 @@ function recommendedCard(item) {
   );
 }
 
+let progressText = null;
+
 function render() {
   // A control of a card that had the focus gets it back in the new cards.
   const focused = document.activeElement;
   const focusedCard = focused && focused.closest ? focused.closest(".ext-card[data-id]") : null;
-  const refocus = focusedCard && focused.dataset && focused.dataset.action ? { id: focusedCard.dataset.id, action: focused.dataset.action } : null;
+  const refocus = focusedCard
+    ? focused.dataset && focused.dataset.action
+      ? { id: focusedCard.dataset.id, selector: `[data-action="${CSS.escape(focused.dataset.action)}"]` }
+      : focused.matches && focused.matches('input[role="switch"]')
+        ? { id: focusedCard.dataset.id, selector: 'input[role="switch"]' }
+        : null
+    : null;
   const selection = focused instanceof HTMLTextAreaElement
     ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   const notices = [];
@@ -566,15 +574,16 @@ function render() {
   checkUpdates.hidden = !data.extensions.some((extension) => extension.source === "chrome_web_store");
   checkUpdates.disabled = checkingUpdates || !!busy;
   checkUpdates.classList.toggle("busy", checkingUpdates);
+  progressText = busy && !busy.id && !busy.inDialog ? h("span", { text: busy.text }) : null;
   mount(
     content,
     notices,
     importOutcome ? importReport(importOutcome) : null,
-    busy && !busy.id && !busy.inDialog
+    progressText
       ? h(
           "div.ext-progress",
           h("span.spinner"),
-          h("span", { text: busy.text }),
+          progressText,
           busy.stop
             ? h("button.btn.small", {
                 attrs: { "data-action": "import-stop" },
@@ -594,7 +603,7 @@ function render() {
     h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
   );
   if (refocus) {
-    const target = content.querySelector(`.ext-card[data-id="${CSS.escape(refocus.id)}"] [data-action="${CSS.escape(refocus.action)}"]`);
+    const target = content.querySelector(`.ext-card[data-id="${CSS.escape(refocus.id)}"] ${refocus.selector}`);
     if (target && !target.disabled) {
       target.focus({ preventScroll: true });
       if (selection && target instanceof HTMLTextAreaElement) target.setSelectionRange(...selection);
@@ -624,7 +633,22 @@ async function reload() {
 }
 
 function setBusy(value) {
+  const onlyText =
+    busy &&
+    value &&
+    !busy.id &&
+    !value.id &&
+    !busy.inDialog &&
+    !value.inDialog &&
+    !busy.stop &&
+    !value.stop &&
+    progressText &&
+    progressText.isConnected;
   busy = value;
+  if (onlyText) {
+    progressText.textContent = value.text;
+    return;
+  }
   render();
 }
 

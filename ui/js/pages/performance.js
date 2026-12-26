@@ -135,6 +135,7 @@ const processRows = new Map();
 const tabBody = h("tbody");
 const tabRows = new Map();
 const navBody = h("tbody");
+const navRows = new Map();
 const navTable = h(
   "table.table",
   h("thead", h("tr", h("th", { text: t("perf.col.site") }), h("th.num", { text: t("perf.col.load") }), h("th", { text: t("perf.col.result") }))),
@@ -350,16 +351,19 @@ function update(snapshot) {
 
   // Missing sections have not changed. An empty list clears visible history.
   if (timeline.navigations) {
-    mount(
+    const entries = timeline.navigations.map((nav, index) => ({ nav, index }));
+    syncRows(
       navBody,
-      timeline.navigations.map((nav) =>
-        h(
-          "tr",
-          h("td", { text: nav.host || "–" }),
-          h("td.num", { text: formatMs(nav.duration_ms) }),
-          h("td", { text: nav.success ? t("perf.ok") : t("perf.failed") })
-        )
-      )
+      navRows,
+      entries,
+      (entry) => entry.index,
+      () => cellsRow(["", "num", ""]),
+      (row, { nav }) => {
+        const [site, duration, result] = row.cells;
+        setText(site, nav.host || "–");
+        setText(duration, formatMs(nav.duration_ms));
+        setText(result, nav.success ? t("perf.ok") : t("perf.failed"));
+      }
     );
     navTable.hidden = timeline.navigations.length === 0;
     navNone.hidden = timeline.navigations.length > 0;

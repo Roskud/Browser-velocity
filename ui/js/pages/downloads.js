@@ -180,8 +180,8 @@ function itemRow(item) {
       item.state === "paused"
         ? h("button.icon-btn", { title: t("dl.resume"), attrs: { "aria-label": t("dl.resume"), "data-action": "pause-resume" }, onclick: () => act("downloads.resume", item.id) }, icon("play"))
         : null,
-      active ? h("button.icon-btn", { title: t("common.cancel"), attrs: { "aria-label": t("common.cancel") }, onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
-      done ? h("button.icon-btn", { title: t("dl.show"), attrs: { "aria-label": t("dl.show") }, onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
+      active ? h("button.icon-btn", { title: t("common.cancel"), attrs: { "aria-label": t("common.cancel"), "data-action": "cancel" }, onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
+      done ? h("button.icon-btn", { title: t("dl.show"), attrs: { "aria-label": t("dl.show"), "data-action": "show" }, onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
       // A failed or cancelled download from the web can be started again.
       !active && !done && /^https?:/i.test(item.url || "")
         ? h(
@@ -218,6 +218,12 @@ function shapeOf(item) {
   return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item), finalizing(item)].join("|");
 }
 
+function captureRowFocus() {
+  const active = document.activeElement;
+  const action = active && list.contains(active) ? active.dataset?.action : null;
+  return action ? { before: active, action, after: null } : { before: null, action: null, after: null };
+}
+
 function rowFor(item, focus) {
   const shape = shapeOf(item);
   const known = rows.get(item.id);
@@ -232,7 +238,9 @@ function rowFor(item, focus) {
   }
   const node = itemRow(item);
   if (focus.before && known?.node.contains(focus.before)) {
-    focus.after = node.querySelector('[data-action="pause-resume"]');
+    focus.after =
+      node.querySelector(`[data-action="${CSS.escape(focus.action)}"]`) ||
+      node.querySelector('[data-action="pause-resume"], [data-action="show"], [data-action="remove"]');
   }
   rows.set(item.id, {
     shape, node, item,
@@ -250,8 +258,7 @@ function render() {
       query ? emptySearch(t("dl.no_match"), search, applySearch) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
-    const active = document.activeElement;
-    const focus = { before: active?.matches('[data-action="pause-resume"]') ? active : null, after: null };
+    const focus = captureRowFocus();
     const nodes = items.map(item => rowFor(item, focus));
     // Compare node identities directly. Progress updates need no second
     // serialization of the entire list of paths and URLs.
@@ -346,7 +353,7 @@ on("downloads.progress", progress => {
   if (loading) inFlightBytes.set(progress.id, progress);
   const known = rows.get(progress.id);
   if (!patchBytes(known?.item, progress)) return;
-  const focus = { before: document.activeElement?.matches('[data-action="pause-resume"]') ? document.activeElement : null };
+  const focus = captureRowFocus();
   const node = rowFor(known.item, focus);
   if (known.node !== node) {
     known.node.replaceWith(node);

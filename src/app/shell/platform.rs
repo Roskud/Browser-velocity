@@ -85,13 +85,24 @@ fn show_now(path: &Path) -> io::Result<()> {
 /// [`EXTERNAL_OPEN_LIMIT`] at the latest: the process exits right after,
 /// and a shell still at work would end with it, the page never shown.
 pub fn open_external_url(url: &str) -> io::Result<()> {
-    if !url.starts_with("https://") {
+    let parsed = url::Url::parse(url).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only valid https URLs are opened externally",
+        )
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url.chars().any(char::is_control)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "only https URLs are opened externally",
+            "only https URLs without credentials are opened externally",
         ));
     }
-    let url = url.to_string();
+    let url: String = parsed.into();
     wait_for_shell(move || open_url_now(&url), EXTERNAL_OPEN_LIMIT)
 }
 
@@ -153,6 +164,7 @@ pub fn close_file_holders(files: &[std::path::PathBuf]) -> io::Result<Vec<String
         let mut count = 0u32;
         let mut reasons = 0u32;
         let mut list: Vec<RM_PROCESS_INFO> = Vec::new();
+        let mut listed_ok = false;
         for _ in 0..3 {
             list.resize(count.max(needed) as usize, RM_PROCESS_INFO::default());
             count = list.len() as u32;
@@ -168,11 +180,15 @@ pub fn close_file_holders(files: &[std::path::PathBuf]) -> io::Result<Vec<String
             };
             if listed == ERROR_SUCCESS {
                 list.truncate(count as usize);
+                listed_ok = true;
                 break;
             }
             if listed != ERROR_MORE_DATA {
                 return Err(fail("RmGetList", listed.0));
             }
+        }
+        if !listed_ok {
+            return Err(fail("RmGetList", ERROR_MORE_DATA.0));
         }
         let mut apps: Vec<String> = list
             .iter()
@@ -695,6 +711,12 @@ pub fn pick_folder(
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
         let start = start.to_path_buf();
+        struct PickerGuard(&'static std::sync::atomic::AtomicBool);
+        impl Drop for PickerGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         let spawned = std::thread::Builder::new()
             .name("velocity-folder-picker".into())
             .spawn(move || {
@@ -702,6 +724,7 @@ pub fn pick_folder(
                     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
                     COINIT_DISABLE_OLE1DDE,
                 };
+                let guard = PickerGuard(&FOLDER_PICKER_OPEN);
                 // SAFETY: COM is prepared for this thread and released by it.
                 let prepared = unsafe {
                     CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
@@ -712,7 +735,7 @@ pub fn pick_folder(
                     // SAFETY: pairs the successful CoInitializeEx above.
                     unsafe { CoUninitialize() };
                 }
-                FOLDER_PICKER_OPEN.store(false, Ordering::SeqCst);
+                drop(guard);
                 done(picked);
             });
         if let Err(err) = spawned {
@@ -1113,9 +1136,23 @@ mod tests {
             "http://example.com/",
             "file:///C:/Windows/notepad.exe",
             "ms-settings:",
+            "https://",
+            "https://user:pass@example.com/",
+            "https://user@example.com/",
+            "https://example.com/\r\nbad",
         ] {
             let refused = open_external_url(url).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{url}");
+        }
+    }
+
+    #[test]
+    fn os_description_matches_os_version() {
+        let (name, build) = os_version();
+        let desc = os_description();
+        assert!(desc.starts_with(&name));
+        if let Some(build) = build {
+            assert!(desc.contains(&format!("build {build}")));
         }
     }
 }

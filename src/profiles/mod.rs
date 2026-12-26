@@ -117,8 +117,10 @@ pub fn ensure_default(conn: &Connection) -> Result<Vec<Profile>> {
     if !existing.is_empty() {
         return Ok(existing);
     }
+    // Concurrent first-time startups may both observe an empty table before
+    // inserting; IGNORE keeps both idempotent instead of failing on UNIQUE.
     conn.execute(
-        "INSERT INTO profiles (id, name, color, created_at, last_used, position)
+        "INSERT OR IGNORE INTO profiles (id, name, color, created_at, last_used, position)
          VALUES (?1, '', ?2, ?3, 0, 0)",
         params![DEFAULT_PROFILE_ID, PROFILE_COLORS[0], now_ms()],
     )?;
@@ -303,8 +305,12 @@ pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
                 // row: on Windows this fails immediately if any process still
                 // holds a file open inside the profile, closing the TOCTOU
                 // window between `is_running()` and `remove_dir_all()`.
-                let trash =
-                    profiles_dir.join(format!(".deleting-{}-{}", profile.id, std::process::id()));
+                let trash = profiles_dir.join(format!(
+                    ".deleting-{}-{}-{}",
+                    profile.id,
+                    std::process::id(),
+                    random_suffix()
+                ));
                 match fs::rename(dir, &trash) {
                     Ok(()) => moved_to = Some(trash),
                     Err(err) if is_dir_busy(&err) => return Err(ProfileError::InUse),
@@ -596,5 +602,27 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".deleting-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn delete_succeeds_even_with_leftover_same_pid_deleting_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let work = create(&conn, "Work", PROFILE_COLORS[1]).unwrap();
+        let work_paths = paths.profile(&work.id).unwrap();
+        fs::create_dir_all(work_paths.dir()).unwrap();
+        fs::write(work_paths.db(), b"data").unwrap();
+        // Simulate a stale trash folder left by a previous interrupted delete.
+        let stale =
+            paths
+                .profiles_dir()
+                .join(format!(".deleting-{}-{}", work.id, std::process::id()));
+        fs::create_dir_all(&stale).unwrap();
+
+        delete(&conn, &paths, &work.id).unwrap();
+        assert!(!work_paths.dir().exists());
+        assert!(matches!(get(&conn, &work.id), Err(ProfileError::NotFound)));
     }
 }

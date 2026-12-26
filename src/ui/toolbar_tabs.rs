@@ -134,7 +134,7 @@ impl ToolbarTabs {
         }
         // If every tab changed (often a single open tab), the original
         // array already carries the order and is smaller than a patch.
-        if !partial && changes.len() == tabs.len() {
+        if !partial && changes.len() == tabs.len() && (!tabs.is_empty() || reordered) {
             snapshot["tabs"] = Value::Array(changes);
         } else {
             if reordered {
@@ -290,5 +290,39 @@ mod tests {
                 assert!(single < full && close < full);
             }
         }
+    }
+
+    #[test]
+    fn two_hundred_tab_deltas_handle_simultaneous_replace_and_empty_noop() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs: Vec<_> = (1..=200)
+            .map(|id| {
+                let mut tab = Tab::new(id, format!("https://s{id}.example/"));
+                tab.title = format!("Tab {id}");
+                tab.favicon = Some("shared-icon".into());
+                tab
+            })
+            .collect();
+        let full = update(&mut cache, &tabs);
+        assert_eq!(full["tabs"].as_array().unwrap().len(), 200);
+        assert_eq!(full["tab_icons"][0]["ids"].as_array().unwrap().len(), 200);
+
+        // Steady-state no-op sends neither icons nor full list.
+        assert_eq!(update(&mut cache, &tabs), json!({"tab_changes": []}));
+
+        // Close first tab and append a new one (same length, different membership).
+        tabs.remove(0);
+        tabs.push(Tab::new(201, "https://s201.example/"));
+        let replaced = update(&mut cache, &tabs);
+        assert_eq!(replaced["tab_order"].as_array().unwrap().len(), 200);
+        assert_eq!(replaced["tab_changes"].as_array().unwrap().len(), 1);
+        assert_eq!(replaced["tab_changes"][0]["id"], 201);
+        assert_eq!(cache.rows.as_ref().unwrap().len(), 200);
+        assert!(!cache.rows.as_ref().unwrap().contains_key(&1));
+
+        // Transition to empty sends `tabs: []`; subsequent empty stays a no-op patch.
+        tabs.clear();
+        assert_eq!(update(&mut cache, &tabs), json!({"tabs": []}));
+        assert_eq!(update(&mut cache, &tabs), json!({"tab_changes": []}));
     }
 }

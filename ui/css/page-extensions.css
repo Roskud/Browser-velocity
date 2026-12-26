@@ -350,6 +350,8 @@
 }
 .ext-update > span {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ext-update .icon {
   color: var(--accent-text);

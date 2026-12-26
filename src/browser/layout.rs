@@ -57,14 +57,23 @@ pub struct WindowLayout {
     pub fullscreen: bool,
 }
 
+fn finite_or_zero(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
 impl WindowLayout {
     fn effective_chrome_height(&self) -> f64 {
         if self.fullscreen {
             0.0
         } else {
-            self.chrome_height
+            let max_h = finite_or_zero(self.height).max(0.0);
+            finite_or_zero(self.chrome_height)
                 .clamp(0.0, CHROME_MAX_HEIGHT)
-                .min(self.height.max(0.0))
+                .min(max_h)
         }
     }
 
@@ -73,7 +82,7 @@ impl WindowLayout {
         Rect::new(
             0.0,
             0.0,
-            self.width.max(0.0),
+            finite_or_zero(self.width).max(0.0),
             self.effective_chrome_height(),
         )
     }
@@ -81,7 +90,8 @@ impl WindowLayout {
     /// Bounds of the active tab's WebView.
     pub fn content(&self) -> Rect {
         let top = self.effective_chrome_height();
-        Rect::new(0.0, top, self.width.max(0.0), (self.height - top).max(0.0))
+        let height = (finite_or_zero(self.height).max(0.0) - top).max(0.0);
+        Rect::new(0.0, top, finite_or_zero(self.width).max(0.0), height)
     }
 }
 
@@ -138,6 +148,15 @@ pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
     room_below(window_height, anchor, align).max(room_above(anchor, align))
 }
 
+fn sanitize_rect(rect: Rect) -> Rect {
+    Rect::new(
+        finite_or_zero(rect.x),
+        finite_or_zero(rect.y),
+        finite_or_zero(rect.width).max(0.0),
+        finite_or_zero(rect.height).max(0.0),
+    )
+}
+
 /// Computes where a popup of `size` goes for an anchor rectangle, keeping it
 /// inside the window with a small margin: below the anchor when it fits
 /// there, else above it when it fits there, else on the side with more room,
@@ -145,7 +164,15 @@ pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
 pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: PopupAlign) -> Rect {
     const MARGIN: f64 = POPUP_MARGIN;
     const GAP: f64 = POPUP_GAP;
-    let (window_width, window_height) = (window.0.max(0.0), window.1.max(0.0));
+    let anchor = sanitize_rect(anchor);
+    let (window_width, window_height) = (
+        finite_or_zero(window.0).max(0.0),
+        finite_or_zero(window.1).max(0.0),
+    );
+    let size = (
+        finite_or_zero(size.0).max(0.0),
+        finite_or_zero(size.1).max(0.0),
+    );
     let width = size.0.clamp(1.0, (window_width - 2.0 * MARGIN).max(1.0));
     let mut x = match align {
         PopupAlign::Start | PopupAlign::Cover => anchor.x,
@@ -389,5 +416,45 @@ mod tests {
         let rect = popup_rect((0.0, 0.0), Rect::default(), (0.0, 0.0), PopupAlign::Center);
         assert!(rect.is_finite());
         assert!(rect.width >= 1.0 && rect.height >= 1.0);
+        // Non-finite values (NaN / Inf) must never leak into layout rects.
+        let layout = WindowLayout {
+            width: f64::NAN,
+            height: f64::INFINITY,
+            chrome_height: f64::NAN,
+            fullscreen: false,
+        };
+        assert!(layout.chrome().is_finite());
+        assert!(layout.content().is_finite());
+        let nan_rect = popup_rect(
+            (f64::NAN, f64::INFINITY),
+            Rect::new(f64::NAN, f64::NEG_INFINITY, f64::NAN, f64::INFINITY),
+            (f64::NAN, f64::INFINITY),
+            PopupAlign::Center,
+        );
+        assert!(nan_rect.is_finite());
+        assert!(nan_rect.width >= 1.0 && nan_rect.height >= 1.0);
+    }
+
+    #[test]
+    fn popup_clamping_handles_high_dpi_and_negative_or_offscreen_anchors() {
+        // Off-screen negative anchor (e.g., dragged/clipped edge) stays inside margin.
+        let left = popup_rect(
+            (1280.0, 720.0),
+            Rect::new(-50.0, 44.0, 20.0, 24.0),
+            (260.0, 180.0),
+            PopupAlign::Start,
+        );
+        assert_eq!(left.x, POPUP_MARGIN);
+        assert!(left.right() <= 1280.0 - POPUP_MARGIN);
+        // High-DPI logical window with center alignment stays centered and inside bounds.
+        let centered = popup_rect(
+            (1920.0 / 1.5, 1080.0 / 1.5),
+            Rect::new(600.0, 44.0, 80.0, 32.0),
+            (320.0, 240.0),
+            PopupAlign::Center,
+        );
+        assert!(centered.is_finite());
+        assert!(centered.x >= POPUP_MARGIN && centered.right() <= 1280.0 - POPUP_MARGIN);
+        assert!(centered.bottom() <= 720.0 - POPUP_MARGIN);
     }
 }

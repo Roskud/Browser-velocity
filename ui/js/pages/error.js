@@ -7,6 +7,7 @@ import { call, send } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { initPage, openUrl } from "../lib/page.js";
+import { routeText } from "../lib/route.js";
 
 await initPage("page.error");
 const app = document.getElementById("app");
@@ -77,19 +78,6 @@ if (info.http_fallback) {
 }
 if (proxyRelated) {
   actions.push(h("button.btn", { onclick: (event) => openUrl("velocity://proxy", event) }, icon("proxy"), t("neterror.open_proxy")));
-}
-
-/** The route in words: the host sends codes and the proxy's name. */
-function routeText(route) {
-  if (!route || typeof route.kind !== "string") return "";
-  const name = typeof route.name === "string" ? route.name : "";
-  if (route.kind === "proxy") {
-    const key = `route.proxy.${route.why}`;
-    return route.why && has(key) ? t(key, { name }) : name;
-  }
-  const qualified = `route.${route.kind}.${route.why}`;
-  if (route.why && has(qualified)) return t(qualified);
-  return has(`route.${route.kind}`) ? t(`route.${route.kind}`) : "";
 }
 
 // The gateway's own words for these repeat the headline; the route only

@@ -899,4 +899,38 @@ mod tests {
         // Generous bound: this is hundreds of nanoseconds per request.
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
+
+    #[test]
+    fn third_party_option_and_mixed_case_trailing_dot_hosts_behave_consistently() {
+        let mut filter = FilterSet::default();
+        let stats = filter.add_list(
+            "||Tracker.Example.^$third-party\n\
+             ||Other.Example.^$3p\n\
+             ||Unsupported.Example.^$script\n\
+             @@||Sub.Tracker.Example.^\n",
+        );
+        assert_eq!(stats.blocked, 2);
+        assert_eq!(stats.allowed, 1);
+        assert_eq!(stats.network, 1);
+        assert!(filter.should_block("TRACKER.EXAMPLE.", "PAGE.EXAMPLE.", SUB));
+        assert!(filter.should_block("cdn.other.example", "page.example", SUB));
+        assert!(!filter.should_block("tracker.example", "www.tracker.example.", SUB));
+        assert!(!filter.should_block("sub.tracker.example", "page.example", SUB));
+        assert!(!filter.should_block("cdn.sub.tracker.example", "page.example", SUB));
+        assert!(!filter.should_block("tracker.example", "page.example", RequestKind::MainFrame));
+    }
+
+    #[test]
+    fn ip_and_local_names_are_never_added_as_domain_rules() {
+        let mut filter = FilterSet::default();
+        let stats = filter.add_list(
+            "0.0.0.0 localhost localhost.localdomain broadcasthost local\n\
+             127.0.0.1 10.0.0.1 2001:db8::1\n\
+             ::1 good.example\n",
+        );
+        assert_eq!(stats.blocked, 1);
+        assert!(filter.should_block("good.example", "page.example", SUB));
+        assert!(!filter.should_block("localhost", "page.example", SUB));
+        assert!(!filter.should_block("10.0.0.1", "page.example", SUB));
+    }
 }

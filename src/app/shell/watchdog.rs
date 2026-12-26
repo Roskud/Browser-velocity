@@ -70,7 +70,7 @@ pub fn history() -> Vec<(&'static str, u64)> {
                     (
                         *name,
                         origin
-                            .map(|o| at.duration_since(o).as_millis() as u64)
+                            .map(|o| at.saturating_duration_since(o).as_millis() as u64)
                             .unwrap_or(0),
                     )
                 })
@@ -284,7 +284,7 @@ pub fn view_event_label(event: &crate::webview::events::ViewEvent) -> &'static s
 
 /// What the UI thread is busy with, using a static label (zero allocation).
 pub fn note_static(what: &'static str) {
-    let what = bounded_label_static(what);
+    let what = bounded_label(what);
     if let Ok(mut note) = noted().lock() {
         note.set_static(what);
     }
@@ -304,20 +304,11 @@ fn record_tally(what: &str) {
     TALLY.with(|cell| {
         let mut tally = cell.borrow_mut();
         if let Some(count) = tally.counts.get_mut(what) {
-            *count += 1;
+            *count = count.saturating_add(1);
         } else if tally.counts.len() < 256 {
             tally.counts.insert(what.to_owned(), 1);
         }
     });
-}
-
-fn bounded_label_static(what: &'static str) -> &'static str {
-    if what.len() <= 64 {
-        return what;
-    }
-    what.char_indices()
-        .nth(64)
-        .map_or(what, |(i, _)| &what[..i])
 }
 
 // Most labels are short static strings. Borrow the same key for the
@@ -643,5 +634,30 @@ mod tests {
         // Calling wake when already unparked is a safe no-op.
         wake_stall_watcher();
         assert!(!*lock.lock().unwrap());
+    }
+
+    #[test]
+    fn note_slot_reuses_owned_buffer_and_stall_watch_handles_backwards_clock() {
+        let mut slot = NoteSlot::Static("init");
+        slot.set_str("alpha");
+        let ptr = match &slot {
+            NoteSlot::Owned(s) => s.as_ptr(),
+            NoteSlot::Static(_) => panic!("expected owned"),
+        };
+        slot.set_str("beta");
+        match &slot {
+            NoteSlot::Owned(s) => {
+                assert_eq!(s.as_str(), "beta");
+                assert_eq!(s.as_ptr(), ptr);
+            }
+            NoteSlot::Static(_) => panic!("expected owned"),
+        }
+        slot.set_static("static-note");
+        assert_eq!(slot.as_str(), "static-note");
+
+        let mut watch = StallWatch::new(2000);
+        // Backwards clock (`now < busy_since`) saturates to 0 and never reports Stuck.
+        assert_eq!(watch.look(5000, 1000, None), None);
+        assert_eq!(watch.look(0, 6000, None), None);
     }
 }

@@ -24,6 +24,16 @@
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
+@media (max-width: 600px) {
+  .mark {
+    grid-template-columns: 1fr auto;
+    gap: 6px 10px;
+  }
+  .mark .bar {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+}
 /* Six counters: two even rows of three (two columns when narrow). */
 .tiles.counters {
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -65,6 +75,11 @@
 }
 .perf-gpu {
   table-layout: fixed;
+}
+.perf-gpu td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .perf-gpu .gpu-badges {
   color: var(--text-2);

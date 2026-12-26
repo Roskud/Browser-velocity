@@ -205,4 +205,40 @@ mod tests {
             eprintln!("{n} tabs: list {plain} ({icons} with icons), menu {menu_bytes}, search {search_bytes}");
         }
     }
+
+    #[test]
+    fn two_hundred_tab_menu_and_search_bound_overflow_and_hide_icons() {
+        let mut strip = sample(200);
+        strip.get_mut(1).unwrap().context = "proxy:35".into();
+        strip.get_mut(1).unwrap().favicon = Some("data:image/png;base64,AAAA".into());
+        for id in 180..=200 {
+            strip.close(id, 900);
+        }
+        let data = menu(
+            &strip,
+            1,
+            (1..=40).map(|i| (i, "Win")),
+            (1..=50).map(|i| (i, "Proxy")),
+        );
+        assert_eq!(data["windows"].as_array().unwrap().len(), 5);
+        assert_eq!(data["windows_more"], 35);
+        assert_eq!(data["proxies"].as_array().unwrap().len(), 12);
+        assert_eq!(data["proxies_more"], 38);
+        assert!(data["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["checked"] == false));
+        assert!(data.get("favicon").is_none());
+
+        let found = search(&strip, false);
+        assert_eq!(found["tabs"].as_array().unwrap().len(), 179);
+        assert_eq!(found["closed"].as_array().unwrap().len(), 10);
+        assert!(found["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("favicon").is_none()));
+        assert_eq!(search(&strip, true)["closed"], json!([]));
+    }
 }

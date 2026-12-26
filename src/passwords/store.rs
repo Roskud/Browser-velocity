@@ -37,11 +37,13 @@ pub fn list(conn: &Connection) -> Result<Vec<SavedPassword>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// A saved password row `(site, username, protected_blob)` returned in
+/// display order by [`list_with_secrets`].
+pub(crate) type StoredSecretRow = (String, String, Zeroizing<Vec<u8>>);
+
 /// Every saved password along with its protected vault blob, in display order,
 /// read in one SQL query for consistent-snapshot exports.
-pub(crate) fn list_with_secrets(
-    conn: &Connection,
-) -> Result<Vec<(String, String, Zeroizing<Vec<u8>>)>> {
+pub(crate) fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT site, username, secret FROM saved_passwords
          ORDER BY site, username COLLATE NOCASE, id",

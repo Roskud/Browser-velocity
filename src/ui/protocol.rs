@@ -132,14 +132,11 @@ pub fn serve(
     // able to frame a privileged page (clickjacking, and on some platforms
     // messages from frames are attributed to the top document).
     if is_document
-        && fetch_dest
-            .map(|dest| {
-                matches!(
-                    dest,
-                    "iframe" | "frame" | "embed" | "object" | "fencedframe"
-                )
-            })
-            .unwrap_or(false)
+        && fetch_dest.is_some_and(|dest| {
+            ["iframe", "frame", "embed", "object", "fencedframe"]
+                .iter()
+                .any(|blocked| dest.eq_ignore_ascii_case(blocked))
+        })
     {
         return error(403);
     }
@@ -313,7 +310,14 @@ mod tests {
 
     #[test]
     fn documents_cannot_be_framed_or_posted_to() {
-        for dest in ["iframe", "frame", "embed", "object"] {
+        for dest in [
+            "iframe",
+            "IFRAME",
+            "frame",
+            "embed",
+            "object",
+            "fencedframe",
+        ] {
             let r = serve(
                 Bundle::Internal,
                 "velocity-internal://localhost/pages/settings.html",

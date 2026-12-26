@@ -30,6 +30,24 @@ pub fn labels(language: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Copies UTF-16 code units from `text` into a NUL-terminated fixed buffer
+/// without splitting surrogate pairs across the end boundary.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_tooltip_utf16(dst: &mut [u16; 128], text: &str) {
+    let max_units = dst.len() - 1;
+    let mut pos = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if pos + encoded.len() > max_units {
+            break;
+        }
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    dst[pos] = 0;
+}
+
 #[cfg(windows)]
 pub use imp::Tray;
 
@@ -209,14 +227,7 @@ mod imp {
             hIcon: state.icon,
             ..Default::default()
         };
-        // At most 127 characters and the terminating zero.
-        for (slot, unit) in data
-            .szTip
-            .iter_mut()
-            .zip(state.tooltip.encode_utf16().take(127))
-        {
-            *slot = unit;
-        }
+        super::copy_tooltip_utf16(&mut data.szTip, &state.tooltip);
         data
     }
 
@@ -333,7 +344,7 @@ impl Tray {
 
 #[cfg(test)]
 mod tests {
-    use super::labels;
+    use super::{copy_tooltip_utf16, labels};
 
     #[test]
     fn the_menu_speaks_the_browser_language() {
@@ -342,5 +353,20 @@ mod tests {
         assert_eq!(labels("en"), ("Open Velocity", "Exit"));
         // Anything else is English, as the browser's own pages are.
         assert_eq!(labels("de"), labels("en"));
+    }
+
+    #[test]
+    fn tooltip_copy_never_splits_utf16_surrogate_pairs() {
+        let mut buf = [1u16; 128];
+        // 126 ASCII units + 1 emoji (2 UTF-16 units) would exceed 127; emoji must be omitted.
+        let text = format!("{}😀", "a".repeat(126));
+        copy_tooltip_utf16(&mut buf, &text);
+        assert_eq!(&buf[..126], &[b'a' as u16; 126]);
+        assert_eq!(buf[126], 0);
+        // 125 ASCII units + 1 emoji fits exactly in 127 units + NUL.
+        let exact = format!("{}😀", "b".repeat(125));
+        copy_tooltip_utf16(&mut buf, &exact);
+        assert_eq!(buf[127], 0);
+        assert_eq!(String::from_utf16(&buf[..127]).unwrap(), exact);
     }
 }

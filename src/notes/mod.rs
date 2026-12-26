@@ -39,15 +39,15 @@ pub fn add(
     let title: String = title.chars().take(500).collect();
     conn.execute_batch("SAVEPOINT note_add")?;
     let outcome = (|| -> Result<i64> {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO notes (text, url, title, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![text, url, title, now_ms],
-        )?;
+        )?
+        .execute(params![text, url, title, now_ms])?;
         let id = conn.last_insert_rowid();
-        conn.execute(
+        conn.prepare_cached(
             "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1)",
-            [MAX_NOTES],
-        )?;
+        )?
+        .execute([MAX_NOTES])?;
         Ok(id)
     })();
     match outcome {
@@ -84,7 +84,10 @@ pub fn list(conn: &Connection) -> Result<Vec<Note>> {
 
 /// Removes a note; whether there was one.
 pub fn delete(conn: &Connection, id: i64) -> Result<bool> {
-    Ok(conn.execute("DELETE FROM notes WHERE id = ?1", [id])? > 0)
+    Ok(conn
+        .prepare_cached("DELETE FROM notes WHERE id = ?1")?
+        .execute([id])?
+        > 0)
 }
 
 #[cfg(test)]
@@ -156,5 +159,23 @@ mod tests {
             .unwrap();
         assert_eq!(count, MAX_NOTES);
         assert!(list(&conn).unwrap().iter().all(|n| n.text != "hello"));
+    }
+
+    #[test]
+    fn add_caps_url_and_title_on_multibyte_boundaries_and_orders_same_ms() {
+        let conn = db();
+        let long_url = format!("https://example.org/{}", "я".repeat(4200));
+        let long_title = "Ж".repeat(600);
+        let first = add(&conn, "one", &long_url, &long_title, 100)
+            .unwrap()
+            .unwrap();
+        let second = add(&conn, "two", "https://example.org/", "Two", 100)
+            .unwrap()
+            .unwrap();
+        let notes = list(&conn).unwrap();
+        assert_eq!(notes[0].id, second);
+        assert_eq!(notes[1].id, first);
+        assert_eq!(notes[1].url.chars().count(), 4096);
+        assert_eq!(notes[1].title.chars().count(), 500);
     }
 }

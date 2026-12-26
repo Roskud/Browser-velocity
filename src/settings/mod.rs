@@ -607,6 +607,9 @@ impl Settings {
             }
         }
 
+        if parsed.is_empty() {
+            return Ok(Settings::default());
+        }
         // The common case: every stored value is still valid together,
         // exactly as it was when `save_all` last wrote it. Applying all of
         // them at once and validating the whole struct a single time gets
@@ -689,11 +692,19 @@ impl Settings {
 
     /// Persists every key atomically inside a savepoint.
     pub fn save_all(&self, conn: &Connection) -> Result<(), SettingsError> {
+        let map = self.to_map();
         conn.execute_batch("SAVEPOINT settings_save_all")
             .map_err(storage::Error::from)?;
         let outcome = (|| -> Result<(), SettingsError> {
-            for key in Settings::keys() {
-                self.save_key(conn, &key)?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .map_err(storage::Error::from)?;
+            for (key, value) in &map {
+                stmt.execute(params![key, value.to_string()])
+                    .map_err(storage::Error::from)?;
             }
             Ok(())
         })();
@@ -872,9 +883,10 @@ pub fn is_drive_path(path: &str) -> bool {
 }
 
 fn is_http_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-        .unwrap_or(false)
+    value.len() <= 2048
+        && url::Url::parse(value)
+            .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+            .unwrap_or(false)
 }
 
 fn is_allowed_page_url(value: &str) -> bool {
@@ -1315,5 +1327,39 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn validates_widget_duplicates_url_lengths_and_partial_recovery() {
+        let s = Settings::default();
+        assert!(s
+            .with("newtab_widgets", json!(["weather", "weather"]))
+            .is_err());
+        assert!(s.with("newtab_widgets", json!(["unknown"])).is_err());
+        assert!(s.with("newtab_widgets", json!(["weather", "note"])).is_ok());
+
+        let long_url = format!("https://example.org/{}?q=%s", "a".repeat(2050));
+        assert!(s.with("custom_search_url", json!(long_url)).is_err());
+
+        let too_many_langs: Vec<String> = (0..101).map(|_| "en".to_string()).collect();
+        assert!(s.with("translate_never", json!(too_many_langs)).is_err());
+
+        // Valid coupled proxy settings must survive alongside an unrelated bad key.
+        let conn = conn();
+        let saved = Settings {
+            proxy_mode: ProxyMode::Pac,
+            proxy_pac_url: "https://example.org/proxy.pac".into(),
+            ..Settings::default()
+        };
+        saved.save_all(&conn).unwrap();
+        conn.execute(
+            "UPDATE settings SET value = '\"neon\"' WHERE key = 'theme'",
+            [],
+        )
+        .unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        assert_eq!(loaded.theme, Theme::System);
+        assert_eq!(loaded.proxy_mode, ProxyMode::Pac);
+        assert_eq!(loaded.proxy_pac_url, "https://example.org/proxy.pac");
     }
 }

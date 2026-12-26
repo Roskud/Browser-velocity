@@ -271,8 +271,17 @@ fn parse_authority(authority: &str) -> Option<Target> {
         let (host, tail) = rest.split_once(']')?;
         (host, tail.strip_prefix(':')?)
     } else {
-        authority.rsplit_once(':')?
+        let (host, port) = authority.rsplit_once(':')?;
+        // Unbracketed IPv6 literals are ambiguous in CONNECT authorities
+        // (e.g. `2001:db8::1` would misparse `:1` as port 1).
+        if host.contains(':') {
+            return None;
+        }
+        (host, port)
     };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
     let host = normalize_destination(host);
     let valid = !host.is_empty()
@@ -2613,5 +2622,18 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
         );
         assert!(closing_response_head(b"garbage\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn parse_authority_rejects_unbracketed_ipv6_and_signed_ports() {
+        assert_eq!(parse_authority("[::1]:443"), Some(Target::new("::1", 443)));
+        assert_eq!(
+            parse_authority("example.com:8443"),
+            Some(Target::new("example.com", 8443))
+        );
+        assert_eq!(parse_authority("2001:db8::1"), None);
+        assert_eq!(parse_authority("2001:db8::1:443"), None);
+        assert_eq!(parse_authority("example.com:+443"), None);
+        assert_eq!(parse_authority("example.com:0"), None);
     }
 }

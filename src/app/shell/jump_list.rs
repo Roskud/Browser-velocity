@@ -261,5 +261,9 @@ mod tests {
         );
         assert_eq!(line, "--profile=\"a b\" --private");
         assert_eq!(quote("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote(""), "\"\"");
+        assert_eq!(quote(r"C:\Data\"), r"C:\Data\");
+        assert_eq!(quote(r"a b\\"), r#""a b\\\\""#);
+        assert_eq!(labels("uk"), ("Нове вікно", "Нове приватне вікно"));
     }
 }

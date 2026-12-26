@@ -127,21 +127,26 @@ impl ChunkedDecoder {
             let data = body.get(self.pos..)?;
             let line_end = data.windows(2).position(|w| w == b"\r\n")?;
             let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
-            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+            let size_part = size_text.split(';').next()?.trim();
+            if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let size = usize::from_str_radix(size_part, 16).ok()?;
             if size == 0 {
                 return Some(std::mem::take(&mut self.out));
             }
-            if size > limit || self.out.len() + size > limit {
+            if size > limit || self.out.len() > limit - size {
                 return None;
             }
             // The chunk and the line end after it.
             let rest = &data[line_end + 2..];
             let chunk = rest.get(..size)?;
-            if rest.get(size..size + 2)? != b"\r\n" {
+            let end = size.checked_add(2)?;
+            if rest.get(size..end)? != b"\r\n" {
                 return None;
             }
             self.out.extend_from_slice(chunk);
-            self.pos += line_end + 2 + size + 2;
+            self.pos += line_end + 2 + end;
         }
     }
 }
@@ -1144,6 +1149,11 @@ mod tests {
         assert_eq!(
             parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n"),
             None
+        );
+        assert_eq!(decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n", 1024), None);
+        assert_eq!(
+            decode_chunked(b"5;ext=1\r\nhello\r\n0\r\n\r\n", 1024),
+            Some(b"hello".to_vec())
         );
     }
 }

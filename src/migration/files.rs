@@ -117,7 +117,7 @@ fn appearance(source: &Path) -> Vec<Option<(u64, Option<SystemTime>)>> {
                 None => source.to_path_buf(),
                 Some(suffix) => with_suffix(source, suffix),
             };
-            fs::metadata(path)
+            fs::symlink_metadata(path)
                 .ok()
                 .map(|meta| (meta.len(), meta.modified().ok()))
         })
@@ -175,11 +175,9 @@ impl Snapshot {
         // overwritten (the rollback journal).
         for suffix in ["-wal", "-journal"] {
             let beside = with_suffix(source, suffix);
-            if !beside.is_file() {
-                continue;
-            }
             match copy_limited(&beside, &with_suffix(&copy, suffix), MAX_LOG_BYTES) {
                 Ok(()) => {}
+                Err(SnapshotError::Unreadable(io::ErrorKind::NotFound)) => {}
                 Err(SnapshotError::TooLarge) => return Err(SnapshotError::TooLarge),
                 // Without it the copy is the database as its file was:
                 // possibly older, possibly inconsistent - which reading it
@@ -256,7 +254,11 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
     // credentials, for a file this import never asked to leave the disk.
     stays_on_this_computer(from).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
     let mut source = File::open(from)?;
-    if source.metadata()?.len() > limit {
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput));
+    }
+    if meta.len() > limit {
         return Err(SnapshotError::TooLarge);
     }
     let mut target = File::create(to).map_err(SnapshotError::of_copy)?;
@@ -284,12 +286,16 @@ pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, SnapshotE
     // See `copy_limited`: the same check, for the same reason.
     stays_on_this_computer(path).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
     let mut source = File::open(path)?;
-    if source.metadata()?.len() > limit {
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput));
+    }
+    if meta.len() > limit {
         return Err(SnapshotError::TooLarge);
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut source)
-        .take(limit + 1)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(SnapshotError::TooLarge);
@@ -438,5 +444,24 @@ mod tests {
         ));
         copy_limited(&file, &copy, 4096).unwrap();
         assert_eq!(fs::read(&copy).unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn read_limited_and_copy_limited_refuse_directories_and_saturate_max_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).unwrap();
+        let copy = dir.path().join("copy");
+        assert!(matches!(
+            read_limited(&sub, 1024),
+            Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput))
+        ));
+        assert!(matches!(
+            copy_limited(&sub, &copy, 1024),
+            Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput))
+        ));
+        let plain = dir.path().join("ok.txt");
+        fs::write(&plain, b"hi").unwrap();
+        assert_eq!(read_limited(&plain, u64::MAX).unwrap(), b"hi");
     }
 }

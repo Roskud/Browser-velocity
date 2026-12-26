@@ -285,13 +285,13 @@ impl Core {
             }
             active += 1;
             if download.total > 0 {
-                received += download.received;
-                total += download.total;
+                received = received.saturating_add(download.received.max(0));
+                total = total.saturating_add(download.total);
             }
         }
         json!({
             "active": active,
-            "progress": if total > 0 { Some(received as f64 / total as f64) } else { None },
+            "progress": if total > 0 { Some((received as f64 / total as f64).clamp(0.0, 1.0)) } else { None },
         })
     }
 
@@ -405,5 +405,43 @@ mod tests {
                 .and_then(|(_, v)| v.get("example.org")),
             Some(&80)
         );
+    }
+
+    #[test]
+    fn load_startup_services_skips_invalid_site_prefs_and_loads_filter() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, '||ads.example^')",
+            [crate::privacy::CUSTOM_RULES_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('good.example', ?1, '125')",
+            [crate::browser::volume::SITE_VOLUME_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('bad.example', ?1, 'not-a-number')",
+            [crate::browser::volume::SITE_VOLUME_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('badzoom.example', ?1, '-1.0')",
+            [crate::browser::SITE_ZOOM_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('off.example', ?1, 'off')",
+            [crate::privacy::SITE_PROTECTION_KEY],
+        )
+        .unwrap();
+        let loaded = load_startup_services(&conn);
+        let (rules, sites_off, _) = loaded.filter.unwrap();
+        assert_eq!(rules, "||ads.example^");
+        assert_eq!(sites_off, vec!["off.example"]);
+        let (zoom, volume) = loaded.site_prefs.unwrap();
+        assert!(zoom.is_empty());
+        assert_eq!(volume.get("good.example"), Some(&125));
+        assert!(!volume.contains_key("bad.example"));
     }
 }

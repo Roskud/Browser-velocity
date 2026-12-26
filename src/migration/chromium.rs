@@ -33,6 +33,7 @@ const MAX_CUSTOM_ROOTS: usize = 16;
 /// one beside it).
 pub(crate) fn read_bookmarks(file: &Path, language: Language) -> Result<BookmarkSet, ImportError> {
     let account_file = file.with_file_name(ACCOUNT_FILE);
+    let mut own_not_found = false;
     let own = match files::read_limited(file, MAX_BOOKMARKS_BYTES) {
         // A profile can have the account's bookmarks and none of its own
         // usable - whether the file is missing, or present but too
@@ -40,14 +41,22 @@ pub(crate) fn read_bookmarks(file: &Path, language: Language) -> Result<Bookmark
         // ways); either way the account's file, if any, is still tried
         // below before giving up.
         Ok(bytes) => roots_of(&bytes),
-        Err(SnapshotError::Unreadable(io::ErrorKind::NotFound)) if account_file.is_file() => None,
+        Err(SnapshotError::Unreadable(io::ErrorKind::NotFound)) => {
+            own_not_found = true;
+            None
+        }
         Err(err) => return Err(err.for_part(Part::Bookmarks)),
     };
-    // The account's file is an addition: if it cannot be read, the
-    // profile's own bookmarks are still imported.
-    let account = files::read_limited(&account_file, MAX_BOOKMARKS_BYTES)
-        .ok()
-        .and_then(|bytes| roots_of(&bytes));
+    // The account's file is an addition: read directly via `read_limited` so
+    // `stays_on_this_computer` runs before any symlink/metadata probe.
+    let account_bytes = files::read_limited(&account_file, MAX_BOOKMARKS_BYTES).ok();
+    if own_not_found && account_bytes.is_none() {
+        return Err(ImportError::Unreadable(
+            Part::Bookmarks,
+            io::ErrorKind::NotFound,
+        ));
+    }
+    let account = account_bytes.and_then(|bytes| roots_of(&bytes));
     if own.is_none() && account.is_none() {
         return Err(ImportError::Malformed(Part::Bookmarks));
     }
@@ -213,4 +222,53 @@ pub(crate) fn read_history(conn: &Connection) -> Result<HistorySet, Unusable> {
         });
     }
     Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn read_bookmarks_falls_back_to_account_file_and_reports_not_found_when_both_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bookmarks = dir.path().join("Bookmarks");
+        let account = dir.path().join(ACCOUNT_FILE);
+
+        assert!(matches!(
+            read_bookmarks(&bookmarks, Language::English),
+            Err(ImportError::Unreadable(
+                Part::Bookmarks,
+                io::ErrorKind::NotFound
+            ))
+        ));
+
+        fs::write(
+            &account,
+            br#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"Acct","url":"https://acct.example/"}]}}}"#,
+        )
+        .unwrap();
+        let from_missing = read_bookmarks(&bookmarks, Language::English).unwrap();
+        assert_eq!(from_missing.bar.len(), 1);
+
+        // Corrupt primary Bookmarks still falls back to valid AccountBookmarks.
+        fs::write(&bookmarks, b"{truncated").unwrap();
+        let from_corrupt = read_bookmarks(&bookmarks, Language::English).unwrap();
+        assert_eq!(from_corrupt.bar.len(), 1);
+    }
+
+    #[test]
+    fn read_history_skips_rows_with_wrong_column_types_or_invalid_utf8() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (url BLOB, title TEXT, visit_count INT, typed_count INT, last_visit_time INT);
+             INSERT INTO urls VALUES (X'FFFE', 'bad', 1, 0, 13348540800000000);
+             INSERT INTO urls VALUES ('https://ok.example/', 'OK', 2, 1, 13348540800000000);",
+        )
+        .unwrap();
+        let set = read_history(&conn).unwrap();
+        assert_eq!(set.skipped, 1);
+        assert_eq!(set.pages.len(), 1);
+        assert_eq!(set.pages[0].url, "https://ok.example/");
+    }
 }

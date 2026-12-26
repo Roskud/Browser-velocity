@@ -120,3 +120,51 @@ fn the_uninstaller_cleans_delta_backup_files_recursively_without_following_repar
             || script.contains("Push 3\r\n  Push \"$INSTDIR\"\r\n  Call un.RemoveOldFiles")
     );
 }
+
+#[test]
+fn workflows_declare_explicit_permissions_and_avoid_legacy_node20_actions() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut checked = 0usize;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("yml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            text.lines().any(|line| line.starts_with("permissions:")),
+            "{name} must declare top-level permissions"
+        );
+        assert!(
+            !text.contains('\t'),
+            "{name} must not contain tab characters"
+        );
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            let Some(uses) = trimmed
+                .strip_prefix("uses:")
+                .or_else(|| trimmed.strip_prefix("- uses:"))
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if let Some(rest) = uses.strip_prefix("actions/") {
+                let (_, tag) = rest
+                    .split_once('@')
+                    .unwrap_or_else(|| panic!("{name}:{}: unpinned action {uses}", idx + 1));
+                let tag = tag.split('#').next().unwrap_or(tag).trim();
+                assert!(
+                    !matches!(tag, "v1" | "v2" | "v3" | "v4"),
+                    "{name}:{}: legacy action tag {uses} should use a Node 24 major",
+                    idx + 1
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(
+        checked >= 7,
+        "expected at least 7 workflows, checked {checked}"
+    );
+}

@@ -98,3 +98,12 @@
 .err-details dd.mono {
   word-break: break-all;
 }
+@media (max-width: 480px) {
+  .err-details dl {
+    grid-template-columns: 1fr;
+    gap: 2px 0;
+  }
+  .err-details dd + dt {
+    margin-top: 8px;
+  }
+}

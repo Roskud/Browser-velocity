@@ -1017,4 +1017,19 @@ mod tests {
             .iter()
             .any(|name| name.starts_with("link") || name.starts_with("up")));
     }
+
+    #[test]
+    fn duplicate_case_variant_fails_before_decompressing_corrupt_payload() {
+        let corrupt_dup = File {
+            method: Some(8),
+            ..File::stored("CONTENT.JS", &[0xFF; 32])
+        };
+        let mut all = files(MANIFEST);
+        all.push(corrupt_dup);
+        let err = Package::from_bytes(&archive(&all), &["en"]).unwrap_err();
+        assert!(
+            matches!(err, PackageError::DuplicateName(_)),
+            "expected DuplicateName before inflate, got {err:?}"
+        );
+    }
 }

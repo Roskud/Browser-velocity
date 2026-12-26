@@ -509,6 +509,9 @@ fn modified_secs(file: &Path) -> Option<f64> {
 /// parent traversal (`..`) and drive-rooted components (e.g. `C:\...`) when
 /// `IsRelative=1`.
 fn resolve_firefox_profile_dir(base: &Path, path: &str, relative: bool) -> Option<PathBuf> {
+    if path.contains('\0') {
+        return None;
+    }
     if !relative {
         return Some(PathBuf::from(path));
     }
@@ -699,6 +702,8 @@ mod tests {
         assert!(resolve_firefox_profile_dir(base, r"C:\Windows\Temp", true).is_none());
         assert!(resolve_firefox_profile_dir(base, "D:other", true).is_none());
         assert!(resolve_firefox_profile_dir(base, "", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, "Profiles/bad\0dir", true).is_none());
+        assert!(resolve_firefox_profile_dir(base, "C:\\Bad\0Profile", false).is_none());
 
         let ok = resolve_firefox_profile_dir(base, "Profiles/abc.default-release", true).unwrap();
         assert!(ok.starts_with(base));

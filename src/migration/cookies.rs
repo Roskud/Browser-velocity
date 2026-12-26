@@ -381,6 +381,17 @@ fn parse_expiration_value(v: &serde_json::Value) -> Result<Option<i64>, ()> {
 
 /// Minimal RFC3339 date-time parser (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`).
 #[cfg(any(shell, test))]
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+#[cfg(any(shell, test))]
 fn parse_iso_unix_s(s: &str) -> Option<i64> {
     let (date, rest) = s.split_once(['T', 't'])?;
     let mut d = date.split('-');
@@ -389,7 +400,11 @@ fn parse_iso_unix_s(s: &str) -> Option<i64> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     );
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some()
+        || !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
         return None;
     }
     let (time_part, offset_s) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
@@ -671,7 +686,7 @@ fn chromium_time_to_unix_s(micros: i64) -> Option<i64> {
     if micros <= 0 {
         return None;
     }
-    Some((micros - CHROMIUM_EPOCH_OFFSET_US) / 1_000_000)
+    Some(micros.saturating_sub(CHROMIUM_EPOCH_OFFSET_US) / 1_000_000)
 }
 
 /// What came of trying to read one encrypted value.
@@ -1432,5 +1447,25 @@ mod tests {
         assert_eq!(parsed.malformed, 1);
         assert_eq!(parsed.skipped, 3);
         assert_eq!(parsed.total, 5);
+    }
+
+    #[test]
+    fn parse_iso_unix_s_rejects_overflowing_years_and_impossible_dates() {
+        assert_eq!(parse_iso_unix_s("999999999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_unix_s("0000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_unix_s("-100-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_unix_s("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso_unix_s("2026-04-31T00:00:00Z"), None);
+        assert!(parse_iso_unix_s("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_iso_unix_s("2000-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_iso_unix_s("1900-02-29T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn chromium_time_to_unix_s_handles_extreme_values_without_overflow() {
+        assert_eq!(chromium_time_to_unix_s(0), None);
+        assert_eq!(chromium_time_to_unix_s(i64::MIN), None);
+        assert!(chromium_time_to_unix_s(i64::MAX).is_some());
+        assert_eq!(chromium_time_to_unix_s(CHROMIUM_EPOCH_OFFSET_US), Some(0));
     }
 }

@@ -346,6 +346,29 @@ pub fn needs_ready() -> bool {
         .is_some_and(|worker| !worker.marked.load(Ordering::Acquire))
 }
 
+fn write_profile_identity(directory: &Path, record: &ReadyProfile) -> io::Result<()> {
+    let tmp = directory.join("profile.tmp");
+    let target = directory.join("profile.json");
+    let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
+    let written = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Pins the selected profile before its database or Chromium is opened.
 pub fn identify_profile(profile: &str) -> io::Result<()> {
     let Some(worker) = WORKER.get() else {
@@ -355,16 +378,7 @@ pub fn identify_profile(profile: &str) -> io::Result<()> {
         pid: std::process::id(),
         profile: profile.to_string(),
     };
-    let directory = &worker.launch.directory;
-    fs::write(
-        directory.join("profile.tmp"),
-        serde_json::to_vec(&record).map_err(io::Error::other)?,
-    )?;
-    fs::rename(
-        directory.join("profile.tmp"),
-        directory.join("profile.json"),
-    )?;
-    Ok(())
+    write_profile_identity(&worker.launch.directory, &record)
 }
 
 /// Called only after the non-private session was saved successfully.
@@ -563,5 +577,69 @@ mod tests {
         assert!(old_text.contains("first entry"));
         assert!(active_text.contains("after rotation"));
         assert!(!active_text.contains("first entry"));
+    }
+
+    #[test]
+    fn valid_channel_rejects_bad_names_and_wrong_parent() {
+        use super::{remove_channel_dir, valid_channel, Launch};
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let base = format!("velocity-supervisor-{}-{nonce}", std::process::id());
+        let dir = std::env::temp_dir().join(&base);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let good = Launch {
+            directory: dir.clone(),
+            event_base: format!("Local\\{base}"),
+            restore: false,
+        };
+        assert!(valid_channel(&good));
+        // Wrong event_base.
+        assert!(!valid_channel(&Launch {
+            event_base: "Local\\other".into(),
+            directory: dir.clone(),
+            restore: false,
+        }));
+        // Non-empty unexpected file prevents remove_channel_dir from deleting it.
+        let foreign = dir.join("keep.txt");
+        std::fs::write(&foreign, b"x").unwrap();
+        std::fs::write(dir.join("profile.tmp"), b"{}").unwrap();
+        remove_channel_dir(&dir);
+        assert!(foreign.exists());
+        assert!(!dir.join("profile.tmp").exists());
+        std::fs::remove_file(&foreign).unwrap();
+        remove_channel_dir(&dir);
+        assert!(!dir.exists());
+
+        // Zero PID and non-hex nonce rejected even if directory exists.
+        let bad_dir = std::env::temp_dir().join(format!("velocity-supervisor-0-{nonce}"));
+        let _ = std::fs::create_dir(&bad_dir);
+        assert!(!valid_channel(&Launch {
+            directory: bad_dir.clone(),
+            event_base: format!("Local\\velocity-supervisor-0-{nonce}"),
+            restore: false,
+        }));
+        let _ = std::fs::remove_dir(&bad_dir);
+    }
+
+    #[test]
+    fn write_profile_identity_replaces_existing_file_without_tmp_leftover() {
+        use super::{write_profile_identity, ReadyProfile};
+        let dir = tempfile::tempdir().unwrap();
+        let first = ReadyProfile {
+            pid: 100,
+            profile: "default".into(),
+        };
+        let second = ReadyProfile {
+            pid: 200,
+            profile: "work".into(),
+        };
+        write_profile_identity(dir.path(), &first).unwrap();
+        write_profile_identity(dir.path(), &second).unwrap();
+        let saved: ReadyProfile =
+            serde_json::from_slice(&std::fs::read(dir.path().join("profile.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.pid, 200);
+        assert_eq!(saved.profile, "work");
+        assert!(!dir.path().join("profile.tmp").exists());
     }
 }

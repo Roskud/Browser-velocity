@@ -51,10 +51,35 @@ struct Envelope {
     request: InstanceRequest,
 }
 
+#[derive(Serialize)]
+struct EnvelopeRef<'a> {
+    token: &'a str,
+    request: &'a InstanceRequest,
+}
+
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_INSTANCE_FILE_BYTES: u64 = 4 * 1024;
 const MAX_REPLY_BYTES: u64 = 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ConnSlot> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ConnSlot(counter.clone())),
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 struct ConnSlot(Arc<AtomicUsize>);
 
@@ -166,11 +191,12 @@ pub fn acquire(
         port,
         token: token.clone(),
     };
-    write_private_file(&paths.instance_file(), &serde_json::to_vec(&info)?)?;
+    let instance_file = paths.instance_file();
+    write_private_file(&instance_file, &serde_json::to_vec(&info)?)?;
 
     let on_request = Arc::new(on_request);
     let active_conns = Arc::new(AtomicUsize::new(0));
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("velocity-instance".into())
         .spawn(move || {
             for stream in listener.incoming() {
@@ -187,16 +213,15 @@ pub fn acquire(
                             .map(|a| a.ip().is_loopback())
                             .unwrap_or(false) =>
                     {
-                        if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+                        let Some(slot) = try_acquire_conn_slot(&active_conns, MAX_CONCURRENT_CONNS)
+                        else {
                             tracing::debug!(
                                 "dropping instance connection: concurrency cap reached"
                             );
                             continue;
-                        }
+                        };
                         let token = token.clone();
                         let on_request = on_request.clone();
-                        let slot = ConnSlot(active_conns.clone());
-                        active_conns.fetch_add(1, Ordering::AcqRel);
                         let _ = thread::Builder::new()
                             .name("velocity-instance-conn".into())
                             .spawn(move || {
@@ -211,11 +236,15 @@ pub fn acquire(
                     }
                 }
             }
-        })?;
+        });
+    if let Err(err) = spawned {
+        let _ = fs::remove_file(&instance_file);
+        return Err(err);
+    }
 
     Ok(Acquired::Primary(InstanceGuard {
         _lock: lock,
-        instance_file: paths.instance_file(),
+        instance_file,
         port,
     }))
 }
@@ -250,19 +279,38 @@ fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     written
 }
 
+fn read_instance_info(path: &Path) -> io::Result<InstanceInfo> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INSTANCE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INSTANCE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "instance file is too large",
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 /// Hands a request to the running instance of a profile.
 pub fn forward(paths: &ProfilePaths, request: &InstanceRequest) -> io::Result<()> {
-    let info: InstanceInfo = serde_json::from_slice(&fs::read(paths.instance_file())?)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let info = read_instance_info(&paths.instance_file())?;
+    let mut message = serde_json::to_vec(&EnvelopeRef {
+        token: &info.token,
+        request,
+    })?;
+    message.push(b'\n');
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "instance request is too large",
+        ));
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
     let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let mut message = serde_json::to_vec(&Envelope {
-        token: info.token,
-        request: request.clone(),
-    })?;
-    message.push(b'\n');
     stream.write_all(&message)?;
     let mut reply = String::new();
     BufReader::new(stream)
@@ -453,5 +501,28 @@ mod tests {
         let err = forward(&paths, &InstanceRequest::default()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn read_instance_info_rejects_oversized_file_and_slot_cap_is_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("instance.json");
+        fs::write(&file, vec![b' '; (MAX_INSTANCE_FILE_BYTES + 16) as usize]).unwrap();
+        assert_eq!(
+            read_instance_info(&file)
+                .err()
+                .expect("oversized file should fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let s1 = try_acquire_conn_slot(&counter, 2).unwrap();
+        let s2 = try_acquire_conn_slot(&counter, 2).unwrap();
+        assert!(try_acquire_conn_slot(&counter, 2).is_none());
+        drop(s1);
+        assert!(try_acquire_conn_slot(&counter, 2).is_some());
+        drop(s2);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

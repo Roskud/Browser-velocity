@@ -686,4 +686,43 @@ mod tests {
             ))
         );
     }
+
+    #[test]
+    fn eocd_scan_tolerates_fake_signature_in_comment_and_accepts_data_descriptor_flag() {
+        let mut bytes = archive(&[File {
+            flags: (1 << 11) | (1 << 3),
+            ..File::new("desc.txt", b"descriptor payload")
+        }]);
+        let mut comment = b"prefix ".to_vec();
+        comment.extend_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+        comment.extend_from_slice(&[0u8; EOCD_LEN - 4]);
+        comment.extend_from_slice(b" tail");
+        let len = bytes.len();
+        bytes[len - 2..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        let parsed = open(&bytes).unwrap();
+        assert_eq!(
+            parsed.read(&parsed.entries()[0]).unwrap(),
+            b"descriptor payload"
+        );
+    }
+
+    #[test]
+    fn zip64_sentinel_values_in_eocd_and_entries_are_rejected() {
+        let good = archive(&[File::new("a.txt", b"hello")]);
+        let eocd = good.len() - EOCD_LEN;
+        let mut bad_eocd = good.clone();
+        bad_eocd[eocd + 12..eocd + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            open(&bad_eocd).err(),
+            Some(ZipError::Unsupported("the ZIP64 format"))
+        );
+        let directory = u32_at(&good, eocd + 16).unwrap() as usize;
+        let mut bad_entry = good;
+        bad_entry[directory + 24..directory + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            open(&bad_entry).err(),
+            Some(ZipError::Unsupported("the ZIP64 format"))
+        );
+    }
 }

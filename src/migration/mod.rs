@@ -944,7 +944,7 @@ pub fn read_webview2_cookies(user_data: &Path, own_dir: &Path) -> Result<Vec<Coo
         profile.join("Cookies"),
     ]
     .into_iter()
-    .find(|file| file.is_file())
+    .find(|file| std::fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file()))
     .ok_or(ImportError::Missing(Part::Cookies))?;
     let key = files::read_limited(&engine.join("Local State"), cookies::MAX_LOCAL_STATE_BYTES)
         .ok()

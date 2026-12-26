@@ -388,8 +388,14 @@ async function remove(item) {
     });
     if (!ok) return;
   }
+  const items = found?.items || view.items;
+  const rowNode = visibleRows.get(item.id);
+  const hadFocus = rowNode && rowNode.contains(document.activeElement);
+  const index = hadFocus ? items.findIndex((entry) => entry.id === item.id) : -1;
+  const focusable = index >= 0 ? [items[index + 1], items[index - 1]].find((entry) => entry && !ROOTS.has(entry.id)) : null;
   try {
     await call("bookmarks.remove", { id: item.id });
+    if (focusable) focusAfterLoad = focusable.id;
   } catch (error) {
     showError(error);
   }
@@ -406,7 +412,7 @@ async function importFile() {
   }
   // Other browsers embed every site's icon in the export, which makes up
   // most of the file. The import does not use them.
-  const html = file.text.replace(/\s(?:ICON|ICON_URI)="[^"]*"/gi, "");
+  const html = file.text.replace(/\s(?:ICON|ICON_URI)=(?:"[^"]*"|'[^']*')/gi, "");
   try {
     const stats = await call("bookmarks.import", { html });
     const done = t("bm.import.done", { bookmarks: stats.bookmarks, folders: stats.folders, skipped: stats.skipped });
