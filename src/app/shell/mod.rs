@@ -2843,6 +2843,13 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         }
         watchdog::idle();
         *control_flow = app.control_flow();
+        // Arm the shell waker ONLY for the shell's own deadlines. CEF already
+        // schedules its own `UserEvent::Engine(_)` wakeups via its pump timer;
+        // arming `waker` with `engine_due` fired redundant `UserEvent::Wake`
+        // sweeps ~36 times/sec while browsing/at rest.
+        if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
+            waker.arm(deadline);
+        }
         // CEF's work, on this thread, and when it wants to be back. Watched
         // as the browser's own work is: a turn of the engine's that keeps
         // the thread busy is a stall the user sees all the same.
@@ -2859,9 +2866,6 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             if let (Some(engine_due), ControlFlow::WaitUntil(due)) = (engine_due, *control_flow) {
                 *control_flow = ControlFlow::WaitUntil(due.min(engine_due));
             }
-        }
-        if let (ControlFlow::WaitUntil(deadline), Some(waker)) = (*control_flow, &app.waker) {
-            waker.arm(deadline);
         }
     })
 }
