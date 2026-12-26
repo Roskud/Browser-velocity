@@ -955,6 +955,10 @@ async fn handle_plain(
                             );
                             if replayable && attempt < FORWARD_ATTEMPTS {
                                 failed_proxies.push(upstream.id);
+                                // Release the dead socket and tunnel entry before
+                                // waiting on the next backup proxy.
+                                drop(stream);
+                                drop(guard);
                                 continue;
                             }
                         }
@@ -986,6 +990,10 @@ async fn handle_plain(
             context.router.count_failure(via);
             if replayable && attempt < FORWARD_ATTEMPTS {
                 failed_proxies.push(upstream.id);
+                // Release the dead socket and tunnel entry before waiting on
+                // the next backup proxy.
+                drop(stream);
+                drop(guard);
                 continue;
             }
             let message = format!(
@@ -1060,6 +1068,7 @@ async fn handle_plain(
                                 "the proxy closed the connection without answering",
                             );
                             router.report_connection(upstream.as_ref(), Err(&error));
+                            router.count_failure(Via::Proxy(upstream.id));
                         }
                         let _ = client_write
                             .write_all(&error_response(502, "bad_response", Audience::Page))
@@ -1118,6 +1127,7 @@ async fn handle_plain(
                     },
                 );
                 router.report_connection(upstream.as_ref(), Err(&error));
+                router.count_failure(Via::Proxy(upstream.id));
                 router.note_problem(
                     &target_host,
                     HostProblem {
@@ -1173,6 +1183,7 @@ async fn handle_plain(
                         "the proxy sent a response that could not be understood",
                     );
                     router.report_connection(upstream.as_ref(), Err(&error));
+                    router.count_failure(Via::Proxy(upstream.id));
                 }
                 let _ = client_write
                     .write_all(&error_response(502, "bad_response", Audience::Page))

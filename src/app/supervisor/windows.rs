@@ -30,6 +30,28 @@ use crate::app::{args::Args, paths::AppPaths};
 const CHANNEL_ENV: &str = "VELOCITY_SUPERVISOR_CHANNEL";
 const PROBE_GATE_ENV: &str = "VELOCITY_RECOVERY_PROBE_GATE";
 const SUPERVISOR_LOG_LIMIT: u64 = 512 * 1024;
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+const STATUS_DLL_INIT_FAILED_LOGOFF: u32 = 0xC000_026B;
+
+fn remove_channel_dir(directory: &Path) {
+    // Only these two metadata files are ours. Never recursively remove
+    // a directory supplied by a worker or scan any browser profile.
+    let _ = fs::remove_file(directory.join("profile.json"));
+    let _ = fs::remove_file(directory.join("profile.tmp"));
+    let _ = fs::remove_dir(directory);
+}
+
+fn should_restart_after_exit(code: i32, ready: bool, stopped: bool) -> bool {
+    if code == 0 || stopped {
+        return false;
+    }
+    let code_u32 = code as u32;
+    if code_u32 == STATUS_CONTROL_C_EXIT || code_u32 == STATUS_DLL_INIT_FAILED_LOGOFF {
+        return false;
+    }
+    let exception = (code_u32 & 0xC000_0000) == 0xC000_0000;
+    ready || exception
+}
 
 #[derive(Serialize, Deserialize)]
 struct Launch {
@@ -104,8 +126,18 @@ impl Channel {
         let directory = std::env::temp_dir().join(&base);
         fs::create_dir(&directory)?;
         let event_base = format!("Local\\{base}");
-        let ready = Signal::new(&format!("{event_base}-ready"))?;
-        let stop = Signal::new(&format!("{event_base}-stop"))?;
+        let signals: io::Result<(Signal, Signal)> = (|| {
+            let ready = Signal::new(&format!("{event_base}-ready"))?;
+            let stop = Signal::new(&format!("{event_base}-stop"))?;
+            Ok((ready, stop))
+        })();
+        let (ready, stop) = match signals {
+            Ok(pair) => pair,
+            Err(error) => {
+                remove_channel_dir(&directory);
+                return Err(error);
+            }
+        };
         Ok(Self {
             launch: Launch {
                 directory,
@@ -120,11 +152,7 @@ impl Channel {
 
 impl Drop for Channel {
     fn drop(&mut self) {
-        // Only these two metadata files are ours. Never recursively remove
-        // a directory supplied by a worker or scan any browser profile.
-        let _ = fs::remove_file(self.launch.directory.join("profile.json"));
-        let _ = fs::remove_file(self.launch.directory.join("profile.tmp"));
-        let _ = fs::remove_dir(&self.launch.directory);
+        remove_channel_dir(&self.launch.directory);
     }
 }
 
@@ -154,7 +182,7 @@ fn valid_channel(launch: &Launch) -> bool {
         && nonce.len() == 32
         && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
         && launch.event_base == format!("Local\\{base}")
-        && launch.directory.is_dir()
+        && fs::symlink_metadata(&launch.directory).is_ok_and(|meta| meta.file_type().is_dir())
         && launch
             .directory
             .parent()
@@ -280,11 +308,7 @@ fn supervise(args: &Args) -> io::Result<i32> {
             paths.as_ref(),
             &format!("browser ended pid={pid} code={code} ready={ready} orderly={stopped}"),
         );
-        if code == 0 || stopped {
-            return Ok(code);
-        }
-        let exception = (code as u32 & 0xC0000000) == 0xC0000000;
-        if (!ready && !exception) || !budget.allow(Instant::now()) {
+        if !should_restart_after_exit(code, ready, stopped) || !budget.allow(Instant::now()) {
             return Ok(code);
         }
         let identity = match fs::read(channel.launch.directory.join("profile.json")) {
@@ -476,7 +500,48 @@ impl ProbeProcess {
 
 #[cfg(test)]
 mod tests {
-    use super::append_supervisor_log;
+    use super::{
+        append_supervisor_log, should_restart_after_exit, STATUS_CONTROL_C_EXIT,
+        STATUS_DLL_INIT_FAILED_LOGOFF,
+    };
+
+    #[test]
+    fn supervisor_restart_policy_ignores_clean_ctrl_c_and_logoff_exits() {
+        assert!(!should_restart_after_exit(0, true, false));
+        assert!(!should_restart_after_exit(1, true, true));
+        assert!(!should_restart_after_exit(
+            0xC000_0005u32 as i32,
+            true,
+            true
+        ));
+        assert!(!should_restart_after_exit(
+            STATUS_CONTROL_C_EXIT as i32,
+            true,
+            false
+        ));
+        assert!(!should_restart_after_exit(
+            STATUS_CONTROL_C_EXIT as i32,
+            false,
+            false
+        ));
+        assert!(!should_restart_after_exit(
+            STATUS_DLL_INIT_FAILED_LOGOFF as i32,
+            true,
+            false
+        ));
+        assert!(!should_restart_after_exit(1, false, false));
+        assert!(should_restart_after_exit(1, true, false));
+        assert!(should_restart_after_exit(
+            0xC000_0005u32 as i32,
+            false,
+            false
+        ));
+        assert!(should_restart_after_exit(
+            0xC000_0409u32 as i32,
+            true,
+            false
+        ));
+    }
 
     #[test]
     fn supervisor_log_rotates_to_old_when_limit_is_reached() {

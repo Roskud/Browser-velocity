@@ -156,6 +156,22 @@ struct AnswerReader {
     chunked: ChunkedDecoder,
 }
 
+fn parse_content_length(head: &str) -> Option<usize> {
+    let mut parsed: Option<usize> = None;
+    for raw in header_values(head, "content-length") {
+        let text = raw.trim();
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let len = text.parse::<usize>().ok()?;
+        if parsed.is_some_and(|prev| prev != len) {
+            return None;
+        }
+        parsed = Some(len);
+    }
+    parsed
+}
+
 impl AnswerReader {
     fn poll(&mut self, data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
         if self.head.is_none() {
@@ -164,7 +180,7 @@ impl AnswerReader {
             let status = parse_status_line(data)?;
             let chunked = header(&head, "transfer-encoding")
                 .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-            let length = header(&head, "content-length").and_then(|v| v.parse::<usize>().ok());
+            let length = parse_content_length(&head);
             self.head = Some((head_end, status, length, chunked));
         }
         let (head_end, status, length, chunked) = self.head?;
@@ -1105,5 +1121,29 @@ mod tests {
             server.await.unwrap();
             assert!(matches!(outcome, Err(FetchError::Exchange(_))), "{frame}");
         }
+    }
+
+    #[test]
+    fn parse_content_length_rejects_signs_and_conflicts() {
+        assert_eq!(
+            parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Length: 42\r\n"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_content_length("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n"),
+            None
+        );
     }
 }

@@ -446,7 +446,7 @@ pub fn recover_interrupted(dir: &Path) -> bool {
             {
                 let from_path = local_path(dir, &from);
                 let to_path = local_path(dir, &to);
-                if to_path.exists() && !from_path.exists() {
+                if to_path.symlink_metadata().is_ok() && from_path.symlink_metadata().is_err() {
                     if let Err(err) = fs::rename(&to_path, &from_path) {
                         if err.kind() != io::ErrorKind::NotFound {
                             rolled_back_cleanly = false;
@@ -459,8 +459,14 @@ pub fn recover_interrupted(dir: &Path) -> bool {
     }
     if rolled_back_cleanly {
         let _ = fs::remove_file(&journal_path);
+        true
+    } else {
+        tracing::warn!(
+            path = %journal_path.display(),
+            "delta apply journal rollback was incomplete; keeping journal and .velocity-old backups"
+        );
+        false
     }
-    true
 }
 
 /// Removes the staging directory if present (best effort).
@@ -545,27 +551,40 @@ pub fn pending(dir: &Path) -> Option<Pending> {
         .then_some(pending)
 }
 
+/// Upper bound on numbered `.velocity-old` sidecar names before giving up.
+const MAX_OLD_COPIES: u32 = 1024;
+
 /// A name, next to `path`, that nothing has yet.
-fn free_old_name(path: &Path) -> PathBuf {
+fn free_old_name(path: &Path) -> io::Result<PathBuf> {
+    free_old_name_with_limit(path, MAX_OLD_COPIES)
+}
+
+fn free_old_name_with_limit(path: &Path, limit: u32) -> io::Result<PathBuf> {
     let base = path.as_os_str().to_os_string();
     let mut candidate = PathBuf::from({
         let mut name = base.clone();
         name.push(OLD_SUFFIX);
         name
     });
-    let mut n = 1;
-    while candidate.exists() {
+    let mut n = 1u32;
+    while candidate.symlink_metadata().is_ok() {
         // An old copy still in use from an earlier update: try to remove it,
         // and if it cannot be, take another name.
         if fs::remove_file(&candidate).is_ok() {
             break;
+        }
+        if n > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("too many old backup files next to {}", path.display()),
+            ));
         }
         let mut name = base.clone();
         name.push(format!(".{n}{OLD_SUFFIX}"));
         candidate = PathBuf::from(name);
         n += 1;
     }
-    candidate
+    Ok(candidate)
 }
 
 /// One step done while putting files in place, to undo it if a later one
@@ -643,8 +662,8 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if target.exists() {
-                let aside = free_old_name(&target);
+            if target.symlink_metadata().is_ok() {
+                let aside = free_old_name(&target)?;
                 if let (Some(from_rel), Some(to_rel)) =
                     (relative_slash(dir, &target), relative_slash(dir, &aside))
                 {
@@ -691,6 +710,15 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
 /// untouched.
 pub fn cleanup(dir: &Path) {
     let _ = recover_interrupted(dir);
+    if dir.join(JOURNAL_FILE).symlink_metadata().is_ok() {
+        // Never remove `.velocity-old` backups or staging while an unrecovered
+        // journal still references them for rollback.
+        tracing::warn!(
+            dir = %dir.display(),
+            "skipping delta cleanup while unrecovered apply journal remains"
+        );
+        return;
+    }
     let staging = dir.join(STAGING_DIR);
     if staging.exists() && pending(dir).is_none() {
         let _ = fs::remove_dir_all(&staging);
@@ -716,7 +744,7 @@ pub fn cleanup(dir: &Path) {
 
 /// Records that putting `version` in place failed here.
 pub fn mark_failed(dir: &Path, version: &str) {
-    let _ = fs::write(dir.join(FAILED_MARKER), version);
+    let _ = write_synced_atomic(&dir.join(FAILED_MARKER), version.as_bytes());
 }
 
 /// Did putting `version` in place fail here before? Then it is installed
@@ -1113,5 +1141,44 @@ mod tests {
         assert!(!is_transient_lock_error(&DeltaError::Io(
             "velocity.exe: no space left on device".into()
         )));
+    }
+
+    #[test]
+    fn cleanup_preserves_old_backups_when_journal_rollback_is_incomplete() {
+        let dir = TempDir::new("journal-keep-backups");
+        let backup = dir.0.join(format!("a.dll{OLD_SUFFIX}"));
+        let target_dir = dir.0.join("a.dll");
+        // Put a directory at `a.dll` so `recover_interrupted` cannot restore
+        // `a.dll.velocity-old` cleanly and leaves the journal in place.
+        fs::write(&backup, b"original").unwrap();
+        fs::create_dir(&target_dir).unwrap();
+        let journal = ApplyJournal {
+            steps: vec![JournalStep::Placed {
+                path: "a.dll".into(),
+            }],
+        };
+        let journal_path = dir.0.join(JOURNAL_FILE);
+        write_synced_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        assert!(!recover_interrupted(&dir.0));
+        assert!(journal_path.exists());
+        cleanup(&dir.0);
+        assert!(journal_path.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+    }
+
+    #[test]
+    fn free_old_name_skips_unremovable_entries_and_enforces_limit() {
+        let dir = TempDir::new("free-old-limit");
+        let target = dir.0.join("x.dll");
+        let first = dir.0.join(format!("x.dll{OLD_SUFFIX}"));
+        let second = dir.0.join(format!("x.dll.1{OLD_SUFFIX}"));
+        fs::create_dir(&first).unwrap();
+        assert_eq!(free_old_name_with_limit(&target, 2).unwrap(), second);
+        fs::create_dir(&second).unwrap();
+        assert!(matches!(
+            free_old_name_with_limit(&target, 1),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists
+        ));
     }
 }

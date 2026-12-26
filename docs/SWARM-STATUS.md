@@ -1,38 +1,30 @@
-# Velocity Browser — Swarm Status (`main`, v0.4.7 released)
+# Velocity Browser — Swarm Status (`main`, v0.4.8 released)
 
 Single source of truth for the active engineering state on **`main`**.
-- **Official release `v0.4.7`**: **RELEASED & GREEN** — GitHub Actions run
-  `51143267593` (baseline commit **`e79eb2c37e2d880517a347891bf78dc6850e7404`**),
-  published `2026-12-22T19:41:53Z` (`5` release assets):
-  - `Windows - clippy, unit tests` (`157944445493`): **PASS** (`3m20s`)
-  - `Core (Linux) - fmt, clippy, tests` (`157944445900`): **PASS** (`1m22s`)
-  - `UI (Chromium) - interface tests` (`157944446273`): **PASS** (`6m48s`)
-  - `Windows - release build, CEF self-test, installer` (`157944446396`):
-    **PASS** (`37m42s`; default self-test `86` steps `ok: true`, `0` stalls)
-  - `Publish the release` (`157972860255`): **PASS** (`2m51s`)
-- **Phase 2 Waves 1–3 landed on `main`** (verified by `@verifier`):
-  - Wave 1: **`f439bb0`** (updates/delta/Ed25519 wiring, `TitleWriteDebouncer`
-    timer/exit flush, `quarantine_corrupt_database` rollback, `is_terminal_interrupt`,
-    `netrules`, `NetworkWatcher`, `perf-stress.yml` / `perf-bench.py`, UI a11y).
-  - Wave 2: **`c5f9a0b`** (typed `IpHelper::NotifyIpInterfaceChange`,
-    `history::delete_visits` set-based SQL, atomic `store::write_synced`,
-    `PageMenu::to_overlay_json`, `reader.js` `CSSStyleSheet`, `surrogate.rs`,
-    EN/RU/UK `set.customization` removal, `v0.4.7` docs update).
-  - Wave 3: **`5952706`** (wired `menu.to_overlay_json` in `window.rs`,
-    `detached_extension_popups`, `peek.rs`, `mozlz4`/`sessions`/`discover`
-    hardening, `front.rs` duplicate auth + zeroization, `zip.rs`/`package.rs`/
-    `engine.rs`, `proxy.js`/`profiles.js` a11y, Node.js 24 bumps in
-    `ci.yml`/`pages.yml`/`platforms.yml`/`release-draft.yml`).
-- **Live CI status on `main`** (checked during Wave 4):
-  - **`5952706`**: CI (`51244496759`) `queued`, CEF (`51244496902`)
-    `in_progress`, Site (`51244497034`) `queued` (`2026-12-23T04:10:54Z`).
-  - **`c5f9a0b`**: CI (`51243926110`) & CEF (`51243926185`) `cancelled`
-    (superseded by `5952706`).
-  - **`f439bb0`**: CI (`51243380306`) & CEF (`51243380375`) `cancelled`
-    (superseded by `c5f9a0b`).
+- **Official release `v0.4.8`**: **RELEASED & GREEN** — GitHub Actions run
+  `51248545658` (commit **`01bbfdc26350e941f6bf8e323a172659ee0c9fd7`**),
+  published `2026-12-23T05:20:19Z` (`5` release assets):
+  - `Core (Linux) - fmt, clippy, tests` (`158302100352`): **PASS** (`1m16s`)
+  - `UI (Chromium) - interface tests` (`158302100248`): **PASS** (`4m30s`)
+  - `Windows - clippy, unit tests` (`158302100388`): **PASS** (`13m01s`)
+  - `Windows - release build, CEF self-test, installer` (`158302100074`):
+    **PASS** (`42m16s`)
+  - `Publish the release` (`158323540986`): **PASS** (`0m39s`)
+- **Intermittent CI failure on same SHA `01bbfdc` (push run `51248543084`)**:
+  `Windows - release build, CEF self-test, installer` (`158302126808`) failed
+  **1 step** in the `installed copy` self-test (`default` passed `84/0/2`,
+  `installed copy` `79/1/6`):
+  `ad_rules_block_paths_and_hide_elements`:
+  `the page as it was: {"box":"block","kept":"block","embedded":"block"}; ad requests made: 1; the page's own image fetched: false`.
+  Under active investigation in the Stability Sprint (`@cef-compat`).
+- **Previous official release `v0.4.7`**: **RELEASED & GREEN** — GitHub Actions
+  run `51143267593` (`e79eb2c37e2d880517a347891bf78dc6850e7404`), published
+  `2026-12-22T19:41:53Z` (`5` release assets).
+- **Phase 2 Waves 1–4 landed on `main`** (`f439bb0`, `c5f9a0b`, `5952706`,
+  `51bbb0b`, released as `v0.4.8` at `01bbfdc`).
 - All work proceeds exclusively on `main` (no `swarm/*` branch references).
 
-## Completed Fixes (in `main`: `v0.4.7` at `e79eb2c3` + Waves 1–3 up to `5952706`)
+## Completed Fixes (in `main`: `v0.4.8` at `01bbfdc` + Stability Sprint)
 
 ### Updates, Release Integrity & Packaging
 - `scripts/prepare-release.py` extracts `LICENSES-THIRD-PARTY.txt` directly from
@@ -59,6 +51,13 @@ Single source of truth for the active engineering state on **`main`**.
     are now wired into `fetch_and_verify_installer`,
     `fetch_and_verify_installer_to_file`, and `fetch_delta` — **remaining a
     no-op while `RELEASE_SIGNING_PUBLIC_KEY` is `None`**.
+  - Stability Sprint (`src/update/{delta,commands}.rs`): `cleanup()` now aborts
+    when an unrecovered apply journal remains on disk (never deletes
+    `.velocity-old` rollback backups); `recover_interrupted()` logs `warn!` and
+    returns `false` on incomplete rollback; `free_old_name()` uses
+    `symlink_metadata` and bounds numbered backups (`MAX_OLD_COPIES = 1024`);
+    `mark_failed()` uses `write_synced_atomic`; `install_by_delta()` discards
+    staging if `send_event` fails because the event loop closed.
 
 ### Security, Privacy & Reports
 - `src/webview/cef/ipc.rs`: renderer-side `MAX_MESSAGE_BYTES` enforcement and
@@ -87,9 +86,9 @@ Single source of truth for the active engineering state on **`main`**.
 | `python scripts/check-ipc-args.py` | **PASS** | `171 commands used by the UI, 0 suspicious` |
 | `python scripts/test-release-packaging.py` | **PASS** | `25 tests OK` (incl. CRLF/LF parity test) |
 | `python scripts/perf-bench.py --dry-run` | **Verified in Wave 1** | Validates CLI args, HTTP fixture, JSON schema |
-| `cargo check --lib --no-default-features --tests` | **Waves 1–3 PASS** | 0 errors & 0 warnings in all Wave 1–3 files (exact baseline CEF-only errors remain without CEF) |
-| Official `v0.4.7` Windows CEF 158 CI (run `51143267593`) | **PASS (5/5 GREEN)** | Published `2026-12-22T19:41:53Z`; default self-test `86` steps `ok: true`, `0` stalls |
-| `5952706` + Wave 4 full CEF 158 CI | **In progress / Pending** | `51244496759` (CI) `queued`, `51244496902` (CEF) `in_progress`, `51244497034` (Site) `queued` |
+| Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
+| Push CI on `01bbfdc` (run `51248543084`) | **FAIL (intermittent)** | `installed copy` failed `ad_rules_block_paths_and_hide_elements` (`default` `84/0/2` passed) |
+| Stability Sprint changes | **Pending CI** | Required because `node`, `makensis`, and CEF runtime aren't local |
 
 ## Open Risks & Limitations
 
@@ -103,32 +102,27 @@ Single source of truth for the active engineering state on **`main`**.
 4. **Long-running 50–100+ tab / soak tests not yet executed** — workflow and
    script are ready for manual dispatch; note `perf-bench.py` currently opens
    tabs via single-instance IPC and settles without an automated close-tab CLI.
-5. **`v0.4.7` CI job `157944446396` `::notice::` (`with-extensions`)**:
+5. **Intermittent `ad_rules_block_paths_and_hide_elements` failure**
+   (push run `51248543084` / job `158302126808` on `01bbfdc`): `installed copy`
+   reported `ad requests made: 1; the page's own image fetched: false` with all
+   three elements still `block` while `default` passed (`84/0/2`) and release
+   run `51248545658` passed `5/5`. Fix in progress (`@cef-compat`).
+6. **`v0.4.7` CI job `157944446396` `::notice::` (`with-extensions`)**:
    `real_sites_load_without_a_stall` failed solely on `news.ycombinator.com`
-   (`expected page content missing`, `8237 ms` vs `208 ms` in `default`) while
-   two `proxy:1` extensions logged `ERR_FILE_NOT_FOUND`
-   (`fmmliiphiglhdmpjfebmbciodpjgdede`, `ibkahgjibcgblceeiaigjmlnfffighmj`).
-   `the_browser_never_stood_still` **passed** in both runs; see
-   `docs/TECHNICAL_DEBT.md` for Wave 3 action items.
-6. **GitHub Actions Node.js 24 migration — DONE in Waves 3–4**: all
-   `actions/*` refs across `ci.yml`, `pages.yml`, `platforms.yml`,
-   `release-draft.yml`, `cef.yml`, and `perf-stress.yml` bumped to verified
-   `node24` majors (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`,
-   `setup-node@v7`, `setup-dotnet@v6`, `cache@v6`, `configure-pages@v6`,
-   `upload-pages-artifact@v5`, `deploy-pages@v5`), matching `cef-codecs.yml`.
+   (`8237 ms` vs `208 ms`); the `proxy:1` `ERR_FILE_NOT_FOUND` extension removal
+   race was fixed in Wave 4 (`51bbb0b`, `v0.4.8`).
+7. **GitHub Actions Node.js 24 migration — DONE in `v0.4.8` (`51bbb0b`)**: all
+   `actions/*` refs across all 7 workflows use verified `node24` majors.
 
 ## Next Concrete Tasks
 
-1. Wait for / verify full Windows CEF 158 CI on `main` (`5952706` + Wave 4:
-   `cargo clippy`, `cargo test`, `makensis`,
-   `node --test tools/report-relay/worker.test.mjs`).
-2. Land and verify Wave 4 fix for the `proxy:1` `ERR_FILE_NOT_FOUND` extension
-   removal race (`src/extensions/commands.rs` / `src/webview/cef/extensions.rs`).
-3. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
+1. Land and verify the Stability Sprint fixes (incl. `ad_rules_block_paths_and_hide_elements`
+   root cause) with full Windows CEF 158 CI on `main`.
+2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
    10 cycles, 30–60m soak) and analyze retained private bytes / handles.
-4. Add a controlled test-only tab-close hook (or self-test mode) so
+3. Add a controlled test-only tab-close hook (or self-test mode) so
    `scripts/perf-bench.py` can execute true open-20 / switch / close-19 cycles.
-5. Provision Ed25519 release signing key in CI + populate
+4. Provision Ed25519 release signing key in CI + populate
    `RELEASE_SIGNING_PUBLIC_KEY` in `src/update/mod.rs` (and Authenticode cert
    when available).
-6. Design and test Windows CEF sandbox enablement (`no_sandbox: 0`).
+5. Design and test Windows CEF sandbox enablement (`no_sandbox: 0`).

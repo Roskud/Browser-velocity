@@ -21,8 +21,14 @@ pub(super) struct StartupServices {
 }
 
 fn read_permissions(conn: &rusqlite::Connection) -> HashMap<(String, String), bool> {
-    permissions::list(conn)
-        .unwrap_or_default()
+    let items = match permissions::list(conn) {
+        Ok(items) => items,
+        Err(err) => {
+            tracing::error!(%err, "cannot load site permissions");
+            return HashMap::new();
+        }
+    };
+    items
         .into_iter()
         .map(|p| ((p.origin, p.kind), p.allow))
         .collect()
@@ -129,13 +135,17 @@ impl Core {
         );
         self.default_network = self.proxy.default_network(&self.settings);
         let data = preloaded.unwrap_or_else(|| {
-            self.db
-                .call(|conn| Ok(load_startup_services(conn)))
-                .unwrap_or(StartupServices {
-                    permissions: HashMap::new(),
-                    filter: None,
-                    site_prefs: None,
-                })
+            match self.db.call(|conn| Ok(load_startup_services(conn))) {
+                Ok(data) => data,
+                Err(err) => {
+                    tracing::error!(%err, "cannot load startup services");
+                    StartupServices {
+                        permissions: HashMap::new(),
+                        filter: None,
+                        site_prefs: None,
+                    }
+                }
+            }
         });
         self.permissions = data.permissions;
         self.apply_filter(data.filter);
@@ -183,18 +193,23 @@ impl Core {
         self.db_then(
             |conn| crate::history::startup_favicons(conn),
             |app, result| {
-                if let Ok(rows) = result {
-                    // Oldest first, so the most recently updated of these
-                    // ends up least likely to be evicted first.
-                    for (host, data) in rows.into_iter().rev() {
-                        app.core.remember_loaded_favicon(host, data);
+                let rows = match result {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        tracing::warn!(%err, "cannot load startup favicons");
+                        return;
                     }
-                    // The bookmarks bar shows them too.
-                    app.core.bookmarks_rev += 1;
-                    for win in app.windows.values_mut() {
-                        win.fill_cached_tab_icons(&app.core);
-                        win.mark_dirty();
-                    }
+                };
+                // Oldest first, so the most recently updated of these
+                // ends up least likely to be evicted first.
+                for (host, data) in rows.into_iter().rev() {
+                    app.core.remember_loaded_favicon(host, data);
+                }
+                // The bookmarks bar shows them too.
+                app.core.bookmarks_rev += 1;
+                for win in app.windows.values_mut() {
+                    win.fill_cached_tab_icons(&app.core);
+                    win.mark_dirty();
                 }
             },
         );
@@ -346,5 +361,49 @@ impl Core {
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
             "target": std::env::consts::ARCH,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_startup_services;
+    use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    #[test]
+    fn load_startup_services_reads_profile_data_and_tolerates_missing_permissions_table() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        crate::privacy::permissions::set(&conn, "https://example.org", "camera", false).unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('example.org', ?1, '80')",
+            [crate::browser::volume::SITE_VOLUME_KEY],
+        )
+        .unwrap();
+        let loaded = load_startup_services(&conn);
+        assert_eq!(
+            loaded
+                .permissions
+                .get(&("https://example.org".into(), "camera".into())),
+            Some(&false)
+        );
+        assert_eq!(
+            loaded
+                .site_prefs
+                .as_ref()
+                .and_then(|(_, v)| v.get("example.org")),
+            Some(&80)
+        );
+
+        // Even if the site_permissions table fails to read, filter and site prefs still load.
+        conn.execute_batch("DROP TABLE site_permissions;").unwrap();
+        let degraded = load_startup_services(&conn);
+        assert!(degraded.permissions.is_empty());
+        assert!(degraded.filter.is_some());
+        assert_eq!(
+            degraded
+                .site_prefs
+                .as_ref()
+                .and_then(|(_, v)| v.get("example.org")),
+            Some(&80)
+        );
     }
 }

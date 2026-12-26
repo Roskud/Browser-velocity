@@ -11,7 +11,7 @@ pub mod migrations;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -123,17 +123,24 @@ fn is_database_busy(err: &Error) -> bool {
     )
 }
 
-/// Whether `err` indicates on-disk SQLite file corruption (or a non-SQLite
-/// header) rather than a schema mismatch, lock contention, or I/O error.
-pub fn is_corruption_error(err: &Error) -> bool {
+fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
     matches!(
         err,
-        Error::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+        rusqlite::Error::SqliteFailure(e, _)
             if matches!(
                 e.code,
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             )
     )
+}
+
+/// Whether `err` indicates on-disk SQLite file corruption (or a non-SQLite
+/// header) rather than a schema mismatch, lock contention, or I/O error.
+pub fn is_corruption_error(err: &Error) -> bool {
+    match err {
+        Error::Sqlite(e) | Error::Migration { source: e, .. } => is_sqlite_corruption(e),
+        _ => false,
+    }
 }
 
 const SQLITE_SIDE_EXTS: [&str; 3] = ["-shm", "-wal", ""];
@@ -320,6 +327,7 @@ pub struct Db {
     tx: mpsc::Sender<Job>,
     stats: Arc<DbStats>,
     path: Option<Arc<PathBuf>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Db {
@@ -414,15 +422,17 @@ impl Db {
         let (tx, rx) = mpsc::channel::<Job>();
         let stats = Arc::new(DbStats::default());
         let worker_stats = stats.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = closed.clone();
         thread::Builder::new()
             .name("velocity-db".into())
             .spawn(move || {
-                let mut closed = None;
+                let mut close_ack = None;
                 while let Ok(job) = rx.recv() {
                     let work = match job {
                         Job::Run(work) => work,
                         Job::Close(done) => {
-                            closed = Some(done);
+                            close_ack = Some(done);
                             break;
                         }
                     };
@@ -442,7 +452,8 @@ impl Db {
                 // let go of the file.
                 let _ = checkpoint_wal_on_close(&conn);
                 drop(conn);
-                if let Some(done) = closed {
+                worker_closed.store(true, Ordering::Release);
+                if let Some(done) = close_ack {
                     let _ = done.send(());
                 }
             })
@@ -451,6 +462,7 @@ impl Db {
             tx,
             stats,
             path: path.map(Arc::new),
+            closed,
         }
     }
 
@@ -517,19 +529,41 @@ impl Db {
     /// time after the last handle is dropped - too late for a process that
     /// is about to exit, or for a caller that wants to remove the file.
     pub fn close(&self, timeout: std::time::Duration) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         if self.tx.send(Job::Close(tx)).is_err() {
-            return true; // already closed
-        }
-        if rx.recv_timeout(timeout).is_ok() {
-            true
-        } else {
+            if self.closed.load(Ordering::Acquire) {
+                return true;
+            }
             tracing::warn!(
-                timeout_ms = timeout.as_millis() as u64,
                 path = ?self.path,
-                "database close timed out before worker finished"
+                "database worker exited unexpectedly before close"
             );
-            false
+            return false;
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if self.closed.load(Ordering::Acquire) {
+                    true
+                } else {
+                    tracing::warn!(
+                        path = ?self.path,
+                        "database worker exited before finishing close"
+                    );
+                    false
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    path = ?self.path,
+                    "database close timed out before worker finished"
+                );
+                false
+            }
         }
     }
 }
@@ -811,5 +845,61 @@ mod tests {
             PROFILE_SCHEMA.migrations.last().unwrap().version
         );
         assert!(db.close(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn is_corruption_error_matches_migration_wrapped_sqlite_corruption() {
+        for code in [
+            rusqlite::ErrorCode::DatabaseCorrupt,
+            rusqlite::ErrorCode::NotADatabase,
+        ] {
+            let sqlite_err =
+                rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code as i32), None);
+            assert!(is_corruption_error(&Error::Migration {
+                version: 7,
+                name: "test",
+                source: sqlite_err,
+            }));
+        }
+        let syntax_err = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ErrorCode::Unknown as i32),
+            None,
+        );
+        assert!(!is_corruption_error(&Error::Migration {
+            version: 7,
+            name: "test",
+            source: syntax_err,
+        }));
+        assert!(!is_corruption_error(&Error::SchemaTooNew {
+            found: 99,
+            supported: 10,
+        }));
+        assert!(!is_corruption_error(&Error::WrongDatabase {
+            expected: "profile",
+        }));
+    }
+
+    #[test]
+    fn concurrent_close_reports_success_for_all_callers() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let handle = db.clone();
+                thread::spawn(move || handle.close(Duration::from_secs(5)))
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap());
+        }
+        assert!(db.close(Duration::from_secs(1)));
+        assert!(matches!(db.call(|_| Ok(())), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn close_reports_false_after_worker_panic() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        let res: Result<()> = db.call(|_| panic!("simulated db worker panic"));
+        assert!(matches!(res, Err(Error::Closed)));
+        assert!(!db.close(Duration::from_secs(1)));
     }
 }

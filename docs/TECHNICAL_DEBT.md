@@ -98,28 +98,26 @@
   коммит `e79eb2c3`, все 5 задач **GREEN**, публикация `2026-12-22T19:41:53Z`)
   шаг `the_browser_never_stood_still` прошёл без зависаний как в прогоне
   `default` (`ok: true`, `86` шагов), так и в прогоне `with-extensions`.
-- **Замечание в v0.4.7 CI job `157944446396` (`with-extensions`) — для Wave 3**:
+- **Нестабильный сбой `ad_rules_block_paths_and_hide_elements` в push CI run
+  `51248543084` (v0.4.8, коммит `01bbfdc`)**: официальный релизный прогон
+  **`v0.4.8`** (`51248545658`, публикация `2026-12-23T05:20:19Z`) прошёл
+  **5/5 GREEN**, однако на том же коммите `01bbfdc` в push-прогоне `51248543084`
+  (задача `158302126808`) прогон `default` прошёл (`84/0/2`), а `installed copy`
+  упал на одном шаге (`79/1/6`):
+  `ad_rules_block_paths_and_hide_elements`:
+  `the page as it was: {"box":"block","kept":"block","embedded":"block"}; ad requests made: 1; the page's own image fetched: false`.
+  Причина исследуется в Stability Sprint (`src/privacy/filter.rs`,
+  `plan.rs`, `webview/cef/view.rs`, `selftest.rs`).
+- **Замечание в v0.4.7 CI job `157944446396` (`with-extensions`)**:
   точное сообщение `::notice::`:
   `the run that installs the user's extensions to keep reported failures after their step (see above)`
-  (код выхода `1`, но шаг намеренно неблокирующий — проверяется следующий запуск
-  с уже установленными расширениями). Единственный упавший шаг из `86` —
-  `real_sites_load_without_a_stall` (`status=fail`):
-  `news.ycombinator.com expected page content missing` (загрузка заняла
-  `8237 мс` при `208 мс` в `default`, тогда как `en.wikipedia.org` — `905 мс`,
-  `www.youtube.com` — `3363 мс`, `github.com` — `6813 мс`, `www.reddit.com` —
-  `493 мс`, `developer.mozilla.org` — `699 мс`). Параллельно в хвосте журнала
-  `with-extensions` зафиксированы два предупреждения
-  `velocity_browser::extensions::engine` (`context="proxy:1"`):
-  `fmmliiphiglhdmpjfebmbciodpjgdede` и `ibkahgjibcgblceeiaigjmlnfffighmj`
-  (`why="its page did not open: ERR_FILE_NOT_FOUND"`). Также отмечены
-  предупреждения GitHub Actions об устаревании Node.js 20 в
-  `actions/checkout@v4` и `actions/upload-artifact@v4` (принудительный запуск на
-  Node.js 24).
-  **Что нужно в Wave 3**: проверить, почему два расширения в `proxy:1` дают
-  `ERR_FILE_NOT_FOUND`, и разделить в `real_sites_load_without_a_stall`
-  реальную потерю контента от фоновой нагрузки стартовых вкладок / компиляции
-  списков фильтров при `VELOCITY_SELFTEST_KEEP_EXTENSIONS=1`; обновить actions
-  до версий с поддержкой Node.js 24.
+  (код выхода `1`, шаг намеренно неблокирующий). Единственный упавший шаг —
+  `real_sites_load_without_a_stall` (`news.ycombinator.com expected page content missing`,
+  `8237 мс` при `208 мс` в `default`). Предупреждения `ERR_FILE_NOT_FOUND` в
+  `proxy:1` (`fmmliiphiglhdmpjfebmbciodpjgdede`, `ibkahgjibcgblceeiaigjmlnfffighmj`)
+  исправлены в `v0.4.8` (`51bbb0b`: синхронизация движка перед удалением папки
+  расширения и ограниченный повтор при `ERR_FILE_NOT_FOUND`), а миграция всех
+  7 workflow на Node.js 24 завершена в `5952706`/`51bbb0b`.
 - **Подпись настоящим сертификатом** ещё не выполнялась: в CI проверяется
   одноразовым самоподписанным сертификатом на копиях файлов; выпускаемые
   сборки остаются неподписанными.
@@ -172,11 +170,18 @@
     ограничение IPC в рендерере, маппинг разрешений CEF 158, подсказки
     переполнения меню (`windows_more`/`proxies_more`), `aria-activedescendant`
     и обратная связь при копировании заметок.
-  - Остаётся открытым: полная проверка Wave 1 (`f439bb0`) и Wave 2 в Windows
+  - Stability Sprint (`src/update/{delta,commands}.rs`): `cleanup()` пропускает
+    удаление `*.velocity-old` и staging, пока на диске остаётся невосстановленный
+    журнал отката; `recover_interrupted()` пишет предупреждение и возвращает
+    `false` при неполном откате; `free_old_name()` ограничен `MAX_OLD_COPIES = 1024`
+    и использует `symlink_metadata`; `mark_failed()` пишет атомарно;
+    `install_by_delta()` удаляет staging, если цикл событий закрыт до отправки
+    задачи.
+  - Остаётся открытым: полная проверка изменений Stability Sprint в Windows
     CEF 158 CI (`cef-engine`, `makensis`, `cargo test`,
     `node --test tools/report-relay/worker.test.mjs`), так как локально
-    отсутствуют `node` и предзагруженный CEF runtime; релиз `v0.4.7` (`e79eb2c3`)
-    уже подтверждён зелёным прогоном `51143267593`. Также см.
+    отсутствуют `node` и предзагруженный CEF runtime; релизы `v0.4.7` (`51143267593`)
+    и `v0.4.8` (`51248545658`) подтверждены зелёными прогонами. Также см.
     `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)

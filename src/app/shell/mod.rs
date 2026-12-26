@@ -800,52 +800,12 @@ impl App {
                 window,
                 view,
                 event,
-            } if self
-                .core
-                .view_windows
-                .get(&view)
-                .is_some_and(|now| *now != window) =>
-            {
-                let window = self.core.view_windows[&view];
-                self.on_user_event(UserEvent::View {
-                    window,
-                    view,
-                    event,
-                });
-            }
-            UserEvent::Reply {
-                window,
-                view,
-                token,
-                id,
-                result,
-            } if self
-                .core
-                .view_windows
-                .get(&view)
-                .is_some_and(|now| *now != window) =>
-            {
-                let window = self.core.view_windows[&view];
-                self.on_user_event(UserEvent::Reply {
-                    window,
-                    view,
-                    token,
-                    id,
-                    result,
-                });
-            }
-            UserEvent::View {
-                window,
-                view,
-                event,
-            } if self.extension_windows.owns(window) => {
-                self.on_extension_windows_view_event(window, view, event)
-            }
-            UserEvent::View {
-                window,
-                view,
-                event,
             } => {
+                let window = self.core.view_windows.get(&view).copied().unwrap_or(window);
+                if self.extension_windows.owns(window) {
+                    self.on_extension_windows_view_event(window, view, event);
+                    return;
+                }
                 if matches!(
                     event,
                     ViewEvent::Ipc { .. } | ViewEvent::Focused { .. } | ViewEvent::Command(_)
@@ -891,6 +851,7 @@ impl App {
                 id,
                 result,
             } => {
+                let window = self.core.view_windows.get(&view).copied().unwrap_or(window);
                 let Some(win) = self.windows.get(&window) else {
                     return;
                 };
@@ -1016,13 +977,27 @@ impl App {
     fn process_actions(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
         // Handling an action can queue more; bound the rounds defensively.
         for _ in 0..8 {
+            if self.exit_code.is_some() {
+                self.core.actions.clear();
+                return;
+            }
             let actions = std::mem::take(&mut self.core.actions);
             if actions.is_empty() {
-                break;
+                return;
             }
             for action in actions {
+                if self.exit_code.is_some() {
+                    self.core.actions.clear();
+                    return;
+                }
                 self.apply_action(target, action);
             }
+        }
+        if !self.core.actions.is_empty() {
+            tracing::warn!(
+                remaining = self.core.actions.len(),
+                "action queue stayed busy after 8 rounds; deferring remaining actions"
+            );
         }
     }
 
@@ -1304,8 +1279,12 @@ impl App {
                 Ok((bar, other, icons))
             },
             |app, result| {
-                let Ok((bar, other, icons)) = result else {
-                    return;
+                let (bar, other, icons) = match result {
+                    Ok(value) => value,
+                    Err(err) => {
+                        tracing::warn!(%err, "cannot refresh the bookmarks bar");
+                        return;
+                    }
                 };
                 for (host, data) in icons {
                     app.core.remember_loaded_favicon(host, data);
@@ -1721,6 +1700,18 @@ impl App {
         self.extension_windows.close_owned_by(id);
         self.windows.remove(&id);
         self.focus_order.retain(|other| *other != id);
+        if self.torn_off == Some(id) {
+            self.torn_off = None;
+        }
+        if self.in_tray == Some(id) {
+            self.in_tray = None;
+        }
+        if self
+            .page_focus_pending
+            .is_some_and(|(pending, _, _)| pending == id)
+        {
+            self.page_focus_pending = None;
+        }
         if was_private && !self.windows.values().any(|win| win.private) {
             // The last private window is gone: so is the record of what was
             // downloaded in private windows (the files stay). Its own
@@ -1866,7 +1857,16 @@ impl App {
         self.core.db_then(
             |conn| crate::history::bookmarked_hosts(conn),
             move |app, bookmarked| {
-                let bookmarked = bookmarked.unwrap_or_default();
+                let bookmarked = match bookmarked {
+                    Ok(hosts) => hosts,
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "cannot read bookmarked hosts after clearing history; keeping cached favicons"
+                        );
+                        return;
+                    }
+                };
                 // Computed now, when the callback actually runs, not
                 // captured before the asynchronous query even started: a
                 // tab that navigated to a new host in the meantime must
@@ -1987,6 +1987,11 @@ impl App {
         if self.exit_code.is_some() {
             return;
         }
+        // Mark exiting before tearing down services, databases and windows so
+        // any re-entrant event or timer callback sees shutdown in progress.
+        self.exit_code = Some(code);
+        self.torn_off = None;
+        self.page_focus_pending = None;
         #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
         crate::app::supervisor::disarm();
         if persist_user_state {
@@ -2038,7 +2043,6 @@ impl App {
         // of its has closed, and waited for these in vain.
         self.windows.clear();
         self.extension_windows = extension_windows::ExtensionWindows::default();
-        self.exit_code = Some(code);
     }
 
     fn restart(&mut self, extra: &[&str]) {
@@ -2084,6 +2088,9 @@ impl App {
     /// Windows with `--diagnose`; see docs/ARCHITECTURE.md). Anything that
     /// may create or destroy a WebView belongs here.
     fn pump(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+        if self.exit_code.is_some() {
+            return;
+        }
         watchdog::note_static("queued actions");
         self.process_actions(target);
         watchdog::note_static("windows after the actions");
@@ -2820,7 +2827,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // as the browser's own work is: a turn of the engine's that keeps
         // the thread busy is a stall the user sees all the same.
         #[cfg(feature = "cef-engine")]
-        {
+        if app.exit_code.is_none() {
             watchdog::busy();
             watchdog::note_static("the engine's work");
             let engine_due = crate::webview::cef::pump();

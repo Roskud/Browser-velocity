@@ -74,7 +74,10 @@ mod policy {
                 out.push(flag.into());
             }
         }
-        if !restore {
+        if !restore && !args.urls.is_empty() {
+            if args.urls.iter().any(|url| url.starts_with("--")) {
+                out.push("--".into());
+            }
             out.extend(args.urls.iter().map(OsString::from));
         }
         out
@@ -113,6 +116,26 @@ mod policy {
             assert!(!recovered.contains(&OsString::from("https://private.example/")));
             assert!(!recovered.contains(&OsString::from("--restart-of")));
             assert!(arguments(&args, false).contains(&OsString::from("https://private.example/")));
+        }
+
+        #[test]
+        fn arguments_separates_positional_urls_that_start_with_double_dash() {
+            let args = Args {
+                urls: vec!["--weird-file.html".into()],
+                ..Default::default()
+            };
+            let forwarded = arguments(&args, false);
+            assert_eq!(
+                forwarded,
+                vec![OsString::from("--"), OsString::from("--weird-file.html")]
+            );
+            let parsed = Args::parse(
+                forwarded
+                    .into_iter()
+                    .map(|item| item.into_string().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(parsed.urls, vec!["--weird-file.html"]);
         }
     }
 }

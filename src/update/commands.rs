@@ -151,25 +151,34 @@ fn install_by_delta(core: &mut Core, dir: std::path::PathBuf, responder: Request
                 match staged {
                     Ok(_) => {
                         tracing::info!(files, bytes, "update staged from its changed files");
-                        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
-                            if !app.core.downloads_live.is_empty() {
-                                super::delta::discard_staging(&dir);
-                                responder.send(Err(error(
-                                    "downloads_active",
-                                    "finish active downloads before installing an update",
-                                )));
-                                return;
-                            }
-                            if responder.launch(
-                                || app.spawn_restart(&["--apply-update"]),
-                                json!({"launched": true, "delta": true, "files": files, "bytes": bytes}),
-                            ) {
-                                app.core
-                                    .queue(crate::app::shell::state::AppAction::ForceQuit);
-                            } else {
-                                super::delta::discard_staging(&dir);
-                            }
-                        })));
+                        let dir_on_closed = dir.clone();
+                        if events
+                            .send_event(UserEvent::Task(Box::new(move |app| {
+                                if !app.core.downloads_live.is_empty() {
+                                    super::delta::discard_staging(&dir);
+                                    responder.send(Err(error(
+                                        "downloads_active",
+                                        "finish active downloads before installing an update",
+                                    )));
+                                    return;
+                                }
+                                if responder.launch(
+                                    || app.spawn_restart(&["--apply-update"]),
+                                    json!({"launched": true, "delta": true, "files": files, "bytes": bytes}),
+                                ) {
+                                    app.core
+                                        .queue(crate::app::shell::state::AppAction::ForceQuit);
+                                } else {
+                                    super::delta::discard_staging(&dir);
+                                }
+                            })))
+                            .is_err()
+                        {
+                            tracing::debug!(
+                                "event loop closed before launching staged delta update; discarding staging"
+                            );
+                            super::delta::discard_staging(&dir_on_closed);
+                        }
                     }
                     Err(err) => fallback(&events, responder, err.to_string()),
                 }

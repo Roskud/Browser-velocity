@@ -1167,6 +1167,9 @@ impl ProxyService {
         {
             self.network_watcher.take();
         }
+        if let Ok(mut verify) = self.shared.verify.lock() {
+            *verify = None;
+        }
         self.shared.router.close_all_tunnels();
         for task in self.background.drain(..) {
             task.abort();

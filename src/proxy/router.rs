@@ -1086,7 +1086,7 @@ impl Router {
                         _ => compiled.config.failover.failure_threshold.max(1),
                     };
                     let health = dynamic.health.entry(proxy).or_default();
-                    health.failures += 1;
+                    health.failures = health.failures.saturating_add(1);
                     health.last_error = Some(err.detail.clone());
                     if health.failures >= threshold {
                         Self::mark_down(&compiled, &mut dynamic, proxy, &err.detail)
@@ -1122,7 +1122,9 @@ impl Router {
             let Some(current) = compiled.config.proxies.get(&proxy) else {
                 return;
             };
-            if probed.is_some_and(|old| !old.same_connection(current)) {
+            if probed.is_some_and(|old| {
+                !std::ptr::eq(old, current.as_ref()) && !old.same_connection(current)
+            }) {
                 return;
             }
             if ok {
@@ -1136,7 +1138,7 @@ impl Router {
                         health.last_retest = Some(Instant::now());
                         (true, health.failures)
                     } else {
-                        health.failures += 1;
+                        health.failures = health.failures.saturating_add(1);
                         (false, health.failures)
                     }
                 };

@@ -469,7 +469,7 @@ fn serve(
             "200 OK",
             "text/html; charset=utf-8",
             "",
-            AD_RULES_PAGE.as_bytes().to_vec(),
+            ad_rules_page(load).into_bytes(),
         ),
         "/ad-frame" => (
             "200 OK",
@@ -11087,20 +11087,26 @@ fn step_surrogate(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
 }
 
 /// A page of the site itself with an ad by its path and a box the lists
-/// would hide.
-const AD_RULES_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Ad Rules</title></head>
+/// would hide. Each load gives the non-ad image a distinct query string so a
+/// same-renderer navigation in phase 2 cannot reuse phase 0's `MemoryCache`
+/// entry instead of fetching `/ok` again.
+fn ad_rules_page(load: usize) -> String {
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>Velocity Ad Rules</title></head>
 <body><div class="velocity-ad-box" id="box">an ad</div><div id="kept">kept</div>
-<img src="/velocity-ad/pixel.png"><img src="/ok">
+<img src="/velocity-ad/pixel.png"><img src="/ok?ad_rules={load}">
 <script>
 const frame = document.createElement("iframe");
 const origin = "http://localhost:" + location.port;
-addEventListener("message", event => {
+addEventListener("message", event => {{
     if (event.source === frame.contentWindow && event.origin === origin)
         document.body.dataset.embedded = event.data;
-});
+}});
 frame.src = origin + "/ad-frame";
 document.body.append(frame);
-</script></body></html>"#;
+</script></body></html>"#
+    )
+}
 
 /// The rules of the step: a rule of a path (on the site's own host, which no
 /// host rule could block) and a cosmetic rule of the site.
@@ -11165,6 +11171,7 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
     }
     let answer = check.answer.lock().ok().and_then(|mut slot| slot.take());
     if let Some(answer) = answer {
+        check.note.clear();
         let text: String = serde_json::from_str(&answer).unwrap_or(answer);
         let seen: Value = serde_json::from_str(&text).unwrap_or_default();
         let ad = test.server.requests_for("/velocity-ad/pixel.png");
@@ -11192,6 +11199,7 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
             && ad == 0
         {
             check.phase = 2;
+            check.downloads_before = test.server.requests_for("/ok");
             win.navigate_input(core, tab, &test.server.url("/ad-rules?shield=off"), true);
             return Poll::Pending;
         }
@@ -11215,28 +11223,34 @@ fn step_ad_rules(test: &mut SelfTest, app: &mut App, first: bool) -> Poll {
                 win,
                 core,
                 Poll::Fail(format!(
-                    "the page as it was: {text}; ad requests made: {ad}; the page's own image fetched: {ok}"
+                    "phase {}: the page as it was: {text}; ad requests made: {ad}; the page's own image fetched: {ok}",
+                    check.phase
                 )),
             );
         }
     }
-    if win
-        .strip
-        .get(tab)
-        .is_none_or(|page| page.loading || page.title != "Velocity Ad Rules")
-    {
+    if win.strip.get(tab).is_none_or(|page| {
+        page.loading
+            || page.title != "Velocity Ad Rules"
+            || (check.phase == 2 && !page.url.contains("shield=off"))
+    }) {
         return Poll::Pending;
     }
-    if let Some(view) = win.view(tab) {
-        let slot = check.answer.clone();
-        view.eval_with_result(
-            "JSON.stringify({ box: getComputedStyle(document.getElementById('box')).display, kept: getComputedStyle(document.getElementById('kept')).display, embedded: document.body.dataset.embedded })",
-            move |answer| {
-                if let Ok(mut slot) = slot.lock() {
-                    *slot = Some(answer);
-                }
-            },
-        );
+    // Keep at most one `eval_with_result` in flight so polling cannot flood
+    // the renderer past `MAX_PENDING_CALLBACKS`.
+    if check.note.is_empty() {
+        if let Some(view) = win.view(tab) {
+            check.note = "eval".into();
+            let slot = check.answer.clone();
+            view.eval_with_result(
+                "JSON.stringify({ box: getComputedStyle(document.getElementById('box')).display, kept: getComputedStyle(document.getElementById('kept')).display, embedded: document.body.dataset.embedded })",
+                move |answer| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                },
+            );
+        }
     }
     Poll::Pending
 }
@@ -13830,5 +13844,16 @@ mod tests {
             -19_200,
             -19_400
         ));
+    }
+
+    #[test]
+    fn ad_rules_page_uses_distinct_ok_image_url_per_load() {
+        let first = super::ad_rules_page(1);
+        let second = super::ad_rules_page(2);
+        assert!(first.contains(r#"<img src="/ok?ad_rules=1">"#));
+        assert!(second.contains(r#"<img src="/ok?ad_rules=2">"#));
+        assert!(first.contains(r#"<img src="/velocity-ad/pixel.png">"#));
+        assert!(first.contains("addEventListener(\"message\", event => {"));
+        assert!(!first.contains("{{") && !first.contains("}}"));
     }
 }
