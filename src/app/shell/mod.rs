@@ -714,18 +714,27 @@ impl App {
 
     // ---------------------------------------------------------------- events --
 
-    fn on_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) {
+    /// Handles a window event. Returns `true` when the shell should run
+    /// `pump()` / `flush_windows()` / `cef::pump()` on this turn. High-rate
+    /// events like `Moved` (fired on every pixel of window drag) and ignored
+    /// input events return `false` so dragging stays smooth.
+    fn on_window_event(&mut self, id: WindowId, event: WindowEvent<'_>) -> bool {
         if self.extension_windows.owns(id) {
-            return self.on_extension_window_event(id, event);
+            self.on_extension_window_event(id, event);
+            return true;
         }
         match event {
-            WindowEvent::CloseRequested => self.close_window(id, false),
+            WindowEvent::CloseRequested => {
+                self.close_window(id, false);
+                true
+            }
             WindowEvent::Focused(false) if self.torn_off == Some(id) => {
                 // A system surface can interrupt the native window move
                 // before we observe a mouse release. Keep the detached tab
                 // in its window and discard the pending drop.
                 self.torn_off = None;
                 self.show_tab_drop_hint(id, None);
+                true
             }
             WindowEvent::Focused(true) => {
                 // Made active again after an extension's window closed: the
@@ -742,7 +751,8 @@ impl App {
                     // The spare view follows the window in use.
                     self.core.spare_wanted = true;
                 }
-                self.touch_focus(id)
+                self.touch_focus(id);
+                true
             }
             // The look of the window changed. With the "system" theme that
             // is the system switching between light and dark, and the window
@@ -757,8 +767,9 @@ impl App {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.apply_appearance(appearance);
                 }
+                true
             }
-            WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::ThemeChanged(_) => false,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.dismiss_overlay(&mut self.core, "the window was resized");
@@ -772,13 +783,15 @@ impl App {
                     win.mark_dirty();
                     win.session_dirty = true;
                 }
+                true
             }
             WindowEvent::Moved(_) => {
                 if let Some(win) = self.windows.get_mut(&id) {
                     win.session_dirty = true;
                 }
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -795,9 +808,7 @@ impl App {
             UserEvent::Tray(_) => watchdog::note_static("the tray icon"),
             UserEvent::Wake => watchdog::note_static("a deadline"),
             #[cfg(feature = "cef-engine")]
-            UserEvent::Engine(_) | UserEvent::EnginePump => {
-                watchdog::note_static("the engine's work")
-            }
+            UserEvent::Engine(_) | UserEvent::EnginePump => {}
         }
         match event {
             // A tab moved to another window posts its events under the
@@ -2805,11 +2816,12 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
             Event::WindowEvent {
                 window_id, event, ..
             } => {
-                watchdog::note_static("a window event");
-                app.on_window_event(window_id, event);
-                app.pump(target);
-                flush_needed = true;
-                pump_cef = true;
+                if app.on_window_event(window_id, event) {
+                    watchdog::note_static("a window event");
+                    app.pump(target);
+                    flush_needed = true;
+                    pump_cef = true;
+                }
             }
             #[cfg(feature = "cef-engine")]
             Event::UserEvent(UserEvent::EnginePump) => {
@@ -2963,7 +2975,7 @@ fn start_engine(core: &mut Core) -> Result<(), String> {
 /// Whether the main mouse button is down, and where the pointer is
 /// (physical pixels of the screen).
 #[cfg(windows)]
-fn pointer_state() -> Option<(bool, (i32, i32))> {
+pub(crate) fn pointer_state() -> Option<(bool, (i32, i32))> {
     use windows::Win32::{
         Foundation::POINT,
         UI::{
@@ -2988,7 +3000,7 @@ fn pointer_state() -> Option<(bool, (i32, i32))> {
 }
 
 #[cfg(not(windows))]
-fn pointer_state() -> Option<(bool, (i32, i32))> {
+pub(crate) fn pointer_state() -> Option<(bool, (i32, i32))> {
     None
 }
 

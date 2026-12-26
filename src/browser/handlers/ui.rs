@@ -177,7 +177,12 @@ pub fn handle(
             done()
         }
         "window.drag" => {
-            let _ = win.window.drag_window();
+            // Only while the primary button is still down: if the user already
+            // released it before this IPC arrived, Windows would keep moving
+            // the window until the next click.
+            if crate::app::shell::pointer_state().is_none_or(|(down, _)| down) {
+                let _ = win.window.drag_window();
+            }
             done()
         }
         "window.resize" => {
@@ -196,7 +201,9 @@ pub fn handle(
                 "ne" => D::NorthEast,
                 _ => return Some(Err(CmdError::invalid("unknown edge"))),
             };
-            let _ = win.window.drag_resize_window(direction);
+            if crate::app::shell::pointer_state().is_none_or(|(down, _)| down) {
+                let _ = win.window.drag_resize_window(direction);
+            }
             done()
         }
 

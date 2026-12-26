@@ -24,7 +24,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex,
     },
@@ -88,8 +88,21 @@ static PUMP_TIMER: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
 /// into a single `UserEvent::Engine(Duration::ZERO)`.
 static IMMEDIATE_WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// Cross-thread mirror of `LOADING` so `schedule_from_cef` knows whether any
+/// page is actively loading before applying `MIN_IDLE_PUMP_GAP`.
+static LOADING_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// When the last `do_message_loop_work()` turn ran, used to pace back-to-back
+/// immediate requests when no page is loading.
+static LAST_PUMP_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Up to this much ahead, a turn asked for counts as one asked for at once.
 const AT_ONCE: Duration = Duration::from_millis(1);
+
+/// Minimum spacing between back-to-back immediate (`<= 1 ms`) CEF pump turns
+/// while no page is loading. User/window events still pump immediately, and
+/// loading pages run unthrottled (`LOADING_COUNT > 0`).
+const MIN_IDLE_PUMP_GAP: Duration = Duration::from_millis(8);
 
 fn wake_immediately_once(wake: &Wake) {
     if !IMMEDIATE_WAKE_QUEUED.swap(true, Ordering::AcqRel) {
@@ -196,15 +209,34 @@ fn stop_pump_timer() {
 }
 
 /// Schedules a CEF pump turn after `delay`: immediate (`<= 1 ms`) wakes the
-/// UI loop at once (coalesced if one is already queued); delayed work arms the
+/// UI loop at once (coalesced if one is already queued, and paced to
+/// [`MIN_IDLE_PUMP_GAP`] when no page is loading); delayed work arms the
 /// background timer without waking the UI thread prematurely.
 fn schedule_from_cef(wake: &Wake, delay: Duration) {
-    if delay <= AT_ONCE {
-        record_due(Instant::now());
+    let now = Instant::now();
+    let effective_at = if delay <= AT_ONCE {
+        if LOADING_COUNT.load(Ordering::Acquire) == 0 {
+            if let Some(last) = LAST_PUMP_AT.lock().ok().and_then(|g| *g) {
+                let earliest = last + MIN_IDLE_PUMP_GAP;
+                if earliest > now {
+                    Some(earliest)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(now + delay)
+    };
+    let Some(at) = effective_at else {
+        record_due(now);
         wake_immediately_once(wake);
         return;
-    }
-    let at = Instant::now() + delay;
+    };
     record_due(at);
     let sent = PUMP_TIMER
         .lock()
@@ -212,7 +244,7 @@ fn schedule_from_cef(wake: &Wake, delay: Duration) {
         .and_then(|slot| slot.as_ref().map(|tx| tx.send(at).is_ok()))
         .unwrap_or(false);
     if !sent {
-        (wake)(delay);
+        (wake)(at.saturating_duration_since(now));
     }
 }
 
@@ -227,11 +259,13 @@ pub(crate) fn active() {
 /// idle fallback waited a second.
 pub(crate) fn page_loading(loading: bool) {
     active();
-    LOADING.set(if loading {
+    let next = if loading {
         LOADING.get() + 1
     } else {
         LOADING.get().saturating_sub(1)
-    });
+    };
+    LOADING.set(next);
+    LOADING_COUNT.store(next, Ordering::Release);
 }
 
 /// A page of CEF's was made (`on_after_created`).
@@ -1163,6 +1197,9 @@ impl Runtime {
                 Some(shortest.map_or(gap, |shortest| shortest.min(gap))),
             ));
             self.last_pump.set(now);
+            if let Ok(mut last) = LAST_PUMP_AT.lock() {
+                *last = Some(now);
+            }
             let (regular, fallback) = PUMP_COUNTS.get();
             PUMP_COUNTS.set((
                 regular + u64::from(requested),
