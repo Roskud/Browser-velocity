@@ -85,10 +85,12 @@ Single source of truth for the active engineering state on **`main`**.
 | --- | --- | --- |
 | `python scripts/check-ipc-args.py` | **PASS** | `171 commands used by the UI, 0 suspicious` |
 | `python scripts/test-release-packaging.py` | **PASS** | `25 tests OK` (incl. CRLF/LF parity test) |
-| `python scripts/perf-bench.py --dry-run` | **Verified in Wave 1** | Validates CLI args, HTTP fixture, JSON schema |
+| `python scripts/test-perf-bench.py -v` | **PASS** | `13 tests OK` (schema v2, p50/p95/p99, OLS leak slope, startup timings) |
+| `cargo fmt --all -- --check` | **PASS** | Exit `0` across Waves 1–2 (`c2faad8`, `6dc1977`) |
+| `cargo check --lib --no-default-features --tests` | **Waves 1–2 PASS** | 0 non-CEF errors & 0 new warnings (baseline CEF-only errors remain) |
 | Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
 | Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
-| IPC & Allocation Batch (next push targeting `v0.4.9`) | **Pending CI** | Opt-in `grouped_icons` in `history.query` + `omnibox.query` (`reply_with_icons`), single-pass `history::fold()`, named error-checked `velocity-page-save` thread |
+| `6dc1977` CI & CEF (`52017329560`, `52017329565`) | **In progress** | Full Windows CEF 158, Linux & Chromium UI verification (`c2faad8` superseded/cancelled) |
 
 ## Open Risks & Limitations
 
@@ -115,8 +117,9 @@ Single source of truth for the active engineering state on **`main`**.
 
 ## Next Concrete Tasks
 
-1. Land and verify the Stability Sprint fixes (incl. `ad_rules_block_paths_and_hide_elements`
-   root cause) with full Windows CEF 158 CI on `main`.
+1. Complete Wave 3 (`[wave-v049-3]`), verify `6dc1977` CI (`52017329560` /
+   `52017329565`), bump version to **`0.4.9`**, run full release CI, and
+   publish `v0.4.9` (unsigned — `RELEASE_SIGNING_PUBLIC_KEY` remains `None`).
 2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
    10 cycles, 30–60m soak) and analyze retained private bytes / handles.
 3. Add a controlled test-only tab-close hook (or self-test mode) so

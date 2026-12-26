@@ -253,6 +253,9 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
     // make Windows connect there by itself, with the user's own
     // credentials, for a file this import never asked to leave the disk.
     stays_on_this_computer(from).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
+    if !std::fs::symlink_metadata(from)?.is_file() {
+        return Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput));
+    }
     let mut source = File::open(from)?;
     let meta = source.metadata()?;
     if !meta.is_file() {
@@ -285,6 +288,11 @@ fn copy_limited(from: &Path, to: &Path, limit: u64) -> Result<(), SnapshotError>
 pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, SnapshotError> {
     // See `copy_limited`: the same check, for the same reason.
     stays_on_this_computer(path).map_err(|_| SnapshotError::Unreadable(io::ErrorKind::NotFound))?;
+    // Check file type before `File::open`: on Windows opening a directory
+    // fails with `PermissionDenied` instead of reaching `metadata()`.
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(SnapshotError::Unreadable(io::ErrorKind::InvalidInput));
+    }
     let mut source = File::open(path)?;
     let meta = source.metadata()?;
     if !meta.is_file() {

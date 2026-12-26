@@ -7,6 +7,9 @@ const byteUnits = ["unit.b", "unit.kb", "unit.mb", "unit.gb", "unit.tb"];
 // Reuse the locale's formatting rules across rows and progress updates.
 // Create only the precisions this document actually uses.
 const byteFormats = [];
+let secondsFormat = null;
+let percentFormat = null;
+let integerFormat = null;
 
 /** 1536 -> "1.5 KB" ("1,5 КБ"); the number and the unit never part. */
 export function formatBytes(bytes) {
@@ -31,7 +34,7 @@ function withUnit(value, unitKey) {
 export function formatMs(ms) {
   if (!Number.isFinite(ms)) return "";
   if (ms < 1000) return withUnit(Math.round(ms), "unit.ms");
-  return withUnit((ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 }), "unit.s");
+  return withUnit((secondsFormat ??= new Intl.NumberFormat(locale, { maximumFractionDigits: 1 })).format(ms / 1000), "unit.s");
 }
 
 /** Seconds as a duration: "45 s", "3 min", "2 h 5 min". */
@@ -103,9 +106,9 @@ export function relativeTime(ms) {
 
 /** Percentage 0..100 with at most one decimal. */
 export function formatPercent(value) {
-  return `${value.toLocaleString(locale, { maximumFractionDigits: 1 })}%`;
+  return `${(percentFormat ??= new Intl.NumberFormat(locale, { maximumFractionDigits: 1 })).format(value)}%`;
 }
 
 export function formatNumber(value) {
-  return Number(value).toLocaleString(locale);
+  return (integerFormat ??= new Intl.NumberFormat(locale)).format(Number(value));
 }

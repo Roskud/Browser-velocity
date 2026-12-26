@@ -607,12 +607,13 @@ async fn authenticate(
     requests: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     auth: &str,
 ) -> Result<(), ConnectError> {
-    let password = HeaderValue::from_bytes(auth.as_bytes()).map_err(|_| {
+    let mut password = HeaderValue::from_bytes(auth.as_bytes()).map_err(|_| {
         ConnectError::proxy(
             FailureKind::AuthFailed,
             "the password is not a valid header",
         )
     })?;
+    password.set_sensitive(true);
     let request = Request::builder()
         .method(Method::POST)
         .uri("https://hysteria/auth")

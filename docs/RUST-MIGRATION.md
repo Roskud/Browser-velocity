@@ -1,6 +1,6 @@
 # Rust vs JS Architecture & Migration Inventory
 
-Snapshot: Velocity Browser `v0.4.7` (`e79eb2c37e2d880517a347891bf78dc6850e7404`).
+Snapshot: `main` @ `6dc1977` (preparing Velocity Browser `v0.4.9`; base inventory measured at `v0.4.7` `e79eb2c37e2d880517a347891bf78dc6850e7404`).
 All counts below are measured directly from the repository source tree.
 
 ## 1. Codebase Layer Inventory
@@ -54,10 +54,10 @@ Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scri
 | `chrome.ready` / `state` push | Incremental (`ToolbarTabs`, `bookmarks_rev`, `extension_rev`) | Grouped once in `tab_icons` / `bookmark_icons` | Low; already optimized |
 | `tabs.list({ for_search: true })` | Compact search projection (`tab_popup::search`) | Omitted | Low |
 | `tabs.list` (non-search) | `ListTab<'a>` projection | Omitted (v0.4.7) | Low; no UI caller currently uses this path |
-| `omnibox.query` | Up to ~15 items per keystroke | Embeds full `data:` URLs per tab/bookmark/history item | **Medium**: repeated base64 serialization while typing fast |
+| `omnibox.query` | Up to ~15 items per keystroke | Deduplicated host icons (`a729562`) | Low |
 | `perf.snapshot` | Revisioned `timeline` + borrowed `TabReport<'a>` | Omitted | Low |
 | `bookmarks.view` / `bookmarks.folders` | Paginated per folder | Visible hosts only | Low |
-| `history.query` | Cursor-paginated (`before`, `before_id`) | Attached per row | Low-Medium if history icons are large |
+| `history.query` | Cursor-paginated (`before`, `before_id`) | Deduplicated host icons (`a729562`) | Low |
 | `downloads.list` + `downloads.progress` | Full list on state change; delta on progress | N/A | Low |
 | `proxy.state` | `quick: true` for menu; full state for manager | N/A | Low-Medium at hundreds of proxy keys |
 | `extensions.list` | Full list on change | Icon payload separated on toolbar | Low-Medium for many large extension icons |
@@ -98,7 +98,6 @@ Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scri
    - *Why*: Eliminates remaining raw `std::thread::spawn` calls during bursts of saves/cleanups.
    - *Benchmark*: Trigger 20 concurrent saves/deletes and verify peak thread count and UI-thread max stall stay flat.
 
-5. **Eliminate remaining `omnibox.query` / `bookmarks` `history::fold()` allocations & optimize `history.query` icon delivery**
-   - *Files*: `src/history/mod.rs`, `src/browser/handlers/data.rs`, `ui/js/pages/history.js`.
-   - *Why*: Group unique host icons once per paginated response (`icons: { host: data }`) matching `toolbar_tabs.rs` `tab_icons`.
-   - *Benchmark*: Compare JSON byte count and serialize time of `history.query(limit=150)` with 150 visits across 15 repeated hosts before vs after.
+5. *(Partially done in `a729562` / `c2faad8` / `6dc1977`)* **Icon deduplication, single-pass `history::fold()`, `Settings::save_all()`, zero-clone `args<T>()`, and `engine::descendants()`**
+   - `history.query` and `omnibox.query` deduplicate host icons, `history::fold()` runs in a single pass, `Settings::save_all()` prepares once per save, `ui::ipc::args<T>()` deserializes directly from `&Value`, and `performance::engine::descendants()` uses a single-pass parent index.
+   - *Remaining*: benchmark `history.query(limit=150)` and `proxy.state` at 500+ profiles on real Windows CEF.

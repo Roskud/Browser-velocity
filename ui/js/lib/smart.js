@@ -30,6 +30,8 @@ export function parseNumber(text) {
   return Number.isFinite(number) ? number : null;
 }
 
+const numberFormats = new Map();
+
 /** A value as the bar shows it: at most 10 significant digits, no "1e-7" for small sums. */
 export function formatNumber(value, locale) {
   if (!Number.isFinite(value)) return "";
@@ -39,7 +41,15 @@ export function formatNumber(value, locale) {
   if (abs !== 0 && (abs >= 1e15 || abs < 1e-6)) return value.toPrecision(6).replace(/\.?0+e/, "e");
   const rounded = Number(value.toPrecision(10));
   try {
-    return new Intl.NumberFormat(locale || "en", { maximumFractionDigits: 10, useGrouping: abs >= 10000 }).format(rounded);
+    const tag = locale || "en";
+    const grouped = abs >= 10000;
+    const key = `${tag}:${grouped ? "1" : "0"}`;
+    let format = numberFormats.get(key);
+    if (!format) {
+      format = new Intl.NumberFormat(tag, { maximumFractionDigits: 10, useGrouping: grouped });
+      numberFormats.set(key, format);
+    }
+    return format.format(rounded);
   } catch {
     return String(rounded);
   }

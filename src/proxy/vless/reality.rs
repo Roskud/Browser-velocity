@@ -223,14 +223,14 @@ fn derive_auth_key(shared: &[u8; 32], random: &[u8; 32]) -> Option<[u8; 32]> {
             32
         }
     }
-    let mut key = [0u8; 32];
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
     hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
         .extract(shared)
         .expand(&[b"REALITY"], Length)
         .ok()?
-        .fill(&mut key)
+        .fill(&mut *key)
         .ok()?;
-    Some(key)
+    Some(*key)
 }
 
 /// Seals `message` into the 32 bytes of a session id; `hello` is the client
@@ -267,9 +267,19 @@ fn build(
         key_share: Some((secrets.x25519, secrets.mlkem)),
         off_script: false,
     };
+    struct ClearScript;
+    impl Drop for ClearScript {
+        fn drop(&mut self) {
+            SCRIPT.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
     SCRIPT.with(|slot| *slot.borrow_mut() = Some(script));
+    let clear = ClearScript;
     let connection = ClientConnection::new(config, name);
     let script = SCRIPT.with(|slot| slot.borrow_mut().take());
+    drop(clear);
     let mut connection = connection.map_err(|err| RealityError::Hello(err.to_string()))?;
     let followed = script.is_some_and(|script| {
         !script.off_script && script.random.is_empty() && script.key_share.is_none()

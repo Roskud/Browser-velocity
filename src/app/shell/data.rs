@@ -35,14 +35,22 @@ fn context_of(proxy_id: i64) -> String {
     format!("proxy:{proxy_id}")
 }
 
-/// Removes store folders. Returns how many are gone and how many could not
-/// be removed (typically because the engine still has files open).
+/// Removes store folders, unlinking symlinks directly without following their
+/// targets. Returns how many are gone and how many could not be removed
+/// (typically because the engine still has files open).
 pub fn remove_folders(folders: &[PathBuf]) -> (usize, usize) {
     let (mut removed, mut failed) = (0, 0);
     for folder in folders {
-        match std::fs::remove_dir_all(folder) {
+        let outcome = match std::fs::symlink_metadata(folder) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::remove_file(folder).or_else(|_| std::fs::remove_dir(folder))
+            }
+            Ok(_) => std::fs::remove_dir_all(folder),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+        match outcome {
             Ok(()) => removed += 1,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => removed += 1,
             Err(err) => {
                 tracing::warn!(folder = %folder.display(), %err, "cannot remove a storage folder");
                 failed += 1;
@@ -60,7 +68,7 @@ fn enqueue_folder_removal(
     what: &'static str,
     on_done: impl FnOnce(usize, usize) + Send + 'static,
 ) {
-    type Job = Box<dyn FnOnce() + Send + 'static>;
+    type Job = Box<dyn FnOnce(bool) + Send + 'static>;
     static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
     let count = folders.len();
@@ -70,7 +78,8 @@ fn enqueue_folder_removal(
             .name("velocity-data-gc".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(true))).is_err()
+                    {
                         tracing::error!("storage cleanup job panicked");
                     }
                 }
@@ -87,7 +96,11 @@ fn enqueue_folder_removal(
         on_done(0, count);
         return;
     };
-    let job: Job = Box::new(move || {
+    let job: Job = Box::new(move |run| {
+        if !run {
+            on_done(0, count);
+            return;
+        }
         let (removed, failed) = remove_folders(&folders);
         if failed > 0 {
             tracing::warn!(
@@ -101,8 +114,9 @@ fn enqueue_folder_removal(
         }
         on_done(removed, failed);
     });
-    if tx.send(job).is_err() {
+    if let Err(mpsc::SendError(job)) = tx.send(job) {
         tracing::error!(what, count, "storage cleanup worker stopped");
+        job(false);
     }
 }
 
@@ -526,5 +540,36 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (1, 0));
         assert!(!store.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_folders_unlinks_symlink_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("keep");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("file"), b"precious").unwrap();
+        let link = dir.path().join("proxy-symlink");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(remove_folders(&[link.clone()]), (1, 0));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(target.join("file")).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn remove_folders_counts_file_collision_without_aborting_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("proxy-1");
+        let file_instead = dir.path().join("proxy-2");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(&file_instead, b"not a directory").unwrap();
+
+        assert_eq!(
+            remove_folders(&[file_instead.clone(), real_dir.clone()]),
+            (1, 1)
+        );
+        assert!(!real_dir.exists());
+        assert!(file_instead.is_file());
     }
 }

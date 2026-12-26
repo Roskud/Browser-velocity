@@ -244,3 +244,114 @@ impl AsyncWrite for OuterIo {
         Pin::new(&mut this.socket).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustls::{
+        pki_types::{PrivateKeyDer, ServerName},
+        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    fn tls_pair() -> (Connection, Connection) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let mut client =
+            ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                let mut rest = &buf[..];
+                while !rest.is_empty() {
+                    server.read_tls(&mut rest).unwrap();
+                    server.process_new_packets().unwrap();
+                }
+                buf.clear();
+            }
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            if !buf.is_empty() {
+                let mut rest = &buf[..];
+                while !rest.is_empty() {
+                    client.read_tls(&mut rest).unwrap();
+                    client.process_new_packets().unwrap();
+                }
+                buf.clear();
+            }
+        }
+        (Connection::Client(client), Connection::Server(server))
+    }
+
+    #[tokio::test]
+    async fn round_trip_shutdown_compact_and_truncated_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_conn, server_conn) = tls_pair();
+        let (client_sock, server_sock) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = OuterIo::new(client_sock.unwrap(), client_conn, Vec::new());
+        let mut server = OuterIo::new(server_sock.unwrap().0, server_conn, Vec::new());
+
+        client.write_all(b"ping").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        client.shutdown().await.unwrap();
+        let mut eof = [0u8; 1];
+        assert_eq!(server.read(&mut eof).await.unwrap(), 0);
+
+        // compact_inbound drops drained prefix when offset >= 4096 and >= half.
+        server.inbound = vec![1u8; 8192];
+        server.inbound_offset = 4096;
+        server.compact_inbound();
+        assert_eq!(server.inbound.len(), 4096);
+        assert_eq!(server.inbound_offset, 0);
+        server.inbound_offset = 4096;
+        server.compact_inbound();
+        assert!(server.inbound.is_empty());
+
+        // Raw TCP close without TLS close_notify reports UnexpectedEof.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_conn, _server_conn) = tls_pair();
+        let (client_sock, server_sock) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        drop(server_sock.unwrap().0);
+        let mut client = OuterIo::new(client_sock.unwrap(), client_conn, Vec::new());
+        let err = client.read(&mut eof).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+}

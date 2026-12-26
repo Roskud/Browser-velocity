@@ -592,14 +592,22 @@ export function segmented(options, value, onChange) {
   node.classList.add("has-thumb");
   // Placed once it is laid out, and again whenever its size changes; it
   // moves only once it has been placed.
+  let thumbFrame = 0;
   const ro = new ResizeObserver(() => {
     if (!node.isConnected) {
+      if (thumbFrame) cancelAnimationFrame(thumbFrame);
+      thumbFrame = 0;
       ro.disconnect();
       return;
     }
     node.classList.remove("thumb-ready");
     placeThumb();
-    requestAnimationFrame(() => node.classList.add("thumb-ready"));
+    if (!thumbFrame) {
+      thumbFrame = requestAnimationFrame(() => {
+        thumbFrame = 0;
+        if (node.isConnected) node.classList.add("thumb-ready");
+      });
+    }
   });
   ro.observe(node);
   const choose = (optionValue, focus) => {

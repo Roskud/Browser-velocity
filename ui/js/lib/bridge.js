@@ -75,8 +75,12 @@ function post(message) {
     return "too_large";
   }
   if (window.ipc && typeof window.ipc.postMessage === "function") {
-    window.ipc.postMessage(text);
-    return "sent";
+    try {
+      window.ipc.postMessage(text);
+      return "sent";
+    } catch {
+      return "send_failed";
+    }
   }
   return "no_host";
 }
@@ -98,7 +102,13 @@ export function call(cmd, args) {
     if (outcome !== "sent") {
       pending.delete(id);
       clearTimeout(entry.timer);
-      const error = new Error(outcome === "too_large" ? "the request is too large" : "host bridge unavailable");
+      const error = new Error(
+        outcome === "too_large"
+          ? "the request is too large"
+          : outcome === "send_failed"
+            ? "failed to send request to host"
+            : "host bridge unavailable"
+      );
       error.code = outcome;
       reject(error);
     }

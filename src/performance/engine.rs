@@ -327,7 +327,7 @@ fn descendants(table: &[(u32, u32, String)], own: u32) -> Vec<(u32, &str)> {
     use std::collections::{HashMap, HashSet};
     let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
     for (idx, (_, parent, _)) in table.iter().enumerate() {
-        if *parent != 0 {
+        if *parent != 0 || own == 0 {
             children.entry(*parent).or_default().push(idx);
         }
     }

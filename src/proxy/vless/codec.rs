@@ -62,7 +62,10 @@ pub fn request(id: &[u8; 16], flow: Flow, host: &str, port: u16) -> Result<Vec<u
     }
     out.push(COMMAND_TCP);
     out.extend_from_slice(&port.to_be_bytes());
-    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
     match literal.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => {
             out.push(ADDRESS_IPV4);
@@ -147,6 +150,8 @@ mod tests {
         assert_eq!(&v6[22..24], &[0x20, 0x01]);
         let bare = request(&ID, Flow::Plain, "2001:db8::1", 80).unwrap();
         assert_eq!(bare, v6);
+        let mismatched = request(&ID, Flow::Plain, "[2001:db8::1", 80).unwrap();
+        assert_eq!(mismatched[21], 2);
     }
 
     #[test]

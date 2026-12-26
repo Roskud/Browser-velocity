@@ -919,4 +919,97 @@ mod tests {
         assert!(!is_database_busy(&corrupt));
         assert!(is_corruption_error(&corrupt));
     }
+
+    #[test]
+    fn quarantine_fails_closed_and_rolls_back_if_original_sidecar_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        let shm = path_with_suffix(&path, "-shm");
+        std::fs::write(&path, b"main-orig").unwrap();
+        std::fs::write(&wal, b"wal-orig").unwrap();
+        std::fs::write(&shm, b"shm-orig").unwrap();
+
+        // Simulate a filesystem race where moving `-wal` leaves a file at the
+        // original `-wal` path; quarantine must fail closed and roll back.
+        let result = quarantine_with_rename(&path, |src, dst| {
+            let src_str = src.to_string_lossy();
+            let dst_str = dst.to_string_lossy();
+            if dst_str.contains(".corrupt-") && src_str.ends_with("-wal") {
+                std::fs::copy(src, dst)?;
+                return Ok(());
+            }
+            std::fs::rename(src, dst)
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"main-orig");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"wal-orig");
+        assert_eq!(std::fs::read(&shm).unwrap(), b"shm-orig");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn open_with_recovery_quarantines_single_orphan_wal_or_shm() {
+        for ext in ["-wal", "-shm"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("velocity.db");
+            let sidecar = path_with_suffix(&path, ext);
+            std::fs::write(&sidecar, b"orphan-sidecar").unwrap();
+
+            let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
+            let backup = backup.expect("single orphan sidecar should be quarantined");
+            assert!(!backup.exists());
+            assert_eq!(
+                std::fs::read(path_with_suffix(&backup, ext)).unwrap(),
+                b"orphan-sidecar"
+            );
+            assert_eq!(
+                db.call(|conn| migrations::schema_version(conn)).unwrap(),
+                PROFILE_SCHEMA.migrations.last().unwrap().version
+            );
+            assert!(db.close(Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
+    fn open_connection_succeeds_after_brief_write_lock_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("global.db");
+        {
+            let conn = open_connection(&path, &GLOBAL_SCHEMA).unwrap();
+            drop(conn);
+        }
+        let holder = Connection::open(&path).unwrap();
+        holder.busy_timeout(Duration::from_secs(5)).unwrap();
+        holder
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO global_settings (key, value) VALUES ('lock_test', '1');",
+            )
+            .unwrap();
+
+        let opener_path = path.clone();
+        let opener = thread::spawn(move || open_connection(&opener_path, &GLOBAL_SCHEMA));
+        thread::sleep(Duration::from_millis(80));
+        holder.execute_batch("COMMIT;").unwrap();
+        drop(holder);
+
+        let opened = opener.join().unwrap().unwrap();
+        let value: String = opened
+            .query_row(
+                "SELECT value FROM global_settings WHERE key = 'lock_test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "1");
+    }
 }

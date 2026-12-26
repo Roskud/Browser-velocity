@@ -18,13 +18,19 @@ use tracing_subscriber::fmt::MakeWriter;
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
 pub fn parse_level(value: &str) -> Option<Level> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "error" => Some(Level::ERROR),
-        "warn" | "warning" => Some(Level::WARN),
-        "info" => Some(Level::INFO),
-        "debug" => Some(Level::DEBUG),
-        "trace" => Some(Level::TRACE),
-        _ => None,
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("error") {
+        Some(Level::ERROR)
+    } else if value.eq_ignore_ascii_case("warn") || value.eq_ignore_ascii_case("warning") {
+        Some(Level::WARN)
+    } else if value.eq_ignore_ascii_case("info") {
+        Some(Level::INFO)
+    } else if value.eq_ignore_ascii_case("debug") {
+        Some(Level::DEBUG)
+    } else if value.eq_ignore_ascii_case("trace") {
+        Some(Level::TRACE)
+    } else {
+        None
     }
 }
 
@@ -41,6 +47,7 @@ struct LogFile {
     dir: PathBuf,
     written: u64,
     next_rotate_at: u64,
+    reopen_pending: bool,
 }
 
 impl LogFile {
@@ -50,20 +57,24 @@ impl LogFile {
             dir,
             written,
             next_rotate_at: MAX_LOG_BYTES,
+            reopen_pending: false,
         }
     }
 
     fn write_all(&mut self, buf: &[u8]) {
         if self.file.write_all(buf).is_ok() {
-            self.written += buf.len() as u64;
+            self.written = self.written.saturating_add(buf.len() as u64);
         }
         if self.written > self.next_rotate_at {
-            if let Err(err) = rotate(&self.dir) {
-                // Keep `written` intact so the cap is not forgotten; retry
-                // after a small backoff instead of failing on every line.
-                self.next_rotate_at = self.written.saturating_add(ROTATE_RETRY_BYTES);
-                eprintln!("velocity: cannot rotate log file: {err}");
-                return;
+            if !self.reopen_pending {
+                if let Err(err) = rotate(&self.dir) {
+                    // Keep `written` intact so the cap is not forgotten; retry
+                    // after a small backoff instead of failing on every line.
+                    self.next_rotate_at = self.written.saturating_add(ROTATE_RETRY_BYTES);
+                    eprintln!("velocity: cannot rotate log file: {err}");
+                    return;
+                }
+                self.reopen_pending = true;
             }
             match OpenOptions::new()
                 .create(true)
@@ -74,6 +85,7 @@ impl LogFile {
                     self.file = file;
                     self.written = 0;
                     self.next_rotate_at = MAX_LOG_BYTES;
+                    self.reopen_pending = false;
                 }
                 Err(err) => {
                     self.next_rotate_at = self.written.saturating_add(ROTATE_RETRY_BYTES);
@@ -333,5 +345,22 @@ mod tests {
         log.write_all(line);
         assert_eq!(log.written, MAX_LOG_BYTES + line.len() as u64);
         assert!(log.next_rotate_at > log.written);
+    }
+
+    #[test]
+    fn rotate_replaces_existing_old_backup_and_parse_level_handles_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("velocity.log");
+        let old = dir.path().join("velocity.log.old");
+        fs::write(&old, b"ancient\n").unwrap();
+        fs::write(&current, b"latest\n").unwrap();
+        rotate(dir.path()).unwrap();
+        assert!(!current.exists());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "latest\n");
+
+        assert_eq!(parse_level("ERROR"), Some(Level::ERROR));
+        assert_eq!(parse_level("warn"), Some(Level::WARN));
+        assert_eq!(parse_level(" Trace "), Some(Level::TRACE));
+        assert_eq!(parse_level(""), None);
     }
 }

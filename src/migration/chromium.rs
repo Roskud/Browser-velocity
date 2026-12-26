@@ -261,9 +261,9 @@ mod tests {
     fn read_history_skips_rows_with_wrong_column_types_or_invalid_utf8() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE urls (url BLOB, title TEXT, visit_count INT, typed_count INT, last_visit_time INT);
-             INSERT INTO urls VALUES (X'FFFE', 'bad', 1, 0, 13348540800000000);
-             INSERT INTO urls VALUES ('https://ok.example/', 'OK', 2, 1, 13348540800000000);",
+            "CREATE TABLE urls (url BLOB, title TEXT, visit_count INT, typed_count INT, last_visit_time INT, hidden INT NOT NULL DEFAULT 0);
+             INSERT INTO urls VALUES (X'FFFE', 'bad', 1, 0, 13348540800000000, 0);
+             INSERT INTO urls VALUES ('https://ok.example/', 'OK', 2, 1, 13348540800000000, 0);",
         )
         .unwrap();
         let set = read_history(&conn).unwrap();

@@ -299,7 +299,9 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     };
     let authority = authority.trim_end_matches('/');
     let (id, endpoint) = authority.rsplit_once('@').ok_or(LinkError::MissingId)?;
-    let id = parse_id(&decode(id))?;
+    let decoded_id = zeroize::Zeroizing::new(decode(id));
+    let id = zeroize::Zeroizing::new(parse_id(&decoded_id)?);
+    drop(decoded_id);
     let (host, port) = split_endpoint(endpoint)?;
     let host = normalize_host(&host).map_err(|_| LinkError::BadHost)?;
 
@@ -377,7 +379,9 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
                     .unwrap_or("")
                     .split(',')
                     .map(str::trim)
-                    .filter(|name| !name.is_empty() && name.len() <= 32)
+                    .filter(|name| {
+                        !name.is_empty() && name.len() <= 32 && !name.chars().any(char::is_control)
+                    })
                     .take(4)
                     .map(str::to_string)
                     .collect(),
@@ -385,11 +389,14 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
             }
         }
         "reality" => {
-            let public_key = params
-                .get("pbk")
-                .and_then(decode_public_key)
-                .ok_or(LinkError::BadPublicKey)?;
-            let short_id = decode_short_id(params.get("sid").unwrap_or(""))?;
+            let public_key = zeroize::Zeroizing::new(
+                params
+                    .get("pbk")
+                    .and_then(decode_public_key)
+                    .ok_or(LinkError::BadPublicKey)?,
+            );
+            let short_id =
+                zeroize::Zeroizing::new(decode_short_id(params.get("sid").unwrap_or(""))?);
             // A REALITY link names the site it borrows; one that does not
             // is read, as Xray reads it, as borrowing the server's own name.
             let named = params
@@ -399,8 +406,8 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
             let by_host = !named && host.parse::<std::net::IpAddr>().is_err();
             Security::Reality {
                 server_name: server_name(!by_host)?,
-                public_key,
-                short_id,
+                public_key: *public_key,
+                short_id: *short_id,
             }
         }
         other => return Err(LinkError::UnsupportedSecurity(shorten(other))),
@@ -427,7 +434,7 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     }
 
     Ok(VlessConfig {
-        id,
+        id: *id,
         host,
         port,
         flow,
@@ -476,7 +483,7 @@ fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, Li
         }
     }
     let path = params.get("path").unwrap_or("");
-    if path.len() > 512 || path.contains(['#', ' ', '\\', '\r', '\n']) {
+    if path.len() > 512 || path.contains(['#', ' ', '\\']) || path.chars().any(char::is_control) {
         return Err(LinkError::UnsupportedOption("xhttp path"));
     }
     // Xray's path of an inbound always ends in a slash: its sessions are
@@ -502,7 +509,10 @@ fn xhttp_transport(params: &Params, security: &Security) -> Result<Transport, Li
         .filter(|host| !host.is_empty())
         .map(str::to_string);
     if let Some(host) = &host {
-        if host.len() > 255 || host.contains(['/', '?', '#', ' ', '\r', '\n']) {
+        if host.len() > 255
+            || host.contains(['/', '?', '#', ' '])
+            || host.chars().any(char::is_control)
+        {
             return Err(LinkError::UnsupportedOption("xhttp host"));
         }
     }
@@ -532,7 +542,10 @@ fn grpc_transport(params: &Params) -> Result<Transport, LinkError> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string());
     if let Some(authority) = &authority {
-        if authority.len() > 255 || authority.contains(['/', '?', '#', ' ', '\r', '\n']) {
+        if authority.len() > 255
+            || authority.contains(['/', '?', '#', ' '])
+            || authority.chars().any(char::is_control)
+        {
             return Err(LinkError::UnsupportedOption("authority"));
         }
     }
@@ -545,7 +558,7 @@ fn grpc_transport(params: &Params) -> Result<Transport, LinkError> {
 /// The path and host of a WebSocket or HTTPUpgrade link.
 fn upgrade_target(params: &Params) -> Result<(String, Option<String>), LinkError> {
     let path = params.get("path").unwrap_or("/").trim();
-    if path.len() > 512 || path.contains(['#', ' ', '\\', '\r', '\n']) {
+    if path.len() > 512 || path.contains(['#', ' ', '\\']) || path.chars().any(char::is_control) {
         return Err(LinkError::UnsupportedOption("path"));
     }
     let path = if path.starts_with('/') {
@@ -559,7 +572,10 @@ fn upgrade_target(params: &Params) -> Result<(String, Option<String>), LinkError
         .and_then(|host| host.split(',').map(str::trim).find(|h| !h.is_empty()))
         .map(str::to_string);
     if let Some(host) = &host {
-        if host.len() > 255 || host.contains(['/', '?', '#', ' ', '\r', '\n']) {
+        if host.len() > 255
+            || host.contains(['/', '?', '#', ' '])
+            || host.chars().any(char::is_control)
+        {
             return Err(LinkError::UnsupportedOption("host"));
         }
     }
@@ -710,7 +726,7 @@ fn parse_id(text: &str) -> Result<[u8; 16], LinkError> {
         }
         // SHA-1 over sixteen zero bytes and the text, marked as a
         // name-based (version 5) UUID.
-        let mut input = vec![0u8; 16];
+        let mut input = zeroize::Zeroizing::new(vec![0u8; 16]);
         input.extend_from_slice(bytes);
         let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
         let mut id = [0u8; 16];
@@ -756,10 +772,17 @@ fn split_endpoint(endpoint: &str) -> Result<(String, u16), LinkError> {
         let (host, after) = rest.split_once(']').ok_or(LinkError::BadHost)?;
         (host, after.strip_prefix(':').ok_or(LinkError::BadPort)?)
     } else {
-        endpoint.rsplit_once(':').ok_or(LinkError::BadPort)?
+        let (host, port) = endpoint.rsplit_once(':').ok_or(LinkError::BadPort)?;
+        if host.contains(':') {
+            return Err(LinkError::BadHost);
+        }
+        (host, port)
     };
     if host.is_empty() {
         return Err(LinkError::BadHost);
+    }
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(LinkError::BadPort);
     }
     let port: u16 = port.parse().map_err(|_| LinkError::BadPort)?;
     if port == 0 {
@@ -1402,6 +1425,25 @@ mod tests {
         assert_eq!(
             parse(&grpc_auth, false),
             Err(LinkError::UnsupportedOption("authority"))
+        );
+        let ws_nul = format!("vless://{id}@a.example:443?security=tls&type=ws&path=%2Fok%00bad");
+        assert_eq!(
+            parse(&ws_nul, false),
+            Err(LinkError::UnsupportedOption("path"))
+        );
+        let ws_host_tab =
+            format!("vless://{id}@a.example:443?security=tls&type=ws&host=a.example%09evil");
+        assert_eq!(
+            parse(&ws_host_tab, false),
+            Err(LinkError::UnsupportedOption("host"))
+        );
+        assert_eq!(
+            parse(&format!("vless://{id}@a.example:+443"), false),
+            Err(LinkError::BadPort)
+        );
+        assert_eq!(
+            parse(&format!("vless://{id}@2001:db8::1:443"), false),
+            Err(LinkError::BadHost)
         );
     }
 

@@ -26,11 +26,23 @@ struct Text {
 
 /// The text of a command, trimmed and cut; an error when there is none.
 fn clean(Text { text }: Text) -> Result<String, CmdError> {
-    let text: String = text.trim().chars().take(MAX_TEXT_CHARS).collect();
-    if text.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return Err(CmdError::invalid("no text"));
     }
-    Ok(text)
+    if trimmed.len() == text.len() && text.len() <= MAX_TEXT_CHARS {
+        return Ok(text);
+    }
+    let end = trimmed
+        .char_indices()
+        .nth(MAX_TEXT_CHARS)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    Ok(trimmed[..end].to_string())
+}
+
+fn convert_amount(amount: f64, rate: f64) -> Option<f64> {
+    let value = amount * rate;
+    value.is_finite().then_some(value)
 }
 
 pub fn handle(
@@ -225,11 +237,14 @@ pub fn handle(
                         }
                     };
                     responder.send(match rate {
-                        Some(rate) => Ok(json!({
-                            "value": money.amount * rate,
-                            "currency": target,
-                            "rate": rate,
-                        })),
+                        Some(rate) => match convert_amount(money.amount, rate) {
+                            Some(value) => Ok(json!({
+                                "value": value,
+                                "currency": target,
+                                "rate": rate,
+                            })),
+                            None => Err(CmdError::invalid("amount out of range")),
+                        },
                         None => Err(CmdError::new(
                             "unreachable",
                             "the exchange rates could not be had",
@@ -274,5 +289,40 @@ pub fn handle(
             None
         }
         _ => unknown(command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_trims_reuses_and_cuts_on_char_boundaries() {
+        assert!(clean(Text {
+            text: "   \n\t ".into(),
+        })
+        .is_err());
+        assert_eq!(
+            clean(Text {
+                text: "hello".into(),
+            })
+            .unwrap(),
+            "hello"
+        );
+        let long = "ф".repeat(MAX_TEXT_CHARS + 5);
+        let cleaned = clean(Text {
+            text: format!("  {long}  "),
+        })
+        .unwrap();
+        assert_eq!(cleaned.chars().count(), MAX_TEXT_CHARS);
+        assert!(cleaned.chars().all(|c| c == 'ф'));
+    }
+
+    #[test]
+    fn convert_amount_rejects_overflow_to_infinity() {
+        assert_eq!(convert_amount(10.0, 1.25), Some(12.5));
+        assert_eq!(convert_amount(0.0, 90.0), Some(0.0));
+        assert_eq!(convert_amount(1e308, 2.0), None);
+        assert_eq!(convert_amount(f64::NAN, 1.0), None);
     }
 }

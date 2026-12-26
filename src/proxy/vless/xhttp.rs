@@ -9,6 +9,7 @@
 
 use http::{header, Method, Request, Version};
 use tokio::io::{AsyncRead, AsyncWrite};
+use zeroize::Zeroizing;
 
 use super::h2link::{self, Framing};
 use crate::proxy::upstream::{BoxIo, ConnectError, FailureKind, Stage};
@@ -44,9 +45,32 @@ pub async fn connect_with_fault<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut header = Zeroizing::new(header);
+    let request = build_request(authority, path, no_grpc_header)?;
+    let raw = std::mem::take(&mut *header);
+    h2link::connect_with_fault(io, request, Framing::Raw, raw, on_fault).await
+}
+
+fn build_request(
+    authority: &str,
+    path: &str,
+    no_grpc_header: bool,
+) -> Result<Request<()>, ConnectError> {
+    let bad = |detail: String| ConnectError::new(FailureKind::Protocol, Stage::Proxy, detail);
+    if authority.is_empty() || authority.chars().any(char::is_control) {
+        return Err(bad("the XHTTP authority is not valid".into()));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(bad("the XHTTP path is not valid".into()));
+    }
     let (route, query) = match path.split_once('?') {
         Some((route, query)) => (route, Some(query)),
         None => (path, None),
+    };
+    let route = if route.starts_with('/') {
+        route.to_string()
+    } else {
+        format!("/{route}")
     };
     let url = match query {
         Some(query) => format!("https://{authority}{route}?{query}"),
@@ -65,14 +89,9 @@ where
     if !no_grpc_header {
         builder = builder.header(header::CONTENT_TYPE, "application/grpc");
     }
-    let request = builder.body(()).map_err(|err| {
-        ConnectError::new(
-            FailureKind::Protocol,
-            Stage::Proxy,
-            format!("the XHTTP request could not be made: {err}"),
-        )
-    })?;
-    h2link::connect_with_fault(io, request, Framing::Raw, header, on_fault).await
+    builder
+        .body(())
+        .map_err(|err| bad(format!("the XHTTP request could not be made: {err}")))
 }
 
 /// A padding length in the range the server accepts.
@@ -97,5 +116,28 @@ mod tests {
             let length = padding_length() as u32;
             assert!((PADDING.0..=PADDING.1).contains(&length), "{length}");
         }
+    }
+
+    #[test]
+    fn build_request_normalizes_path_and_keeps_query_out_of_referer() {
+        let req = build_request("example.com", "stream/?foo=bar", false).unwrap();
+        assert_eq!(req.uri(), "https://example.com/stream/?foo=bar");
+        assert_eq!(req.headers()[header::CONTENT_TYPE], "application/grpc");
+        let referer = req.headers()[header::REFERER].to_str().unwrap();
+        assert!(referer.starts_with("https://example.com/stream/?x_padding="));
+        assert!(!referer.contains("foo=bar"));
+
+        let no_ct = build_request("example.com", "", true).unwrap();
+        assert_eq!(no_ct.uri(), "https://example.com/");
+        assert!(!no_ct.headers().contains_key(header::CONTENT_TYPE));
+    }
+
+    #[test]
+    fn build_request_rejects_empty_authority_and_control_chars() {
+        assert!(build_request("", "/x/", false).is_err());
+        assert!(build_request("example.com\r\nX:1", "/x/", false).is_err());
+        assert!(build_request("example.com\0", "/x/", false).is_err());
+        assert!(build_request("example.com", "/x/\n", false).is_err());
+        assert!(build_request("example.com", "/x/\0", false).is_err());
     }
 }

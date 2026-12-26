@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     task::AbortHandle,
 };
+use zeroize::Zeroizing;
 
 use super::{
     codec,
@@ -88,6 +89,7 @@ pub async fn connect_with_fault<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let header = Zeroizing::new(header);
     let failed = |detail: String| ConnectError::new(FailureKind::Protocol, Stage::Proxy, detail);
     let (sender, connection) = h2::client::Builder::new()
         .initial_window_size(INITIAL_STREAM_WINDOW)
@@ -125,13 +127,12 @@ async fn uplink(
     mut send: SendStream<Bytes>,
     mut from_app: impl AsyncRead + Unpin,
     framing: Framing,
-    header: Vec<u8>,
+    header: Zeroizing<Vec<u8>>,
     _driver: Arc<AbortOnDrop>,
 ) {
-    if send_bytes(&mut send, framing.encode(&header))
-        .await
-        .is_err()
-    {
+    let encoded = framing.encode(&header);
+    drop(header);
+    if send_bytes(&mut send, encoded).await.is_err() {
         return;
     }
     let mut buffer = vec![0u8; CHUNK];

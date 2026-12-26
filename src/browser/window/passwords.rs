@@ -501,3 +501,30 @@ impl BrowserWindow {
         self.new_password_offers.remove(&tab);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_bar_tags_are_distinct_and_match_infobar_save_tag() {
+        let tab: TabId = 42;
+        assert_eq!(new_tag(tab), "password-new:42");
+        assert_eq!(fill_tag(tab), "password-fill:42");
+        assert_eq!(
+            save_tag(tab),
+            crate::browser::infobars::password_save_tag(tab)
+        );
+        assert_ne!(new_tag(tab), fill_tag(tab));
+        assert_ne!(fill_tag(tab), save_tag(tab));
+        assert_ne!(new_tag(tab), save_tag(tab));
+    }
+
+    #[test]
+    fn storage_error_and_offer_constants_stay_bounded() {
+        let err = storage_error(passwords::Error::Unreadable);
+        assert!(matches!(err, crate::storage::Error::Invalid(_)));
+        assert!(ACCOUNTS_SHOWN >= 1 && ACCOUNTS_SHOWN <= 10);
+        assert!(SUBMIT_INTERVAL >= Duration::from_millis(100));
+    }
+}

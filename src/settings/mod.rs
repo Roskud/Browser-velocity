@@ -629,9 +629,27 @@ impl Settings {
 
         // The stored rows don't hold together as a whole - not just an
         // artifact of application order, since that was already ruled out
-        // above. Fall back to accepting rows one at a time, keeping
-        // whatever still validates and reverting whatever doesn't, so one
-        // bad or stale key can't take any other setting down with it.
+        // above. First drop only rows that fail type deserialization so
+        // valid coupled pairs (like `proxy_mode` + `proxy_pac_url`) survive
+        // even when an unrelated key (like `theme`) is invalid.
+        let mut typed = map.clone();
+        for (key, value) in &parsed {
+            let mut probe = map.clone();
+            probe.insert(key.clone(), value.clone());
+            if serde_json::from_value::<Settings>(Value::Object(probe)).is_ok() {
+                typed.insert(key.clone(), value.clone());
+            } else {
+                tracing::warn!(key, "ignoring invalid stored setting");
+            }
+        }
+        if let Ok(settings) = serde_json::from_value::<Settings>(Value::Object(typed)) {
+            if settings.validate().is_ok() {
+                return Ok(settings);
+            }
+        }
+
+        // Still inconsistent after dropping bad types: fall back to accepting
+        // rows one at a time, keeping whatever validates and reverting the rest.
         for (key, value) in parsed {
             let previous = map.insert(key.clone(), value);
             let ok = serde_json::from_value::<Settings>(Value::Object(map.clone()))

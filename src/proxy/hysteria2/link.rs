@@ -172,18 +172,25 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<Hysteria2Config, LinkEr
     }
 
     let url = url::Url::parse(link).map_err(|_| LinkError::Malformed)?;
-    let user = percent_decode_str(url.username())
-        .decode_utf8()
-        .map_err(|_| LinkError::BadAuth)?;
-    let auth = match url.password() {
+    let mut user = zeroize::Zeroizing::new(
+        percent_decode_str(url.username())
+            .decode_utf8()
+            .map_err(|_| LinkError::BadAuth)?
+            .into_owned(),
+    );
+    let mut auth = zeroize::Zeroizing::new(match url.password() {
         Some(password) => {
-            let password = percent_decode_str(password)
-                .decode_utf8()
-                .map_err(|_| LinkError::BadAuth)?;
-            format!("{user}:{password}")
+            let password = zeroize::Zeroizing::new(
+                percent_decode_str(password)
+                    .decode_utf8()
+                    .map_err(|_| LinkError::BadAuth)?
+                    .into_owned(),
+            );
+            format!("{}:{}", user.as_str(), password.as_str())
         }
-        None => user.into_owned(),
-    };
+        None => std::mem::take(&mut *user),
+    });
+    drop(user);
     if auth.is_empty() {
         return Err(LinkError::MissingAuth);
     }
@@ -246,28 +253,44 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<Hysteria2Config, LinkEr
     Ok(Hysteria2Config {
         host,
         port,
-        auth,
+        auth: std::mem::take(&mut *auth),
         server_name,
         verification,
         name,
     })
 }
 
-/// A SHA-256 fingerprint: 64 hex digits, colons between them allowed.
+/// A SHA-256 fingerprint: 64 hex digits, either contiguous or in 32
+/// colon-separated byte pairs.
 fn parse_fingerprint(text: &str) -> Result<[u8; 32], LinkError> {
-    let digits: Vec<u8> = text.trim().bytes().filter(|byte| *byte != b':').collect();
-    if digits.len() != 64 {
-        return Err(LinkError::BadPin);
-    }
-    let digit = |byte: u8| {
+    let text = text.trim();
+    let hex_digit = |byte: u8| {
         (byte as char)
             .to_digit(16)
             .map(|value| value as u8)
             .ok_or(LinkError::BadPin)
     };
     let mut out = [0u8; 32];
+    if text.contains(':') {
+        let mut pairs = text.split(':');
+        for slot in &mut out {
+            let pair = pairs.next().ok_or(LinkError::BadPin)?.as_bytes();
+            if pair.len() != 2 {
+                return Err(LinkError::BadPin);
+            }
+            *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
+        }
+        if pairs.next().is_some() {
+            return Err(LinkError::BadPin);
+        }
+        return Ok(out);
+    }
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return Err(LinkError::BadPin);
+    }
     for (slot, pair) in out.iter_mut().zip(digits.chunks(2)) {
-        *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
+        *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
     }
     Ok(out)
 }
@@ -368,7 +391,20 @@ mod tests {
         let pin = "AB:".repeat(31) + "AB";
         let config = parse(&link(&format!("?pinSHA256={pin}&insecure=1")), false).unwrap();
         assert_eq!(config.verification, Verification::Pinned([0xab; 32]));
+        let compact = "ab".repeat(32);
+        assert_eq!(
+            parse(&link(&format!("?pinSHA256={compact}")), false)
+                .unwrap()
+                .verification,
+            Verification::Pinned([0xab; 32])
+        );
         assert!(parse(&link("?pinSHA256=abcd"), false).is_err_and(|err| err == LinkError::BadPin));
+        assert!(parse(&link(&format!("?pinSHA256=::{compact}")), false)
+            .is_err_and(|err| err == LinkError::BadPin));
+        assert!(
+            parse(&link(&format!("?pinSHA256=a:b:{}", "ab".repeat(31))), false)
+                .is_err_and(|err| err == LinkError::BadPin)
+        );
     }
 
     #[test]

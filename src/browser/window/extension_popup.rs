@@ -1530,4 +1530,47 @@ mod tests {
         ));
         assert_eq!(sizing.size, (300.0, 201.2));
     }
+
+    #[test]
+    fn site_request_and_stale_generation_answers_are_guarded() {
+        assert_eq!(
+            site_request("https://example.com/help", true),
+            SiteRequest::Tab
+        );
+        assert_eq!(
+            site_request("https://example.com/help", false),
+            SiteRequest::Refused
+        );
+        for non_web in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "velocity://settings",
+            "https://velocity-internal.localhost/pages/settings.html",
+            "file:///C:/a.html",
+            "",
+        ] {
+            assert_eq!(
+                site_request(non_web, true),
+                SiteRequest::Nothing,
+                "{non_web}"
+            );
+            assert_eq!(
+                site_request(non_web, false),
+                SiteRequest::Nothing,
+                "{non_web}"
+            );
+        }
+        assert!(dialog_open_is_active(Some(
+            DIALOG_OPEN_MAX - Duration::from_nanos(1)
+        )));
+
+        let now = Instant::now();
+        let (mut sizing, _) = Sizing::new(WINDOW, BUTTON, now);
+        let stale = sizing.ask(now);
+        let _latest = sizing.ask(now);
+        assert_eq!(
+            sizing.answered(stale, "[500, 400]", WINDOW, now),
+            Measured::Nothing
+        );
+    }
 }

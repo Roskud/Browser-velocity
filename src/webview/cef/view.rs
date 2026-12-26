@@ -549,26 +549,32 @@ fn drain_stale_callbacks<T>(
     timeout: std::time::Duration,
     max_entries: usize,
 ) -> Vec<T> {
-    let mut expired_ids: Vec<i32> = map
+    let expired_ids: Vec<i32> = map
         .iter()
         .filter(|(_, (_, created))| now.saturating_duration_since(*created) >= timeout)
         .map(|(&id, _)| id)
         .collect();
-    if map.len().saturating_sub(expired_ids.len()) >= max_entries {
+    let mut drained = Vec::with_capacity(expired_ids.len());
+    for id in expired_ids {
+        if let Some((done, _)) = map.remove(&id) {
+            drained.push(done);
+        }
+    }
+    if map.len() >= max_entries {
         let mut remaining: Vec<(i32, std::time::Instant)> = map
             .iter()
-            .filter(|(id, _)| !expired_ids.contains(id))
             .map(|(&id, (_, created))| (id, *created))
             .collect();
         remaining.sort_by_key(|(_, created)| *created);
         let target = max_entries.saturating_sub(1);
         let drop_count = remaining.len().saturating_sub(target);
-        expired_ids.extend(remaining.into_iter().take(drop_count).map(|(id, _)| id));
+        for (id, _) in remaining.into_iter().take(drop_count) {
+            if let Some((done, _)) = map.remove(&id) {
+                drained.push(done);
+            }
+        }
     }
-    expired_ids
-        .into_iter()
-        .filter_map(|id| map.remove(&id).map(|(done, _)| done))
-        .collect()
+    drained
 }
 
 /// Destroying a child window alone does not mean the user closed its tab.
@@ -621,7 +627,7 @@ impl Shared {
     /// Keeps a question for the browser's answer; its id.
     fn wait(&self, waiting: Waiting) -> u64 {
         let id = self.next_waiting.get();
-        self.next_waiting.set(id + 1);
+        self.next_waiting.set(id.wrapping_add(1).max(1));
         self.waiting.borrow_mut().insert(id, waiting);
         id
     }
@@ -1066,6 +1072,7 @@ wrap_life_span_handler! {
                 super::page_loading(false);
             }
             self.shared.refuse_all();
+            revisit_manager();
             self.shared.devtools_observer.borrow_mut().take();
             let calls: Vec<DevtoolsDone> = self
                 .shared
@@ -3182,5 +3189,33 @@ mod tests {
                 .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
             assert_eq!(host_of(url).as_deref(), expected.as_deref(), "for {url:?}");
         }
+    }
+
+    #[test]
+    fn drain_stale_callbacks_expires_timed_out_and_oldest_over_cap() {
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let timeout = Duration::from_secs(30);
+        let mut map: HashMap<i32, (&'static str, Instant)> = HashMap::new();
+        map.insert(1, ("expired", base));
+        map.insert(2, ("oldest_live", base + Duration::from_secs(20)));
+        map.insert(3, ("middle_live", base + Duration::from_secs(25)));
+        map.insert(4, ("newest_live", base + Duration::from_secs(30)));
+
+        let drained = drain_stale_callbacks(&mut map, base + Duration::from_secs(35), timeout, 3);
+        assert_eq!(drained, vec!["expired", "oldest_live"]);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&3) && map.contains_key(&4));
+
+        // Zero cap drains everything so the caller can decide safely.
+        let rest = drain_stale_callbacks(&mut map, base + Duration::from_secs(35), timeout, 0);
+        assert_eq!(rest.len(), 2);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn download_target_normalizes_separators_for_windows() {
+        let converted = download_target(std::path::Path::new("C:/Users/alice/Downloads/file.zip"));
+        assert_eq!(converted.to_string(), r"C:\Users\alice\Downloads\file.zip");
     }
 }

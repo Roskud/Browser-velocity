@@ -223,7 +223,7 @@ pub fn carry_out(
         primer: RefCell::new(None),
         opened: Cell::new(false),
         just_installed: RefCell::default(),
-        number: NEXT_JOB.replace(NEXT_JOB.get() + 1),
+        number: NEXT_JOB.replace(NEXT_JOB.get().wrapping_add(1).max(1)),
         finished: Cell::new(false),
     });
     let number = job.number;

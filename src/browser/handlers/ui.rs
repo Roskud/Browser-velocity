@@ -36,6 +36,18 @@ const POPUP_KINDS: &[&str] = &[
     "extension_menu",
 ];
 
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    let end = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+    &text[..end]
+}
+
+fn is_valid_chrome_height(height: f64) -> bool {
+    height.is_finite() && height >= 0.0
+}
+
 #[derive(Deserialize)]
 struct KeyArgs {
     vk: u32,
@@ -124,7 +136,7 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            if layout.height.is_finite() {
+            if is_valid_chrome_height(layout.height) {
                 tracing::debug!(
                     height = layout.height,
                     rev = layout.rev,
@@ -319,8 +331,8 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            let text: String = find.text.chars().take(512).collect();
-            win.find_in_page(&text, command == "find.prev");
+            let text = truncate_chars(&find.text, 512);
+            win.find_in_page(text, command == "find.prev");
             done()
         }
         "find.stop" => {
@@ -390,13 +402,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
         }),
         "omnibox" | "omnibox_menu" => {
             // Never trust text supplied for the address bar beyond its size.
-            let text: String = data
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(4096)
-                .collect();
+            let text = truncate_chars(data.get("text").and_then(Value::as_str).unwrap_or(""), 4096);
             json!({ "text": text })
         }
         // What the card under the pointer says of a tab: the host's own
@@ -477,8 +483,8 @@ fn infobar_action(
     let text = values.get("text").map(String::as_str);
     if let Some(answer) = crate::browser::infobars::dialog_answer(&bar, action, text) {
         // A prompt's answer is the page's to have; kept to a sane length.
-        let text: Option<String> = answer.text.map(|text| text.chars().take(10_000).collect());
-        win.answer_dialog(answer.tab, answer.request, answer.ok, text.as_deref());
+        let text = answer.text.as_deref().map(|t| truncate_chars(t, 10_000));
+        win.answer_dialog(answer.tab, answer.request, answer.ok, text);
         return;
     }
     if tag.starts_with("permission:") {
@@ -641,5 +647,36 @@ fn infobar_action(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_chars_respects_utf8_boundaries() {
+        assert_eq!(truncate_chars("", 5), "");
+        assert_eq!(truncate_chars("abc", 5), "abc");
+        assert_eq!(truncate_chars("Привет, мир", 6), "Привет");
+        assert_eq!(truncate_chars("a🚀b", 2), "a🚀");
+    }
+
+    #[test]
+    fn chrome_height_rejects_negative_and_non_finite_values() {
+        assert!(is_valid_chrome_height(0.0));
+        assert!(is_valid_chrome_height(72.5));
+        assert!(!is_valid_chrome_height(-1.0));
+        assert!(!is_valid_chrome_height(f64::NAN));
+        assert!(!is_valid_chrome_height(f64::INFINITY));
+        assert!(!is_valid_chrome_height(f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn popup_kinds_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for kind in POPUP_KINDS {
+            assert!(seen.insert(*kind), "duplicate popup kind: {kind}");
+        }
     }
 }

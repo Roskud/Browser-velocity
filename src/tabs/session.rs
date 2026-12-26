@@ -145,7 +145,11 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
             title: tab.title.clone(),
             pinned: tab.pinned,
             context: tab.context.clone(),
-            zoom: tab.zoom,
+            zoom: if (0.25..=5.0).contains(&tab.zoom) {
+                tab.zoom
+            } else {
+                1.0
+            },
             last_active_ms: tab.last_active_ms,
         });
     }
