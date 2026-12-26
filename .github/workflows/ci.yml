@@ -433,9 +433,32 @@ jobs:
           }
           $measure = {
             param($label)
+            $t0 = @{}
+            $mainTid = 0
+            try {
+              $bp0 = Get-Process -Id $process.Id -ErrorAction Stop
+              $firstThread = $true
+              foreach ($t in $bp0.Threads) {
+                if ($firstThread) { $mainTid = [int]$t.Id; $firstThread = $false }
+                $t0[[int]$t.Id] = $t.TotalProcessorTime.TotalMilliseconds
+              }
+            } catch {}
             $a = & $kinds
             Start-Sleep -Seconds 5
             $b = & $kinds
+            $tDeltas = @()
+            try {
+              $bp1 = Get-Process -Id $process.Id -ErrorAction Stop
+              foreach ($t in $bp1.Threads) {
+                $tid = [int]$t.Id
+                $prev = if ($t0.ContainsKey($tid)) { $t0[$tid] } else { 0.0 }
+                $d = $t.TotalProcessorTime.TotalMilliseconds - $prev
+                if ($d -gt 10) {
+                  $tag = if ($tid -eq $mainTid) { 'MAIN' } else { 'bg' }
+                  $tDeltas += [pscustomobject]@{ tid = $tid; tag = $tag; ms = [math]::Round($d, 0); state = $t.ThreadState; wait = $t.WaitReason }
+                }
+              }
+            } catch {}
             $by = @{}
             $total = 0.0
             foreach ($id in $b.Keys) {
@@ -445,6 +468,10 @@ jobs:
             }
             $parts = ($by.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "{0} {1:N0} ms" -f $_.Key, $_.Value }) -join ', '
             Write-Host ("idle ({0}): the browser's processes used {1:N0} ms of processor time in 5 s ({2:N1} % of one core): {3}" -f $label, $total, ($total / 50), $parts)
+            if ($tDeltas.Count -gt 0 -and $total -gt 1000) {
+              $topThreads = ($tDeltas | Sort-Object ms -Descending | Select-Object -First 8 | ForEach-Object { "tid=$($_.tid)($($_.tag)) $($_.ms)ms $($_.state)/$($_.wait)" }) -join '; '
+              Write-Host "  browser top threads: $topThreads"
+            }
             $total
           }
           $null = & $measure '12 s after the start'
