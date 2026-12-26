@@ -244,12 +244,20 @@ async function load(reset) {
     // Where the list ends: visits of the same millisecond are told apart
     // by their id, so none is skipped at the edge of a page.
     const end = reset || visits.length === 0 ? null : visits[visits.length - 1];
-    const page = await call("history.query", {
+    const reply = await call("history.query", {
       text: requested,
       before: end ? end.visit_time : null,
       before_id: end ? end.visit_id : null,
       limit: PAGE,
+      grouped_icons: true,
     });
+    const page = Array.isArray(reply) ? reply : reply?.items || [];
+    const icons = !Array.isArray(reply) && reply?.icons && typeof reply.icons === "object" ? reply.icons : null;
+    if (icons) {
+      for (const visit of page) {
+        if (!visit.favicon && visit.host && icons[visit.host]) visit.favicon = icons[visit.host];
+      }
+    }
     if (!isCurrent()) return;
     const start = reset ? 0 : visits.length;
     if (reset) {

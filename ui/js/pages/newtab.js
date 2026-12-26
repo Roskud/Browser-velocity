@@ -83,9 +83,16 @@ function dismissSuggestions() {
 const query = debounce(async (mine, text) => {
   if (mine !== seq || !text.trim()) return;
   try {
-    const result = await call("omnibox.query", { text });
+    const result = await call("omnibox.query", { text, grouped_icons: true });
     if (mine !== seq) return;
     items = result.items || [];
+    if (result.icons && typeof result.icons === "object") {
+      for (const item of items) {
+        if (!item.favicon && item.icon_key && result.icons[item.icon_key]) {
+          item.favicon = result.icons[item.icon_key];
+        }
+      }
+    }
     renderSuggestions();
   } catch (error) {
     if (mine === seq) console.warn("Suggestions unavailable", error?.code);

@@ -855,6 +855,9 @@ pub fn handle(
                 before: Option<i64>,
                 before_id: Option<i64>,
                 limit: u32,
+                /// When true, return `{ items, icons }` with unique host
+                /// favicons stored once instead of repeating `favicon` per row.
+                grouped_icons: bool,
             }
             let query: Query = parse!(raw);
             let limit = if query.limit == 0 {
@@ -895,6 +898,7 @@ pub fn handle(
                 );
                 return None;
             }
+            let grouped_icons = query.grouped_icons;
             core.db_then(
                 move |conn| {
                     history::query_visits(conn, &query.text, before, limit).map(|visits| {
@@ -906,6 +910,24 @@ pub fn handle(
                 },
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|visits| {
+                        if grouped_icons {
+                            let mut icons = serde_json::Map::new();
+                            let items = visits
+                                .into_iter()
+                                .map(|(stamp, visit)| {
+                                    if !visit.host.is_empty() && !icons.contains_key(&visit.host) {
+                                        if let Some(icon) = app.core.favicon_for_host(&visit.host) {
+                                            icons.insert(visit.host.clone(), json!(icon));
+                                        }
+                                    }
+                                    let mut value =
+                                        serde_json::to_value(&visit).unwrap_or(Value::Null);
+                                    value["stamp"] = json!(stamp);
+                                    value
+                                })
+                                .collect();
+                            return json!({ "items": items, "icons": icons });
+                        }
                         Value::Array(
                             visits
                                 .into_iter()

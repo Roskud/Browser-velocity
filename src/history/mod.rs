@@ -89,7 +89,20 @@ fn search_text(url: &str, title: &str) -> String {
 /// "е" - Russian is mostly written without the dots, and "ежик" has to find
 /// "Ёжик" (and the other way round).
 pub fn fold(text: &str) -> String {
-    text.to_lowercase().replace('ё', "е")
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == 'ё' || c == 'Ё' {
+            out.push('е');
+        } else {
+            for lower in c.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
 }
 
 /// Escapes `%`, `_` and `\` for use inside a LIKE pattern with `ESCAPE '\'`.
@@ -2787,5 +2800,13 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM favicons", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn fold_handles_ascii_cyrillic_and_yo() {
+        assert_eq!(fold("GitHub.COM/Rust"), "github.com/rust");
+        assert_eq!(fold("Ёжик и ёлка"), "ежик и елка");
+        assert_eq!(fold("ПРИВЕТ, Мир!"), "привет, мир!");
+        assert_eq!(fold(""), "");
     }
 }

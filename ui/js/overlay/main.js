@@ -2439,13 +2439,20 @@ const views = {
           if (!text.trim()) continue;
           let result;
           try {
-            result = await call("omnibox.query", { text });
+            result = await call("omnibox.query", { text, grouped_icons: true });
           } catch (error) {
             if (!pending && current === owner) console.warn("Suggestions unavailable", error?.code);
             continue;
           }
           if (pending || current !== owner) continue;
           items = result.items || [];
+          if (result.icons && typeof result.icons === "object") {
+            for (const item of items) {
+              if (!item.favicon && item.icon_key && result.icons[item.icon_key]) {
+                item.favicon = result.icons[item.icon_key];
+              }
+            }
+          }
           const completion = result.autocomplete;
           if (request.allowAutocomplete && completion && completion.toLowerCase().startsWith(text.toLowerCase()) && input.value === text) {
             input.value = text + completion.slice(text.length);

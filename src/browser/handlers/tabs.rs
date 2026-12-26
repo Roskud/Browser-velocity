@@ -601,12 +601,14 @@ fn omnibox_query(
     #[serde(default)]
     struct Query {
         text: String,
+        grouped_icons: bool,
     }
     let query: Query = parse!(raw);
     let text: String = query.text.trim().chars().take(512).collect();
     if text.is_empty() {
         return Some(Ok(json!({ "items": [], "autocomplete": null })));
     }
+    let grouped_icons = query.grouped_icons;
     let lower = text.to_lowercase();
     let mut items: Vec<Value> = Vec::new();
 
@@ -739,11 +741,12 @@ fn omnibox_query(
                     "favicon": app.core.favicon_for_url(&suggestion.url),
                 }));
             }
-            responder.send(Ok(crate::ui::suggestions::reply(
-                principal,
-                items,
-                autocomplete,
-            )));
+            let reply = if grouped_icons {
+                crate::ui::suggestions::reply_with_icons(principal, items, autocomplete)
+            } else {
+                crate::ui::suggestions::reply(principal, items, autocomplete)
+            };
+            responder.send(Ok(reply));
         },
     );
     None

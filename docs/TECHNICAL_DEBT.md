@@ -99,15 +99,19 @@
   шаг `the_browser_never_stood_still` прошёл без зависаний как в прогоне
   `default` (`ok: true`, `86` шагов), так и в прогоне `with-extensions`.
 - **Нестабильный сбой `ad_rules_block_paths_and_hide_elements` в push CI run
-  `51248543084` (v0.4.8, коммит `01bbfdc`)**: официальный релизный прогон
-  **`v0.4.8`** (`51248545658`, публикация `2026-12-23T05:20:19Z`) прошёл
-  **5/5 GREEN**, однако на том же коммите `01bbfdc` в push-прогоне `51248543084`
-  (задача `158302126808`) прогон `default` прошёл (`84/0/2`), а `installed copy`
-  упал на одном шаге (`79/1/6`):
-  `ad_rules_block_paths_and_hide_elements`:
-  `the page as it was: {"box":"block","kept":"block","embedded":"block"}; ad requests made: 1; the page's own image fetched: false`.
-  Причина исследуется в Stability Sprint (`src/privacy/filter.rs`,
-  `plan.rs`, `webview/cef/view.rs`, `selftest.rs`).
+  `51248543084` (v0.4.8, коммит `01bbfdc`) — подтверждено исправленным в
+  `232f103` (`52011837188`)**: в `4d71843` добавлен cache-busting для `/ok`,
+  ограничение до 1 in-flight `eval_with_result` и ожидание `shield=off`. На
+  коммите `232f103` шаг 20 (`Install, run the installed browser, uninstall`)
+  и все 6 задач CI/CEF прошли **GREEN**.
+- **Снижение CPU в простое после браузинга (`232f103`, `52011837188`)**:
+  разделение `app.waker` и `engine_waker` (`UserEvent::EnginePump`),
+  коалесценция `IMMEDIATE_WAKE_QUEUED`, ограничение `on_schedule_message_pump_work(0)`
+  до `16 мс` (`≤60 Гц`) и пропуск холостых `app.pump()` на `WindowEvent::Moved`
+  снизили `idle (at rest after browsing)` с `5 312 мс` (`106.2%`) до
+  **`1 281 мс` (`25.6%`)** (`browser 3 328 → 625 мс`, `utility 859 → 94 мс`,
+  `extension 141 → 47 мс`, `gpu 0 мс`), `asked for` с `4 358` до **`660 / 10 с`**,
+  пик watchdog `total` с `12 233` до **`1 351`**, `WM_CLOSE` — `466 мс`.
 - **Замечание в v0.4.7 CI job `157944446396` (`with-extensions`)**:
   точное сообщение `::notice::`:
   `the run that installs the user's extensions to keep reported failures after their step (see above)`

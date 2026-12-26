@@ -87,8 +87,8 @@ Single source of truth for the active engineering state on **`main`**.
 | `python scripts/test-release-packaging.py` | **PASS** | `25 tests OK` (incl. CRLF/LF parity test) |
 | `python scripts/perf-bench.py --dry-run` | **Verified in Wave 1** | Validates CLI args, HTTP fixture, JSON schema |
 | Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
-| Push CI on `01bbfdc` (run `51248543084`) | **FAIL (intermittent)** | `installed copy` failed `ad_rules_block_paths_and_hide_elements` (`default` `84/0/2` passed) |
-| Stability Sprint changes | **Pending CI** | Required because `node`, `makensis`, and CEF runtime aren't local |
+| Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
+| IPC & Allocation Batch (next push targeting `v0.4.9`) | **Pending CI** | Opt-in `grouped_icons` in `history.query` + `omnibox.query` (`reply_with_icons`), single-pass `history::fold()`, named error-checked `velocity-page-save` thread |
 
 ## Open Risks & Limitations
 
@@ -102,11 +102,10 @@ Single source of truth for the active engineering state on **`main`**.
 4. **Long-running 50–100+ tab / soak tests not yet executed** — workflow and
    script are ready for manual dispatch; note `perf-bench.py` currently opens
    tabs via single-instance IPC and settles without an automated close-tab CLI.
-5. **Intermittent `ad_rules_block_paths_and_hide_elements` failure**
-   (push run `51248543084` / job `158302126808` on `01bbfdc`): `installed copy`
-   reported `ad requests made: 1; the page's own image fetched: false` with all
-   three elements still `block` while `default` passed (`84/0/2`) and release
-   run `51248545658` passed `5/5`. Fix in progress (`@cef-compat`).
+5. **Intermittent `ad_rules_block_paths_and_hide_elements` failure — FIXED & VERIFIED in `232f103` (`52011837188`)**:
+   cache-busting `/ok`, gating `eval_with_result` to 1 in-flight, and waiting
+   for `shield=off` landed in `4d71843`; step 20 (`Install, run the installed
+   browser, uninstall`) passed on `232f103`.
 6. **`v0.4.7` CI job `157944446396` `::notice::` (`with-extensions`)**:
    `real_sites_load_without_a_stall` failed solely on `news.ycombinator.com`
    (`8237 ms` vs `208 ms`); the `proxy:1` `ERR_FILE_NOT_FOUND` extension removal
