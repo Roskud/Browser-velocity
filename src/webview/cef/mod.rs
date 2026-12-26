@@ -24,6 +24,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
         Arc, Mutex,
     },
@@ -82,8 +83,19 @@ struct Due {
 /// delayed CEF deadline expires.
 static PUMP_TIMER: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
 
+/// Whether an immediate (`Duration::ZERO`) wake event is already queued for
+/// the UI loop, coalescing bursts of `on_schedule_message_pump_work(0)` calls
+/// into a single `UserEvent::Engine(Duration::ZERO)`.
+static IMMEDIATE_WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
+
 /// Up to this much ahead, a turn asked for counts as one asked for at once.
 const AT_ONCE: Duration = Duration::from_millis(1);
+
+fn wake_immediately_once(wake: &Wake) {
+    if !IMMEDIATE_WAKE_QUEUED.swap(true, Ordering::AcqRel) {
+        (wake)(Duration::ZERO);
+    }
+}
 
 fn record_due(at: Instant) {
     if let Ok(mut due) = NEXT_DUE.lock() {
@@ -108,6 +120,9 @@ fn take_due() -> Option<Instant> {
 /// later once its time is there. One still ahead stays (the pump timer
 /// wakes the loop for it).
 fn take_due_reached(now: Instant) -> bool {
+    // Cleared before reading `NEXT_DUE` so any immediate request that races
+    // past our lock check still observes `false` and queues a fresh wake.
+    IMMEDIATE_WAKE_QUEUED.store(false, Ordering::Release);
     NEXT_DUE.lock().ok().is_some_and(|mut due| {
         let at_once = std::mem::take(&mut due.now);
         let later = due.later.is_some_and(|at| at <= now);
@@ -149,7 +164,7 @@ fn start_pump_timer(wake: Wake) {
                                 next = None;
                                 if let Some(due) = peek_due() {
                                     if due <= Instant::now() {
-                                        (wake)(Duration::ZERO);
+                                        wake_immediately_once(&wake);
                                     } else {
                                         next = Some(due);
                                     }
@@ -176,16 +191,17 @@ fn stop_pump_timer() {
     if let Ok(mut slot) = PUMP_TIMER.lock() {
         *slot = None;
     }
+    IMMEDIATE_WAKE_QUEUED.store(false, Ordering::Release);
     let _ = take_due();
 }
 
 /// Schedules a CEF pump turn after `delay`: immediate (`<= 1 ms`) wakes the
-/// UI loop at once; delayed work arms the background timer without waking the
-/// UI thread prematurely.
+/// UI loop at once (coalesced if one is already queued); delayed work arms the
+/// background timer without waking the UI thread prematurely.
 fn schedule_from_cef(wake: &Wake, delay: Duration) {
     if delay <= AT_ONCE {
         record_due(Instant::now());
-        (wake)(Duration::ZERO);
+        wake_immediately_once(wake);
         return;
     }
     let at = Instant::now() + delay;
@@ -1157,6 +1173,11 @@ impl Runtime {
         // Creation and closure also require work before or after a live
         // browser exists. CEF does not schedule every required pump turn.
         let latest = self.last_pump.get() + fallback_delay(now, LAST_ACTIVITY.get());
+        // If an immediate wake is already queued in the event loop, do not
+        // also arm `engine_waker` for `now` (avoids a duplicate `EnginePump`).
+        if IMMEDIATE_WAKE_QUEUED.load(Ordering::Acquire) {
+            return latest;
+        }
         peek_due().map_or(latest, |due| due.min(latest))
     }
 
@@ -1273,6 +1294,28 @@ mod pump_tests {
         // Once it has come, it is taken.
         assert!(take_due_reached(now + Duration::from_secs(31)));
         assert!(peek_due().is_none());
+    }
+
+    #[test]
+    fn immediate_cef_wakes_coalesce_until_taken() {
+        use std::sync::atomic::AtomicUsize;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_due();
+        IMMEDIATE_WAKE_QUEUED.store(false, Ordering::Release);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let seen = wakes.clone();
+        let wake: Wake = Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        schedule_from_cef(&wake, Duration::ZERO);
+        schedule_from_cef(&wake, Duration::ZERO);
+        schedule_from_cef(&wake, Duration::from_millis(1));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(take_due_reached(Instant::now()));
+        schedule_from_cef(&wake, Duration::ZERO);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        IMMEDIATE_WAKE_QUEUED.store(false, Ordering::Release);
+        let _ = take_due();
     }
 
     #[test]
