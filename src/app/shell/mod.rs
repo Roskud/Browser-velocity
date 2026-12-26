@@ -24,7 +24,7 @@ use std::{
 
 use serde_json::{json, Value};
 use tao::{
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget},
     window::WindowId,
 };
@@ -2767,12 +2767,25 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
     app.core.metrics.mark("event_loop_start");
     watchdog::stage("event_loop");
     watchdog::watch_stalls(Duration::from_secs(2));
+    // Track whether the current turn touched shell/window state so CEF-only
+    // message-pump wakeups do not sweep housekeeping, filters, window lists,
+    // and toolbar flushes thousands of times per second while at rest.
+    let mut flush_needed = false;
     event_loop.run(move |event, target, control_flow| {
         watchdog::busy();
+        let mut pump_cef = false;
         match event {
-            Event::NewEvents(_) => {
-                watchdog::note_static("housekeeping");
-                app.pump(target)
+            Event::NewEvents(cause) => {
+                let next_due = match app.control_flow() {
+                    ControlFlow::WaitUntil(due) => Some(due),
+                    _ => None,
+                };
+                if should_pump_shell(&cause, next_due, Instant::now()) {
+                    watchdog::note_static("housekeeping");
+                    app.pump(target);
+                    flush_needed = true;
+                    pump_cef = true;
+                }
             }
             Event::WindowEvent {
                 window_id, event, ..
@@ -2780,22 +2793,29 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
                 watchdog::note_static("a window event");
                 app.on_window_event(window_id, event);
                 app.pump(target);
+                flush_needed = true;
+                pump_cef = true;
             }
             #[cfg(feature = "cef-engine")]
             Event::UserEvent(event @ UserEvent::Engine(_)) => {
                 // This notification only schedules CEF work. The shell's
-                // timers are serviced on NewEvents, and events CEF emits
-                // while pumping still go through their normal handlers.
+                // timers are serviced on NewEvents (when due), and events CEF
+                // emits while pumping still go through their normal handlers.
                 app.on_user_event(event);
+                pump_cef = true;
             }
             Event::UserEvent(event) => {
                 watchdog::note_static("an event of a page or of the browser");
                 app.on_user_event(event);
                 app.pump(target);
+                flush_needed = true;
+                pump_cef = true;
             }
             Event::MainEventsCleared => {
-                watchdog::note_static("sending the toolbar its state");
-                app.flush_windows()
+                if std::mem::take(&mut flush_needed) {
+                    watchdog::note_static("sending the toolbar its state");
+                    app.flush_windows();
+                }
             }
             Event::LoopDestroyed => {
                 // Not asked for by the browser: Windows ends the session
@@ -2827,7 +2847,7 @@ pub fn run(args: Args, metrics: Metrics) -> i32 {
         // as the browser's own work is: a turn of the engine's that keeps
         // the thread busy is a stall the user sees all the same.
         #[cfg(feature = "cef-engine")]
-        if app.exit_code.is_none() {
+        if pump_cef && app.exit_code.is_none() {
             watchdog::busy();
             watchdog::note_static("the engine's work");
             let engine_due = crate::webview::cef::pump();
@@ -2959,6 +2979,16 @@ fn should_persist_closed_tabs(
     !epoch_stale && !has_pending_closed_tabs && has_normal_window
 }
 
+/// Whether `Event::NewEvents` should run full shell housekeeping (`App::pump`).
+/// `WaitCancelled` fires for every `UserEvent::Engine(_)` wakeup, so we skip
+/// shell sweeps unless a shell deadline has actually arrived.
+fn should_pump_shell(cause: &StartCause, next_deadline: Option<Instant>, now: Instant) -> bool {
+    match cause {
+        StartCause::Init | StartCause::Poll | StartCause::ResumeTimeReached { .. } => true,
+        StartCause::WaitCancelled { .. } => next_deadline.is_some_and(|due| now >= due),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3036,5 +3066,29 @@ mod tests {
         assert!(should_offer_db_recovered(true, false));
         assert!(!should_offer_db_recovered(false, false));
         assert!(!should_offer_db_recovered(true, true));
+    }
+
+    #[test]
+    fn wait_cancelled_skips_shell_pump_until_deadline_is_due() {
+        let now = Instant::now();
+        let future = Some(now + Duration::from_secs(5));
+        let due = Some(now);
+        let cancelled = StartCause::WaitCancelled {
+            start: now - Duration::from_millis(10),
+            requested_resume: future,
+        };
+        assert!(should_pump_shell(&StartCause::Init, future, now));
+        assert!(should_pump_shell(&StartCause::Poll, future, now));
+        assert!(should_pump_shell(
+            &StartCause::ResumeTimeReached {
+                start: now - Duration::from_millis(10),
+                requested_resume: now,
+            },
+            future,
+            now
+        ));
+        assert!(!should_pump_shell(&cancelled, future, now));
+        assert!(!should_pump_shell(&cancelled, None, now));
+        assert!(should_pump_shell(&cancelled, due, now));
     }
 }
