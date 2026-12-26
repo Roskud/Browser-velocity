@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
   <title>Velocity Browser — браузер со встроенным VPN и прокси для Windows</title>
   <meta name="description" content="Выберите VPN для одной вкладки, настройте громкость до 300% и загляните по ссылке, оставаясь на странице. Бесплатно для Windows 10 и 11.">
-  <meta name="theme-color" content="#070a1f">
+  <meta name="theme-color" content="#060819">
   <meta property="og:title" content="Velocity Browser">
   <meta property="og:description" content="Браузер для Windows со встроенным VPN, прокси и правилами для каждого сайта.">
   <meta property="og:image" content="logo.png">
@@ -16,7 +16,6 @@
   <script src="app.js" defer></script>
 </head>
 <body>
-  <canvas class="bg" aria-hidden="true"></canvas>
   <div class="bg-fallback" aria-hidden="true"></div>
   <div class="grain" aria-hidden="true"></div>
   <!-- Filters of the liquid glass are added here by the script. -->
@@ -24,7 +23,7 @@
 
   <header class="nav-wrap">
     <nav class="nav glass" data-liquid="18" aria-label="Velocity">
-      <a class="brand" href="#top">
+      <a class="brand" href="#top" aria-label="Velocity Browser">
         <img src="logo.png" alt="" width="30" height="30">
         <span>Velocity</span>
       </a>
@@ -52,7 +51,7 @@
   <main id="top">
     <!-- ------------------------------------------------------------ hero -->
     <section class="hero">
-      <div class="lens" aria-hidden="true" data-liquid="lens"></div>
+      <canvas class="silk" aria-hidden="true"></canvas>
       <div class="hero-copy">
         <a class="chip glass rise release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
           <span class="chip-dot"></span>
@@ -64,7 +63,7 @@
           <span class="line" data-i18n="hero.l1">VPN для одной</span>
           <span class="line line-2" data-i18n="hero.l2">вкладки</span>
         </h1>
-        <p class="lead rise" data-i18n="hero.lead">Откройте YouTube через свой сервер, а почту оставьте на прямом подключении. Velocity запомнит ваш выбор для сайта.</p>
+        <p class="lead rise" data-i18n="hero.lead">Смотрите YouTube через свой VPN, а почту открывайте напрямую. Velocity запомнит настройки каждого сайта.</p>
         <div class="cta rise">
           <a class="btn btn-accent btn-lg glass-btn download-installer" data-liquid="16" href="https://github.com/Roskud/Browser-velocity/releases/latest">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10 4.5v7H3zm8-1.1L21 3v8.5H11zM3 12.5h7v7l-7-1zm8 0h10V21l-10-1.4z"/></svg>
@@ -79,23 +78,45 @@
       </div>
 
       <div class="hero-art rise" aria-hidden="true">
+        <div class="orbit"></div>
         <div class="orb glass" data-liquid="orb">
+          <div class="reflection"></div>
+          <i class="glint"></i>
           <img class="orb-logo" src="logo.png" alt="" width="512" height="512">
         </div>
-        <div class="float f1 glass"><span class="dot ok"></span>VLESS · REALITY <b>84 ms</b></div>
-        <div class="float f2 glass"><span class="dot violet"></span><span data-i18n="float.rule">youtube.com → VPN</span></div>
-        <div class="float f3 glass"><span class="dot amber"></span><span data-i18n="float.left">осталось 27 дн.</span></div>
-        <div class="float f4 glass"><span class="dot red"></span><span data-i18n="float.blocked">трекеров заблокировано</span><b class="count" data-count="1284">0</b></div>
+        <i class="drop drop-a"></i><i class="drop drop-b"></i><i class="drop drop-c"></i>
+        <div class="float f1 glass">
+          <svg viewBox="0 0 24 24"><path d="M12 2.5 21 6v5c0 5-4 9-9 11-5-2-9-6-9-11V6Z"/><path d="m8 12 3 3 5-6"/></svg>
+          <div><b data-i18n="float.connection">Через VPN</b><small>VLESS · REALITY</small></div>
+          <span class="dot ok"></span>
+        </div>
+        <div class="float f2 glass">
+          <svg viewBox="0 0 24 24"><rect x="1" y="4.5" width="22" height="15" rx="5"/><path d="m10 8.5 6 3.5-6 3.5z"/></svg>
+          <b>youtube.com</b>
+          <svg viewBox="0 0 24 24"><path d="M2 12h19m-6-6 6 6-6 6"/></svg>
+          <strong>VPN</strong>
+        </div>
       </div>
     </section>
 
-    <!-- --------------------------------------------------------- marquee -->
-    <div class="marquee glass" aria-hidden="true">
-      <div class="marquee-track">
-        <span data-i18n="strip.0">Прокси для вкладки</span><span data-i18n="strip.1">Громкость до 300%</span><span data-i18n="strip.2">Предпросмотр ссылок</span><span data-i18n="strip.3">Поиск по части слова</span><span data-i18n="strip.4">Расчёты при выделении</span><span data-i18n="strip.5">Правила для сайтов</span>
-        <span data-i18n="strip.0">Прокси для вкладки</span><span data-i18n="strip.1">Громкость до 300%</span><span data-i18n="strip.2">Предпросмотр ссылок</span><span data-i18n="strip.3">Поиск по части слова</span><span data-i18n="strip.4">Расчёты при выделении</span><span data-i18n="strip.5">Правила для сайтов</span>
-      </div>
-    </div>
+    <nav class="features glass" aria-label="Возможности" data-i18n-label="strip.label">
+      <a href="#demo">
+        <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="M2 10h8l2-3h10M6 7h1"/></svg>
+        <span data-i18n="strip.0">Прокси для вкладки</span>
+      </a>
+      <a href="#volume">
+        <svg viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/></svg>
+        <span data-i18n="strip.1">Громкость до 300%</span>
+      </a>
+      <a href="#find">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 6 6M7 10.5h7"/></svg>
+        <span data-i18n="strip.3">Поиск по части слова</span>
+      </a>
+      <a href="#rules">
+        <svg viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+        <span data-i18n="strip.5">Правила для сайтов</span>
+      </a>
+    </nav>
 
     <!-- --------------------------------------------------------- screens -->
     <section class="section" id="screens">
@@ -145,9 +166,11 @@
       <div class="bento">
         <!-- Servers: pick one -->
         <article class="tile glass t-servers rise">
-          <div class="tile-head"><h3 data-i18n="b.servers.t">Подключение вкладки</h3><p data-i18n="b.servers.d">В браузере щёлкните правой кнопкой по вкладке и выберите «Прокси для вкладки». Здесь просто нажмите на сервер.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 16a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM7 6.5h1m-1 11h1"/></svg></span>
+            <h3 data-i18n="b.servers.t">Подключение вкладки</h3><p data-i18n="b.servers.d">В браузере щёлкните правой кнопкой по вкладке и выберите «Прокси для вкладки». Здесь просто нажмите на сервер.</p></div>
           <div class="route-now"><span class="pulse"></span><span data-i18n="b.servers.via">Выбрано</span> <b class="via">Германия</b></div>
-          <ul class="servers" role="listbox" aria-label="Серверы">
+          <ul class="servers" role="listbox" data-i18n-label="demo.servers" aria-label="Серверы">
             <li role="option" aria-selected="true" tabindex="0" data-server="de"><span class="flag">DE</span><b data-i18n="srv.de">Германия</b><em>VLESS · REALITY</em><span class="ms">84 ms</span></li>
             <li role="option" aria-selected="false" tabindex="-1" data-server="nl"><span class="flag">NL</span><b data-i18n="srv.nl">Нидерланды</b><em>Hysteria 2</em><span class="ms">121 ms</span></li>
             <li role="option" aria-selected="false" tabindex="-1" data-server="fi"><span class="flag">FI</span><b data-i18n="srv.fi">Финляндия</b><em>VLESS · XHTTP</em><span class="ms">96 ms</span></li>
@@ -156,22 +179,28 @@
         </article>
 
         <!-- Volume -->
-        <article class="tile glass t-volume rise">
-          <div class="tile-head"><h3 data-i18n="b.vol.t">Громкость до 300%</h3></div>
+        <article id="volume" class="tile glass t-volume rise">
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4"/></svg></span>
+            <h3 data-i18n="b.vol.t">Громкость до 300%</h3></div>
           <div class="vol"><b class="vol-value">100%</b><div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
-          <input class="vol-range" type="range" min="0" max="300" value="100" step="5" aria-label="Громкость">
+          <input class="vol-range" type="range" min="0" max="300" value="100" step="5" data-i18n-label="demo.volume" aria-label="Громкость">
         </article>
 
         <!-- Kill switch -->
         <article class="tile glass t-kill rise">
-          <div class="tile-head"><h3 data-i18n="b.kill.t">Если сервер недоступен</h3></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2.5 21 6v5c0 5-4 9-9 11-5-2-9-6-9-11V6ZM8 12l3 3 5-6"/></svg></span>
+            <h3 data-i18n="b.kill.t">Если сервер недоступен</h3></div>
           <label class="switch-row"><span data-i18n="b.kill.label">Обязательный прокси</span><input class="kill-toggle" type="checkbox" checked><span class="switch" aria-hidden="true"></span></label>
           <p class="kill-note ok" data-i18n="b.kill.on">Сайты с этим правилом подождут восстановления связи.</p>
         </article>
 
         <!-- Subscription -->
         <article class="tile glass t-sub rise">
-          <div class="tile-head"><h3 data-i18n="b.sub.t">Сколько осталось трафика?</h3><p data-i18n="b.sub.d">Если провайдер передаёт эти данные, вы увидите расход и срок подписки рядом с сервером.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9v9ZM16 2.5A8 8 0 0 1 22 9h-6Z"/></svg></span>
+            <h3 data-i18n="b.sub.t">Сколько осталось трафика?</h3><p data-i18n="b.sub.d">Если провайдер передаёт эти данные, вы увидите расход и срок подписки рядом с сервером.</p></div>
           <div class="ring-row">
             <svg class="ring" viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" cx="60" cy="60" r="52"/></svg>
             <div class="ring-text"><b>27</b><span data-i18n="b.sub.days">дней осталось</span></div>
@@ -180,8 +209,10 @@
         </article>
 
         <!-- Rules -->
-        <article class="tile glass t-rules rise">
-          <div class="tile-head"><h3 data-i18n="b.rules.t">VPN только для нужных сайтов</h3><p data-i18n="b.rules.d">Для каждого сайта можно выбрать сервер или группу с автоматическим переключением. Нажмите на кнопку рядом с адресом.</p></div>
+        <article id="rules" class="tile glass t-rules rise">
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4v14a3 3 0 1 0 3-3H5m0-4h8a4 4 0 0 0 4-4V3m-4 4 4-4 4 4"/></svg></span>
+            <h3 data-i18n="b.rules.t">VPN только для нужных сайтов</h3><p data-i18n="b.rules.d">Для каждого сайта можно выбрать сервер или группу с автоматическим переключением. Нажмите на кнопку рядом с адресом.</p></div>
           <ul class="rules">
             <li><span class="host">youtube.com</span><span class="arrow"></span><button type="button" class="to vpn" data-route="vpn">VPN</button></li>
             <li><span class="host">bank.ru</span><span class="arrow"></span><button type="button" class="to direct" data-route="direct">напрямую</button></li>
@@ -189,8 +220,9 @@
           </ul>
         </article>
 
-        <article class="tile glass t-find rise">
+        <article id="find" class="tile glass t-find rise">
           <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l6 6"/></svg></span>
             <h3 data-i18n="find.title">Поиск по нескольким буквам</h3>
             <p data-i18n="find.note">Ctrl + Shift + A ищет по вкладкам, закладкам и истории. Попробуйте «гтхб» или «rust».</p>
           </div>
@@ -199,6 +231,7 @@
         </article>
         <article class="tile glass t-calc rise">
           <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 3h14a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM8 7h8M8 12h.2m4 0h.2m4 0h.2M8 16h.2m4 0h.2m4 0h.2"/></svg></span>
             <h3 data-i18n="calc.title">Вычисления при выделении</h3>
             <p data-i18n="calc.note">В браузере выделите выражение или величину, чтобы увидеть результат. Здесь выберите пример.</p>
           </div>
@@ -208,33 +241,43 @@
 
         <!-- Import -->
         <article class="tile glass t-import rise">
-          <div class="tile-head"><h3 data-i18n="b.import.t">Закладки из другого браузера</h3><p data-i18n="b.import.d">Выберите браузер, из которого хотите перенести данные.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-5ZM12 6v7m-3-3 3 3 3-3"/></svg></span>
+            <h3 data-i18n="b.import.t">Закладки из другого браузера</h3><p data-i18n="b.import.d">Выберите браузер, из которого хотите перенести данные.</p></div>
           <div class="chips import-chips"><button type="button" aria-pressed="false">Chrome</button><button type="button" aria-pressed="false">Edge</button><button type="button" aria-pressed="false" data-i18n="b.import.yandex">Яндекс Браузер</button><button type="button" aria-pressed="false">Opera</button><button type="button" aria-pressed="false">Brave</button><button type="button" aria-pressed="false">Vivaldi</button><button type="button" aria-pressed="false">Firefox</button></div>
           <p class="import-note" aria-live="polite"></p>
         </article>
 
         <!-- Theme -->
         <article class="tile glass t-theme rise">
-          <div class="tile-head"><h3 data-i18n="b.theme.t">Ваш внешний вид</h3><p data-i18n="b.theme.d">Тёмная, светлая или как в Windows. Шесть акцентов.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 0-9 9c6 0-3-7 5-7 2 0 4 0 4-2ZM7 11h.3M10 7h.3M15 8h.3"/></svg></span>
+            <h3 data-i18n="b.theme.t">Ваш внешний вид</h3><p data-i18n="b.theme.d">Тёмная, светлая или как в Windows. Шесть акцентов.</p></div>
           <div class="mini-ui" aria-hidden="true"><span class="mini-tab"></span><span class="mini-tab on"></span><span class="mini-bar"></span></div>
           <button type="button" class="theme-flip" data-i18n="b.theme.flip">Сменить тему</button>
         </article>
 
         <!-- Tabs -->
         <article class="tile glass t-tabs rise">
-          <div class="tile-head"><h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновые вкладки освобождают память. Время ожидания можно настроить.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 14A9 9 0 1 1 10 3a8 8 0 0 0 11 11ZM17 3v6m-3-3h6"/></svg></span>
+            <h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновые вкладки освобождают память. Время ожидания можно настроить.</p></div>
           <div class="tabs-demo" role="group" aria-label="Вкладки"><button type="button" class="tab-live" aria-pressed="true">●</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button></div>
         </article>
 
         <!-- Extensions -->
         <article class="tile glass t-ext rise">
-          <div class="tile-head"><h3 data-i18n="b.ext.t">Расширения Chrome и Edge</h3><p data-i18n="b.ext.d">Из Chrome Web Store и Edge Add-ons — с разрешениями до установки.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 8h6a3 3 0 1 1 6 0h3v4a3 3 0 1 1 0 6v3h-5a3 3 0 1 0-6 0H3Z"/></svg></span>
+            <h3 data-i18n="b.ext.t">Расширения Chrome и Edge</h3><p data-i18n="b.ext.d">Из Chrome Web Store и Edge Add-ons — с разрешениями до установки.</p></div>
           <div class="chips"><span>Chrome Web Store</span><span>Edge Add-ons</span><span>.crx · .zip</span></div>
         </article>
 
         <!-- Start page -->
         <article class="tile glass t-start rise">
-          <div class="tile-head"><h3 data-i18n="b.start.t">Свои ярлыки и виджеты</h3><p data-i18n="b.start.d">Добавьте избранные сайты, погоду, курсы валют или заметку.</p></div>
+          <div class="tile-head">
+            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 17.5h7m-3.5-3.5v7"/></svg></span>
+            <h3 data-i18n="b.start.t">Свои ярлыки и виджеты</h3><p data-i18n="b.start.d">Добавьте избранные сайты, погоду, курсы валют или заметку.</p></div>
           <div class="start-demo"><span aria-hidden="true">G</span><span aria-hidden="true">D</span><span aria-hidden="true">Y</span><button type="button" class="plus" aria-label="Добавить сайт" data-i18n-label="b.start.add">+</button></div>
         </article>
       </div>
@@ -322,7 +365,7 @@
   </main>
 
   <footer class="footer">
-    <a class="brand" href="#top"><img src="logo.png" alt="" width="28" height="28"><span>Velocity Browser</span></a>
+    <a class="brand" href="#top" aria-label="Velocity Browser"><img src="logo.png" alt="" width="28" height="28"><span>Velocity Browser</span></a>
     <p class="muted">
       <a href="https://github.com/Roskud/Browser-velocity" data-i18n="footer.source">Исходный код на GitHub</a> ·
       <a href="https://github.com/Roskud/Browser-velocity/issues" data-i18n="footer.issues">Сообщить о проблеме</a> ·

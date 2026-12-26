@@ -16,9 +16,7 @@
   const en = {
     "strip.0": "Per-tab proxy",
     "strip.1": "Volume up to 300%",
-    "strip.2": "Link previews",
     "strip.3": "Fuzzy tab search",
-    "strip.4": "Inline calculations",
     "strip.5": "Per-site rules",
     "demo.choose": "Choose a tab",
     "demo.mail": "Mail",
@@ -38,15 +36,16 @@
     "hero.badge": "What's new in this version",
     "hero.l1": "VPN for",
     "hero.l2": "one tab",
-    "hero.lead": "Use your own server for YouTube and connect directly to your email. Save a rule to use the same connection next time.",
+    "hero.lead": "Watch YouTube over your VPN and open your inbox directly. Velocity remembers the settings for each site.",
     "hero.cta": "Download for Windows",
     "hero.cta_sub": "latest version",
     "hero.demo": "Try the demo",
     "hero.demo_sub": "right on this page",
     "hero.meta": "Free · Windows 10 and 11 · x64",
-    "float.rule": "youtube.com → VPN",
-    "float.left": "27 days left",
-    "float.blocked": "trackers blocked",
+    "float.connection": "Via VPN",
+    "strip.label": "Features",
+    "demo.servers": "Servers",
+    "demo.volume": "Volume",
     "inside.title": "Try it here",
     "inside.lead": "Set the server and volume, then switch tabs. This demo leaves your connection unchanged.",
     "b.servers.t": "Tab connection",
@@ -236,117 +235,70 @@
     button.addEventListener("click", () => applyLanguage(button.dataset.lang, true));
   }
 
-  // ---------------------------------------------------- living background --
-  // A flowing field in the logo's colours, with a ribbon of light like the
-  // road through its V. Drawn small and stretched: it is soft anyway.
-
-  const canvas = document.querySelector(".bg");
-  (function background() {
-    const gl = canvas.getContext("webgl", { antialias: false, alpha: false, powerPreference: "low-power" });
-    if (!gl) return;
-    const vertex = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
-    const fragment = `
-precision mediump float;
-uniform vec2 res; uniform float time; uniform vec2 mouse; uniform float scroll;
-float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-float noise(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.-2.*f);
-  return mix(mix(hash(i),hash(i+vec2(1,0)),u.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),u.x),u.y);}
-float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*noise(p);p=p*2.03+vec2(1.7,9.2);a*=.5;}return v;}
-void main(){
-  vec2 uv=gl_FragCoord.xy/res; vec2 p=(gl_FragCoord.xy-.5*res)/res.y;
-  float t=time*.045;
-  p.y+=scroll*.35;
-  p+=(mouse-.5)*.08;
-  vec2 q=vec2(fbm(p*1.3+vec2(0.,t)),fbm(p*1.3+vec2(5.2,1.3)-t));
-  vec2 w=vec2(fbm(p*1.5+2.2*q+vec2(1.7,9.2)+t*1.4),fbm(p*1.5+2.2*q+vec2(8.3,2.8)-t));
-  float f=fbm(p*1.15+2.6*w);
-  vec3 ink=vec3(.024,.032,.098);
-  vec3 cyan=vec3(.12,.9,1.),blue=vec3(.18,.42,1.),indigo=vec3(.27,.19,1.),violet=vec3(.55,.18,1.),magenta=vec3(.84,.3,1.);
-  vec3 col=mix(blue,violet,smoothstep(.2,.9,w.x));
-  col=mix(col,cyan,smoothstep(.45,.95,q.y)*.8);
-  col=mix(col,magenta,smoothstep(.55,1.,w.y)*.55);
-  col=mix(col,indigo,smoothstep(.6,1.,q.x)*.4);
-  float glow=smoothstep(.32,.92,f);
-  vec3 c=mix(ink,col,glow*.78);
-  // the ribbon of light
-  float y=.18*sin(p.x*1.6+t*7.)+.08*sin(p.x*3.7-t*5.)-.05;
-  float d=abs(p.y-y);
-  float ribbon=exp(-d*d*900.)*.55+exp(-d*d*60.)*.18;
-  ribbon*=smoothstep(-1.3,-.2,p.x)*smoothstep(1.6,.4,p.x);
-  c+=ribbon*mix(cyan,vec3(1.),.5);
-  // depth: darker at the edges and further down the page
-  c*=.55+.45*smoothstep(1.6,.15,length(p*vec2(.8,1.)));
-  c*=1.-.25*smoothstep(.0,1.,scroll);
-  gl_FragColor=vec4(c,1.);
-}`;
-    const compile = (type, source) => {
-      const shader = gl.createShader(type);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      return gl.getShaderParameter(shader, gl.COMPILE_STATUS) ? shader : null;
-    };
-    const vs = compile(gl.VERTEX_SHADER, vertex);
-    const fs = compile(gl.FRAGMENT_SHADER, fragment);
-    if (!vs || !fs) return;
-    const program = gl.createProgram();
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
-    gl.useProgram(program);
-    const buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const location = gl.getAttribLocation(program, "p");
-    gl.enableVertexAttribArray(location);
-    gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
-    const uRes = gl.getUniformLocation(program, "res");
-    const uTime = gl.getUniformLocation(program, "time");
-    const uMouse = gl.getUniformLocation(program, "mouse");
-    const uScroll = gl.getUniformLocation(program, "scroll");
-    const mouse = { x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 };
-    const SCALE = 0.42;
-    const resize = () => {
-      canvas.width = Math.max(1, Math.round(innerWidth * SCALE));
-      canvas.height = Math.max(1, Math.round(innerHeight * SCALE));
-      gl.viewport(0, 0, canvas.width, canvas.height);
-    };
-    resize();
-    addEventListener("resize", () => {
-      resize();
-      if (reduced) requestAnimationFrame(frame);
-    });
-    addEventListener(
-      "pointermove",
-      (event) => {
-        mouse.tx = event.clientX / innerWidth;
-        mouse.ty = 1 - event.clientY / innerHeight;
-      },
-      { passive: true }
-    );
-    const started = performance.now();
-    let last = 0;
-    const frame = (now) => {
-      if (!reduced) requestAnimationFrame(frame);
-      if (document.hidden || (!reduced && now - last < 33)) return;
-      last = now;
-      mouse.x += (mouse.tx - mouse.x) * 0.05;
-      mouse.y += (mouse.ty - mouse.y) * 0.05;
-      const scroll = Math.min(1, scrollY / Math.max(1, document.body.scrollHeight - innerHeight));
-      gl.uniform2f(uRes, canvas.width, canvas.height);
-      gl.uniform1f(uTime, reduced ? 40 : (now - started) / 1000 + 40);
-      gl.uniform2f(uMouse, mouse.x, mouse.y);
-      gl.uniform1f(uScroll, scroll);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    };
-    if (reduced) document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) requestAnimationFrame(frame);
-    });
-    requestAnimationFrame((now) => {
-      frame(now + 40);
-      canvas.classList.add("ready");
-    });
-  })();
+  // Paint a set of fine caustics once per size. Only the whole layer
+  // moves, so scrolling never regenerates the mesh.
+  const silk = document.querySelector(".silk");
+  const ctx = silk.getContext("2d");
+  function paintSilk() {
+    if (!ctx) return;
+    const w = silk.clientWidth;
+    const h = silk.clientHeight;
+    if (!w || !h) return;
+    const scale = Math.min(2, devicePixelRatio, 3000 / w, 1700 / h);
+    if (silk.width === Math.round(w * scale) && silk.height === Math.round(h * scale)) return;
+    silk.width = Math.round(w * scale);
+    silk.height = Math.round(h * scale);
+    ctx.scale(silk.width / 1600, silk.height / 900);
+    let seed = 814;
+    function random() {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
+    }
+    for (let i = 0; i < 420; i++) {
+      const x = random() * 1600, y = random() * 900;
+      const radius = 0.3 + random() ** 5 * 1.65;
+      ctx.fillStyle = `rgba(205,228,255,${random() * .72})`;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const tint = ctx.createLinearGradient(0, 0, 1600, 0);
+    ["#6242ff", "#385fff", "#52eeff", "#526dff", "#9062ff", "#ff8dfc"].forEach((c, i) => tint.addColorStop(i / 5, c));
+    ctx.strokeStyle = tint;
+    ctx.globalCompositeOperation = "lighter";
+    function wave(a, b, count, shine) {
+      for (let i = 0; i <= count; i++) {
+        const t = i / count;
+        const beam = Math.pow(1 - t, 12);
+        const p = a.map((n, k) => n + (b[k] - n) * t);
+        ctx.beginPath();
+        ctx.moveTo(p[0], p[1]);
+        for (let k = 2; k < p.length; k += 6) ctx.bezierCurveTo(...p.slice(k,k+6));
+        ctx.lineWidth = i === 0 ? 2 : 1;
+        ctx.globalAlpha = shine * (i === 0 ? .9 : (.13 + .48 * beam) * (.35 + random() * .65));
+        ctx.stroke();
+        if (i % 6 === 0) {
+          ctx.globalAlpha = shine * (.016 + .08 * beam);
+          ctx.lineWidth = 28;
+          ctx.stroke();
+        }
+      }
+    }
+    wave([-20,580, 280,900, 600,765, 884,468, 1140,200, 1255,620, 1620,132],
+         [-20,790, 185,525, 615,930, 884,458, 1090,96, 1440,840, 1620,340], 110, .74);
+    wave([-20,762, 395,710, 508,876, 930,500, 1210,250, 1460,500, 1620,75],
+         [-20,585, 244,925, 658,573, 940,521, 1210,470, 1490,370, 1620,290], 74, .55);
+    wave([-20,675, 255,815, 686,729, 965,490, 1270,230, 1340,610, 1620,400],
+         [-20,840, 295,887, 696,501, 965,480, 1260,460, 1510,660, 1620,285], 66, .35);
+  }
+  paintSilk();
+  if ("ResizeObserver" in window) {
+    let repaint;
+    new ResizeObserver(() => {
+      clearTimeout(repaint);
+      repaint = setTimeout(paintSilk, 120);
+    }).observe(silk);
+  } else addEventListener("resize", paintSilk);
 
   // ----------------------------------------------------------- liquid glass --
   // In Chromium the edge of a glass surface bends what is behind it: a
@@ -410,8 +362,7 @@ void main(){
 
   const LIQUID = {
     // [backdrop after the bend, depth of the bend in px, width of the bezel as a share of the smaller side]
-    lens: ["blur(1.2px) saturate(1.6) brightness(1.1)", 30, 0.62],
-    orb: ["blur(2px) saturate(1.8) brightness(1.06)", 60, 0.3],
+    orb: ["blur(3px) saturate(1.45)", 82, 0.24],
     default: ["blur(5px) saturate(1.9) brightness(1.05)", 44, 0.45],
   };
 
@@ -441,12 +392,11 @@ void main(){
     defs.append(filter);
     let drawn = "";
     const draw = () => {
-      const box = element.getBoundingClientRect();
-      const width = Math.round(box.width);
-      const height = Math.round(box.height);
+      const width = element.offsetWidth;
+      const height = element.offsetHeight;
       if (!width || !height || `${width}x${height}` === drawn) return;
       drawn = `${width}x${height}`;
-      const radius = parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0;
+      const radius = kind === "orb" ? width / 2 : (parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0);
       const bezel = Math.min(width, height) * bezelShare;
       image.setAttribute("href", displacementMap(width, height, Math.min(radius, width / 2, height / 2), bezel));
       image.setAttribute("width", String(width));
@@ -526,44 +476,6 @@ void main(){
     }
   }
 
-  // -------------------------------------------------------------- the lens --
-  // Follows the pointer over the hero; drifts on its own otherwise.
-
-  const hero = document.querySelector(".hero");
-  const lens = document.querySelector(".lens");
-  if (hero && lens && !reduced) {
-    const size = () => lens.offsetWidth || 190;
-    const state = { x: hero.clientWidth * 0.18, y: 140, tx: 0, ty: 0, pointer: false, last: 0 };
-    hero.addEventListener("pointermove", (event) => {
-      const box = hero.getBoundingClientRect();
-      state.tx = event.clientX - box.left - size() / 2;
-      state.ty = event.clientY - box.top - size() / 2;
-      state.pointer = true;
-      state.last = performance.now();
-    });
-    hero.addEventListener("pointerleave", () => (state.pointer = false));
-    const step = (now) => {
-      requestAnimationFrame(step);
-      if (document.hidden) return;
-      if (!state.pointer || now - state.last > 4000) {
-        // A slow figure of eight over the logo beside the headline: the
-        // headline itself stays easy to read; the pointer may bring the
-        // lens over it.
-        const s = now / 5200;
-        const art = hero.querySelector(".hero-art") || hero.querySelector("h1");
-        const copy = art.getBoundingClientRect();
-        const box = hero.getBoundingClientRect();
-        state.tx = copy.left - box.left + (copy.width - size()) * (0.5 + 0.45 * Math.sin(s));
-        state.ty = copy.top - box.top + (copy.height - size()) * (0.5 + 0.4 * Math.sin(s * 2));
-      }
-      state.x += (state.tx - state.x) * 0.08;
-      state.y += (state.ty - state.y) * 0.08;
-      lens.style.setProperty("--lx", `${state.x.toFixed(1)}px`);
-      lens.style.setProperty("--ly", `${state.y.toFixed(1)}px`);
-    };
-    requestAnimationFrame(step);
-  }
-
   // ---------------------------------------------------- reveal on scroll --
 
   const groups = new Map();
@@ -573,10 +485,7 @@ void main(){
     groups.set(parent, index + 1);
     node.style.setProperty("--delay", `${Math.min(index, 10) * 60}ms`);
   }
-  const revealed = (node) => {
-    node.classList.add("in");
-    for (const counter of node.querySelectorAll("[data-count]")) countUp(counter);
-  };
+  const revealed = (node) => node.classList.add("in");
   if ("IntersectionObserver" in window) {
     const observer = new IntersectionObserver(
       (entries) => {
@@ -591,25 +500,6 @@ void main(){
     for (const node of document.querySelectorAll(".rise")) observer.observe(node);
   } else {
     for (const node of document.querySelectorAll(".rise")) revealed(node);
-  }
-
-  function countUp(node) {
-    const target = Number(node.dataset.count) || 0;
-    if (node.dataset.counting) return;
-    node.dataset.counting = "1";
-    if (reduced) {
-      node.textContent = target.toLocaleString(lang);
-      return;
-    }
-    const started = performance.now();
-    const step = (now) => {
-      const progress = Math.min(1, (now - started) / 1800);
-      const eased = 1 - Math.pow(1 - progress, 3);
-      node.textContent = Math.round(target * eased).toLocaleString(lang);
-      if (progress < 1) requestAnimationFrame(step);
-      else node.dataset.value = String(target);
-    };
-    requestAnimationFrame(step);
   }
 
   // ------------------------------------------------------------- demos ----
