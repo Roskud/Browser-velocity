@@ -849,12 +849,8 @@ mod tests {
 
     #[test]
     fn is_corruption_error_matches_migration_wrapped_sqlite_corruption() {
-        for code in [
-            rusqlite::ErrorCode::DatabaseCorrupt,
-            rusqlite::ErrorCode::NotADatabase,
-        ] {
-            let sqlite_err =
-                rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code as i32), None);
+        for code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+            let sqlite_err = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
             assert!(is_corruption_error(&Error::Migration {
                 version: 7,
                 name: "test",
@@ -862,7 +858,7 @@ mod tests {
             }));
         }
         let syntax_err = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ErrorCode::Unknown as i32),
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
             None,
         );
         assert!(!is_corruption_error(&Error::Migration {
