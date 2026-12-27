@@ -118,7 +118,7 @@ fn next_chunk(body_len: usize, offset: &AtomicUsize, max_bytes: usize) -> Option
         return None;
     }
     let mut reserved = None;
-    let _ = offset.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |at| {
+    let _ = offset.try_update(Ordering::SeqCst, Ordering::SeqCst, |at| {
         let left = body_len.saturating_sub(at);
         let n = left.min(max_bytes);
         if n == 0 {

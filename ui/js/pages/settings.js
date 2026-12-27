@@ -1051,7 +1051,14 @@ let cookieFeedbackBox = null;
 function syncCookieTextControls() {
   const tooLargeFile = !!cookieFile.file && cookieFile.file.size > MAX_COOKIE_FILE_BYTES;
   const tooLargeText = !!cookieFile.text && utf8Bytes(cookieFile.text) > MAX_COOKIE_FILE_BYTES;
-  if (cookieTooLargeNotice) cookieTooLargeNotice.hidden = !(tooLargeFile || tooLargeText);
+  if (cookieTooLargeNotice) {
+    const show = tooLargeFile || tooLargeText;
+    if (show && !cookieTooLargeNotice.firstChild) {
+      cookieTooLargeNotice.appendChild(notice("warn", t("set.cookies.import.too_large")));
+    } else if (!show && cookieTooLargeNotice.firstChild) {
+      cookieTooLargeNotice.replaceChildren();
+    }
+  }
   if (cookieRunTextBtn) {
     cookieRunTextBtn.disabled = info.private || !cookieFile.text.trim() || tooLargeText || cookieFile.running;
   }
@@ -1296,8 +1303,7 @@ function cookieImportSection() {
     text: cookieFile.running ? t("set.cookies.import.running") : t("set.cookies.import.run_text"),
     onclick: importCookiesFromText,
   });
-  cookieTooLargeNotice = notice("warn", t("set.cookies.import.too_large"));
-  cookieTooLargeNotice.hidden = !tooLarge;
+  cookieTooLargeNotice = h("div.cookie-too-large", tooLarge ? notice("warn", t("set.cookies.import.too_large")) : null);
   cookieRunTextBtn = runText;
   const hasFeedback = !!(cookieFile.failure || cookieFile.report);
   cookieFeedbackBox = h(
