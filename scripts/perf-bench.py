@@ -642,6 +642,7 @@ class _CycleWindow:
             ], timeout=15, text=True)
             if parent.strip() != str(pid):
                 raise BenchError("Unexpected foreground owner")
+        self.last_key = "startup"
         self.wait({"baseline"})
 
     def active(self):
@@ -657,26 +658,54 @@ class _CycleWindow:
             if name in expected:
                 return name
             time.sleep(0.01)
-        raise BenchError("Tab transition was not confirmed")
+        # Do not log arbitrary window titles or profile data.
+        raise BenchError(f"Tab transition not confirmed after {self.last_key} ({len(expected)} eligible tabs)")
 
     def ctrl(self, key, expected):
         if not expected or self.active() != expected or self.api.GetForegroundWindow() != self.hwnd:
             raise BenchError("Unexpected active tab")
-        for vk, flag in [(17, 0), (ord(key), 0), (ord(key), 2), (17, 2)]:
-            self.api.keybd_event(vk, 0, flag, 0)
+        import ctypes
+        from ctypes import wintypes
+
+        # Send a complete chord in a single Windows input batch, so that
+        # key-up cannot interleave with another shortcut or focus change.
+        class Keyboard(ctypes.Structure):
+            _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD),
+                        ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("extra", ctypes.c_size_t)]
+
+        class Payload(ctypes.Union):
+            # INPUT also carries MOUSEINPUT (32 bytes on Windows x64).
+            _fields_ = [("keyboard", Keyboard), ("padding", ctypes.c_byte * 32)]
+
+        class Input(ctypes.Structure):
+            _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
+
+        events = (Input * 4)()
+        for event, (vk, flag) in zip(events, [(17, 0), (ord(key), 0), (ord(key), 2), (17, 2)]):
+            event.kind = 1
+            event.payload.keyboard = Keyboard(vk, 0, flag, 0, 0)
+        self.last_key = "Ctrl+" + key
+        if self.api.GetForegroundWindow() != self.hwnd or self.api.SendInput(4, events, ctypes.sizeof(Input)) != 4:
+            raise BenchError("Could not send shortcut to the fixture window")
 
 
-def close_cycle(window, names):
+def close_cycle(window, names, times=None):
+    if times is None:
+        times = []
     remaining = set(names)
     current = window.wait({names[-1]})
     window.ctrl("1", current)
     current = window.wait({"baseline"})
-    times = []
     for name in reversed(names):
         if current != name:
+            time.sleep(0.1)
             window.ctrl("9", current)
             window.wait({name})
         remaining.remove(name)
+        # Window titles precede deferred CEF focus and covered-view hiding
+        # (4 ms and 60 ms). Pace input outside the measured response time.
+        time.sleep(0.1)
         start = time.perf_counter()
         window.ctrl("W", name)
         current = window.wait(remaining | {"baseline"})
@@ -742,7 +771,7 @@ def _run_cycles_and_soak(
             loaded = sample_process_tree(proc.pid)
             loaded["phase"] = f"cycle_{cycle}_loaded"
             samples.append(loaded)
-            close_ms.extend(close_cycle(window, names))
+            close_cycle(window, names, close_ms)
             # Settle period without trimming working set or killing processes.
             time.sleep(max(sample_interval, 5.0))
             window.wait({"baseline"})
@@ -1009,6 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
     summary.write_text(markdown(report), encoding="utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report["regression"], ensure_ascii=True))
     print(f"wrote perf report to {args.output} (dry_run={args.dry_run}, tab_counts={tab_counts})")
     if args.summary:
         print(format_summary_table(report))
