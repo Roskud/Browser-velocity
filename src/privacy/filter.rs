@@ -319,8 +319,8 @@ fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
     };
     let domains: Vec<String> = names
         .into_iter()
-        .filter(|name| !is_local_name(name))
         .filter_map(valid_domain)
+        .filter(|domain| !is_local_name(domain))
         .collect();
     (!domains.is_empty()).then_some((domains, exception))
 }
@@ -925,12 +925,14 @@ mod tests {
         let mut filter = FilterSet::default();
         let stats = filter.add_list(
             "0.0.0.0 localhost localhost.localdomain broadcasthost local\n\
+             0.0.0.0 LOCALHOST.LOCALDOMAIN. Broadcasthost.\n\
              127.0.0.1 10.0.0.1 2001:db8::1\n\
              ::1 good.example\n",
         );
         assert_eq!(stats.blocked, 1);
         assert!(filter.should_block("good.example", "page.example", SUB));
         assert!(!filter.should_block("localhost", "page.example", SUB));
+        assert!(!filter.should_block("localhost.localdomain", "page.example", SUB));
         assert!(!filter.should_block("10.0.0.1", "page.example", SUB));
     }
 }

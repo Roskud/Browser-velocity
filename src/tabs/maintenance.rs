@@ -45,7 +45,7 @@ impl<T> Maintenance<T> {
         let count = if self.due.is_some_and(|due| now >= due) {
             let count = self.pending.len().min(PER_TURN);
             // Do not play catch-up after a stall. Always yield to the UI.
-            self.due = (self.pending.len() > count).then(|| now + GAP);
+            self.due = (self.pending.len() > count).then(|| now.checked_add(GAP).unwrap_or(now));
             count
         } else {
             0
@@ -96,5 +96,43 @@ mod tests {
         assert_eq!(work.take_due(after_resume + GAP).count(), 0);
         work.schedule(after_resume, 150..151);
         assert!(work.take_due(after_resume).eq(150..151));
+    }
+
+    #[test]
+    fn two_hundred_tab_burst_drains_in_bounded_turns_with_mid_pass_cancel() {
+        let mut work = Maintenance::new();
+        let start = Instant::now();
+        work.schedule(start, 0..200usize);
+        let mut drained = Vec::new();
+        let mut turns = 0usize;
+        let mut now = start;
+        while let Some(due) = work.deadline() {
+            assert!(due >= now);
+            now = due;
+            let batch: Vec<_> = work.take_due(now).collect();
+            assert!((1..=PER_TURN).contains(&batch.len()));
+            drained.extend(batch);
+            turns += 1;
+            if turns == 10 {
+                // Cancel mid-pass (e.g. memory pressure or user disabled timers).
+                work.cancel();
+                assert_eq!(work.deadline(), None);
+                assert_eq!(drained.len(), 80);
+                break;
+            }
+        }
+        // Re-scheduling immediately after cancel drains a fresh 200-tab burst cleanly.
+        work.schedule(now, 1000..1200usize);
+        let mut second = Vec::new();
+        let mut second_turns = 0usize;
+        while let Some(due) = work.deadline() {
+            let chunk: Vec<_> = work.take_due(due).collect();
+            assert!((1..=PER_TURN).contains(&chunk.len()));
+            second.extend(chunk);
+            second_turns += 1;
+        }
+        assert_eq!(second.len(), 200);
+        assert_eq!(second_turns, 200usize.div_ceil(PER_TURN));
+        assert_eq!(work.deadline(), None);
     }
 }

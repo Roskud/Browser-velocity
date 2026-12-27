@@ -360,6 +360,33 @@ class ReleaseGates(unittest.TestCase):
         sums = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8")
         self.assertIn(f"{expected_sha}  LICENSES-THIRD-PARTY.txt", sums)
 
+    def test_duplicate_case_variant_zip_entry_is_refused(self):
+        zip_path = self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name in RUNTIME:
+                archive.writestr(name, b"runtime fixture")
+            archive.writestr("velocity.exe", b"the tested executable")
+            archive.writestr("VELOCITY.EXE", b"shadow executable")
+        self.assert_refused("duplicate entries")
+
+    def test_update_manifest_rejects_delta_unsafe_entries(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "prepare_release", pathlib.Path(__file__).with_name("prepare-release.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for bad_name in ("CON.dll", "a.dll.velocity-old", "a/" * 1 + "x" * 201):
+            zip_path = self.dist / "bad-manifest.zip"
+            with zipfile.ZipFile(zip_path, "w") as archive:
+                archive.writestr("velocity.exe", b"exe")
+                archive.writestr(bad_name, b"bad")
+            self.assertIsNone(mod.update_manifest(VERSION, zip_path), bad_name)
+
+        self.assertFalse(mod.is_safe_delta_path("com1.txt"))
+        self.assertFalse(mod.is_safe_delta_path("locales/nul.pak"))
+        self.assertTrue(mod.is_safe_delta_path("locales/ru.pak"))
+
 
 if __name__ == "__main__":
     unittest.main()

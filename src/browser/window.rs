@@ -1372,7 +1372,9 @@ impl BrowserWindow {
     ) -> TabId {
         let mut tab = self.tab_for_site(core, display_url);
         let id = tab.id;
-        tab.context = context.to_string();
+        if context != DEFAULT_CONTEXT {
+            tab.context = context.to_string();
+        }
         if !title.is_empty() {
             tab.title = title.to_string();
         }
@@ -1396,7 +1398,9 @@ impl BrowserWindow {
         let mut tab = self.tab_for_site(core, display_url);
         let id = tab.id;
         tab.opener = opener;
-        tab.context = context.to_string();
+        if context != DEFAULT_CONTEXT {
+            tab.context = context.to_string();
+        }
         tab.last_active_ms = now_ms();
         self.strip.insert(tab, at, false);
         core.metrics.count_tab_created();
@@ -1579,10 +1583,6 @@ impl BrowserWindow {
                 continue;
             };
             closed_any = true;
-            if self.private {
-                // Private windows do not remember closed tabs.
-                self.strip.clear_closed();
-            }
             self.remove_view(id);
             self.popup_times.remove(&id);
             self.page_tokens.remove(&id);
@@ -1593,6 +1593,10 @@ impl BrowserWindow {
         }
         if !closed_any {
             return;
+        }
+        if self.private {
+            // Private windows do not remember closed tabs.
+            self.strip.clear_closed();
         }
         let next_active = self.strip.active_id();
         if next_active.is_none() || active_closed {
@@ -1943,10 +1947,8 @@ impl BrowserWindow {
             return;
         }
         let platform = core.to_platform_url(display_url, self.private);
-        if self.views.contains_key(&id) {
-            if let Some(view) = self.views.get(&id) {
-                view.navigate(&platform);
-            }
+        if let Some(view) = self.views.get(&id) {
+            view.navigate(&platform);
         } else if self.strip.active_id() == Some(id) {
             self.activate_tab(core, id);
         } else {
@@ -2141,7 +2143,7 @@ impl BrowserWindow {
                 "active": self.find.active,
                 "counted": self.find.counted,
             },
-            "overlay": self.overlay_open.as_ref().map(|o| o.kind.clone()),
+            "overlay": self.overlay_open.as_ref().map(|o| o.kind.as_str()),
         });
         // Move existing JSON trees instead of reserializing them.
         snapshot["nav"] = nav;

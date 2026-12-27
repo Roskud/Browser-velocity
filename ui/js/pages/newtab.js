@@ -501,7 +501,9 @@ function systemCard() {
   const body = h("div.nt-widget-body");
   mount(card, head, body);
   // In the interface's language: 9,6 in Russian, 9.6 in English.
-  const gb = (mb) => (mb / 1024).toLocaleString(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const gbFormat = new Intl.NumberFormat(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const gb = (mb) => gbFormat.format(mb / 1024);
+  let lastSig = "";
   const update = async () => {
     let load;
     try {
@@ -510,16 +512,25 @@ function systemCard() {
       load = null;
     }
     if (!load) {
+      if (lastSig === "unavailable") return;
+      lastSig = "unavailable";
       mount(body, h("span.muted", { text: t("widgets.system_unavailable") }));
       return;
     }
     const cpu = typeof load.cpu_percent === "number" ? load.cpu_percent : null;
+    const cpuPct = cpu === null ? null : Math.round(cpu);
     const total = load.memory_total_mb || 0;
     const used = load.memory_used_mb || 0;
+    const usedGb = total ? gb(used) : "";
+    const totalGb = total ? gb(total) : "";
+    const memPct = total ? Math.round((used / total) * 100) : 0;
+    const sig = `${cpuPct}|${memPct}|${usedGb}|${totalGb}`;
+    if (sig === lastSig) return;
+    lastSig = sig;
     mount(
       body,
-      meter(t("widgets.cpu"), cpu ?? 0, cpu === null ? "…" : `${Math.round(cpu)}%`),
-      total ? meter(t("widgets.memory"), (used / total) * 100, t("widgets.memory_value", { used: gb(used), total: gb(total) })) : null
+      meter(t("widgets.cpu"), cpu ?? 0, cpuPct === null ? "…" : `${cpuPct}%`),
+      total ? meter(t("widgets.memory"), (used / total) * 100, t("widgets.memory_value", { used: usedGb, total: totalGb })) : null
     );
   };
   systemPoll = pollWhileVisible(update, 2000);

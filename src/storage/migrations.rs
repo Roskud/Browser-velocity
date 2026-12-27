@@ -1174,4 +1174,72 @@ mod tests {
             .join("velocity.db.bak-v1.tmp")
             .exists());
     }
+
+    #[test]
+    fn create_pre_migration_backup_handles_single_quote_in_directory_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let quoted_dir = dir.path().join("O'Brien Profile");
+        std::fs::create_dir_all(&quoted_dir).unwrap();
+        let db_path = quoted_dir.join("velocity.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t (v INT); INSERT INTO t VALUES (7);")
+            .unwrap();
+        let backup = create_pre_migration_backup(&conn, &db_path, 1).unwrap();
+        assert!(backup.is_file());
+        let backup_conn = Connection::open(&backup).unwrap();
+        let v: i64 = backup_conn
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 7);
+    }
+
+    #[test]
+    fn upgrading_from_intermediate_versions_preserves_existing_data() {
+        for start_ver in [1usize, 10, 15, 20] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let partial = Schema {
+                migrations: &PROFILE_MIGRATIONS[..start_ver],
+                ..PROFILE_SCHEMA
+            };
+            migrate(&mut conn, &partial).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('k', '\"ok\"')",
+                [],
+            )
+            .unwrap();
+            if start_ver >= 1 {
+                conn.execute(
+                    "INSERT INTO proxies (id, name, scheme, host, port, created_at, updated_at)
+                     VALUES (5, 'Main', 'http', '127.0.0.1', 8080, 1, 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO proxy_rules (position, pattern, action, proxy_id)
+                     VALUES (0, '*.example', 'proxy', 5)",
+                    [],
+                )
+                .unwrap();
+            }
+            migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+            assert_eq!(
+                schema_version(&conn).unwrap(),
+                PROFILE_SCHEMA.migrations.last().unwrap().version
+            );
+            let setting: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(setting, "\"ok\"");
+            let rule_proxy: Option<i64> = conn
+                .query_row(
+                    "SELECT proxy_id FROM proxy_rules WHERE pattern = '*.example'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rule_proxy, Some(5));
+        }
+    }
 }

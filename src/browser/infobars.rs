@@ -270,7 +270,7 @@ impl Infobars {
         if let Some(existing) = self.bars.iter().find(|bar| bar.tag == tag) {
             return (existing.id, false);
         }
-        self.last_id += 1;
+        self.last_id = self.last_id.wrapping_add(1).max(1);
         self.bars.push(Infobar {
             id: self.last_id,
             kind: kind.to_string(),
@@ -378,8 +378,9 @@ impl Infobars {
         message: &str,
         default_text: &str,
     ) -> bool {
-        let mut text: String = message.chars().take(MAX_DIALOG_TEXT).collect();
-        if message.chars().count() > MAX_DIALOG_TEXT {
+        let mut chars = message.chars();
+        let mut text: String = chars.by_ref().take(MAX_DIALOG_TEXT).collect();
+        if chars.next().is_some() {
             text.push('…');
         }
         let site = if origin.is_empty() {
@@ -889,5 +890,44 @@ mod tests {
         let unknown = bars.iter().next().unwrap();
         assert_eq!(unknown.text_key, "infobar.external_open_unknown");
         assert!(unknown.checkbox.is_none());
+    }
+
+    #[test]
+    fn permission_answer_never_remembers_screen_combo_or_unknown_kinds() {
+        let mut bars = Infobars::default();
+        for (req, kind) in [
+            (1, "screen"),
+            (2, "camera_and_microphone"),
+            (3, "screen_and_microphone"),
+            (4, "not_a_real_kind"),
+        ] {
+            bars.ask_permission(10, req, "https://meet.example", kind);
+            let bar = bars.iter().last().unwrap();
+            let answer = permission_answer(bar, "allow").unwrap();
+            assert!(answer.allow);
+            assert_eq!(answer.remember, None, "{kind} must not be persisted");
+        }
+    }
+
+    #[test]
+    fn ask_dialog_truncates_long_multibyte_messages_in_one_pass() {
+        let mut bars = Infobars::default();
+        let exact = "я".repeat(MAX_DIALOG_TEXT);
+        assert!(bars.ask_dialog(1, 1, "https://a.example", "alert", &exact, ""));
+        assert_eq!(
+            bars.iter().last().unwrap().params["message"],
+            exact.as_str()
+        );
+        let over = "я".repeat(MAX_DIALOG_TEXT + 5);
+        assert!(bars.ask_dialog(1, 2, "https://a.example", "prompt", &over, &over));
+        let msg = bars.iter().last().unwrap().params["message"]
+            .as_str()
+            .unwrap();
+        assert_eq!(msg.chars().count(), MAX_DIALOG_TEXT + 1);
+        assert!(msg.ends_with('…'));
+        assert_eq!(
+            bars.iter().last().unwrap().inputs[0].value.chars().count(),
+            MAX_DIALOG_TEXT
+        );
     }
 }

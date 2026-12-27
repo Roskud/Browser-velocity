@@ -171,10 +171,11 @@ impl Pattern {
             None => text,
         };
         if let Some((address, bits)) = text.split_once('/') {
-            let ip: IpAddr = address
-                .trim_matches(['[', ']'])
-                .parse()
-                .map_err(|_| invalid())?;
+            let unbracketed = address
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .unwrap_or(address);
+            let ip: IpAddr = unbracketed.parse().map_err(|_| invalid())?;
             if bits.is_empty() || !bits.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid());
             }
@@ -185,7 +186,7 @@ impl Pattern {
             }
             return Ok(Pattern::Net(mask(ip, bits), bits));
         }
-        if let Ok(ip) = text.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if let Some(ip) = parse_ip_with_optional_port(text) {
             return Ok(Pattern::Ip(ip));
         }
         let (exact, body) = match text.strip_prefix('=') {
@@ -196,7 +197,19 @@ impl Pattern {
             if exact {
                 return Err(invalid());
             }
-            let glob = body.to_ascii_lowercase();
+            let mut glob = String::with_capacity(body.len());
+            let mut prev_star = false;
+            for c in body.chars().map(|c| c.to_ascii_lowercase()) {
+                if c == '*' {
+                    if !prev_star {
+                        glob.push('*');
+                        prev_star = true;
+                    }
+                } else {
+                    glob.push(c);
+                    prev_star = false;
+                }
+            }
             let ok = glob
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-._*".contains(c))
@@ -211,7 +224,11 @@ impl Pattern {
         let body = body.strip_prefix('.').unwrap_or(body);
         // Strip a port if one was pasted along.
         let body = match body.rsplit_once(':') {
-            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            Some((host, port))
+                if !port.is_empty()
+                    && port.bytes().all(|c| c.is_ascii_digit())
+                    && port.parse::<u16>().is_ok_and(|p| p > 0) =>
+            {
                 host
             }
             _ => body,
@@ -326,17 +343,44 @@ fn same_address(a: IpAddr, b: IpAddr) -> bool {
     unmap(a) == unmap(b)
 }
 
+fn parse_ip_with_optional_port(text: &str) -> Option<IpAddr> {
+    if let Some(rest) = text.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().filter(|p| *p > 0).is_none()
+            {
+                return None;
+            }
+        }
+        return inner.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (host, port) = text.rsplit_once(':')?;
+    if port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().ok().filter(|p| *p > 0).is_none()
+    {
+        return None;
+    }
+    host.parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+}
+
 fn in_net(ip: IpAddr, net: IpAddr, bits: u8) -> bool {
     let was_v6 = net.is_ipv6();
     let (ip, net) = (unmap(ip), unmap(net));
     match (ip, net) {
         (IpAddr::V4(_), IpAddr::V4(_)) => {
-            let effective_bits = if was_v6 {
-                bits.saturating_sub(96)
+            if was_v6 {
+                let effective_bits = bits.saturating_sub(96);
+                mask(ip, effective_bits) == mask(net, effective_bits)
             } else {
-                bits
-            };
-            mask(ip, effective_bits) == mask(net, effective_bits)
+                mask(ip, bits) == net
+            }
         }
         (IpAddr::V6(_), IpAddr::V6(_)) => mask(ip, bits) == net,
         _ => false,
@@ -393,9 +437,12 @@ pub fn is_loopback_destination(host: &str) -> bool {
 /// Normalizes a destination host from a request for matching: lower case,
 /// no brackets, no trailing dot.
 pub fn normalize_destination(host: &str) -> String {
-    host.trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// A rule ready for matching.
@@ -831,5 +878,87 @@ mod tests {
             b"*a*a*a*a*a*a*a*a*b",
             b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         ));
+    }
+
+    #[test]
+    fn pasted_ip_urls_ports_brackets_and_star_runs_normalize_properly() {
+        assert_eq!(
+            p("https://[::1]:8443/path"),
+            Pattern::Ip("::1".parse().unwrap())
+        );
+        assert_eq!(
+            p("[2001:db8::1]:443"),
+            Pattern::Ip("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(p("10.0.0.1:8080"), Pattern::Ip("10.0.0.1".parse().unwrap()));
+        assert_eq!(
+            p("***cdn***.example.com"),
+            Pattern::Glob("*cdn*.example.com".into())
+        );
+        assert_eq!(normalize_destination("  [2001:DB8::1]. "), "2001:db8::1");
+        assert_eq!(normalize_destination("[2001:DB8::1"), "[2001:db8::1");
+        for bad in [
+            "[::1",
+            "[10.0.0.0/24",
+            "[10.0.0.1]",
+            "[::1]:0",
+            "[::1]:70000",
+            "example.com:0",
+            "example.com:99999",
+        ] {
+            assert!(Pattern::parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn scaling_1500_mixed_rules_compile_and_match_accurately() {
+        let mut rules = Vec::with_capacity(1505);
+        for i in 0..500i64 {
+            rules.push(rule(
+                i * 3 + 1,
+                i * 3 + 1,
+                &format!("svc{i}.example.org"),
+                RuleAction::Proxy,
+            ));
+            rules.push(rule(
+                i * 3 + 2,
+                i * 3 + 2,
+                &format!("=exact{i}.example.net"),
+                RuleAction::Direct,
+            ));
+            rules.push(rule(
+                i * 3 + 3,
+                i * 3 + 3,
+                &format!("*cdn{i}*.example.com"),
+                RuleAction::Block,
+            ));
+        }
+        rules.push(rule(9001, 9001, "10.42.0.0/16", RuleAction::Direct));
+        rules.push(rule(9002, 9002, "fd42::/16", RuleAction::Proxy));
+
+        let started = std::time::Instant::now();
+        let compiled = compile(&rules);
+        assert_eq!(compiled.len(), 1502);
+        assert_eq!(
+            first_match(&compiled, "api.svc499.example.org").unwrap().id,
+            499 * 3 + 1
+        );
+        assert_eq!(
+            first_match(&compiled, "exact499.example.net")
+                .unwrap()
+                .action,
+            RuleAction::Direct
+        );
+        assert!(first_match(&compiled, "sub.exact499.example.net").is_none());
+        assert_eq!(
+            first_match(&compiled, "edge-cdn499-eu.example.com")
+                .unwrap()
+                .action,
+            RuleAction::Block
+        );
+        assert_eq!(first_match(&compiled, "10.42.99.5").unwrap().id, 9001);
+        assert_eq!(first_match(&compiled, "fd42::1").unwrap().id, 9002);
+        assert!(first_match(&compiled, "miss.example.invalid").is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

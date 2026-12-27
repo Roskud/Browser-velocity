@@ -1358,4 +1358,70 @@ mod tests {
             assert_eq!(candidates, count - 6, "count={count}");
         }
     }
+
+    #[test]
+    fn two_hundred_tab_pressure_batch_selects_oldest_unprotected_and_respects_boundaries() {
+        let now = 300 * MIN;
+        let mut batch = PressureBatch::new();
+        let mut kept = 0usize;
+        let mut eligible = 0usize;
+
+        for i in 0..200u64 {
+            let mut tab = Tab::new(i + 1, format!("https://page-{i}.example/"));
+            tab.state = TabState::Live;
+            tab.input_check = InputCheck::Clean;
+            tab.last_active_ms = now - PRESSURE_IDLE_MS - (i as i64) * 1_000;
+            let mut activity = idle();
+            match i {
+                0 => activity.is_active = true,
+                1 => activity.has_active_download = true,
+                2 => activity.is_capturing = true,
+                3 => tab.audible = true,
+                4 => tab.last_audible_ms = now - 60_000,
+                5 => tab.pinned = true,
+                6 => tab.loading = true,
+                7 => tab.sleep_pending = true,
+                8 => {
+                    tab.input_check = InputCheck::Pending {
+                        since_ms: now - 1_000,
+                    }
+                }
+                9 => tab.state = TabState::Unloaded,
+                10 => tab.state = TabState::Crashed,
+                // Just shy of PRESSURE_IDLE_MS: must still be kept.
+                11 => tab.last_active_ms = now - PRESSURE_IDLE_MS + 1,
+                _ => {}
+            }
+            match under_pressure(POLICY, &tab, activity, now) {
+                LifecycleAction::Keep => kept += 1,
+                LifecycleAction::Sleep => {
+                    eligible += 1;
+                    batch.push(tab.last_active_ms, tab.id);
+                }
+                other => panic!("unexpected action {other:?} for tab {}", tab.id),
+            }
+        }
+        assert_eq!(kept, 12);
+        assert_eq!(eligible, 188);
+        // Oldest 8 tabs are i = 199..=192 -> ids 200..=193 in descending id order.
+        assert_eq!(
+            batch.actions().collect::<Vec<_>>(),
+            vec![200, 199, 198, 197, 196, 195, 194, 193]
+        );
+
+        // Unsaved draft under pressure may sleep while live, never discard once asleep.
+        let mut draft = live_tab();
+        draft.input_check = InputCheck::Unsaved;
+        draft.last_active_ms = now - PRESSURE_IDLE_MS;
+        assert_eq!(
+            under_pressure(POLICY, &draft, idle(), now),
+            LifecycleAction::Sleep
+        );
+        draft.state = TabState::Sleeping;
+        draft.sleep_asked_ms = now - PRESSURE_SLEEP_MS - 1_000;
+        assert_eq!(
+            under_pressure(POLICY, &draft, idle(), now),
+            LifecycleAction::Keep
+        );
+    }
 }

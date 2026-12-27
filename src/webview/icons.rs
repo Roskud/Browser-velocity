@@ -57,7 +57,10 @@ impl IconRequests {
             return None;
         }
         // Keep a fixed-size fingerprint instead of retaining large data URLs.
+        // Include origin so navigating to another site with the same CDN icon
+        // URL still triggers an icon update.
         let mut hasher = DefaultHasher::new();
+        origin.hash(&mut hasher);
         candidates.hash(&mut hasher);
         let fingerprint = hasher.finish();
         if self
@@ -298,16 +301,21 @@ pub fn inline_icon_data_url(url: &str) -> Option<String> {
         .skip(1)
         .any(|part| part.trim() == "base64");
     let decoded = if is_base64 {
-        let compact: String = payload
-            .chars()
-            .filter(|ch| !ch.is_ascii_whitespace())
-            .collect();
-        // Bound decoded size before allocating.
-        if compact.len() > MAX_ICON_BYTES * 2 {
-            return None;
+        // Bound the compacted buffer while scanning so an oversized data URL
+        // is rejected without allocating the whole raw payload first.
+        let limit = MAX_ICON_BYTES * 2;
+        let mut compact = Vec::with_capacity(payload.len().min(limit));
+        for byte in payload.bytes() {
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if compact.len() >= limit {
+                return None;
+            }
+            compact.push(byte);
         }
         base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
+            .decode(&compact)
             .ok()?
     } else {
         if payload.len() > MAX_SVG_ICON_BYTES * 3 {
@@ -786,5 +794,22 @@ mod tests {
         assert!(inline_icon_data_url(png_b64)
             .unwrap()
             .starts_with("data:image/png;base64,"));
+
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_ICON_BYTES * 2 + 4)
+        );
+        assert_eq!(inline_icon_data_url(&oversized), None);
+    }
+
+    #[test]
+    fn identical_cdn_icon_candidates_still_fire_on_a_new_origin() {
+        let shared = strings(&["https://cdn.example/icon.png"]);
+        let mut state = IconRequests::default();
+        let first = state.begin("https://a.example/", &shared).unwrap();
+        assert!(state.begin("https://a.example/other", &shared).is_none());
+        let second = state.begin("https://b.example/", &shared).unwrap();
+        assert!(!first.applies_to("https://a.example/"));
+        assert!(second.applies_to("https://b.example/"));
     }
 }

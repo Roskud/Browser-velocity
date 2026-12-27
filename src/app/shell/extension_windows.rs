@@ -1618,3 +1618,37 @@ fn make_view(
     let _ = create_extension_popup_view;
     Err("extensions need the Windows CEF engine".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_fragment_strips_only_hash_portion() {
+        assert_eq!(
+            without_fragment("https://example.com/a?b=1#section"),
+            "https://example.com/a?b=1"
+        );
+        assert_eq!(
+            without_fragment("https://example.com/a#one#two"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            without_fragment("https://example.com/plain"),
+            "https://example.com/plain"
+        );
+        assert_eq!(without_fragment(""), "");
+    }
+
+    #[test]
+    fn extension_windows_default_state_is_empty_and_safe() {
+        let mut ew = ExtensionWindows::default();
+        assert!(ew.open_windows().is_empty());
+        assert!(ew.bridges().is_empty());
+        assert!(!ew.bridge_ready("default", "ext"));
+        assert!(!ew.take_refocus());
+        assert!(ew.take_closed_focus().is_empty());
+        ew.forget_context("default");
+        ew.expire_clicks(Instant::now());
+    }
+}

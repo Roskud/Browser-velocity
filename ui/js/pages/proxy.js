@@ -7,7 +7,7 @@
 import { call, on, send } from "../lib/bridge.js";
 import { h, icon, mount, debounce, queryParam } from "../lib/dom.js";
 import { t, tn, has } from "../lib/i18n.js";
-import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
+import { formatBytes, formatDate, formatDateTime, formatMs, relativeTime } from "../lib/format.js";
 import {
   initPage,
   sidebar,
@@ -135,7 +135,7 @@ function checkCell(proxy) {
   const check = proxy.last_check;
   if (!check) return h("div.probe.none", { text: t("pm.never_checked") });
   const when = relativeTime(check.checked_at);
-  const whenTitle = new Date(check.checked_at).toLocaleString();
+  const whenTitle = formatDateTime(check.checked_at);
   // The reliability column is left out of a narrow window: its share is
   // here too.
   const reliability =
@@ -310,7 +310,7 @@ async function showHistory(proxy) {
                   h(
                     "tr",
                     { class: check.ok ? "good" : "bad" },
-                    h("td", { text: new Date(check.checked_at).toLocaleString(), title: relativeTime(check.checked_at) }),
+                    h("td", { text: formatDateTime(check.checked_at), title: relativeTime(check.checked_at) }),
                     h(
                       "td",
                       icon(check.ok ? "check" : "alert"),
@@ -470,16 +470,19 @@ function countryPicker() {
   );
   if (canSearch) {
     const rows = [...picker.querySelectorAll(".country-row")];
+    const haystacks = regions.map((region) => [region.name, region.code, region.title].join(" ").toLowerCase());
     const empty = h("div.hint", { text: t("pm.no_match") });
     picker.append(empty);
     search.oninput = () => {
       regionSearch = search.value;
       const needle = regionSearch.trim().toLowerCase();
-      rows.forEach((row, i) => {
-        const region = regions[i];
-        row.hidden = ![region.name, region.code, region.title].join(" ").toLowerCase().includes(needle);
-      });
-      empty.hidden = rows.some((row) => !row.hidden);
+      let any = false;
+      for (let i = 0; i < rows.length; i++) {
+        const show = !needle || haystacks[i].includes(needle);
+        rows[i].hidden = !show;
+        if (show) any = true;
+      }
+      empty.hidden = any;
     };
     search.oninput();
   }
@@ -488,16 +491,22 @@ function countryPicker() {
 
 function visibleProxies() {
   const needle = filter.text.trim().toLowerCase();
+  const hasMatch = (value) => value != null && String(value).toLowerCase().includes(needle);
   return state.proxies
     .filter((proxy) => {
       if (!showServers && !needle && !filter.favorites && !filter.group && groupedIds.has(proxy.id)) return false;
       if (filter.favorites && !proxy.favorite) return false;
       if (filter.group && proxy.group !== filter.group) return false;
       if (!needle) return true;
-      return [proxy.name, proxy.host, String(proxy.port), proxy.group, proxy.username, proxy.kind, proxy.notes]
-        .join(" ")
-        .toLowerCase()
-        .includes(needle);
+      return (
+        hasMatch(proxy.name) ||
+        hasMatch(proxy.host) ||
+        hasMatch(proxy.port) ||
+        hasMatch(proxy.group) ||
+        hasMatch(proxy.username) ||
+        hasMatch(proxy.kind) ||
+        hasMatch(proxy.notes)
+      );
     })
     .sort((a, b) => Number(!!b.favorite) - Number(!!a.favorite));
 }
@@ -693,7 +702,7 @@ function timeLeft(subscription) {
         ? t("pm.sub.span_hm", { h: hours, m: minutes })
         : t("pm.sub.span_m", { m: minutes });
   return {
-    text: t("pm.sub.left", { span, date: new Date(expire * 1000).toLocaleDateString() }),
+    text: t("pm.sub.left", { span, date: formatDate(expire * 1000) }),
     short: span,
     level: ms < day ? "danger" : ms < 3 * day ? "warn" : "",
   };

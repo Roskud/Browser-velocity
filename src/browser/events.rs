@@ -180,8 +180,17 @@ impl TitleWriteDebouncer {
                     || now.saturating_duration_since(entry.last_persisted) < interval
             });
             if self.entries.len() >= TITLE_TRACKED_LIMIT {
-                if let Some(evict) = self.entries.keys().next().copied() {
-                    self.entries.remove(&evict);
+                if let Some(evict) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.pending_title.is_some(), entry.last_persisted))
+                    .map(|(key, _)| *key)
+                {
+                    if let Some(removed) = self.entries.remove(&evict) {
+                        if let Some(pending) = removed.pending_title {
+                            flush.push((removed.url, pending));
+                        }
+                    }
                 }
             }
         }
@@ -459,13 +468,15 @@ impl BrowserWindow {
                 };
                 if tab.title != title {
                     tab.title = title.clone();
-                    let url = tab.url.clone();
                     let is_error = tab.error.is_some();
+                    let record_url =
+                        (!self.private && !is_error && history::should_record(&tab.url))
+                            .then(|| tab.url.clone());
                     self.mark_dirty();
                     if is_active {
                         self.set_title_for_active();
                     }
-                    if !self.private && !is_error && history::should_record(&url) {
+                    if let Some(url) = record_url {
                         let now = Instant::now();
                         let updates = TITLE_DEBOUNCER.with(|d| {
                             let mut debouncer = d.borrow_mut();
@@ -528,7 +539,9 @@ impl BrowserWindow {
                 meta.translated = false;
                 meta.media_capture = false;
                 meta.translate_busy = false;
-                self.remove_infobars_tagged(&format!("unresponsive:{id}"));
+                if !self.infobars.is_empty() {
+                    self.remove_infobars_tagged(&format!("unresponsive:{id}"));
+                }
                 let meta = self.nav.entry(id).or_default();
                 meta.translate_generation += 1;
                 meta.document += 1;
@@ -647,15 +660,14 @@ impl BrowserWindow {
                 // scheme no application claims, as failed some other way).
                 // The tab keeps its page; there is nothing to report as a
                 // broken connection.
-                let external_nav = self
-                    .nav
-                    .get_mut(&id)
-                    .and_then(|meta| meta.external_nav.take());
-                let recent_launch = self
-                    .nav
-                    .get(&id)
-                    .and_then(|meta| meta.external_uri_at)
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+                let (external_nav, recent_launch) = match self.nav.get_mut(&id) {
+                    Some(meta) => (
+                        meta.external_nav.take(),
+                        meta.external_uri_at
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(5)),
+                    ),
+                    None => (None, false),
+                };
                 let is_external_handoff = external_nav.is_some()
                     || (matches!(
                         error_status,
@@ -1021,6 +1033,13 @@ impl BrowserWindow {
                 items,
                 target,
             } => {
+                if self.strip.active_id() != Some(id) {
+                    tracing::debug!(request, on_screen = false, "page menu requested");
+                    if let Some(view) = self.view(id) {
+                        view.select_context_menu_item(request, None);
+                    }
+                    return;
+                }
                 let mut config = core.menu_config();
                 // Another window starts on the default route: not offered
                 // from a tab bound to a proxy, whose links stay on it.
@@ -1037,12 +1056,11 @@ impl BrowserWindow {
                 tracing::debug!(
                     request,
                     rows = menu.rows.len(),
-                    on_screen = self.strip.active_id() == Some(id),
+                    on_screen = true,
                     "page menu requested"
                 );
-                if menu.rows.is_empty() || self.strip.active_id() != Some(id) {
-                    // Nothing to offer (or not the tab on screen): let the
-                    // engine go on without a choice.
+                if menu.rows.is_empty() {
+                    // Nothing to offer: let the engine go on without a choice.
                     if let Some(view) = self.view(id) {
                         view.select_context_menu_item(request, None);
                     }
@@ -1730,6 +1748,7 @@ impl BrowserWindow {
             .filter(|((v, _), _)| *v == view)
             .map(|((_, key), (row, name))| (*key, *row, name.clone()))
             .collect();
+        let changed = !failing.is_empty();
         for (key, row, name) in failing {
             self.downloads.remove(&(view, key));
             core.downloads_live.remove(&row);
@@ -1741,6 +1760,8 @@ impl BrowserWindow {
             } else {
                 self.toast("danger", "toast.download_failed", json!({ "name": name }));
             }
+        }
+        if changed {
             core.queue(AppAction::DownloadsChanged {
                 private: self.private,
             });
@@ -2123,11 +2144,11 @@ impl BrowserWindow {
             Command::Home => {
                 if let Some(id) = active {
                     let home = if core.settings.homepage.is_empty() {
-                        crate::settings::DEFAULT_HOMEPAGE.to_string()
+                        crate::settings::DEFAULT_HOMEPAGE
                     } else {
-                        core.settings.homepage.clone()
+                        core.settings.homepage.as_str()
                     };
-                    self.navigate_input(core, id, &home, false);
+                    self.navigate_input(core, id, home, false);
                 }
                 self.focus_content();
             }
@@ -2658,9 +2679,9 @@ impl BrowserWindow {
         let context = self
             .strip
             .get(id)
-            .map_or_else(|| DEFAULT_CONTEXT.to_string(), |tab| tab.context.clone());
+            .map_or(DEFAULT_CONTEXT, |tab| tab.context.as_str());
         core.proxy.download_in(
-            &context,
+            context,
             address,
             "Velocity-Browser",
             TRANSLATE_MAX_ANSWER_BYTES,
@@ -2759,8 +2780,8 @@ impl BrowserWindow {
         // Whatever of a translation is still on its way is not put in.
         meta.translate_generation += 1;
         meta.translate_busy = false;
-        if let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) {
-            let host = crate::navigation::host_of(&url);
+        if let Some(tab) = self.strip.get(id) {
+            let host = crate::navigation::host_of(&tab.url);
             self.translate_declined
                 .insert(crate::proxy::rules::site_key(&host).to_string());
         }
@@ -3124,7 +3145,9 @@ impl BrowserWindow {
         else {
             return;
         };
-        tab.favicon = Some(data.clone());
+        if tab.favicon.as_deref() != Some(data.as_str()) {
+            tab.favicon = Some(data.clone());
+        }
         let host = navigation::host_of(&tab.url);
         if !self.private {
             let (changed, bar_changed) = core.remember_favicon(&host, &data, true);
@@ -3266,6 +3289,31 @@ fn unique_download_path(suggested: &std::path::Path) -> crate::downloads::Downlo
     crate::downloads::DownloadTarget::reserve(dir, &name)
 }
 
+fn save_page_host(url: &str) -> String {
+    let Ok(address) = url::Url::parse(url) else {
+        return "page".to_string();
+    };
+    let Some(trimmed) = address
+        .host_str()
+        .map(|host| host.trim_start_matches("www."))
+        .filter(|host| !host.is_empty())
+    else {
+        return "page".to_string();
+    };
+    // Only letters, digits, dots and dashes of the site go into the name.
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(60)
+        .collect()
+}
+
 impl BrowserWindow {
     /// A picture of the page as it is shown, saved as PNG in the downloads
     /// folder under a name of its own; a notice says where.
@@ -3288,26 +3336,7 @@ impl BrowserWindow {
         let site = self
             .strip
             .active()
-            .and_then(|tab| url::Url::parse(&tab.url).ok())
-            .and_then(|address| {
-                address
-                    .host_str()
-                    .map(|host| host.trim_start_matches("www.").to_string())
-            })
-            .filter(|host| !host.is_empty())
-            .unwrap_or_else(|| "page".to_string());
-        // Only letters, digits, dots and dashes of the site go into the name.
-        let site: String = site
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '.' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(60)
-            .collect();
+            .map_or_else(|| "page".to_string(), |tab| save_page_host(&tab.url));
         let dir = core.download_dir();
         let events = core.events.clone();
         let window = self.id();
@@ -3596,5 +3625,94 @@ mod tests {
             vec![(next.to_string(), "Updated Other".to_string())]
         );
         assert_eq!(debouncer.next_deadline(), None);
+    }
+
+    #[test]
+    fn title_write_debouncer_eviction_prefers_idle_and_flushes_pending_titles() {
+        let t0 = Instant::now();
+        let mut debouncer = TitleWriteDebouncer::new(Duration::from_secs(10));
+        // Fill to capacity with idle entries (all within interval, none pending).
+        for id in 0..TITLE_TRACKED_LIMIT as TabId {
+            let url = format!("https://site-{id}.example/");
+            assert_eq!(
+                debouncer.record(id, &url, "Init", t0 + Duration::from_millis(id)),
+                vec![(url, "Init".to_string())]
+            );
+        }
+        // Make tab 0 have a pending debounced title.
+        assert!(debouncer
+            .record(
+                0,
+                "https://site-0.example/",
+                "(1) Pending",
+                t0 + Duration::from_secs(1),
+            )
+            .is_empty());
+        // Inserting a new tab must evict the oldest idle tab (tab 1), NOT tab 0.
+        let new_id = TITLE_TRACKED_LIMIT as TabId + 1;
+        assert_eq!(
+            debouncer.record(
+                new_id,
+                "https://new.example/",
+                "New",
+                t0 + Duration::from_secs(2),
+            ),
+            vec![("https://new.example/".to_string(), "New".to_string())]
+        );
+        assert_eq!(
+            debouncer.take_pending(0),
+            Some((
+                "https://site-0.example/".to_string(),
+                "(1) Pending".to_string()
+            ))
+        );
+
+        // Now mark every tracked entry as pending and force eviction:
+        // the evicted entry's pending title must be flushed rather than dropped.
+        let mut all_pending = TitleWriteDebouncer::new(Duration::from_secs(10));
+        for id in 0..TITLE_TRACKED_LIMIT as TabId {
+            let url = format!("https://busy-{id}.example/");
+            let at = t0 + Duration::from_millis(id);
+            all_pending.record(id, &url, "Init", at);
+            assert!(all_pending
+                .record(id, &url, "Pending", at + Duration::from_secs(1))
+                .is_empty());
+        }
+        let flushed = all_pending.record(
+            new_id,
+            "https://overflow.example/",
+            "Overflow",
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(
+            flushed[0],
+            ("https://busy-0.example/".to_string(), "Pending".to_string())
+        );
+        assert_eq!(
+            flushed[1],
+            (
+                "https://overflow.example/".to_string(),
+                "Overflow".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn save_page_host_strips_www_sanitizes_caps_and_falls_back() {
+        assert_eq!(
+            save_page_host("https://www.rust-lang.org/learn"),
+            "rust-lang.org"
+        );
+        assert_eq!(
+            save_page_host("https://sub.example.com:8443/path"),
+            "sub.example.com"
+        );
+        assert_eq!(save_page_host("https://[::1]/index"), "__1_");
+        assert_eq!(save_page_host("https://www./"), "page");
+        assert_eq!(save_page_host("velocity://settings"), "settings");
+        assert_eq!(save_page_host("not a url"), "page");
+        let long_host = format!("https://{}.example/", "a".repeat(80));
+        assert_eq!(save_page_host(&long_host).len(), 60);
     }
 }

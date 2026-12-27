@@ -430,8 +430,27 @@ mod tests {
     fn the_prog_id_is_recognized_however_windows_spells_it() {
         assert!(is_ours("VelocityURL"));
         assert!(is_ours("velocityurl"));
+        assert!(is_ours("  VelocityURL  "));
         assert!(!is_ours("ChromeHTML"));
         assert!(!is_ours("MSEdgeHTM"));
+        assert!(!is_ours("VelocityURL.evil"));
         assert!(!is_ours(""));
+    }
+
+    #[test]
+    fn registration_handles_unicode_paths_and_unique_keys() {
+        let exe = Path::new(r"C:\Пользователи\Олег\Velocity Browser\velocity.exe");
+        let values = registration(exe);
+        assert!(!values.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for value in &values {
+            assert!(
+                seen.insert((value.key.as_str(), value.name)),
+                "duplicate registry entry: {value:?}"
+            );
+        }
+        assert!(values.iter().any(|v| v
+            .data
+            .contains(r"C:\Пользователи\Олег\Velocity Browser\velocity.exe")));
     }
 }

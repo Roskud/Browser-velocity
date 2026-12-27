@@ -240,6 +240,7 @@ impl ExternalPromptLimiter {
     pub const DEFAULT_MAX_PROMPTS: usize = 3;
     pub const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
     const MAX_TRACKED_ORIGINS: usize = 128;
+    const MAX_ORIGIN_LEN: usize = 512;
 
     pub fn new(max_prompts: usize, window: std::time::Duration) -> Self {
         Self {
@@ -264,7 +265,7 @@ impl ExternalPromptLimiter {
         } else {
             self.max_prompts.min(1)
         };
-        if cap == 0 {
+        if cap == 0 || origin.len() > Self::MAX_ORIGIN_LEN {
             return false;
         }
         let window = self.window;
@@ -711,5 +712,8 @@ mod tests {
             false,
             start + Duration::from_secs(6)
         ));
+        // Overlong origin keys are rejected without allocating map entries.
+        let huge_origin = format!("https://{}.example", "a".repeat(600));
+        assert!(!limiter.allow_at(&huge_origin, true, start + Duration::from_secs(6)));
     }
 }

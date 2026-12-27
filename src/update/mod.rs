@@ -594,7 +594,10 @@ pub fn is_installer(name: &str) -> bool {
     else {
         return false;
     };
-    !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+    !version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Is `latest` a higher version than `current`? Versions are dotted numbers
@@ -940,6 +943,10 @@ mod tests {
         ));
         assert!(!is_installer("VelocityBrowser-0.2.0-servo.1-setup.exe"));
         assert!(!is_installer("VelocityBrowser--setup.exe"));
+        assert!(!is_installer("VelocityBrowser-..-setup.exe"));
+        assert!(!is_installer("VelocityBrowser-1..2-setup.exe"));
+        assert!(!is_installer("VelocityBrowser-.1-setup.exe"));
+        assert!(!is_installer("VelocityBrowser-1.-setup.exe"));
     }
 
     fn release_json(tag: &str, prerelease: Option<bool>) -> Vec<u8> {

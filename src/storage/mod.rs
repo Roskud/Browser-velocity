@@ -1012,4 +1012,42 @@ mod tests {
             .unwrap();
         assert_eq!(value, "1");
     }
+
+    #[test]
+    fn open_with_recovery_preserves_schema_too_new_and_recovers_truncated_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let too_new = dir.path().join("future.db");
+        {
+            let conn = open_connection(&too_new, &GLOBAL_SCHEMA).unwrap();
+            conn.execute_batch("PRAGMA user_version = 9999;").unwrap();
+        }
+        let err = Db::open_with_recovery(&too_new, &GLOBAL_SCHEMA).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::SchemaTooNew {
+                found: 9999,
+                supported: 1
+            }
+        ));
+        let corrupt_copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(corrupt_copies.is_empty());
+
+        // Truncated SQLite header bytes with WAL/SHM sidecars are quarantined cleanly.
+        let truncated = dir.path().join("truncated.db");
+        std::fs::write(&truncated, b"SQLite format 3\0partial").unwrap();
+        std::fs::write(path_with_suffix(&truncated, "-wal"), b"wal").unwrap();
+        std::fs::write(path_with_suffix(&truncated, "-shm"), b"shm").unwrap();
+        let (db, backup) = Db::open_with_recovery(&truncated, &PROFILE_SCHEMA).unwrap();
+        let backup = backup.expect("truncated database should be quarantined");
+        assert!(backup.is_file());
+        assert_eq!(
+            db.call(|conn| migrations::schema_version(conn)).unwrap(),
+            PROFILE_SCHEMA.migrations.last().unwrap().version
+        );
+        assert!(db.close(Duration::from_secs(5)));
+    }
 }

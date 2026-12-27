@@ -87,7 +87,7 @@ impl FilterPlan {
         if added == 0 || self.catch_all_for_good {
             return Vec::new();
         }
-        self.domains += added;
+        self.domains = self.domains.saturating_add(added);
         let mut ops = Vec::new();
         if self.domains > self.max_domains {
             // Too many for a pattern each.
@@ -360,6 +360,17 @@ mod tests {
         assert!(engine.sees("more4.example"));
         // And nothing changes after that.
         assert!(plan.add_domains(refs(&more)).is_empty());
+        assert!(plan.next_ops(16).is_empty());
+    }
+
+    #[test]
+    fn zero_max_domains_keeps_catch_all_and_empty_updates_are_noops() {
+        let list = domains(1);
+        let (mut plan, first) = FilterPlan::new(refs(&list), 0);
+        assert_eq!(first, vec![FilterOp::Add(CATCH_ALL.to_string())]);
+        assert!(plan.is_settled() && plan.sees_everything());
+        assert!(plan.add_domains(refs(&[])).is_empty());
+        assert!(plan.add_domains(refs(&list)).is_empty());
         assert!(plan.next_ops(16).is_empty());
     }
 }

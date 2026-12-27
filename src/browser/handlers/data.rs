@@ -75,23 +75,43 @@ fn bookmark_error(err: bookmarks::BookmarkError) -> CmdError {
     }
 }
 
-fn collect_bookmark_tree_hosts(nodes: &[bookmarks::BookmarkNode], out: &mut Vec<String>) {
-    for node in nodes {
-        if let Some(url) = node.bookmark.url.as_deref() {
-            let host = crate::navigation::host_of(url);
-            if !host.is_empty() {
-                out.push(host);
-            }
+#[derive(Default)]
+struct MissingFavicons {
+    hosts: std::collections::HashSet<String>,
+    urls: Vec<String>,
+}
+
+impl MissingFavicons {
+    fn push(&mut self, host: &str, url: &str) {
+        if !host.is_empty() && !self.hosts.contains(host) {
+            self.hosts.insert(host.to_string());
+            self.urls.push(url.to_string());
         }
-        collect_bookmark_tree_hosts(&node.children, out);
     }
+}
+
+fn collect_bookmark_tree_hosts(nodes: &[bookmarks::BookmarkNode], out: &mut Vec<String>) {
+    fn visit(nodes: &[bookmarks::BookmarkNode], seen: &mut std::collections::HashSet<String>) {
+        for node in nodes {
+            if let Some(url) = node.bookmark.url.as_deref() {
+                let host = crate::navigation::host_of(url);
+                if !host.is_empty() && !seen.contains(&host) {
+                    seen.insert(host);
+                }
+            }
+            visit(&node.children, seen);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    visit(nodes, &mut seen);
+    out.extend(seen);
 }
 
 fn attach_bookmark_tree_favicons(
     value: &mut Value,
     core: &Core,
     stored: &std::collections::HashMap<String, String>,
-    missing_urls: &mut Option<Vec<String>>,
+    missing: &mut Option<MissingFavicons>,
 ) {
     let Some(list) = value.as_array_mut() else {
         return;
@@ -104,14 +124,14 @@ fn attach_bookmark_tree_favicons(
                 .or_else(|| stored.get(&host))
                 .cloned();
             if favicon.is_none() {
-                if let Some(urls) = missing_urls {
-                    urls.push(url.to_string());
+                if let Some(missing) = missing.as_mut() {
+                    missing.push(&host, url);
                 }
             }
             node["favicon"] = json!(favicon);
         }
         if let Some(children) = node.get_mut("children") {
-            attach_bookmark_tree_favicons(children, core, stored, missing_urls);
+            attach_bookmark_tree_favicons(children, core, stored, missing);
         }
     }
 }
@@ -1052,14 +1072,17 @@ pub fn handle(
                                 }
                             }
                             if prefetch_icons {
-                                let missing = page
-                                    .items
-                                    .iter()
-                                    .filter(|item| {
-                                        !item.host.is_empty() && !icons.contains_key(&item.host)
-                                    })
-                                    .filter_map(|item| item.url.clone());
-                                app.core.prefetch_missing_favicons(missing);
+                                let mut missing = MissingFavicons::default();
+                                for item in &page.items {
+                                    if !item.host.is_empty() && !icons.contains_key(&item.host) {
+                                        if let Some(url) = item.url.as_deref() {
+                                            missing.push(&item.host, url);
+                                        }
+                                    }
+                                }
+                                if !missing.urls.is_empty() {
+                                    app.core.prefetch_missing_favicons(missing.urls);
+                                }
                             }
                             to_value(page).map(|mut view| {
                                 view["icons"] = json!(icons);
@@ -1089,15 +1112,15 @@ pub fn handle(
                 move |app, result| {
                     let reply = match result {
                         Ok(Ok((tree, icons))) => to_value(tree).map(|mut value| {
-                            let mut missing_urls = prefetch_icons.then(Vec::new);
+                            let mut missing = prefetch_icons.then(MissingFavicons::default);
                             attach_bookmark_tree_favicons(
                                 &mut value,
                                 &app.core,
                                 &icons,
-                                &mut missing_urls,
+                                &mut missing,
                             );
-                            if let Some(urls) = missing_urls {
-                                app.core.prefetch_missing_favicons(urls);
+                            if let Some(missing) = missing.filter(|m| !m.urls.is_empty()) {
+                                app.core.prefetch_missing_favicons(missing.urls);
                             }
                             value
                         }),
@@ -1136,9 +1159,17 @@ pub fn handle(
                                     }
                                 }
                                 if prefetch_icons {
-                                    app.core.prefetch_missing_favicons(menu.items.iter()
-                                        .filter(|row| !icons.contains_key(&row.host))
-                                        .filter_map(|row| row.url.clone()));
+                                    let mut missing = MissingFavicons::default();
+                                    for row in &menu.items {
+                                        if !icons.contains_key(&row.host) {
+                                            if let Some(url) = row.url.as_deref() {
+                                                missing.push(&row.host, url);
+                                            }
+                                        }
+                                    }
+                                    if !missing.urls.is_empty() {
+                                        app.core.prefetch_missing_favicons(missing.urls);
+                                    }
                                 }
                                 Ok(json!({"items": menu.items, "next_offset":menu.next_offset, "icons":icons}))
                             }
@@ -1157,36 +1188,40 @@ pub fn handle(
                         Ok(children) => children,
                         Err(err) => return Ok(Err(bookmark_error(err))),
                     };
-                    let hosts: Vec<String> = children
-                        .iter()
-                        .filter_map(|item| item.url.as_deref())
-                        .map(crate::navigation::host_of)
-                        .filter(|host| !host.is_empty())
-                        .collect();
+                    let mut unique_hosts = std::collections::HashSet::new();
+                    for item in &children {
+                        if let Some(url) = item.url.as_deref() {
+                            let host = crate::navigation::host_of(url);
+                            if !host.is_empty() {
+                                unique_hosts.insert(host);
+                            }
+                        }
+                    }
+                    let hosts: Vec<String> = unique_hosts.into_iter().collect();
                     let icons = history::favicons_of(conn, &hosts)?;
                     Ok(Ok((children, icons)))
                 },
                 move |app, result| {
                     let reply = match result {
                         Ok(Ok((children, icons))) => to_value(children).map(|mut list| {
-                            let mut missing_urls = Vec::new();
+                            let mut missing = MissingFavicons::default();
                             for item in list.as_array_mut().into_iter().flatten() {
                                 let favicon = item["url"].as_str().and_then(|url| {
                                     let host = crate::navigation::host_of(url);
-                                    app.core
+                                    let found = app
+                                        .core
                                         .favicon_for_host(&host)
                                         .or_else(|| icons.get(&host))
-                                        .cloned()
-                                });
-                                if prefetch_icons && favicon.is_none() {
-                                    if let Some(url) = item["url"].as_str() {
-                                        missing_urls.push(url.to_string());
+                                        .cloned();
+                                    if prefetch_icons && found.is_none() {
+                                        missing.push(&host, url);
                                     }
-                                }
+                                    found
+                                });
                                 item["favicon"] = json!(favicon);
                             }
-                            if !missing_urls.is_empty() {
-                                app.core.prefetch_missing_favicons(missing_urls);
+                            if !missing.urls.is_empty() {
+                                app.core.prefetch_missing_favicons(missing.urls);
                             }
                             list
                         }),
@@ -1934,5 +1969,54 @@ mod settings_tests {
                 assert!(!may_set_setting(principal, key), "{principal:?} / {key}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bookmark_tests {
+    use super::{collect_bookmark_tree_hosts, MissingFavicons};
+    use crate::{
+        bookmarks,
+        storage::{open_memory_connection, PROFILE_SCHEMA},
+    };
+
+    #[test]
+    fn missing_favicons_deduplicates_by_host_and_ignores_empty_host() {
+        let mut missing = MissingFavicons::default();
+        missing.push("", "velocity://settings");
+        missing.push("example.com", "https://example.com/a");
+        missing.push("example.com", "https://example.com/b");
+        missing.push("rust-lang.org", "https://rust-lang.org/");
+        assert_eq!(
+            missing.urls,
+            vec![
+                "https://example.com/a".to_string(),
+                "https://rust-lang.org/".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_bookmark_tree_hosts_deduplicates_nested_nodes() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let folder = bookmarks::add(&conn, bookmarks::BAR_ID, "Dev", None, None).unwrap();
+        bookmarks::add(
+            &conn,
+            bookmarks::BAR_ID,
+            "A",
+            Some("https://example.com/1"),
+            None,
+        )
+        .unwrap();
+        bookmarks::add(&conn, folder, "B", Some("https://example.com/2"), None).unwrap();
+        bookmarks::add(&conn, folder, "C", Some("https://docs.rs/tokio"), None).unwrap();
+        let tree = bookmarks::tree(&conn).unwrap();
+        let mut hosts = Vec::new();
+        collect_bookmark_tree_hosts(&tree, &mut hosts);
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            vec!["docs.rs".to_string(), "example.com".to_string()]
+        );
     }
 }

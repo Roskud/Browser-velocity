@@ -309,6 +309,11 @@ impl ProxyService {
             }
             rows.push(row);
         }
+        let by_id: HashMap<i64, &ProxyProfile> = if self.subscription_pools.is_empty() {
+            HashMap::new()
+        } else {
+            self.profiles.iter().map(|p| (p.id, p)).collect()
+        };
         for pool in &self.subscription_pools {
             let Some(&(created, title)) = subs.get(&pool.subscription) else {
                 continue;
@@ -317,7 +322,7 @@ impl ProxyService {
             let mut members: Vec<_> = pool
                 .members
                 .iter()
-                .filter_map(|&id| self.profile(id))
+                .filter_map(|id| by_id.get(id).copied())
                 .filter(|p| self.country_candidate(p))
                 .collect();
             members.sort_by_key(|p| rank(p, &status.down));
@@ -404,5 +409,10 @@ mod tests {
         assert_eq!(region("🇪🇺 Автовыбор 🇩🇪"), None);
         assert_eq!(region("Сервер для ИИ 🇩🇪"), None);
         assert_eq!(region("🏳️ LTE 1"), None);
+        assert_eq!(region("🇪🇺 Europe"), None);
+        assert_eq!(region("🇺🇳 Global"), None);
+        assert_eq!(region("🇩🇪"), Some("DE".into()));
+        assert_eq!(region("франция-1").as_deref(), Some("FR"));
+        assert_eq!(region("United Kingdom London").as_deref(), Some("GB"));
     }
 }

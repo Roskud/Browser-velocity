@@ -2,6 +2,7 @@
 import { call, on, send, MAX_MESSAGE_BYTES } from "../lib/bridge.js";
 import { debounce, h, icon, mount, brandLogo } from "../lib/dom.js";
 import { t, has, lang } from "../lib/i18n.js";
+import { formatDate } from "../lib/format.js";
 import { VOT } from "../lib/recommended.js";
 import { profileName } from "../lib/profile.js";
 import {
@@ -1043,6 +1044,19 @@ const cookieFileInput = h("input", {
   },
 });
 
+let cookieRunTextBtn = null;
+let cookieTooLargeNotice = null;
+let cookieFeedbackBox = null;
+
+function syncCookieTextControls() {
+  const tooLargeFile = !!cookieFile.file && cookieFile.file.size > MAX_COOKIE_FILE_BYTES;
+  const tooLargeText = !!cookieFile.text && utf8Bytes(cookieFile.text) > MAX_COOKIE_FILE_BYTES;
+  if (cookieTooLargeNotice) cookieTooLargeNotice.hidden = !(tooLargeFile || tooLargeText);
+  if (cookieRunTextBtn) {
+    cookieRunTextBtn.disabled = info.private || !cookieFile.text.trim() || tooLargeText || cookieFile.running;
+  }
+}
+
 const cookieTextInput = h("textarea.input.cookie-paste-box", {
   attrs: {
     "aria-label": t("set.cookies.import.paste_label"),
@@ -1052,9 +1066,15 @@ const cookieTextInput = h("textarea.input.cookie-paste-box", {
   },
   oninput: () => {
     cookieFile.text = cookieTextInput.value;
-    cookieFile.report = null;
-    cookieFile.failure = null;
-    render();
+    if (cookieFile.report || cookieFile.failure) {
+      cookieFile.report = null;
+      cookieFile.failure = null;
+      if (cookieFeedbackBox) {
+        mount(cookieFeedbackBox, null);
+        cookieFeedbackBox.hidden = true;
+      }
+    }
+    syncCookieTextControls();
   },
 });
 
@@ -1276,15 +1296,24 @@ function cookieImportSection() {
     text: cookieFile.running ? t("set.cookies.import.running") : t("set.cookies.import.run_text"),
     onclick: importCookiesFromText,
   });
+  cookieTooLargeNotice = notice("warn", t("set.cookies.import.too_large"));
+  cookieTooLargeNotice.hidden = !tooLarge;
+  cookieRunTextBtn = runText;
+  const hasFeedback = !!(cookieFile.failure || cookieFile.report);
+  cookieFeedbackBox = h(
+    "div.cookie-feedback",
+    { hidden: !hasFeedback },
+    cookieFile.failure ? notice("danger", cookieImportFailureText(cookieFile.failure)) : null,
+    cookieFile.report ? cookieFileReport(cookieFile.report) : null
+  );
   return section(
     t("set.cookies.import.title"),
     h("p.section-note", { text: t("set.cookies.import.note") }),
     info.private ? notice("warn", t("error.migration_cookies_private")) : null,
-    tooLarge ? notice("warn", t("set.cookies.import.too_large")) : null,
+    cookieTooLargeNotice,
     h("div.import-actions", cookieFileInput, runFile, cookieFile.running ? h("span.spinner") : null),
     h("div.cookie-paste-wrap", cookieTextInput, h("div.import-actions", pasteBtn, runText)),
-    cookieFile.failure ? notice("danger", cookieImportFailureText(cookieFile.failure)) : null,
-    cookieFile.report ? cookieFileReport(cookieFile.report) : null
+    cookieFeedbackBox
   );
 }
 
@@ -2411,7 +2440,7 @@ function adblockListNote(list) {
   if (!list.updated_ms) return t("pv.lists.pending");
   return t("pv.lists.state", {
     rules: String(list.rules),
-    when: list.updated_ms ? new Date(list.updated_ms).toLocaleDateString() : "",
+    when: list.updated_ms ? formatDate(list.updated_ms) : "",
   });
 }
 

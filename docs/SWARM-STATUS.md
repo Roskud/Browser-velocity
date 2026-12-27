@@ -1,30 +1,24 @@
-# Velocity Browser — Swarm Status (`main`, v0.4.8 released)
+# Velocity Browser — Swarm Status (`main`, v0.4.9 released)
 
 Single source of truth for the active engineering state on **`main`**.
-- **Official release `v0.4.8`**: **RELEASED & GREEN** — GitHub Actions run
-  `51248545658` (commit **`01bbfdc26350e941f6bf8e323a172659ee0c9fd7`**),
-  published `2026-12-23T05:20:19Z` (`5` release assets):
-  - `Core (Linux) - fmt, clippy, tests` (`158302100352`): **PASS** (`1m16s`)
-  - `UI (Chromium) - interface tests` (`158302100248`): **PASS** (`4m30s`)
-  - `Windows - clippy, unit tests` (`158302100388`): **PASS** (`13m01s`)
-  - `Windows - release build, CEF self-test, installer` (`158302100074`):
-    **PASS** (`42m16s`)
-  - `Publish the release` (`158323540986`): **PASS** (`0m39s`)
-- **Intermittent CI failure on same SHA `01bbfdc` (push run `51248543084`)**:
-  `Windows - release build, CEF self-test, installer` (`158302126808`) failed
-  **1 step** in the `installed copy` self-test (`default` passed `84/0/2`,
-  `installed copy` `79/1/6`):
-  `ad_rules_block_paths_and_hide_elements`:
-  `the page as it was: {"box":"block","kept":"block","embedded":"block"}; ad requests made: 1; the page's own image fetched: false`.
-  Under active investigation in the Stability Sprint (`@cef-compat`).
-- **Previous official release `v0.4.7`**: **RELEASED & GREEN** — GitHub Actions
-  run `51143267593` (`e79eb2c37e2d880517a347891bf78dc6850e7404`), published
-  `2026-12-22T19:41:53Z` (`5` release assets).
-- **Phase 2 Waves 1–4 landed on `main`** (`f439bb0`, `c5f9a0b`, `5952706`,
-  `51bbb0b`, released as `v0.4.8` at `01bbfdc`).
+- **Official release `v0.4.9`**: **RELEASED & GREEN** — GitHub Actions run
+  `52019035161` (commit **`72405d3daf48ccd1b58f467dffc9b98fdd9a6216`**),
+  published `2026-12-26T23:53:02Z` (`5` release assets, 5/5 GREEN):
+  - `Core (Linux) - fmt, clippy, tests` (`160853355113`): **PASS** (`1m19s`)
+  - `Windows - clippy, unit tests` (`160853314606`): **PASS** (`3m51s`)
+  - `UI (Chromium) - interface tests` (`160853313639`): **PASS** (`4m03s`)
+  - `Windows - release build, CEF self-test, installer` (`160853312052`):
+    **PASS** (`35m51s`)
+  - `Publish the release` (`160866109574`): **PASS** (`0m50s`)
+- **Active branch head**: `92081fb` (owner commits `9ec65cc` & `92081fb`
+  refreshing `site/`); `[wave-v050-1]` in progress targeting **`v0.4.10` /
+  `v0.5.0`**.
+- **Previous official releases**:
+  - `v0.4.8`: run `51248545658` (`01bbfdc`), published `2026-12-23T05:20:19Z` (`5` assets, 5/5 GREEN).
+  - `v0.4.7`: run `51143267593` (`e79eb2c`), published `2026-12-22T19:41:53Z` (`5` assets, 5/5 GREEN).
 - All work proceeds exclusively on `main` (no `swarm/*` branch references).
 
-## Completed Fixes (in `main`: `v0.4.8` at `01bbfdc` + Stability Sprint)
+## Completed Fixes (in `main`: `v0.4.9` at `72405d3` + `[wave-v050-1]`)
 
 ### Updates, Release Integrity & Packaging
 - `scripts/prepare-release.py` extracts `LICENSES-THIRD-PARTY.txt` directly from
@@ -90,7 +84,8 @@ Single source of truth for the active engineering state on **`main`**.
 | `cargo check --lib --no-default-features --tests` | **Waves 1–2 PASS** | 0 non-CEF errors & 0 new warnings (baseline CEF-only errors remain) |
 | Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
 | Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
-| `6dc1977` CI & CEF (`52017329560`, `52017329565`) | **In progress** | Full Windows CEF 158, Linux & Chromium UI verification (`c2faad8` superseded/cancelled) |
+| Official `v0.4.9` Windows CEF 158 CI (run `52019035161`) | **PASS (5/5 GREEN)** | Published `2026-12-26T23:53:02Z` (`72405d3`, `5` assets) |
+| `[wave-v050-1]` batch (`main` @ `92081fb`) | **In progress** | Hardening `prepare-release`, `check-ipc-args`, `update`, `url_policy`, plus peer waves |
 
 ## Open Risks & Limitations
 
@@ -117,9 +112,9 @@ Single source of truth for the active engineering state on **`main`**.
 
 ## Next Concrete Tasks
 
-1. Complete Wave 3 (`[wave-v049-3]`), verify `6dc1977` CI (`52017329560` /
-   `52017329565`), bump version to **`0.4.9`**, run full release CI, and
-   publish `v0.4.9` (unsigned — `RELEASE_SIGNING_PUBLIC_KEY` remains `None`).
+1. Integrate and verify `[wave-v050-1]` across full Windows CEF 158, Linux,
+   and Chromium UI CI on `main` (unsigned — `RELEASE_SIGNING_PUBLIC_KEY` remains
+   `None`).
 2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
    10 cycles, 30–60m soak) and analyze retained private bytes / handles.
 3. Add a controlled test-only tab-close hook (or self-test mode) so

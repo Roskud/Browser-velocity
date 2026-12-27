@@ -175,6 +175,9 @@ mod tests {
         assert_eq!(parse_schedule_time("12:5"), None);
         assert_eq!(parse_schedule_time("+9:05"), None);
         assert_eq!(parse_schedule_time("9:+5"), None);
+        assert_eq!(parse_schedule_time("-1:00"), None);
+        assert_eq!(parse_schedule_time("12:00:00"), None);
+        assert_eq!(parse_schedule_time("١٢:٣٠"), None);
     }
 
     #[test]

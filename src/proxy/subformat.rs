@@ -271,7 +271,8 @@ pub fn has_link_line(text: &str) -> bool {
 }
 
 fn decode_base64(text: &str) -> Option<String> {
-    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: zeroize::Zeroizing<String> =
+        zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
     let compact = compact.trim_end_matches('=');
     if compact.is_empty() {
         return None;
@@ -298,7 +299,10 @@ fn pct(raw: &str) -> String {
 }
 
 fn host_port(host: &str, port: u64) -> String {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -375,6 +379,8 @@ fn json_links(text: &str) -> Option<String> {
         };
         for item in items {
             if lines.len() > super::keys::MAX_KEYS {
+                // Keep validating any remaining NDJSON documents without
+                // building extra links past the truncation sentinel.
                 break;
             }
             if item.get("outbounds").is_some() {
@@ -476,11 +482,19 @@ fn s(value: Option<&Value>) -> &str {
     value.and_then(Value::as_str).unwrap_or("")
 }
 
+fn parse_port_str(raw: &str) -> Option<u64> {
+    let p = raw.trim();
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse::<u64>().ok().filter(|p| (1..=65535).contains(p))
+}
+
 fn port_of(value: Option<&Value>) -> Option<u64> {
     let value = value?;
     value
         .as_u64()
-        .or_else(|| value.as_str().and_then(|p| p.trim().parse().ok()))
+        .or_else(|| value.as_str().and_then(parse_port_str))
         .filter(|p| (1..=65535).contains(p))
 }
 
@@ -832,6 +846,8 @@ fn flow_pairs(text: &str, out: &mut Vec<(String, String)>) {
 }
 
 fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
+    const MAX_PAIRS_PER_ITEM: usize = 64;
+    let max_items = super::keys::MAX_KEYS + 1;
     let mut items = Vec::new();
     let mut in_proxies = false;
     let mut item_indent: Option<usize> = None;
@@ -851,8 +867,12 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
                 if rest.starts_with('[') {
                     let inner = rest.trim_start_matches('[').trim_end_matches(']');
                     for chunk in inner.split("},") {
+                        if items.len() >= max_items {
+                            break;
+                        }
                         let mut pairs = Vec::new();
                         flow_pairs(chunk, &mut pairs);
+                        pairs.truncate(MAX_PAIRS_PER_ITEM);
                         items.push(pairs);
                     }
                     in_proxies = false;
@@ -870,11 +890,15 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
             seq_key = None;
             if let Some(prev) = current.take() {
                 items.push(prev);
+                if items.len() >= max_items {
+                    break;
+                }
             }
             let rest = trimmed[1..].trim();
             let mut pairs = Vec::new();
             if rest.starts_with('{') {
                 flow_pairs(rest, &mut pairs);
+                pairs.truncate(MAX_PAIRS_PER_ITEM);
             } else if let Some((k, v)) = rest.split_once(':') {
                 pairs.push((k.trim().to_ascii_lowercase(), unquote(v)));
             }
@@ -889,7 +913,7 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
                             if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
                                 existing.push(',');
                                 existing.push_str(&item);
-                            } else {
+                            } else if pairs.len() < MAX_PAIRS_PER_ITEM {
                                 pairs.push((key.clone(), item));
                             }
                         }
@@ -903,19 +927,22 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
             let rest = trimmed.trim_start_matches('-').trim();
             if rest.contains('{') {
                 flow_pairs(rest, pairs);
+                pairs.truncate(MAX_PAIRS_PER_ITEM);
             } else if let Some((k, v)) = rest.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
                 let v = unquote(v);
                 if v.is_empty() {
                     seq_key = Some((key, indent));
-                } else {
+                } else if pairs.len() < MAX_PAIRS_PER_ITEM {
                     pairs.push((key, v));
                 }
             }
         }
     }
-    if let Some(last) = current.take() {
-        items.push(last);
+    if items.len() < max_items {
+        if let Some(last) = current.take() {
+            items.push(last);
+        }
     }
     items
 }
@@ -942,11 +969,7 @@ fn yaml_links(text: &str) -> Option<String> {
             continue;
         }
         let server = get("server");
-        let Some(port) = get("port")
-            .parse::<u64>()
-            .ok()
-            .filter(|p| (1..=65535).contains(p))
-        else {
+        let Some(port) = parse_port_str(get("port")) else {
             continue;
         };
         if server.is_empty() {
@@ -1348,5 +1371,45 @@ mod tests {
 
         let broken = format!("{ndjson}{{\"unterminated\":");
         assert!(xray_pools(&broken).is_empty());
+    }
+
+    #[test]
+    fn ports_reject_signs_yaml_items_are_bounded_and_trailing_ndjson_is_validated() {
+        assert_eq!(parse_port_str("443"), Some(443));
+        assert_eq!(parse_port_str("+443"), None);
+        assert_eq!(parse_port_str("0"), None);
+        assert_eq!(parse_port_str("65536"), None);
+        assert_eq!(port_of(Some(&serde_json::json!("+443"))), None);
+        assert_eq!(host_port("[2001:db8::1]", 443), "[2001:db8::1]:443");
+        assert_eq!(host_port("[2001:db8::1", 443), "[[2001:db8::1]:443");
+
+        let yaml_signed = format!(
+            "proxies:\n  - {{name: Bad, type: vless, server: a.example, port: +443, uuid: {ID}}}"
+        );
+        assert_eq!(links(&yaml_signed), None);
+
+        let many_yaml: String = std::iter::once("proxies:".to_string())
+            .chain((0..(super::super::keys::MAX_KEYS + 20)).map(|i| {
+                format!("  - {{name: N{i}, type: vless, server: a.example, port: 443, uuid: {ID}}}")
+            }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            yaml_items(&many_yaml).len(),
+            super::super::keys::MAX_KEYS + 1
+        );
+
+        let over = (0..(super::super::keys::MAX_KEYS + 5))
+            .map(|i| {
+                serde_json::json!({
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": format!("n{i}.example"), "port": 443, "users": [{"id": ID}]}]}
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(links(&over).is_some());
+        assert_eq!(links(&format!("{over}\n{{broken")), None);
     }
 }

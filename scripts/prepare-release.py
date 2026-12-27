@@ -76,6 +76,38 @@ def signing_note(signed: dict) -> str:
 
 
 SAFE_PART = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*$")
+MAX_DELTA_FILES = 512
+MAX_DELTA_FILE_BYTES = 1024 * 1024 * 1024
+MAX_DELTA_PATH_LEN = 200
+OLD_SUFFIX = ".velocity-old"
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+WINDOWS_RESERVED = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def is_safe_delta_path(path: str) -> bool:
+    if not path or len(path) > MAX_DELTA_PATH_LEN or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    if len(parts) > 3:
+        return False
+    for part in parts:
+        if (
+            not part
+            or part in (".", "..")
+            or not SAFE_PART.match(part)
+            or part.endswith(".")
+            or part.endswith(OLD_SUFFIX)
+            or part.split(".", 1)[0].upper() in WINDOWS_RESERVED
+        ):
+            return False
+    return True
 
 
 def update_manifest(version: str, portable: pathlib.Path) -> dict | None:
@@ -88,19 +120,27 @@ def update_manifest(version: str, portable: pathlib.Path) -> dict | None:
     manifest: the update is then made with the installer, as before.
     """
     files = []
+    seen_lower: set[str] = set()
     with zipfile.ZipFile(portable) as archive:
         for entry in archive.infolist():
             if entry.is_dir():
                 continue
-            parts = entry.filename.split("/")
+            is_symlink = ((entry.external_attr >> 16) & 0o170000) == 0o120000
             if (
-                len(parts) > 3
-                or not all(SAFE_PART.match(part) and not part.endswith(".") for part in parts)
+                is_symlink
+                or not is_safe_delta_path(entry.filename)
+                or entry.filename.lower() in seen_lower
                 or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or (entry.compress_type == zipfile.ZIP_STORED and entry.compress_size != entry.file_size)
                 or entry.flag_bits & 1
+                or entry.file_size > MAX_DELTA_FILE_BYTES
                 or max(entry.file_size, entry.compress_size, entry.header_offset) >= 0xFFFFFFFF
             ):
                 print(f"::warning::no update manifest: {entry.filename} cannot be fetched on its own")
+                return None
+            seen_lower.add(entry.filename.lower())
+            if len(files) >= MAX_DELTA_FILES:
+                print(f"::warning::no update manifest: more than {MAX_DELTA_FILES} files in ZIP")
                 return None
             digest = hashlib.sha256()
             with archive.open(entry) as stream:
@@ -157,6 +197,8 @@ def main() -> None:
     if len(sys.argv) != 7:
         fail(__doc__.strip().splitlines()[2])
     version, repository, commit, run_url = sys.argv[1:5]
+    if not VERSION_RE.match(version):
+        fail(f"invalid release version: {version!r}")
     dist, out = pathlib.Path(sys.argv[5]), pathlib.Path(sys.argv[6])
     root = pathlib.Path(__file__).resolve().parent.parent
 
@@ -222,7 +264,10 @@ def main() -> None:
                         "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "CREDITS.html",
                         "LICENSES-THIRD-PARTY.txt", "d3dcompiler_47.dll", "dxcompiler.dll",
                         "vk_swiftshader.dll", "vulkan-1.dll"}
-            missing = required - set(archive.namelist())
+            names_in_zip = archive.namelist()
+            if len(names_in_zip) != len({name.lower() for name in names_in_zip}):
+                fail("the CEF portable ZIP contains duplicate entries")
+            missing = required - set(names_in_zip)
             locales = [entry for entry in archive.infolist()
                        if entry.filename.startswith("locales/") and entry.filename.endswith(".pak")]
             if missing or not locales:

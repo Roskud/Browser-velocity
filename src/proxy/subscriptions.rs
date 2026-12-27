@@ -43,6 +43,9 @@ pub const RETRY_AFTER_MS: i64 = 10 * 60 * 1000;
 pub const FRESH_AT_START_MS: i64 = 5 * 60 * 1000;
 /// Subscriptions kept at most (each is a separate fetch).
 pub const MAX_SUBSCRIPTIONS: i64 = 64;
+/// Minimum and maximum automatic update interval (hours).
+const MIN_INTERVAL_HOURS: u32 = 1;
+const MAX_INTERVAL_HOURS: u32 = 24 * 31;
 /// Maximum ids interpolated per SQL `IN (...)` clause to stay well within
 /// SQLite expression limits on large subscriptions.
 const SQL_CHUNK: usize = 500;
@@ -281,7 +284,10 @@ pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
             host: row.get(2)?,
             group: row.get(3)?,
             auto_update: row.get(4)?,
-            interval_hours: row.get::<_, i64>(5)?.clamp(1, 24 * 31) as u32,
+            interval_hours: row
+                .get::<_, i64>(5)?
+                .clamp(i64::from(MIN_INTERVAL_HOURS), i64::from(MAX_INTERVAL_HOURS))
+                as u32,
             upload: number(6)?,
             download: number(7)?,
             total: number(8)?,
@@ -309,12 +315,24 @@ pub fn due(conn: &Connection, now: i64, at_start: bool) -> Result<Vec<i64>> {
         "SELECT id FROM proxy_subscriptions
          WHERE auto_update = 1
            AND (updated_at IS NULL
-                OR updated_at + (CASE WHEN ?2 THEN ?3 ELSE interval_hours * 3600000 END) <= ?1)
-           AND (attempted_at IS NULL OR attempted_at + ?4 <= ?1 OR ?2)
+                OR updated_at > ?1
+                OR updated_at + (CASE WHEN ?2 THEN ?3
+                                 ELSE MAX(?5, MIN(interval_hours, ?6)) * 3600000 END) <= ?1)
+           AND (attempted_at IS NULL
+                OR attempted_at > ?1
+                OR attempted_at + ?4 <= ?1
+                OR ?2)
          ORDER BY id",
     )?;
     let rows = stmt.query_map(
-        params![now, at_start, FRESH_AT_START_MS, RETRY_AFTER_MS],
+        params![
+            now,
+            at_start,
+            FRESH_AT_START_MS,
+            RETRY_AFTER_MS,
+            i64::from(MIN_INTERVAL_HOURS),
+            i64::from(MAX_INTERVAL_HOURS)
+        ],
         |row| row.get(0),
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -342,6 +360,9 @@ pub fn record_failure(conn: &Connection, id: i64, code: &str, now: i64) -> Resul
 /// Notes what a successful fetch said about the subscription.
 pub fn record_success(conn: &Connection, id: i64, meta: &SubscriptionMeta, now: i64) -> Result<()> {
     let as_i64 = |n: Option<u64>| n.map(|n| n.min(i64::MAX as u64) as i64);
+    let interval = meta
+        .update_hours
+        .map(|h| h.clamp(MIN_INTERVAL_HOURS, MAX_INTERVAL_HOURS));
     conn.execute(
         "UPDATE proxy_subscriptions
          SET title = COALESCE(?2, title),
@@ -356,7 +377,7 @@ pub fn record_success(conn: &Connection, id: i64, meta: &SubscriptionMeta, now: 
             as_i64(meta.download),
             as_i64(meta.total),
             as_i64(meta.expire),
-            meta.update_hours,
+            interval,
             now
         ],
     )?;
@@ -627,6 +648,12 @@ fn replace_pools(
     if pools.is_empty() {
         return Ok(());
     }
+    let mut remarks_counts: HashMap<&str, usize> = HashMap::new();
+    for pool in pools {
+        if !pool.remarks.is_empty() {
+            *remarks_counts.entry(pool.remarks.as_str()).or_insert(0) += 1;
+        }
+    }
     let mut delete_pool = tx.prepare_cached(
         "DELETE FROM proxy_subscription_pools WHERE subscription_id=?1 AND pool_key=?2",
     )?;
@@ -651,11 +678,10 @@ fn replace_pools(
         );
         let label = if pool.remarks.is_empty() {
             pool.tag.clone()
-        } else if pools
-            .iter()
-            .filter(|other| other.remarks == pool.remarks)
-            .take(2)
-            .count()
+        } else if remarks_counts
+            .get(pool.remarks.as_str())
+            .copied()
+            .unwrap_or(0)
             > 1
         {
             format!("{} · {}", pool.remarks, pool.tag)
@@ -1322,5 +1348,101 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(full.missing, 1);
+    }
+
+    #[test]
+    fn interval_clamping_and_backward_clock_skew_keep_updates_scheduled() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 0).unwrap();
+        let hour = 3_600_000i64;
+
+        // Extreme interval values are clamped on write.
+        let zero = SubscriptionMeta {
+            update_hours: Some(0),
+            ..SubscriptionMeta::default()
+        };
+        record_success(&conn, id, &zero, 10 * hour).unwrap();
+        assert_eq!(list(&conn).unwrap()[0].interval_hours, MIN_INTERVAL_HOURS);
+        assert!(due(&conn, 10 * hour + hour / 2, false).unwrap().is_empty());
+        assert_eq!(due(&conn, 11 * hour, false).unwrap(), vec![id]);
+
+        let huge = SubscriptionMeta {
+            update_hours: Some(99_999),
+            ..SubscriptionMeta::default()
+        };
+        record_success(&conn, id, &huge, 10 * hour).unwrap();
+        assert_eq!(list(&conn).unwrap()[0].interval_hours, MAX_INTERVAL_HOURS);
+
+        // Even if SQLite holds a corrupted 0 interval, due() clamps it to >= 1h.
+        conn.execute(
+            "UPDATE proxy_subscriptions SET interval_hours = 0 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert!(due(&conn, 10 * hour + 1_000, false).unwrap().is_empty());
+        assert_eq!(due(&conn, 11 * hour, false).unwrap(), vec![id]);
+
+        // If the system clock jumps behind updated_at/attempted_at, the subscription
+        // becomes due instead of stalling until wall time catches up.
+        assert_eq!(due(&conn, 5 * hour, false).unwrap(), vec![id]);
+        record_failure(&conn, id, "timeout", 12 * hour).unwrap();
+        assert_eq!(due(&conn, 5 * hour, false).unwrap(), vec![id]);
+    }
+
+    #[test]
+    fn large_subscription_chunking_and_rollback_preserve_existing_keys() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+
+        let total = SQL_CHUNK + 120;
+        let text: String = (0..total)
+            .map(|i| vless(&format!("n{i}.example"), 443, UUID_A, &format!("Node {i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let keys = read(&text);
+        assert_eq!(keys.len(), total);
+        let first = apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!((first.added, first.missing), (total, 0));
+
+        // Retaining only 50 keys marks >SQL_CHUNK missing cleanly across chunks.
+        let second = apply(&mut conn, &vault, id, &keys[..50], 0, &meta(200), "VPN", 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.missing, (total - 50) as u32);
+        assert_eq!(store::count(&conn).unwrap(), total as i64);
+
+        // If country filter matches nothing, existing keys and updated_at stay intact.
+        conn.execute(
+            "UPDATE proxy_subscriptions SET vless_countries = 'ZZ' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(
+            apply(&mut conn, &vault, id, &keys[..50], 0, &meta(300), "VPN", 30).unwrap(),
+            Err("no_countries")
+        );
+        let sub = &list(&conn).unwrap()[0];
+        assert_eq!(sub.updated_at, Some(20));
+        assert_eq!(sub.last_error.as_deref(), Some("no_countries"));
+
+        // If record_success fails inside the transaction, the whole apply rolls back.
+        conn.execute(
+            "UPDATE proxy_subscriptions SET vless_countries = NULL WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_record_success BEFORE UPDATE OF updated_at ON proxy_subscriptions
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let extra = read(&vless("new.example", 443, UUID_B, "New"));
+        assert!(apply(&mut conn, &vault, id, &extra, 0, &meta(400), "VPN", 40).is_err());
+        assert_eq!(store::count(&conn).unwrap(), total as i64);
+        assert_eq!(list(&conn).unwrap()[0].updated_at, Some(20));
     }
 }

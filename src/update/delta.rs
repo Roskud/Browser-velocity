@@ -151,9 +151,17 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, DeltaError> {
             "it lists no files, or too many".into(),
         ));
     }
-    if manifest.version.is_empty() || manifest.archive.is_empty() {
+    if manifest.version.is_empty()
+        || manifest.archive.is_empty()
+        || manifest.version.chars().any(char::is_control)
+        || manifest
+            .archive
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+        || manifest.archive.contains("..")
+    {
         return Err(DeltaError::Manifest(
-            "it names no version or archive".into(),
+            "it names no valid version or archive".into(),
         ));
     }
     let mut seen = HashSet::new();
@@ -1289,6 +1297,13 @@ mod tests {
         let m = manifest(vec![huge]);
         assert!(matches!(
             parse_manifest(&serde_json::to_vec(&m).unwrap()),
+            Err(DeltaError::Manifest(_))
+        ));
+
+        let mut bad_archive = manifest(vec![entry(exe_name(), b"e")]);
+        bad_archive.archive = "../evil.zip".into();
+        assert!(matches!(
+            parse_manifest(&serde_json::to_vec(&bad_archive).unwrap()),
             Err(DeltaError::Manifest(_))
         ));
     }

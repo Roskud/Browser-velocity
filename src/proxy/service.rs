@@ -461,7 +461,11 @@ async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>
                 let mut batch = vec![id];
                 while batch.len() < PARALLEL_CHECKS {
                     match verify.try_recv() {
-                        Ok(more) => batch.push(more),
+                        Ok(more) => {
+                            if !batch.contains(&more) {
+                                batch.push(more);
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
@@ -776,13 +780,14 @@ impl ProxyService {
         if let Ok(mut upstreams) = self.shared.upstreams.write() {
             *upstreams = data.upstreams;
         }
+        let enabled_ids: HashSet<i64> = self
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id)
+            .collect();
         if let Ok(mut enabled) = self.shared.enabled.write() {
-            *enabled = self
-                .profiles
-                .iter()
-                .filter(|p| p.enabled)
-                .map(|p| p.id)
-                .collect();
+            *enabled = enabled_ids.clone();
         }
         // Close cached Hysteria 2 QUIC sessions for deleted/disabled/rotated keys.
         let active_hy2: Vec<_> = self
@@ -792,14 +797,16 @@ impl ProxyService {
             .map(|upstreams| {
                 upstreams
                     .iter()
-                    .filter(|(id, _)| self.is_enabled(**id))
+                    .filter(|(id, _)| enabled_ids.contains(*id))
                     .filter_map(|(_, u)| u.hysteria2.as_deref().cloned())
                     .collect()
             })
             .unwrap_or_default();
         super::hysteria2::client::evict_unused(&active_hy2);
-        self.checking
-            .retain(|id| self.profiles.iter().any(|p| p.id == *id));
+        if !self.checking.is_empty() {
+            let all_ids: HashSet<i64> = self.profiles.iter().map(|p| p.id).collect();
+            self.checking.retain(|id| all_ids.contains(id));
+        }
         self.apply_settings(settings);
     }
 
@@ -817,6 +824,12 @@ impl ProxyService {
         // unusable as one whose password cannot be read, so a rule or a
         // tab that names it is refused rather than sent directly, and
         // rotation and failover pass it by.
+        let enabled_ids: HashSet<i64> = self
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id)
+            .collect();
         let upstreams = self
             .shared
             .upstreams
@@ -824,7 +837,7 @@ impl ProxyService {
             .map(|upstreams| {
                 upstreams
                     .iter()
-                    .filter(|(id, _)| self.is_enabled(**id))
+                    .filter(|(id, _)| enabled_ids.contains(*id))
                     .map(|(id, upstream)| (*id, upstream.clone()))
                     .collect()
             })
@@ -1286,7 +1299,8 @@ impl ProxyService {
                 // if the oldest of the `window` results had aged out of
                 // it, instead of leaving `ok` pinned at its old value no
                 // matter how many checks fail afterward.
-                reliability.ok = reliability.ok * (window - 1) / window;
+                reliability.ok =
+                    (u64::from(reliability.ok) * u64::from(window - 1) / u64::from(window)) as u32;
                 reliability.total = window - 1;
             }
             reliability.total += 1;
@@ -2048,6 +2062,7 @@ impl ProxyService {
             missing: Vec<i64>,
         }
         let mut membership: HashMap<i64, Members> = HashMap::new();
+        let upstreams_guard = self.shared.upstreams.read().ok();
         let proxies: Vec<Value> = self
             .profiles
             .iter()
@@ -2084,11 +2099,14 @@ impl ProxyService {
                         self.checking.contains(&profile.id).into(),
                     );
                     let upstream = if profile.kind.is_key() {
-                        self.upstream(profile.id)
+                        upstreams_guard
+                            .as_ref()
+                            .and_then(|map| map.get(&profile.id))
+                            .map(Arc::as_ref)
                     } else {
                         None
                     };
-                    let notes = match upstream.as_deref() {
+                    let notes = match upstream {
                         Some(Upstream {
                             vless: Some(config),
                             ..
@@ -4210,5 +4228,66 @@ mod tests {
             &mut last,
             t0 + NETWORK_CHANGE_DEBOUNCE
         ));
+    }
+
+    #[test]
+    fn scaling_1000_profiles_with_provider_pools_apply_and_state() {
+        use crate::proxy::subscriptions::{SavedPool, Subscription};
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8888, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        fx.service.subscriptions = vec![Subscription {
+            id: 1,
+            title: "Scale Sub".into(),
+            host: "sub.example".into(),
+            group: "VPN".into(),
+            auto_update: false,
+            interval_hours: 1,
+            upload: None,
+            download: None,
+            total: None,
+            expire: None,
+            updated_at: None,
+            attempted_at: None,
+            last_error: None,
+            created_at: 100,
+            keys: 1000,
+            vless_countries: None,
+            missing: 0,
+        }];
+        fx.service.profiles = (1..=1000i64)
+            .map(|id| {
+                let mut p = template.clone();
+                p.id = id;
+                p.subscription_id = Some(1);
+                p.name = if id % 2 == 0 {
+                    format!("🇩🇪 DE {id}")
+                } else {
+                    format!("🇳🇱 NL {id}")
+                };
+                p.enabled = id % 10 != 0;
+                p
+            })
+            .collect();
+        fx.service.subscription_pools = vec![SavedPool {
+            subscription: 1,
+            key: "pool:all".into(),
+            label: "All Nodes".into(),
+            members: (1..=1000i64).collect(),
+        }];
+        fx.service.apply_settings(&fx.settings);
+        let state = fx.service.state(&fx.settings);
+        assert_eq!(state["proxies"].as_array().unwrap().len(), 1000);
+        let pool = state["countries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider_pool"] == true)
+            .expect("provider pool row");
+        assert_eq!(pool["count"], 900);
+        let quick = fx
+            .service
+            .quick_state(&fx.settings, Value::Null, Value::Null);
+        assert_eq!(quick["countries"].as_array().unwrap().len(), 3);
     }
 }

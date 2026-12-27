@@ -218,7 +218,12 @@ pub struct Reliability {
 impl Reliability {
     /// Percentage, or `None` when the proxy has never been checked.
     pub fn percent(self) -> Option<u32> {
-        (self.total > 0).then(|| (self.ok * 100 + self.total / 2) / self.total)
+        if self.total == 0 {
+            return None;
+        }
+        let ok = u64::from(self.ok);
+        let total = u64::from(self.total);
+        Some(((ok.saturating_mul(100).saturating_add(total / 2)) / total).min(100) as u32)
     }
 }
 
@@ -473,15 +478,18 @@ pub fn validate_credentials(
 }
 
 fn clean_text(value: &str, max: usize, what: &'static str) -> Result<String, ModelError> {
-    let cleaned: String = value
-        .trim()
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if cleaned.chars().count() > max {
+    let trimmed = value.trim();
+    if trimmed.chars().take(max + 1).count() > max {
         return Err(ModelError::TooLong(what));
     }
-    Ok(cleaned)
+    if trimmed.chars().any(char::is_control) {
+        Ok(trimmed
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect())
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 impl ProxyInput {
@@ -826,5 +834,28 @@ mod tests {
         assert_eq!(Reliability { ok: 9, total: 10 }.percent(), Some(90));
         assert_eq!(Reliability { ok: 2, total: 3 }.percent(), Some(67));
         assert_eq!(Reliability { ok: 0, total: 4 }.percent(), Some(0));
+        assert_eq!(
+            Reliability {
+                ok: u32::MAX,
+                total: u32::MAX
+            }
+            .percent(),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn clean_text_rejects_oversized_and_replaces_control_chars() {
+        assert_eq!(clean_text("  ok  ", 10, "name").unwrap(), "ok");
+        assert_eq!(clean_text("a\0b\tc", 10, "name").unwrap(), "a b c");
+        assert_eq!(
+            clean_text(&"x".repeat(MAX_NAME + 1), MAX_NAME, "name"),
+            Err(ModelError::TooLong("name"))
+        );
+        assert_eq!(
+            normalize_host("::ffff:192.0.2.1").unwrap(),
+            "::ffff:192.0.2.1"
+        );
+        assert!(normalize_host("proxy.example.com.").is_err());
     }
 }

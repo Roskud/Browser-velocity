@@ -181,18 +181,20 @@
     и использует `symlink_metadata`; `mark_failed()` пишет атомарно;
     `install_by_delta()` удаляет staging, если цикл событий закрыт до отправки
     задачи.
-  - Подготовка к `v0.4.9` (`main`, `6dc1977`): дедупликация иконок
-    `history.query`/`omnibox.query` и однопроходный `history::fold()` (`a729562`);
-    волны 1–2 (`c2faad8`, `6dc1977`: оптимизации под 200 вкладок, устранение
-    `N+1` в SQLite, закрытие обхода схем URL по WHATWG, ограничение хвоста
-    журнала отчётов `2 МБ` и проверка URL issue, обнуление секретов VLESS/подписок,
-    `perf-bench.py` v2 + `test-perf-bench.py`, атомарный `write_profile_identity()`,
-    усиление `platform`/`tray`/`watchdog`/`services` и тест метаданных workflow).
-  - Остаётся открытым: полная проверка `6dc1977` (CI `52017329560` / `52017329565`)
-    и финальной волны Wave 3 в Windows CEF 158 CI перед выпуском `v0.4.9`;
-    релизы `v0.4.7` (`51143267593`) и `v0.4.8` (`51248545658`) подтверждены
-    зелёными прогонами. Сборки остаются **неподписанными**
-    (`RELEASE_SIGNING_PUBLIC_KEY = None`). См. `docs/SWARM-STATUS.md`.
+  - Выпуск `v0.4.9` (`72405d3`, run `52019035161`, публикация
+    `2026-12-26T23:53:02Z`, `5` артефактов, **5/5 GREEN**): подтверждены
+    снижение CPU в простое в 4,1 раза (`232f103`), исправление
+    `ad_rules_block_paths_and_hide_elements`, волны оптимизации и защиты
+    (200 вкладок, `N+1`, WHATWG URL policy, `perf-bench.py` v2 + 13 тестов,
+    VLESS/Hy2 zeroization, ZIP/CRX/импорт, supervisor/platform/tray/watchdog,
+    UI perf/a11y и тест метаданных workflow).
+  - В работе (`[wave-v050-1]`, `main` @ `92081fb`, цель `v0.4.10`/`v0.5.0`):
+    паритет `prepare-release.py` с `delta::safe_path()` (резервные имена
+    Windows, `.velocity-old`, дубликаты в ZIP, symlinks, формат версии),
+    проверка имён команд в `check-ipc-args.py`, строгий `is_installer()` и
+    `parse_manifest()`, лимит длины ключа в `ExternalPromptLimiter`. Сборки
+    остаются **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`). См.
+    `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

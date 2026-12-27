@@ -154,6 +154,9 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
         });
     }
     let active = active.or_else(|| {
+        if tabs.is_empty() || strip.mru().is_empty() {
+            return None;
+        }
         let mut saved_indices = std::collections::HashMap::with_capacity(tabs.len());
         for (index, tab) in strip
             .tabs()
@@ -323,7 +326,8 @@ pub fn load(conn: &Connection, kind: &str) -> storage::Result<Option<Session>> {
 }
 
 pub fn delete(conn: &Connection, kind: &str) -> storage::Result<()> {
-    conn.execute("DELETE FROM sessions WHERE kind = ?1", [kind])?;
+    conn.prepare_cached("DELETE FROM sessions WHERE kind = ?1")?
+        .execute([kind])?;
     Ok(())
 }
 
@@ -1341,6 +1345,23 @@ mod tests {
             .tabs()
             .iter()
             .all(|t| t.state == crate::tabs::TabState::Unloaded));
+    }
+
+    #[test]
+    fn safe_session_url_rejects_control_chars_oversize_and_non_web_schemes() {
+        assert!(safe_session_url("about:blank"));
+        assert!(safe_session_url("https://example.org/path?a=1"));
+        assert!(safe_session_url("velocity://settings"));
+        assert!(safe_session_url("chrome-extension://abcdef/popup.html"));
+        assert!(!safe_session_url(""));
+        assert!(!safe_session_url("javascript:alert(1)"));
+        assert!(!safe_session_url("data:text/html,hi"));
+        assert!(!safe_session_url("https://example.org/\nnewline"));
+        assert!(!safe_session_url("https://example.org/\0nul"));
+        assert!(!safe_session_url(&format!(
+            "https://example.org/{}",
+            "a".repeat(8200)
+        )));
     }
 }
 

@@ -127,9 +127,14 @@ for path in sorted((root / 'src').rglob('*.rs')):
             slot['typed'] |= bool(names) or bool(direct)
 
 # ---------------------------------------------------------------- report --
+cmd_name_re = re.compile(r'^[a-z0-9_]+(?:\.[a-z0-9_]+)+$')
 problems = 0
 for cmd in sorted(ui):
     u = ui[cmd]
+    if len(cmd) > 64 or not cmd_name_re.fullmatch(cmd):
+        print(f"!! {cmd}: invalid command name ({', '.join(sorted(u['where']))})")
+        problems += 1
+        continue
     r = rust.get(cmd)
     if r is None:
         print(f"!! {cmd}: used by the UI ({', '.join(sorted(u['where']))}) but no handler was found")
