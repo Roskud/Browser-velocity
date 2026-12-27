@@ -12,6 +12,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("perf-bench.py")
@@ -408,6 +409,116 @@ class StartupLogAndSummaryTests(unittest.TestCase):
             self.assertIn("Tab Scaling:", stdout)
             self.assertIn("Log Startup Stages (2 stages, last=420.0 ms):", stdout)
             self.assertIn("ui_ready: 420.0 ms", stdout)
+
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.args = pb.build_arg_parser().parse_args([
+            "--binary", "velocity.exe", "--output", "report.json", "--tab-counts", "50",
+            "--cycles", "2", "--cycle-tabs", "2", "--p95-ms", "100", "--p99-ms", "120",
+        ])
+        self.samples = [
+            dict(phase=phase, process_count=3, private_bytes=1024**2, handle_count=100, thread_count=12)
+            for phase in ["baseline", "cycle_1_loaded", "cycle_1_settled", "cycle_2_loaded", "cycle_2_settled"]
+        ]
+        self.run = {"samples": self.samples, "close_ms": [100, 100]}
+        self.report = {"dry_run": False, "tab_scaling": [{"tabs": 50, "sample": self.samples[0]}],
+                       "config": vars(self.args), "cycles_and_soak": self.run}
+
+    def status(self):
+        result = pb.evaluate(self.report, self.args)
+        self.report["regression"] = result
+        return result["status"]
+
+    def test_exact_limit_and_loaded_peak_are_allowed(self):
+        self.samples[1]["private_bytes"] *= 10000
+        self.samples[-1]["private_bytes"] += self.args.growth_mib * 1024**2
+        self.assertEqual(self.status(), "PASS")
+        self.assertIn("p99", pb.markdown(self.report))
+
+    def test_p95_and_p99_are_independent(self):
+        self.run["close_ms"] = [101, 101]
+        self.assertEqual(self.status(), "FAIL")
+        self.assertTrue(self.report["regression"]["checks"][1]["passed"])
+        self.run["close_ms"] = [0, 100]
+        self.args.p95_ms, self.args.p99_ms = 96, 98
+        self.assertEqual(self.status(), "FAIL")
+        self.assertTrue(self.report["regression"]["checks"][0]["passed"])
+
+    def test_every_growth_budget_blocks(self):
+        for key in ["private_bytes", "handle_count", "thread_count"]:
+            with self.subTest(key=key):
+                self.samples[-1][key] += 10**9
+                self.assertEqual(self.status(), "FAIL")
+                self.assertIn("FAIL", pb.markdown(self.report))
+                self.samples[-1][key] -= 10**9
+
+    def test_bad_samples_and_incomplete_cycles(self):
+        for key, value in [("thread_count", float("nan")), ("process_count", 0), ("error", "bad")]:
+            with self.subTest(key=key):
+                old = dict(self.samples[2])
+                self.samples[2][key] = value
+                self.assertEqual(self.status(), "INVALID")
+                self.samples[2] = old
+        self.samples.pop()
+        self.assertEqual(self.status(), "INVALID")
+
+    def test_soak_slope_excludes_cycle_peaks(self):
+        self.args.soak_minutes = 2
+        self.assertEqual(self.status(), "INVALID")
+        points = [dict(self.samples[0], phase="soak", ts=60*i, handle_count=100+6*i) for i in range(3)]
+        self.samples.extend(points)
+        self.run["leak_analysis"] = pb.analyze_leaks(points)
+        self.assertEqual(self.status(), "FAIL")
+
+    def test_dry_run_writes_both_files_and_invalid_bounds_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "report.json"
+            args = ["--dry-run", "--binary", "velocity.exe", "--output", str(out), "--tab-counts", "50,100,200"]
+            self.assertEqual(pb.main(args), 0)
+            self.assertIn("DRY RUN", out.with_suffix(".md").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(out.read_text())["regression"]["checks"], [])
+            for invalid in [["--p95-ms", "nan"], ["--p99-ms", "1"], ["--growth-handles", "-1"],
+                            ["--sample-interval", "inf"], ["--cycle-tabs", "1"]]:
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    pb.main(args + invalid)
+
+    def test_failed_gate_still_writes_both_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "report.json"
+            self.run["close_ms"] = [10, 3000]
+            args = ["--binary", str(SCRIPT_PATH), "--output", str(out), "--cycles", "2",
+                    "--cycle-tabs", "2", "--tab-counts", "50"]
+            with patch.object(pb.sys, "platform", "win32"), \
+                 patch.object(pb, "_run_tab_scaling", return_value=self.report["tab_scaling"]), \
+                 patch.object(pb, "_run_cycles_and_soak", return_value=self.run):
+                self.assertEqual(pb.main(args), 1)
+            self.assertEqual(json.loads(out.read_text())["regression"]["status"], "FAIL")
+            self.assertIn("FAIL", out.with_suffix(".md").read_text(encoding="utf-8"))
+
+    def test_close_only_fixture_tabs_and_return_to_baseline(self):
+        class Window:
+            names = ["baseline", "a", "b", "c"]
+            active = "c"
+
+            def wait(self, expected):
+                if self.active not in expected:
+                    raise RuntimeError("unexpected title")
+                return self.active
+
+            def ctrl(self, key, expected):
+                self.wait({expected})
+                if key == "W":
+                    self.names.remove(self.active)
+                    self.active = "baseline"
+                else:
+                    self.active = self.names[0 if key == "1" else -1]
+
+        window = Window()
+        self.assertEqual(len(pb.close_cycle(window, ["a", "b", "c"])), 3)
+        self.assertEqual(window.names, ["baseline"])
+        with self.assertRaises(RuntimeError):
+            pb.close_cycle(window, ["wrong"])
 
 
 if __name__ == "__main__":

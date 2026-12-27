@@ -2,7 +2,7 @@
 """Reproducible performance, tab-scaling, cycle, and soak benchmark runner.
 
 Starts a local HTTP server on 127.0.0.1 with deterministic test pages, drives
-Velocity Browser using only its documented CLI flags (`--user-data-dir`,
+Velocity Browser using guarded Windows shortcuts and its documented CLI flags (`--user-data-dir`,
 `--log-level`, `--allow-extensions`, `-- <urls>`), and records process-tree
 metrics (Working Set, Private Bytes, CPU ms, process/thread/handle counts)
 into a JSON report.
@@ -554,37 +554,22 @@ def _browser_cmd(
 
 
 def _stop_tree(proc: subprocess.Popen[Any]) -> None:
+    """Close the measured window normally, after its final sample."""
     if proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", f"Stop-Process -Id {proc.pid} -Force -ErrorAction SilentlyContinue"],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        # Clean up any direct children that survived the root process.
-        subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                (
-                    f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {proc.pid}' "
-                    "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-                ),
-            ],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-    else:
-        proc.terminate()
-    try:
-        proc.wait(timeout=15)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=10)
+        raise BenchError("Browser exited before teardown")
+    # Velocity may run the UI in the supervisor's immediate child.
+    script = f"""
+    $ids = @({proc.pid}) + @(Get-CimInstance Win32_Process -Filter 'ParentProcessId = {proc.pid}' |
+        ForEach-Object {{ $_.ProcessId }})
+    foreach ($id in $ids) {{
+        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+        if ($p -and $p.MainWindowHandle -ne 0) {{ [void]$p.CloseMainWindow() }}
+    }}
+    """
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                   capture_output=True, timeout=20, check=True)
+    if proc.wait(timeout=30) != 0:
+        raise BenchError("Unclean exit")
 
 
 def _run_tab_scaling(
@@ -628,6 +613,77 @@ def _run_tab_scaling(
     return results
 
 
+class BenchError(RuntimeError):
+    """Fixed diagnostic strings only: never copy logs or command lines into Markdown."""
+
+
+def fault(err):
+    return str(err) if isinstance(err, BenchError) else type(err).__name__
+
+
+class _CycleWindow:
+    """Interactive Windows runner only. Refuse input outside our fixture window."""
+    def __init__(self, pid, prefix):
+        import ctypes
+        from ctypes import wintypes
+        self.api = ctypes.windll.user32
+        self.api.GetForegroundWindow.restype = wintypes.HWND
+        self.api.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        self.hwnd = self.api.GetForegroundWindow()
+        self.prefix = "Velocity Bench " + prefix
+        self.title = ctypes.create_unicode_buffer(512)
+        owner = wintypes.DWORD()
+        self.api.GetWindowThreadProcessId(wintypes.HWND(self.hwnd), ctypes.byref(owner))
+        # The launcher may be the supervisor, whose direct child owns the UI.
+        if owner.value != pid:
+            parent = subprocess.check_output([
+                "powershell", "-NoProfile", "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {owner.value}').ParentProcessId"
+            ], timeout=15, text=True)
+            if parent.strip() != str(pid):
+                raise BenchError("Unexpected foreground owner")
+        self.wait({"baseline"})
+
+    def active(self):
+        if not self.hwnd or self.api.GetForegroundWindow() != self.hwnd:
+            raise BenchError("Lost foreground window")
+        self.api.GetWindowTextW(self.hwnd, self.title, len(self.title))
+        return self.title.value.removeprefix(self.prefix).split(" - ", 1)[0] if self.title.value.startswith(self.prefix) else ""
+
+    def wait(self, expected):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            name = self.active()
+            if name in expected:
+                return name
+            time.sleep(0.01)
+        raise BenchError("Tab transition was not confirmed")
+
+    def ctrl(self, key, expected):
+        if not expected or self.active() != expected or self.api.GetForegroundWindow() != self.hwnd:
+            raise BenchError("Unexpected active tab")
+        for vk, flag in [(17, 0), (ord(key), 0), (ord(key), 2), (17, 2)]:
+            self.api.keybd_event(vk, 0, flag, 0)
+
+
+def close_cycle(window, names):
+    remaining = set(names)
+    current = window.wait({names[-1]})
+    window.ctrl("1", current)
+    current = window.wait({"baseline"})
+    times = []
+    for name in reversed(names):
+        if current != name:
+            window.ctrl("9", current)
+            window.wait({name})
+        remaining.remove(name)
+        start = time.perf_counter()
+        window.ctrl("W", name)
+        current = window.wait(remaining | {"baseline"})
+        times.append((time.perf_counter() - start) * 1000)
+    return times
+
+
 def _run_cycles_and_soak(
     binary: pathlib.Path,
     server: _LocalBenchServer,
@@ -661,39 +717,42 @@ def _run_cycles_and_soak(
             "leak_analysis": analyze_leaks([], private_mb_per_min=leak_slope_mb_per_min),
         }
     temp_dir = pathlib.Path(tempfile.mkdtemp(prefix="velocity-perf-soak-"))
+    prefix = os.urandom(8).hex() + "-"
     proc = subprocess.Popen(
-        _browser_cmd(binary, temp_dir, [server.url("baseline")], allow_extensions)
+        _browser_cmd(binary, temp_dir, [server.url(prefix + "baseline")], allow_extensions)
     )
     samples: list[dict[str, Any]] = []
+    close_ms = []
     try:
         time.sleep(8.0)
+        if cycles:
+            window = _CycleWindow(proc.pid, prefix)
         baseline = sample_process_tree(proc.pid)
         baseline["phase"] = "baseline"
         samples.append(baseline)
 
         for cycle in range(1, cycles + 1):
-            urls = [server.url(f"cycle-{cycle}-tab-{i}") for i in range(cycle_tabs)]
-            # Hand URLs to the already-running instance via single-instance IPC.
-            for url in urls:
-                subprocess.run(
-                    _browser_cmd(binary, temp_dir, [url], allow_extensions),
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
+            # Keep the original baseline alive: N-1 new tabs give N in total.
+            names = [f"cycle-{cycle}-tab-{i}" for i in range(1, cycle_tabs)]
+            urls = [server.url(prefix + name) for name in names]
+            subprocess.run(_browser_cmd(binary, temp_dir, urls, allow_extensions),
+                           capture_output=True, timeout=30, check=True)
+            window.wait({names[-1]})
             time.sleep(4.0)
             loaded = sample_process_tree(proc.pid)
             loaded["phase"] = f"cycle_{cycle}_loaded"
             samples.append(loaded)
+            close_ms.extend(close_cycle(window, names))
             # Settle period without trimming working set or killing processes.
             time.sleep(max(sample_interval, 5.0))
+            window.wait({"baseline"})
             settled = sample_process_tree(proc.pid)
             settled["phase"] = f"cycle_{cycle}_settled"
             samples.append(settled)
 
         soak_end = time.monotonic() + soak_minutes * 60.0
         while time.monotonic() < soak_end:
-            time.sleep(sample_interval)
+            time.sleep(max(0, min(sample_interval, soak_end - time.monotonic())))
             point = sample_process_tree(proc.pid)
             point["phase"] = "soak"
             samples.append(point)
@@ -713,7 +772,8 @@ def _run_cycles_and_soak(
             "cycles": cycles,
             "cycle_tabs": cycle_tabs,
             "soak_minutes": soak_minutes,
-            "note": "opens tabs via single-instance IPC and settles; closing 19 tabs programmatically requires a future automation hook",
+            "close_ms": close_ms,
+            "close_stats": compute_percentiles(close_ms),
             "samples": samples,
             "retention": {
                 "private_bytes_delta": final["private_bytes"] - baseline["private_bytes"],
@@ -723,15 +783,100 @@ def _run_cycles_and_soak(
                 "process_count_delta": final["process_count"] - baseline["process_count"],
             },
             "metrics_summary": summarize_metrics(samples),
-            "leak_analysis": analyze_leaks(samples, private_mb_per_min=leak_slope_mb_per_min),
+            "leak_analysis": analyze_leaks([s for s in samples if s["phase"] == "soak"], private_mb_per_min=leak_slope_mb_per_min),
         }
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
+        return {"error": "Cycle/soak interrupted: " + fault(err),
+                "samples": samples, "close_ms": close_ms, "leak_analysis": {}}
     finally:
         _stop_tree(proc)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def evaluate(report, args):
+    """Only compare like-for-like snapshots. A missing measurement never passes."""
+    if report["dry_run"]:
+        return {"status": "DRY RUN", "checks": [], "errors": []}
+    run = report["cycles_and_soak"]
+    samples = run["samples"]
+    checks, errors = [], []
+    if [x["tabs"] for x in report["tab_scaling"]] != parse_tab_counts(args.tab_counts):
+        errors.append("Incomplete tab scaling")
+    if run.get("error"):
+        errors.append(run["error"])
+    for row in [x["sample"] for x in report["tab_scaling"]] + samples:
+        if row.get("error") or any(not _is_finite_number(row.get(k)) or row[k] <= 0
+                                   for k in ("process_count", "private_bytes", "handle_count", "thread_count")):
+            errors.append("Invalid process-tree sample: " + row.get("phase", "scaling"))
+    def check(label, actual, limit):
+        checks.append({"metric": label, "value": actual, "limit": limit, "passed": actual <= limit})
+
+    if args.cycles:
+        settled = [s for s in samples if s.get("phase", "").endswith("_settled")]
+        times = run.get("close_ms", [])
+        if ([s["phase"] for s in settled] != [f"cycle_{i}_settled" for i in range(1, args.cycles + 1)]
+                or not samples or samples[0].get("phase") != "baseline"
+                or len(times) != args.cycles * (args.cycle_tabs - 1)
+                or any(not _is_finite_number(v) or v < 0 for v in times)):
+            errors.append("Incomplete cycle or missing close timings")
+        elif not errors:
+            stats = compute_percentiles(times)
+            for q in ("p95", "p99"):
+                check("Close → title " + q + " (ms)", stats[q], getattr(args, q + "_ms"))
+            for key, limit, unit in [
+                ("private_bytes", args.growth_mib, 1024**2),
+                ("handle_count", args.growth_handles, 1),
+                ("thread_count", args.growth_threads, 1),
+            ]:
+                delta = (settled[-1][key] - samples[0][key]) / unit
+                label = "private MiB" if unit > 1 else key
+                check("Last settled − baseline: " + label, delta, limit)
+                # Catch a sustained climb even after an unusually high cold baseline.
+                if len(settled) >= 2:
+                    check("Last − first settled: " + label,
+                          (settled[-1][key] - settled[0][key]) / unit, limit)
+    if args.soak_minutes:
+        points = [s for s in samples if s["phase"] == "soak"]
+        if (len(points) < 3 or any(not _is_finite_number(p.get("ts")) for p in points)
+                or any(b["ts"] <= a["ts"] for a, b in zip(points, points[1:]))):
+            errors.append("Not enough timed soak samples")
+        elif not errors:
+            for field in ("private_bytes", "handle_count", "thread_count"):
+                slope = run["leak_analysis"][field]
+                check("Soak " + field + "/min", slope["slope_per_minute"], slope["threshold_per_minute"])
+    status = "INVALID" if errors else "FAIL" if any(not c["passed"] for c in checks) else "PASS" if checks else "MEASURE ONLY"
+    return {"status": status, "checks": checks, "errors": errors}
+
+
+def markdown(report):
+    result = report["regression"]
+    lines = ["## Velocity stress · " + result["status"], "",
+             "Cycles: {} · soak: {} min · close samples: {}".format(
+                 report["config"]["cycles"], report["config"]["soak_minutes"],
+                 len(report["cycles_and_soak"].get("close_ms", []))), ""]
+    lines += ["- " + e for e in result["errors"]]
+    if result["checks"]:
+        lines += ["", "| Check | Observed | Limit | Result |", "|---|---:|---:|---|"]
+        for c in result["checks"]:
+            lines.append("| {} | {:.3f} | {:g} | {} |".format(
+                c["metric"], c["value"], c["limit"], "PASS" if c["passed"] else "FAIL"))
+    if not report["dry_run"]:
+        lines += ["", "| Phase | Private MiB | Handles | Threads | Processes |", "|---|---:|---:|---:|---:|"]
+        rows = [(str(x["tabs"]) + " tabs", x["sample"]) for x in report["tab_scaling"]]
+        rows.extend((s["phase"], s) for s in report["cycles_and_soak"]["samples"] if s["phase"] != "soak")
+        for label, s in rows:
+            lines.append(f"| {label} | {s['private_bytes']/1024**2:.2f} | {s['handle_count']} | {s['thread_count']} | {s['process_count']} |")
+    return "\n".join(lines) + "\n"
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--markdown", type=pathlib.Path)
+    parser.add_argument("--p95-ms", type=float, default=500)
+    parser.add_argument("--p99-ms", type=float, default=1000)
+    parser.add_argument("--growth-mib", type=float, default=256)
+    parser.add_argument("--growth-handles", type=int, default=500)
+    parser.add_argument("--growth-threads", type=int, default=50)
     parser.add_argument("--binary", required=True, type=pathlib.Path, help="Path to velocity.exe")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="Output JSON report path")
     parser.add_argument(
@@ -740,7 +885,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated tab counts (default: 1,3,5,10,20,50,100)",
     )
     parser.add_argument("--cycles", type=int, default=10, help="Number of open-20/settle cycles")
-    parser.add_argument("--cycle-tabs", type=int, default=20, help="Tabs opened per cycle")
+    parser.add_argument("--cycle-tabs", type=int, default=20, help="Total tabs including the baseline")
     parser.add_argument("--soak-minutes", type=int, default=0, help="Soak duration in minutes")
     parser.add_argument("--sample-interval", type=float, default=5.0, help="Sampling interval (s)")
     parser.add_argument("--settle-seconds", type=float, default=6.0, help="Base settle wait (s)")
@@ -778,34 +923,48 @@ def main(argv: list[str] | None = None) -> int:
         tab_counts = parse_tab_counts(args.tab_counts)
     except ValueError as err:
         parser.error(str(err))
-    if args.cycles < 0 or args.cycle_tabs < 1 or args.soak_minutes < 0 or args.sample_interval <= 0:
-        parser.error("cycles/soak-minutes must be >= 0; cycle-tabs >= 1; sample-interval > 0")
+    limits = (args.p95_ms, args.p99_ms, args.growth_mib, args.growth_handles, args.growth_threads,
+              args.settle_seconds, args.leak_slope_mb_per_min, args.sample_interval)
+    if any(not _is_finite_number(n) or n < 0 for n in limits) or args.p95_ms > args.p99_ms:
+        parser.error("limits must be finite and non-negative; p95 <= p99")
+    if not (0 <= args.cycles <= 1000 and 2 <= args.cycle_tabs <= 200 and
+            0 <= args.soak_minutes <= 1440 and args.sample_interval > 0):
+        parser.error("cycles 0..1000; cycle-tabs 2..200; soak 0..1440; sample interval > 0")
+    if args.output.resolve() == (args.markdown or args.output.with_suffix(".md")).resolve():
+        parser.error("JSON and Markdown must be distinct files")
     if not args.dry_run and not args.binary.is_file():
         print(f"error: binary not found: {args.binary}", file=sys.stderr)
         return 2
 
+    if not args.dry_run and sys.platform != "win32":
+        parser.error("real stress tests require a dedicated Windows desktop")
     started = time.time()
-    with _LocalBenchServer() as server:
-        scaling = _run_tab_scaling(
-            args.binary,
-            server,
-            tab_counts,
-            args.allow_extensions,
-            args.settle_seconds,
-            args.dry_run,
-        )
-        soak = _run_cycles_and_soak(
-            args.binary,
-            server,
-            args.cycles,
-            args.cycle_tabs,
-            args.soak_minutes,
-            args.sample_interval,
-            args.allow_extensions,
-            args.log_file,
-            args.dry_run,
-            leak_slope_mb_per_min=args.leak_slope_mb_per_min,
-        )
+    scaling = []
+    try:
+        with _LocalBenchServer() as server:
+            scaling = _run_tab_scaling(
+                args.binary,
+                server,
+                tab_counts,
+                args.allow_extensions,
+                args.settle_seconds,
+                args.dry_run,
+            )
+            soak = _run_cycles_and_soak(
+                args.binary,
+                server,
+                args.cycles,
+                args.cycle_tabs,
+                args.soak_minutes,
+                args.sample_interval,
+                args.allow_extensions,
+                args.log_file,
+                args.dry_run,
+                leak_slope_mb_per_min=args.leak_slope_mb_per_min,
+            )
+
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
+        soak = {"error": "Benchmark interrupted: " + fault(err), "samples": [], "leak_analysis": {}}
 
     startup_summary = None
     if args.selftest_report is not None:
@@ -842,12 +1001,18 @@ def main(argv: list[str] | None = None) -> int:
         "tab_scaling": scaling,
         "cycles_and_soak": soak,
     }
+    report["config"]["budgets"] = {key: getattr(args, key) for key in
+        ("p95_ms", "p99_ms", "growth_mib", "growth_handles", "growth_threads")}
+    report["regression"] = evaluate(report, args)
+    summary = args.markdown or args.output.with_suffix(".md")
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    summary.write_text(markdown(report), encoding="utf-8")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"wrote perf report to {args.output} (dry_run={args.dry_run}, tab_counts={tab_counts})")
     if args.summary:
         print(format_summary_table(report))
-    return 0
+    return int(report["regression"]["status"] in ("FAIL", "INVALID"))
 
 
 if __name__ == "__main__":

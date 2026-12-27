@@ -52,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      - name: Verify performance checks
+        run: python scripts/test-perf-bench.py
       - name: Tools for CEF
         shell: pwsh
         run: |
@@ -96,25 +98,42 @@ jobs:
 
       - name: Run perf-bench stress suite
         shell: pwsh
+        env:
+          PERF_TABS: ${{ inputs.tab_counts }}
+          PERF_CYCLES: ${{ inputs.cycles }}
+          PERF_SOAK: ${{ inputs.soak_minutes }}
+          PERF_INTERVAL: ${{ inputs.sample_interval }}
+          PERF_EXT: ${{ inputs.allow_extensions }}
         run: |
-          New-Item -ItemType Directory -Force dist\perf | Out-Null
+          New-Item -ItemType Directory -Force dist/perf | Out-Null
           $extFlag = @()
-          if ('${{ inputs.allow_extensions }}' -eq 'true') { $extFlag = @('--allow-extensions') }
-          python scripts\perf-bench.py `
-            --binary target\release\velocity.exe `
-            --output dist\perf\report.json `
-            --tab-counts '${{ inputs.tab_counts }}' `
-            --cycles '${{ inputs.cycles }}' `
-            --soak-minutes '${{ inputs.soak_minutes }}' `
-            --sample-interval '${{ inputs.sample_interval }}' `
-            --log-file dist\perf\velocity.log `
+          if ($env:PERF_EXT -eq 'true') { $extFlag = @('--allow-extensions') }
+          python scripts/perf-bench.py `
+            --binary target/release/velocity.exe `
+            --output dist/perf/report.json `
+            --markdown dist/perf/report.md `
+            --tab-counts="$env:PERF_TABS" `
+            --cycles="$env:PERF_CYCLES" `
+            --soak-minutes="$env:PERF_SOAK" `
+            --sample-interval="$env:PERF_INTERVAL" `
+            --log-file dist/perf/velocity.log `
             @extFlag
+          exit $LASTEXITCODE
+
+      - name: Summarize performance
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content -Raw -Encoding utf8 dist/perf/report.md >> $env:GITHUB_STEP_SUMMARY
+          if (!(Test-Path dist/perf/report.json)) { throw 'JSON report missing' }
 
       - name: Upload stress report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: velocity-perf-stress-report
-          path: dist/perf/
-          if-no-files-found: warn
+          path: |
+            dist/perf/report.json
+            dist/perf/report.md
+          if-no-files-found: error
           retention-days: 30
