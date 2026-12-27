@@ -1052,7 +1052,7 @@ const views = {
   // Delete closes the selected open tab.
   async tab_search() {
     const mine = current;
-    const { tabs, active, closed = [], private: isPrivate } = await call("tabs.list", { for_search: true });
+    const { tabs, active, closed = [], private: isPrivate, search_generation: generation } = await call("tabs.list", { for_search: true });
     if (current !== mine) return null;
     const label = t(isPrivate ? "tab_search.private" : "tab_search.placeholder");
     const box = h("div.menu.tab-search");
@@ -1072,6 +1072,12 @@ const views = {
     const list = h("div.tab-search-list", { id: "tab-search-list", attrs: { role: "listbox", "aria-label": label } });
     let openEntries = tabs.map((tab) => ({ kind: "open", tab }));
     const closedEntries = closed.map((tab, nth) => ({ kind: "closed", tab, nth }));
+    const openById = new Map(openEntries.map(entry => [entry.tab.id, entry]));
+    const closedById = new Map(closedEntries.map(entry => [entry.tab.closed_id, entry]));
+    let ranked = null;
+    let rankRequest = 0;
+    let ranking = false;
+    let rankBusy = false;
     let savedEntries = [];
     let found = [];
     let options = [];
@@ -1162,7 +1168,8 @@ const views = {
       next.scrollIntoView({ block: "nearest" });
     };
     const draw = (appendSaved = false) => {
-      const words = searchWords(input.value);
+      if (ranking) return;
+      const words = ranked ? [] : searchWords(input.value);
       // The host ranks and limits history before attaching icons.
       // A late history reply only extends the local results. Keep their DOM
       // and the user's scroll position, even when selection is off screen.
@@ -1172,8 +1179,8 @@ const views = {
         found.push(...savedEntries);
       } else {
         const local = scope === "all" || scope === "tabs";
-        const openMatches = local ? rankEntries(openEntries, words, fields) : [];
-        const closedMatches = local ? rankEntries(closedEntries, words, fields) : [];
+        const openMatches = !local ? [] : ranked ? ranked.open.map(id => openById.get(id)).filter(Boolean) : rankEntries(openEntries, words, fields);
+        const closedMatches = !local ? [] : ranked ? ranked.closed.map(id => closedById.get(id)).filter(Boolean) : rankEntries(closedEntries, words, fields);
         found = [...openMatches, ...closedMatches, ...savedEntries];
       }
       selected = Math.min(selected, Math.max(0, found.length - 1));
@@ -1245,15 +1252,44 @@ const views = {
       savedEntries = visits.map(item => ({ kind: item.bookmark ? "bookmark" : "history", item }));
       draw(true);
     };
+    async function refreshRank() {
+      if (rankBusy || !ranking) return;
+      rankBusy = true;
+      const request = rankRequest;
+      let reply = null;
+      try {
+        reply = await call("tabs.list", { for_search: true, search_generation: generation, query: input.value });
+      } catch {
+        // The snapshot is also sufficient for the old local scorer.
+      } finally {
+        rankBusy = false;
+      }
+      if (current !== mine) return;
+      if (request !== rankRequest) return refreshRank();
+      ranked = reply;
+      list.inert = ranking = false;
+      draw();
+    }
     function resetResults() {
       selected = 0;
       savedEntries = [];
-      draw();
+      ranked = null;
+      ++rankRequest;
+      list.inert = ranking = generation != null && !!input.value.trim() && (scope === "all" || scope === "tabs");
+      if (ranking) refreshRank();
+      else draw();
       refreshSaved();
     }
     input.addEventListener("input", resetResults);
     input.addEventListener("keydown", (event) => {
       if (event.isComposing) return;
+      // Immediate keyboard actions must use the current text even if a
+      // worker reply has not arrived yet.
+      if (ranking && ["ArrowDown", "ArrowUp", "Home", "End", "Enter", "Delete"].includes(event.key)) {
+        ++rankRequest;
+        list.inert = ranking = false;
+        draw();
+      }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         if (!found.length) return;
@@ -1276,6 +1312,7 @@ const views = {
           event.preventDefault();
           if (event.repeat) return;
           send("tabs.close", { id: entry.tab.id });
+          openById.delete(entry.tab.id);
           openEntries = openEntries.filter((e) => e.tab.id !== entry.tab.id);
           draw();
         }

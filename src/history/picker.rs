@@ -47,14 +47,16 @@ impl<'a> Word<'a> {
 }
 
 fn score(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
-    let title = fold(title);
-    let url = fold(url);
+    score_folded(&fold(title), &fold(url), words)
+}
+
+fn score_folded(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
     let mut fuzzy = false;
     let mut total = 0;
     for word in words {
         // Each word must fit a single field, even when other words match
         // the other field. A literal match always beats an abbreviation.
-        let cost = [word.cost(&title), word.cost(&url)]
+        let cost = [word.cost(title), word.cost(url)]
             .into_iter()
             .flatten()
             .min()?;
@@ -62,6 +64,63 @@ fn score(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
         total += cost;
     }
     Some((fuzzy, total))
+}
+
+/// A popup owns an immutable snapshot. Fold each field only once and
+/// sort IDs rather than copying titles and URLs into every response.
+pub struct TabSearchIndex {
+    open: Vec<IndexedTab>,
+    closed: Vec<IndexedTab>,
+}
+
+struct IndexedTab {
+    id: u64,
+    title: String,
+    url: String,
+}
+
+impl IndexedTab {
+    fn new(id: u64, title: &str, url: &str) -> Self {
+        Self {
+            id,
+            title: fold(title),
+            url: fold(url),
+        }
+    }
+}
+
+impl TabSearchIndex {
+    pub fn new(strip: &crate::tabs::TabStrip, private: bool) -> Self {
+        Self {
+            open: strip
+                .tabs()
+                .iter()
+                .map(|t| IndexedTab::new(t.id, &t.title, &t.url))
+                .collect(),
+            closed: strip
+                .closed_entries()
+                .take(if private { 0 } else { 10 })
+                .map(|(id, t)| IndexedTab::new(id, &t.title, &t.url))
+                .collect(),
+        }
+    }
+
+    pub fn ranked(&self, query: &str) -> serde_json::Value {
+        let folded = fold(query);
+        // Keep repeated words as weights, as in the original local picker.
+        let words: Vec<_> = folded.split_whitespace().map(Word::new).collect();
+        let rank = |entries: &[IndexedTab]| {
+            let mut hits: Vec<_> = entries
+                .iter()
+                .filter_map(|row| {
+                    score_folded(&row.title, &row.url, &words).map(|key| (key, row.id))
+                })
+                .collect();
+            hits.sort_by_key(|(key, _)| *key);
+            hits.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        };
+        serde_json::json!({"open":rank(&self.open),"closed":rank(&self.closed)})
+    }
 }
 
 /// Deduplicates and bounds query words to match `visit_search_patterns` (max 8).

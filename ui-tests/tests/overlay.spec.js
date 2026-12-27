@@ -3091,3 +3091,40 @@ test("tab search reads shared host icons from the history picker", async ({ page
   expect(await page.evaluate(() => window.__mock.last("history.query").grouped_icons)).toBe(true);
   expect(errors).toEqual([]);
 });
+
+test("tab search uses ranked snapshot IDs, drops stale answers and reuses buttons", async ({ page }) => {
+  const snapshot = { search_generation: 19, tabs: [
+    { id: 1, title: "First", url: "https://first.example" },
+    { id: 2, title: "Second", url: "https://second.example" },
+  ], closed: [{ closed_id: 3, title: "Closed", url: "https://closed.example" }] };
+  const errors = await openPopup(page, "tab_search", {}, { "tabs.list": snapshot });
+  const input = page.locator(".tab-search-input");
+  const rows = page.locator(".tab-search-list .menu-item");
+  await rows.nth(1).evaluate(node => { window.savedButton = node; });
+  await page.evaluate(() => {
+    window.__mock.fixtures["tabs.list"] = { __delay: 280, __data: { open: [1], closed: [] } };
+  });
+  await input.fill("old");
+  await expect.poll(() => page.evaluate(() => window.__mock.count("tabs.list"))).toBe(2);
+  await page.evaluate(() => { window.__mock.fixtures["tabs.list"] = { open: [2], closed: [3] }; });
+  await input.fill("latest");
+  await expect(rows).toHaveCount(2);
+  expect(await rows.first().evaluate(node => node === window.savedButton)).toBe(true);
+  await expect(rows.last()).toContainText("Closed");
+  expect(await page.evaluate(() => window.__mock.last("tabs.list"))).toEqual({ for_search: true, query: "latest", search_generation: 19 });
+  await input.press("Enter");
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: 2 });
+  expect(errors).toEqual([]);
+});
+
+test("Enter while a tab ranking is pending uses the new query", async ({ page }) => {
+  const snapshot = { ...defaults["tabs.list"], search_generation: 3 };
+  const errors = await openPopup(page, "tab_search", {}, { "tabs.list": snapshot });
+  await page.evaluate(() => { window.__mock.fixtures["tabs.list"] = { __delay: 300, __data: { open: [], closed: [] } }; });
+  const input = page.locator(".tab-search-input");
+  await input.fill("LEARN rust");
+  await input.press("Enter");
+  const rust = snapshot.tabs.find(tab => tab.title.includes("Rust Programming Language"));
+  await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: rust.id });
+  expect(errors).toEqual([]);
+});

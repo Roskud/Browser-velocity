@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::storage::Result;
 
 mod picker;
-pub use picker::{saved_matches, tab_search, visible_matches, Scope};
+pub use picker::{saved_matches, tab_search, visible_matches, Scope, TabSearchIndex};
 
 /// How a visit came about. Typed visits weigh more in suggestions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1341,7 +1341,20 @@ mod tests {
         for (i, row) in cases.newest_first.iter().rev().enumerate() {
             record_visit(&conn, &row.url, &row.title, i as i64, Transition::Link).unwrap();
         }
+        let mut strip = crate::tabs::TabStrip::new();
+        for (i, row) in cases.newest_first.iter().enumerate() {
+            let mut tab = crate::tabs::Tab::new(i as u64 + 1, row.url.clone());
+            tab.title.clone_from(&row.title);
+            strip.insert(tab, crate::tabs::InsertAt::End, false);
+        }
+        let index = TabSearchIndex::new(&strip, false);
         for (query, expected) in cases.queries {
+            let ids: Vec<_> = expected.iter().map(|n| n + 1).collect();
+            assert_eq!(
+                index.ranked(&query)["open"],
+                serde_json::json!(ids),
+                "{query}"
+            );
             let hits = tab_search(&conn, &query, 30).unwrap();
             let urls: Vec<_> = hits.iter().map(|v| &v.url).collect();
             let want: Vec<_> = expected

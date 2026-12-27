@@ -237,6 +237,7 @@ pub struct FindState {
 }
 
 struct OverlayOpen {
+    search: Option<std::sync::Arc<crate::history::TabSearchIndex>>,
     kind: String,
     anchor: Rect,
     align: PopupAlign,
@@ -2435,6 +2436,7 @@ impl BrowserWindow {
             "popup requested"
         );
         self.overlay_open = Some(OverlayOpen {
+            search: None,
             kind: kind.to_string(),
             anchor,
             align,
@@ -2548,6 +2550,33 @@ impl BrowserWindow {
                 overlay.set_bounds(anchor);
             }
         }
+    }
+
+    pub(crate) fn tab_search_snapshot(&mut self) -> Value {
+        let mut data = crate::ui::tab_popup::search(&self.strip, self.private);
+        if let Some(open) = self
+            .overlay_open
+            .as_mut()
+            .filter(|o| o.kind == "tab_search")
+        {
+            open.search = Some(std::sync::Arc::new(crate::history::TabSearchIndex::new(
+                &self.strip,
+                self.private,
+            )));
+            data["search_generation"] = open.generation.into();
+        }
+        data
+    }
+
+    pub(crate) fn tab_search_index(
+        &self,
+        generation: u64,
+    ) -> Option<std::sync::Weak<crate::history::TabSearchIndex>> {
+        let open = self
+            .overlay_open
+            .as_ref()
+            .filter(|o| o.generation == generation)?;
+        open.search.as_ref().map(std::sync::Arc::downgrade)
     }
 
     /// How many popups were asked for so far, and how the last one closed.

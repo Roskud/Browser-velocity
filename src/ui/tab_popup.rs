@@ -61,6 +61,30 @@ pub fn menu<'a>(
     out
 }
 
+/// Keep fuzzy scoring off the browser and database threads. One lazy
+/// worker is shared across windows. Never block the event pump on a full queue.
+#[cfg(any(shell, test))]
+pub(crate) fn queue_search(job: impl FnOnce() + Send + 'static) -> bool {
+    use std::sync::{mpsc, OnceLock};
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(8);
+            std::thread::Builder::new()
+                .name("velocity-tab-search".into())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(Box::new(job)).is_ok())
+}
+
 pub fn search(strip: &TabStrip, private: bool) -> Value {
     json!({
         "private": private,
@@ -158,6 +182,50 @@ mod tests {
         }
         strip.get_mut(1).unwrap().url = "velocity://settings".into();
         assert_eq!(menu_for(&strip, 1)["web_page"], false);
+    }
+
+    #[test]
+    fn search_worker_runs_off_thread_and_reuses_one_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            assert!(queue_search(move || tx
+                .send(std::thread::current().id())
+                .unwrap()));
+        }
+        let first = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(first, std::thread::current().id());
+        assert_eq!(
+            first,
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        );
+    }
+
+    #[test]
+    fn search_index_keeps_snapshot_ids_private_boundaries_and_small_replies() {
+        let mut strip = sample(256);
+        for id in 245..=256 {
+            strip.close(id, 500);
+        }
+        let index = crate::history::TabSearchIndex::new(&strip, false);
+        let private = crate::history::TabSearchIndex::new(&strip, true);
+        let full = search(&strip, false).to_string().len();
+        let expected = strip
+            .closed_entries()
+            .take(10)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        strip.clear_closed();
+        strip.get_mut(1).unwrap().title = "Renamed".into();
+        let reply = index.ranked("page");
+        assert_eq!(reply["closed"], json!(expected));
+        assert_eq!(reply["open"].as_array().unwrap().len(), 244);
+        assert_eq!(reply["open"][0], 1);
+        assert_eq!(private.ranked("page")["closed"], json!([]));
+        assert_eq!(index.ranked("Renamed")["open"], json!([]));
+        let bytes = reply.to_string().len();
+        assert!(bytes * 10 < full);
+        eprintln!("256 tabs: snapshot {full}, ranked IDs {bytes}");
     }
 
     #[test]

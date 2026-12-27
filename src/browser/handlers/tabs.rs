@@ -445,7 +445,27 @@ pub fn handle(
         }
         "tabs.list" => {
             if raw.get("for_search").and_then(Value::as_bool) == Some(true) {
-                return Some(Ok(crate::ui::tab_popup::search(&win.strip, win.private)));
+                if let Some(query) = raw.get("query").and_then(Value::as_str) {
+                    let generation = raw
+                        .get("search_generation")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    if let Some(index) = win.tab_search_index(generation) {
+                        if query.len() <= 2048 && query.split_whitespace().count() <= 16 {
+                            let query = query.to_owned();
+                            if crate::ui::tab_popup::queue_search(move || {
+                                let result = index.upgrade().map(|index| index.ranked(&query));
+                                responder.send(Ok(result.unwrap_or(Value::Null)));
+                            }) {
+                                return None;
+                            }
+                        }
+                    }
+                    // Stale popup, long paste or saturated queue: the caller
+                    // can still use its immutable local snapshot.
+                    return Some(Ok(Value::Null));
+                }
+                return Some(Ok(win.tab_search_snapshot()));
             }
             let tabs: Vec<ListTab<'_>> = win.strip.tabs().iter().map(ListTab::from).collect();
             Some(Ok(json!({
