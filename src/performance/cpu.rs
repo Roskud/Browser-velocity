@@ -87,15 +87,24 @@ pub fn read_times() -> Option<CpuTimes> {
 #[cfg(any(not(windows), test))]
 fn parse_proc_stat(text: &str) -> Option<CpuTimes> {
     let line = text.lines().find(|line| line.starts_with("cpu "))?;
-    let fields: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .map(|field| field.parse().ok())
-        .collect::<Option<_>>()?;
     // user nice system idle iowait irq softirq steal (guest time is already
     // counted in user).
-    let total = fields.iter().take(8).sum();
-    let idle = fields.get(3)? + fields.get(4).copied().unwrap_or(0);
+    let mut total = 0u64;
+    let mut idle = 0u64;
+    let mut count = 0usize;
+    for field in line.split_whitespace().skip(1) {
+        let value = field.parse::<u64>().ok()?;
+        if count < 8 {
+            total = total.saturating_add(value);
+        }
+        if count == 3 || count == 4 {
+            idle = idle.saturating_add(value);
+        }
+        count += 1;
+    }
+    if count < 4 {
+        return None;
+    }
     Some(CpuTimes { total, idle })
 }
 
@@ -130,6 +139,8 @@ mod tests {
             })
         );
         assert_eq!(parse_proc_stat("intr 1"), None);
+        assert_eq!(parse_proc_stat("cpu  1 2 3"), None);
+        assert_eq!(parse_proc_stat("cpu  1 2 bad 4"), None);
     }
 
     #[test]

@@ -210,18 +210,21 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<Hysteria2Config, LinkEr
     let mut pin = None;
     let mut insecure = false;
     for (key, value) in url.query_pairs() {
-        match key.to_ascii_lowercase().as_str() {
-            "obfs" if !value.is_empty() && value != "none" => {
+        if key.eq_ignore_ascii_case("obfs") {
+            if !value.is_empty() && value != "none" {
                 return Err(LinkError::UnsupportedObfuscation(value.into_owned()));
             }
-            "mport" if !value.is_empty() => {
-                return Err(LinkError::UnsupportedOption("port hopping"))
+        } else if key.eq_ignore_ascii_case("mport") {
+            if !value.is_empty() {
+                return Err(LinkError::UnsupportedOption("port hopping"));
             }
-            "sni" => sni = value.trim().to_string(),
+        } else if key.eq_ignore_ascii_case("sni") {
+            sni = value.trim().to_string();
+        } else if key.eq_ignore_ascii_case("insecure") {
             // Any other value than these two means "verify": the safe reading.
-            "insecure" => insecure = matches!(value.as_ref(), "1" | "true"),
-            "pinsha256" if !value.trim().is_empty() => pin = Some(parse_fingerprint(&value)?),
-            _ => {}
+            insecure = matches!(value.as_ref(), "1" | "true");
+        } else if key.eq_ignore_ascii_case("pinsha256") && !value.trim().is_empty() {
+            pin = Some(parse_fingerprint(&value)?);
         }
     }
     let server_name = if sni.is_empty() {

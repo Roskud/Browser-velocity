@@ -217,14 +217,22 @@ pub fn is_descendant_of(pid: u32, ancestor: u32) -> bool {
 /// does not report roles itself). Linux keeps only the first 15 characters
 /// of a process's name ("WebKitWebProces"), so WebKit's are told by those.
 fn kind_from_name(name: &str) -> &'static str {
-    let lower = name.to_ascii_lowercase();
-    if lower.starts_with("webkitwebproces") {
+    let bytes = name.as_bytes();
+    let starts_with = |prefix: &[u8]| {
+        bytes
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if starts_with(b"webkitwebproces") {
         "renderer"
-    } else if lower.starts_with("webkitnetworkpr") {
+    } else if starts_with(b"webkitnetworkpr") {
         "network"
-    } else if lower.starts_with("webkitgpuproces") {
+    } else if starts_with(b"webkitgpuproces") {
         "gpu"
-    } else if lower.contains("msedgewebview2") {
+    } else if bytes
+        .windows(b"msedgewebview2".len())
+        .any(|w| w.eq_ignore_ascii_case(b"msedgewebview2"))
+    {
         "engine"
     } else {
         "other"
@@ -579,6 +587,9 @@ mod tests {
         assert_eq!(kind_from_name("WebKitNetworkPr"), "network");
         assert_eq!(kind_from_name("WebKitGPUProces"), "gpu");
         assert_eq!(kind_from_name("msedgewebview2.exe"), "engine");
+        assert_eq!(kind_from_name("MsEdgeWebView2.EXE"), "engine");
+        assert_eq!(kind_from_name("WEBKITWEBPROCESS"), "renderer");
+        assert_eq!(kind_from_name("процесс"), "other");
         assert_eq!(kind_from_name("notepad.exe"), "other");
     }
 }

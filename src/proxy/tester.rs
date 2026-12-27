@@ -39,7 +39,11 @@ fn clean_ip(text: &str) -> Option<String> {
     // Some services list forwarded addresses ("a, b"); the first is the
     // client as they saw it.
     let first = text.split(',').next()?.trim();
-    first.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+    let bare = first
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(first);
+    bare.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 /// Accepts a country only in a form a service would plausibly state: a
@@ -1180,5 +1184,15 @@ mod tests {
         let duplicate = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         assert_eq!(complete_body(duplicate, 1024), None);
         assert_eq!(body_at_eof(duplicate, 1024), None);
+    }
+
+    #[test]
+    fn clean_ip_handles_bracketed_ipv6_and_forwarded_lists() {
+        assert_eq!(clean_ip("[2001:DB8::1]").as_deref(), Some("2001:db8::1"));
+        assert_eq!(
+            clean_ip("203.0.113.5, 10.0.0.1").as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(clean_ip("[2001:db8::1"), None);
     }
 }

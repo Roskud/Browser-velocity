@@ -214,18 +214,19 @@ fn newest_in_version_dir(versions_dir: &Path) -> Option<Candidate> {
 }
 
 fn parse_version(text: &str) -> Option<[u32; 4]> {
-    let parts: Vec<&str> = text.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
+    if text.is_empty() {
         return None;
     }
     let mut out = [0u32; 4];
-    for (slot, part) in out.iter_mut().zip(parts.iter()) {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+    let mut count = 0usize;
+    for part in text.split('.') {
+        if count >= 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        *slot = part.parse::<u32>().ok()?;
+        out[count] = part.parse::<u32>().ok()?;
+        count += 1;
     }
-    Some(out)
+    (count > 0).then_some(out)
 }
 
 fn inspect_package(dir: &Path) -> Option<Candidate> {
@@ -253,10 +254,8 @@ fn inspect_package(dir: &Path) -> Option<Candidate> {
 
     let manifest_text = fs::read_to_string(&manifest_path).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest_text).ok()?;
-    if let Some(name) = manifest.get("name").and_then(serde_json::Value::as_str) {
-        if name != "WidevineCdm" {
-            return None;
-        }
+    if manifest.get("name").and_then(serde_json::Value::as_str) != Some("WidevineCdm") {
+        return None;
     }
     let version_text = manifest
         .get("version")
@@ -287,11 +286,18 @@ fn inspect_package(dir: &Path) -> Option<Candidate> {
 }
 
 fn valid_host_versions(text: &str) -> bool {
-    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
-    !parts.is_empty()
-        && parts
-            .iter()
-            .all(|part| part.parse::<u32>().is_ok_and(|v| v > 0))
+    let mut saw_any = false;
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || !part.parse::<u32>().is_ok_and(|v| v > 0)
+        {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
 }
 
 fn stage_candidate(candidate: &Candidate, target_root: &Path) -> std::io::Result<bool> {
@@ -341,10 +347,7 @@ fn copy_package_files(source_dir: &Path, dest_dir: &Path) -> std::io::Result<()>
         dest_platform.join(CDM_BINARY),
     )?;
 
-    let src_sig = src_platform.join(CDM_SIG);
-    if src_sig.is_file() {
-        fs::copy(src_sig, dest_platform.join(CDM_SIG))?;
-    }
+    fs::copy(src_platform.join(CDM_SIG), dest_platform.join(CDM_SIG))?;
 
     let src_license = source_dir.join("LICENSE");
     if src_license.is_file() {
@@ -390,9 +393,75 @@ mod tests {
         assert_eq!(parse_version("4.10.3112.1"), Some([4, 10, 3112, 1]));
         assert!(parse_version("4.10.3112.1").unwrap() > parse_version("4.10.900.0").unwrap());
         assert_eq!(parse_version("4.10"), Some([4, 10, 0, 0]));
-        for bad in ["", "4.10.3112.1.5", "../4.10.0.0", "4.10..1", "4.10.beta"] {
+        for bad in [
+            "",
+            ".4.10",
+            "4.10.",
+            "4.10.3112.1.5",
+            "../4.10.0.0",
+            "4.10..1",
+            "4.10.beta",
+            "4294967296.0.0.0",
+        ] {
             assert_eq!(parse_version(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn valid_host_versions_rejects_signs_zero_and_trailing_commas() {
+        assert!(valid_host_versions("10"));
+        assert!(valid_host_versions("10, 11, 12"));
+        for bad in ["", "0", "+10", "-1", "10,", "10,abc", "10,,11"] {
+            assert!(!valid_host_versions(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn inspect_package_requires_exact_name_and_bounded_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        write_fake_package(&pkg, "4.10.3112.1", true);
+        let manifest_path = pkg.join("manifest.json");
+        let original: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+
+        let mut missing_name = original.clone();
+        missing_name.as_object_mut().unwrap().remove("name");
+        fs::write(&manifest_path, missing_name.to_string()).unwrap();
+        assert!(inspect_package(&pkg).is_none());
+
+        let mut wrong_name = original.clone();
+        wrong_name["name"] = serde_json::json!("OtherCdm");
+        fs::write(&manifest_path, wrong_name.to_string()).unwrap();
+        assert!(inspect_package(&pkg).is_none());
+
+        let mut missing_iface = original;
+        missing_iface["x-cdm-interface-versions"] = serde_json::json!("   ");
+        fs::write(&manifest_path, missing_iface.to_string()).unwrap();
+        assert!(inspect_package(&pkg).is_none());
+
+        fs::write(&manifest_path, vec![b' '; MAX_MANIFEST_BYTES as usize + 1]).unwrap();
+        assert!(inspect_package(&pkg).is_none());
+    }
+
+    #[test]
+    fn stage_candidate_cleans_up_if_signature_disappears_mid_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        write_fake_package(&src, "4.10.3112.1", true);
+        let candidate = inspect_package(&src).unwrap();
+        fs::remove_file(
+            src.join("_platform_specific")
+                .join(PLATFORM_DIR)
+                .join(CDM_SIG),
+        )
+        .unwrap();
+        let target_root = temp.path().join("target");
+        assert!(stage_candidate(&candidate, &target_root).is_err());
+        assert!(!target_root.join("4.10.3112.1").exists());
+        assert!(!target_root
+            .join(format!(".staging-{}-4.10.3112.1", std::process::id()))
+            .exists());
     }
 
     #[test]

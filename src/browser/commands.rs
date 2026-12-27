@@ -273,6 +273,7 @@ mod tests {
 
     #[test]
     fn zoom_steps() {
+        assert!(ZOOM_STEPS.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(next_zoom(1.0, true), 1.1);
         assert_eq!(next_zoom(1.0, false), 0.9);
         assert_eq!(next_zoom(5.0, true), 5.0);

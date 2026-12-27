@@ -117,4 +117,16 @@ mod tests {
             assert_eq!(prompt(mask | (1 << 31)), None);
         }
     }
+
+    #[test]
+    fn single_permission_table_has_unique_flags_and_names() {
+        let mut flags = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for (flag, name) in SINGLE {
+            let raw = flag.get_raw() as u32;
+            assert_ne!(raw, 0, "{name} must have a non-zero bitmask");
+            assert!(flags.insert(raw), "duplicate flag bitmask for {name}");
+            assert!(names.insert(*name), "duplicate permission name {name}");
+        }
+    }
 }

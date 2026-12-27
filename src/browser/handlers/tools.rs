@@ -219,10 +219,10 @@ pub fn handle(
                 Err(err) => return Some(Err(err)),
             };
             let target = super::data::rates_base(core);
-            let from = money.currency.to_ascii_uppercase();
-            if !money.amount.is_finite() || from == target {
+            if !money.amount.is_finite() || money.currency.eq_ignore_ascii_case(&target) {
                 return Some(Err(CmdError::invalid("nothing to convert")));
             }
+            let from = money.currency.to_ascii_uppercase();
             let Some(address) = crate::widgets::rates_url(&from) else {
                 return Some(Err(CmdError::invalid("no such currency")));
             };
@@ -328,7 +328,27 @@ mod tests {
     fn convert_amount_rejects_overflow_to_infinity() {
         assert_eq!(convert_amount(10.0, 1.25), Some(12.5));
         assert_eq!(convert_amount(0.0, 90.0), Some(0.0));
+        assert_eq!(convert_amount(-10.0, 1.5), Some(-15.0));
         assert_eq!(convert_amount(1e308, 2.0), None);
         assert_eq!(convert_amount(f64::NAN, 1.0), None);
+        assert_eq!(convert_amount(10.0, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn clean_exact_limit_and_multibyte_within_char_limit() {
+        let exact_ascii = "a".repeat(MAX_TEXT_CHARS);
+        let ptr = exact_ascii.as_ptr();
+        let out = clean(Text { text: exact_ascii }).unwrap();
+        assert_eq!(out.as_ptr(), ptr, "already-clean input should be reused");
+        let cyr_ok = "я".repeat(MAX_TEXT_CHARS);
+        assert_eq!(
+            clean(Text {
+                text: cyr_ok.clone()
+            })
+            .unwrap()
+            .chars()
+            .count(),
+            MAX_TEXT_CHARS
+        );
     }
 }

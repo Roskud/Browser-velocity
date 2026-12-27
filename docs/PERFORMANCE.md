@@ -513,3 +513,16 @@ python scripts/perf-bench.py --binary target/release/velocity.exe --output dist/
   При сбое внутри цикла или soak частичные `samples` и `close_ms` сохраняются
   в отчёте (если при этом падает и завершение процесса, добавляется
   `teardown_error`, не скрывающий исходную причину).
+
+## Индексы SQLite Migration 22 (подготовка v0.5.1)
+
+Синтетические замеры на таблицах из `10 000` строк (Python `sqlite3 3.49.1`,
+без нагрузки диска и без CEF; не заменяют прогон на реальном Windows-профиле):
+
+| Запрос | До | После | План / примечание |
+| --- | ---: | ---: | --- |
+| `startup_favicons` (`10k × 2 КиБ`) | `14,13 мс` | `1,87 мс` | `7,6×`, `COVERING INDEX favicons_updated`, без `TEMP B-TREE` |
+| `bookmarks::count` (`10k`) | `0,57 мс` | `0,10 мс` | `5,7×`, `COVERING INDEX bookmarks_items_created` |
+| `bookmarks::search` частый (`10k`) | `3,93 мс` | `0,08 мс` | `49×`, без `TEMP B-TREE` (редкий `0`-match: `1,07 → 2,46 мс`) |
+| `downloads::recent()` (missing live IDs, `10k`) | `0,69 мс` | `0,00 мс` | `INTEGER PRIMARY KEY (rowid=?)` через `json_each CROSS JOIN` |
+| `notes::add()` очистка (`1 000×`) | `510,74 мс` | `222,93 мс` | `2,3×`, `IN (... OFFSET 1000)` по PK вместо `SCAN notes` |

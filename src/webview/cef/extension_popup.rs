@@ -295,4 +295,24 @@ mod tests {
         assert!(FOCUS_SCRIPT.contains("document.hasFocus()"));
         assert!(FOCUS_SCRIPT.contains("IFRAME"));
     }
+
+    #[test]
+    fn ipc_forwards_own_origin_payloads_and_rejects_opaque_origins() {
+        let own = format!("chrome-extension://{ID}/popup.html");
+        assert_eq!(
+            ipc_event(ID, &own, "velocity:extension-options"),
+            Some(ViewEvent::Ipc {
+                source_url: own.clone(),
+                body: "velocity:extension-options".into(),
+            })
+        );
+        for opaque in [
+            "about:blank",
+            "data:text/html,<script>",
+            &format!("blob:chrome-extension://{ID}/1234"),
+            "",
+        ] {
+            assert_eq!(ipc_event(ID, opaque, FOCUS_LOST), None, "{opaque:?}");
+        }
+    }
 }

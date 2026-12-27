@@ -259,11 +259,9 @@ pub(crate) fn append_saved_tabs(
             }
         }
         tab.pinned = saved.pinned;
-        tab.context = if saved.context.is_empty() {
-            DEFAULT_CONTEXT.to_string()
-        } else {
-            saved.context.clone()
-        };
+        if !saved.context.is_empty() && saved.context != DEFAULT_CONTEXT {
+            tab.context = saved.context.clone();
+        }
         tab.zoom = if (0.25..=5.0).contains(&saved.zoom) {
             saved.zoom
         } else {
@@ -1362,6 +1360,88 @@ mod tests {
             "https://example.org/{}",
             "a".repeat(8200)
         )));
+    }
+
+    #[test]
+    fn append_saved_tabs_preserves_default_context_and_clamps_zoom_boundaries() {
+        let mut strip = TabStrip::new();
+        let saved = SessionWindow {
+            tabs: vec![
+                SessionTab {
+                    url: "https://one.example/".into(),
+                    title: String::new(),
+                    pinned: false,
+                    context: String::new(),
+                    zoom: 0.24,
+                    last_active_ms: 1,
+                },
+                SessionTab {
+                    url: "https://two.example/".into(),
+                    title: "Two".into(),
+                    pinned: false,
+                    context: DEFAULT_CONTEXT.into(),
+                    zoom: 5.01,
+                    last_active_ms: 2,
+                },
+                SessionTab {
+                    url: "https://three.example/".into(),
+                    title: "Three".into(),
+                    pinned: false,
+                    context: "proxy:9".into(),
+                    zoom: 0.25,
+                    last_active_ms: 3,
+                },
+            ],
+            active: 2,
+            placement: None,
+        };
+        let selected = append_saved_tabs(
+            &mut strip,
+            &saved,
+            &std::collections::HashMap::new(),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(strip.tabs()[0].context, DEFAULT_CONTEXT);
+        assert_eq!(strip.tabs()[0].zoom, 1.0);
+        assert_eq!(strip.tabs()[1].context, DEFAULT_CONTEXT);
+        assert_eq!(strip.tabs()[1].zoom, 1.0);
+        assert_eq!(strip.get(selected).unwrap().context, "proxy:9");
+        assert_eq!(strip.get(selected).unwrap().zoom, 0.25);
+
+        // Placement exact boundaries.
+        let min_ok = WindowPlacement {
+            x: -32768,
+            y: -32768,
+            width: 320,
+            height: 240,
+            maximized: false,
+        };
+        let max_ok = WindowPlacement {
+            x: 32767,
+            y: 32767,
+            width: 16384,
+            height: 16384,
+            maximized: false,
+        };
+        assert!(min_ok.is_sane());
+        assert!(max_ok.is_sane());
+        assert!(!WindowPlacement {
+            width: 319,
+            ..min_ok
+        }
+        .is_sane());
+        assert!(!WindowPlacement {
+            height: 239,
+            ..min_ok
+        }
+        .is_sane());
+        assert!(!WindowPlacement {
+            x: -32769,
+            ..min_ok
+        }
+        .is_sane());
+        assert!(!WindowPlacement { y: 32768, ..max_ok }.is_sane());
     }
 }
 

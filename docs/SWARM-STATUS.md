@@ -11,8 +11,9 @@ Single source of truth for the active engineering state on **`main`**.
   - `Windows - release build, CEF self-test, installer` (`161244271982`):
     **PASS** (`31m27s`)
   - `Publish the release` (`161256488957`): **PASS** (`0m40s`)
-- **Active branch head**: `2ca719d`; **`[wave-v051-1]`** in progress targeting
-  **`v0.5.1` / `v0.6.0`**.
+- **Active branch head**: `2ca719d`; **`[wave-v051-1..2]`** verified GREEN
+  (`#223`, `#231`) and **`[wave-v051-3]`** (final wave before `v0.5.1`) in
+  progress. *`v0.5.1` is not released yet; binaries remain unsigned.*
 - **Previous official releases**:
   - `v0.4.9`: run `52019035161` (`72405d3`), published `2026-12-26T23:53:02Z` (`5` assets, 5/5 GREEN).
   - `v0.4.8`: run `51248545658` (`01bbfdc`), published `2026-12-23T05:20:19Z` (`5` assets, 5/5 GREEN).
@@ -87,7 +88,8 @@ Single source of truth for the active engineering state on **`main`**.
 | Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
 | Official `v0.4.9` Windows CEF 158 CI (run `52019035161`) | **PASS (5/5 GREEN)** | Published `2026-12-26T23:53:02Z` (`72405d3`, `5` assets) |
 | Official `v0.5.0` Windows CEF 158 CI (run `52136510978`) | **PASS (5/5 GREEN)** | Published `2026-12-27T18:04:10Z` (`2ca719d`, `5` assets: setup.exe 138.9 MB, portable ZIP 183.4 MB, `SHA256SUMS.txt`, `update-manifest.json`, `LICENSES-THIRD-PARTY.txt`; **unsigned**) |
-| `[wave-v051-1]` batch (`main` @ `2ca719d`) | **In progress** | Auth-header redaction (`Basic`/`Token`/`Digest`), conflicting `SHA256SUMS.txt` fail-closed, `delta::plan()` `symlink_metadata`, `perf-bench.py` partial-diagnostic teardown safety, plus peer waves |
+| `[wave-v051-1..2]` batches (`main` @ `2ca719d`) | **PASS (local + verifier)** | `#223` & `#231`: Migration 22 SQL, chunked `proxy`/`bookmarks`, streaming 5k passwords, zero-alloc proxy/ext/nav, `Basic`/`Token`/`Digest` redaction, `SHA256SUMS.txt` conflict rejection, `drain_evals()`, `ChromeHeight` NaN fix, `firefox.rs` tests; 0 non-CEF errors, 0 new warnings |
+| `[wave-v051-3]` batch (`main` @ `2ca719d`) | **In progress** | Final polish + `CHANGELOG.md` `## 0.5.1` draft (unsigned; not yet released or run on full Windows CEF CI) |
 
 ## Open Risks & Limitations
 
@@ -115,9 +117,9 @@ Single source of truth for the active engineering state on **`main`**.
 
 ## Next Concrete Tasks
 
-1. Integrate and verify `[wave-v051-1]` across full Windows CEF 158, Linux,
-   and Chromium UI CI on `main` (unsigned — `RELEASE_SIGNING_PUBLIC_KEY` remains
-   `None`).
+1. Integrate and verify `[wave-v051-1..3]` across full Windows CEF 158, Linux,
+   and Chromium UI CI on `main` before tagging **`v0.5.1`** (unsigned —
+   `RELEASE_SIGNING_PUBLIC_KEY` remains `None`).
 2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
    10 cycles, 30–60m soak) on a dedicated Windows desktop and analyze retained
    private bytes / handles / `close_ms` p95 & p99.

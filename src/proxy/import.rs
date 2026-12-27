@@ -357,12 +357,14 @@ pub fn export_list(entries: &[ExportEntry<'_>], format: ExportFormat) -> String 
                     // user/password separator or the one before the host -
                     // `parse_line`'s matching `UserPassAtHostPort | Url` arm
                     // decodes it back.
-                    out.push_str(&utf8_percent_encode(e.username, NON_ALPHANUMERIC).to_string());
+                    for chunk in utf8_percent_encode(e.username, NON_ALPHANUMERIC) {
+                        out.push_str(chunk);
+                    }
                     if let Some(password) = e.password {
                         out.push(':');
-                        out.push_str(
-                            &utf8_percent_encode(password.expose(), NON_ALPHANUMERIC).to_string(),
-                        );
+                        for chunk in utf8_percent_encode(password.expose(), NON_ALPHANUMERIC) {
+                            out.push_str(chunk);
+                        }
                     }
                     out.push('@');
                 }
@@ -818,5 +820,21 @@ mod tests {
         assert_eq!(report.accepted[0].host, "10.0.0.2");
         assert_eq!(report.rejected.len(), 1);
         assert_eq!(report.rejected[0].code, "bad_port");
+    }
+
+    #[test]
+    fn parse_json_deduplicates_and_truncates_at_max_lines() {
+        let mut items = Vec::with_capacity(MAX_LINES + 5);
+        items.push(serde_json::json!({"host":"dup.example","port":8080}));
+        items.push(serde_json::json!({"host":"dup.example","port":8080}));
+        for i in 0..(MAX_LINES + 3) {
+            items.push(serde_json::json!({"host":format!("h{i}.example"),"port":8080}));
+        }
+        let doc = serde_json::json!({"format":"velocity-proxies","proxies":items}).to_string();
+        let report = parse_json(&format!("\u{feff}{doc}"), "EU").unwrap();
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.accepted.len(), MAX_LINES - 1);
+        assert_eq!(report.truncated, 5);
+        assert_eq!(report.accepted[0].group, "EU");
     }
 }

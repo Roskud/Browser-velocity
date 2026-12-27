@@ -434,9 +434,9 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
     // Fields after the parenthesized command name; utime and stime are the
     // 12th and 13th of those.
     let after = stat.rsplit_once(')')?.1;
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
+    let mut fields = after.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
     // Page size and clock tick rate are 4096 and 100 on the platforms this
     // development path targets.
     Some(ProcessUsage {

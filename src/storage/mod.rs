@@ -1069,4 +1069,107 @@ mod tests {
         assert!(snap.max_micros >= 50_000);
         assert!(snap.busy_micros >= 50_120);
     }
+
+    #[test]
+    fn open_connection_sets_required_pragmas_and_does_not_retry_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pragmas.db");
+        let conn = open_connection(&path, &PROFILE_SCHEMA).unwrap();
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        let sd: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        let jm: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        assert_eq!(sd, 1);
+        assert_eq!(jm.to_ascii_lowercase(), "wal");
+        drop(conn);
+
+        let corrupt = dir.path().join("bad.db");
+        std::fs::write(&corrupt, b"corrupt-header-bytes").unwrap();
+        let started = Instant::now();
+        let err = open_connection(&corrupt, &PROFILE_SCHEMA).unwrap_err();
+        assert!(is_corruption_error(&err));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn quarantine_fails_cleanly_on_first_rename_and_tolerates_rollback_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        std::fs::write(&path, b"main").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+
+        let mut forward = 0usize;
+        let err = quarantine_with_rename(&path, |src, dst| {
+            if dst.to_string_lossy().contains(".corrupt-") {
+                forward += 1;
+                if forward == 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked first sidecar",
+                    ));
+                }
+            }
+            std::fs::rename(src, dst)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(path.is_file() && wal.is_file());
+
+        // Partial move succeeds, next move fails, and rollback also fails: must return original err without panic.
+        let mut forward2 = 0usize;
+        let err2 = quarantine_with_rename(&path, |src, dst| {
+            if dst.to_string_lossy().contains(".corrupt-") {
+                forward2 += 1;
+                if forward2 == 2 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked main db",
+                    ));
+                }
+                return std::fs::rename(src, dst);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rollback failed",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn db_spawn_execute_and_flush_after_close_do_not_panic() {
+        let db = Db::open_in_memory(&PROFILE_SCHEMA).unwrap();
+        assert!(db.close(Duration::from_secs(5)));
+        let done_called = Arc::new(AtomicBool::new(false));
+        let flag = done_called.clone();
+        db.spawn(
+            |_| Ok(()),
+            move |_| {
+                flag.store(true, Ordering::Relaxed);
+            },
+        );
+        db.execute("after close", |_| Ok(()));
+        db.flush();
+        assert!(!done_called.load(Ordering::Relaxed));
+        assert!(db.close(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn db_stats_handles_extreme_duration_without_overflow() {
+        let stats = DbStats::default();
+        stats.record(Duration::MAX);
+        let snap = stats.snapshot();
+        assert_eq!(snap.jobs, 1);
+        assert_eq!(snap.slow_jobs, 1);
+        assert_eq!(snap.max_micros, u64::MAX);
+        assert_eq!(snap.busy_micros, u64::MAX);
+    }
 }

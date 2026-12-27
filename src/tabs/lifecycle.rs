@@ -1424,4 +1424,61 @@ mod tests {
             LifecycleAction::Keep
         );
     }
+
+    #[test]
+    fn extreme_timestamps_never_overflow_lifecycle_decisions() {
+        let max_policy = LifecyclePolicy {
+            sleep_minutes: u32::MAX,
+            discard_minutes: u32::MAX,
+            can_suspend: true,
+        };
+        let mut tab = live_tab();
+        tab.last_active_ms = i64::MIN;
+        assert_eq!(
+            decide(max_policy, &tab, idle(), i64::MAX),
+            LifecycleAction::Sleep
+        );
+        tab.last_active_ms = i64::MAX;
+        assert_eq!(
+            under_pressure(POLICY, &tab, idle(), i64::MIN),
+            LifecycleAction::Keep
+        );
+        tab.last_audible_ms = i64::MAX;
+        tab.last_active_ms = 0;
+        assert_eq!(
+            decide(POLICY, &tab, idle(), 60 * MIN),
+            LifecycleAction::Sleep
+        );
+    }
+
+    #[test]
+    fn pressure_batch_preserves_tie_order_at_exact_cutoff_with_i64_extremes() {
+        let mut batch = PressureBatch::new();
+        for id in 0..16usize {
+            let stamp = match id {
+                0 => i64::MIN,
+                1..=10 => 0,
+                _ => i64::MAX,
+            };
+            batch.push(stamp, id);
+        }
+        assert_eq!(
+            batch.actions().collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+    }
+
+    #[test]
+    fn finish_sleep_and_input_check_ignore_wrong_state_and_extreme_clock_skew() {
+        let mut tab = live_tab();
+        tab.state = TabState::Live;
+        tab.sleep_pending = true;
+        tab.sleep_asked_ms = 100;
+        assert!(!finish_sleep(&mut tab, 100, true));
+        assert!(tab.sleep_pending);
+
+        tab.input_check = InputCheck::Pending { since_ms: i64::MIN };
+        assert!(!finish_input_check(&mut tab, i64::MIN, i64::MAX, false));
+        assert_eq!(tab.input_check, InputCheck::Unsaved);
+    }
 }

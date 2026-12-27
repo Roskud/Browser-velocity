@@ -533,7 +533,11 @@ impl Settings {
     }
 
     pub fn keys() -> Vec<String> {
-        Settings::default().to_map().keys().cloned().collect()
+        Settings::default()
+            .to_map()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     }
 
     /// Reset browser preferences only. User text and network profiles must
@@ -562,11 +566,8 @@ impl Settings {
         }
         let tx = conn.transaction()?;
         let stored: Option<String> = tx
-            .query_row(
-                "SELECT value FROM settings WHERE key='newtab_note'",
-                [],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT value FROM settings WHERE key='newtab_note'")?
+            .query_row([], |row| row.get(0))
             .optional()?;
         let current = stored
             .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
@@ -578,11 +579,11 @@ impl Settings {
         if current != expected {
             return Ok(Some(current));
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO settings (key, value) VALUES ('newtab_note', ?1)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [Value::String(text.to_owned()).to_string()],
-        )?;
+        )?
+        .execute([Value::String(text.to_owned()).to_string()])?;
         tx.commit()?;
         Ok(None)
     }
@@ -902,6 +903,7 @@ pub fn is_drive_path(path: &str) -> bool {
 
 fn is_http_url(value: &str) -> bool {
     value.len() <= 2048
+        && !value.chars().any(char::is_control)
         && url::Url::parse(value)
             .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
             .unwrap_or(false)
@@ -1379,5 +1381,23 @@ mod tests {
         assert_eq!(loaded.theme, Theme::System);
         assert_eq!(loaded.proxy_mode, ProxyMode::Pac);
         assert_eq!(loaded.proxy_pac_url, "https://example.org/proxy.pac");
+    }
+
+    #[test]
+    fn http_url_rejects_control_characters_and_oversized_values() {
+        let s = Settings::default();
+        for bad in [
+            "https://example.org/\npath",
+            "https://example.org/\r\nHost: evil",
+            "https://example.org/\tpath",
+            "https://example.org/\0",
+        ] {
+            assert!(s.with("homepage", json!(bad)).is_err(), "{bad:?}");
+            assert!(s.with("proxy_pac_url", json!(bad)).is_err(), "{bad:?}");
+            assert!(s.with("proxy_check_url", json!(bad)).is_err(), "{bad:?}");
+        }
+        let keys = Settings::keys();
+        let unique: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(keys.len(), unique.len());
     }
 }

@@ -25,6 +25,38 @@ impl<'a> Word<'a> {
             return Some(usize::from(at != 0));
         }
         let word = self.abbreviation.as_ref()?;
+        if field.is_ascii() && self.text.is_ascii() {
+            let haystack = field.as_bytes();
+            let needle = self.text.as_bytes();
+            let mut best = None;
+            let mut i = 0;
+            while i < haystack.len() {
+                if haystack[i] != needle[0] {
+                    i += 1;
+                    continue;
+                }
+                let mut pos = i + 1;
+                let mut gaps = Some(0usize);
+                for &ch in &needle[1..] {
+                    let window_end = (pos + 4).min(haystack.len());
+                    match haystack[pos..window_end].iter().position(|&b| b == ch) {
+                        Some(gap) => {
+                            gaps = gaps.map(|sum| sum + gap);
+                            pos += gap + 1;
+                        }
+                        None => {
+                            gaps = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(total) = gaps {
+                    best = Some(best.map_or(2 + total, |old: usize| old.min(2 + total)));
+                }
+                i += 1;
+            }
+            return best;
+        }
         let mut best = None;
         let mut units = field.encode_utf16();
         while let Some(unit) = units.next() {
@@ -146,7 +178,7 @@ pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit
     if words.iter().any(|word| word.abbreviation.is_some()) {
         visits.extend(query_visits(conn, "", None, 100)?);
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(visits.len());
     let mut ranked: Vec<_> = visits
         .into_iter()
         .filter(|v| seen.insert(v.url_id))
@@ -184,13 +216,16 @@ fn addresses(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
 }
 
 fn search_filter(text: &str, limit: u32) -> (String, Vec<rusqlite::types::Value>) {
+    use std::fmt::Write as _;
+
     let mut filter = String::new();
     let mut args = vec![i64::from(limit.min(1000)).into()];
     for pattern in super::visit_search_patterns(text) {
-        filter.push_str(&format!(
+        let _ = write!(
+            filter,
             " AND search_text LIKE ?{} ESCAPE '\\'",
             args.len() + 1
-        ));
+        );
         args.push(pattern.into());
     }
     (filter, args)
@@ -353,6 +388,76 @@ mod tests {
         assert_eq!(
             urls,
             vec!["https://example.org/bm1", "https://example.org/h1"]
+        );
+    }
+
+    #[test]
+    fn word_cost_ascii_fast_path_matches_utf16_path() {
+        for (needle, haystack, expected) in [
+            ("gthb", "github", Some(4)),
+            ("abc", "a---b---c", Some(8)),
+            ("abc", "a----bc", None),
+            ("abc", "a--b-c a-bc", Some(3)),
+            ("abc", "xxabc", Some(1)),
+            ("abc", "abc", Some(0)),
+            ("abc", "def", None),
+        ] {
+            assert_eq!(
+                Word::new(needle).cost(haystack),
+                expected,
+                "{needle:?} in {haystack:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_matches_all_scope_empty_query_skips_and_literal_beats_abbreviation() {
+        let conn = crate::storage::open_memory_connection(&crate::storage::PROFILE_SCHEMA).unwrap();
+        crate::history::record_visit(
+            &conn,
+            "https://github.com/rust",
+            "gthb notes",
+            100,
+            crate::history::Transition::Link,
+        )
+        .unwrap();
+        crate::history::record_visit(
+            &conn,
+            "https://example.org/repo",
+            "GitHub Repo",
+            200,
+            crate::history::Transition::Link,
+        )
+        .unwrap();
+        crate::bookmarks::add(
+            &conn,
+            crate::bookmarks::BAR_ID,
+            "Bookmark GH",
+            Some("https://github.com/rust"),
+            None,
+        )
+        .unwrap();
+        assert!(saved_matches(&conn, "   ", Scope::All).unwrap().is_empty());
+        assert_eq!(saved_matches(&conn, "", Scope::Bookmarks).unwrap().len(), 1);
+        assert_eq!(saved_matches(&conn, "", Scope::History).unwrap().len(), 2);
+
+        let hits = tab_search(&conn, "gthb", 30).unwrap();
+        assert_eq!(hits.len(), 2);
+        // Literal title match ("gthb notes") ranks ahead of abbreviation ("GitHub Repo").
+        assert_eq!(hits[0].url, "https://github.com/rust");
+        assert_eq!(hits[1].url, "https://example.org/repo");
+
+        // Combined visible_matches prefers the bookmark over the duplicate history entry.
+        let combined = saved_matches(&conn, "github", Scope::All).unwrap();
+        let visible = visible_matches(combined, Scope::All, std::iter::empty());
+        assert_eq!(visible[0].url, "https://github.com/rust");
+        assert!(visible[0].bookmark);
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|m| m.url == "https://github.com/rust")
+                .count(),
+            1
         );
     }
 }

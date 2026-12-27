@@ -170,3 +170,10 @@ Rust projects counts and at most 32 positions per selection list for default and
 ### Verification
 
 Windows x64, CEF 158.0.7, based on `b78b1c3`. Formatting and Clippy with warnings denied passed. The library suite passed 1,828 tests, and both ignored history timing tests passed separately. The IPC audit checked 173 commands with zero suspicious calls. Release packaging passed 27 tests and performance tooling passed 24. Playwright passed 909 tests with four workers and the mock host. End-to-end CEF latency, CPU and RSS were not measured in this run.
+
+## 8. Post-v0.5.0 hardening & scaling (`[wave-v051-1..2]`, preparing `v0.5.1`)
+
+- **Database & large profiles**: Migration 22 indexes (`favicons_updated`, partial `bookmarks_items_created`, rebuilt `history_visits_time`), `downloads::recent()` `json_each CROSS JOIN` PK seek, `notes::add()` `IN ... OFFSET 1000` retention prune (`2.3×` on Python `sqlite3 3.49.1`), streaming 5,000-row `passwords::store::search()`, slice-based `csv.rs`, zero-alloc `import.rs`, and incremental `bookmarks::move_to()`.
+- **Chunked UI lists & thin JS**: `proxy.js` (`120`-row chunks, full-list `syncProxySelectAll()`) and `bookmarks.js` (`200`-row chunks) via `DocumentFragment` + `IntersectionObserver`, same-day `history.js` fragment append, plus `settings.js`/`extensions.js`/`newtab.js` allocation removals.
+- **Zero-alloc Rust core**: `proxy/{router,gateway,front,rules,subformat,download}.rs`, `proxy/service/{manager,countries}.rs` (`track_checks()` leak fix, `O(Pools + M)` country recalculation, savepoint atomicity), `extensions/{package,windows}.rs`, `privacy/plan.rs`, `handlers/{data,tabs}.rs`, and `ui/suggestions.rs`.
+- **Verification**: Waves 1–2 passed local `verifier` checks (`#223`, `#231`: `cargo fmt`, `git diff --check`, `check-ipc-args.py` `173/0`, `test-release-packaging.py` `27 OK`, `test-perf-bench.py` `24 OK`, `cargo check --offline --lib --no-default-features --tests` at baseline with 0 non-CEF errors and 0 new warnings). Full Windows CEF 158 CI and Playwright verification are still pending before tagging **`v0.5.1`**; binaries remain **unsigned** (`RELEASE_SIGNING_PUBLIC_KEY = None`).

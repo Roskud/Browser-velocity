@@ -474,4 +474,32 @@ mod tests {
         assert!(ancestors(&db, a).unwrap().is_empty());
         assert_eq!(page(&db, a).unwrap().path[0].id, BAR_ID);
     }
+
+    #[test]
+    fn destinations_handles_corrupt_cycle_and_missing_exclude_cleanly() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let a = add(&db, BAR_ID, "A", None, None).unwrap();
+        let b = add(&db, a, "B", None, None).unwrap();
+        let c = add(&db, OTHER_ID, "C", None, None).unwrap();
+        // Inject a corrupt cycle A <-> B detached from BAR_ID.
+        db.execute("UPDATE bookmarks SET parent_id = ?2 WHERE id = ?1", [a, b])
+            .unwrap();
+        let ids: Vec<i64> = destinations(&db, Some(99_999))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids, vec![BAR_ID, OTHER_ID, c]);
+    }
+
+    #[test]
+    fn page_on_deleted_folder_or_leaf_falls_back_to_bookmarks_bar() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let leaf = add(&db, BAR_ID, "Leaf", Some("https://leaf.example/"), None).unwrap();
+        assert_eq!(page(&db, leaf).unwrap().path[0].id, BAR_ID);
+        assert_eq!(page(&db, 99_999).unwrap().path[0].id, BAR_ID);
+        let empty = SearchPage::load(&db, "does-not-exist").unwrap();
+        assert!(empty.items.is_empty());
+        assert!(empty.icons.is_empty());
+    }
 }

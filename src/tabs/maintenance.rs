@@ -135,4 +135,22 @@ mod tests {
         assert_eq!(second_turns, 200usize.div_ceil(PER_TURN));
         assert_eq!(work.deadline(), None);
     }
+
+    #[test]
+    fn early_take_due_and_empty_schedule_preserve_invariants() {
+        let mut work = Maintenance::<usize>::new();
+        let start = Instant::now();
+        work.schedule(start, std::iter::empty());
+        assert_eq!(work.deadline(), None);
+
+        work.schedule(start, 0..12);
+        assert_eq!(work.take_due(start).count(), 8);
+        let next_due = work.deadline().unwrap();
+        assert_eq!(next_due, start + GAP);
+        // Before the deadline, nothing is drained and the deadline stays put.
+        assert_eq!(work.take_due(start + Duration::from_millis(10)).count(), 0);
+        assert_eq!(work.deadline(), Some(next_due));
+        assert!(work.take_due(next_due).eq(8..12));
+        assert_eq!(work.deadline(), None);
+    }
 }

@@ -562,9 +562,10 @@ fn infobar_action(
             }
             // Not now: not offered again for this site in this window.
             _ => {
-                let site = win.strip.get(tab).map(|tab| {
+                let site = win.strip.get(tab).and_then(|tab| {
                     let host = crate::navigation::host_of(&tab.url);
-                    crate::proxy::rules::site_key(&host).to_string()
+                    let key = crate::proxy::rules::site_key(&host);
+                    (!key.is_empty()).then(|| key.to_string())
                 });
                 if let Some(site) = site {
                     win.translate_declined.insert(site);
@@ -586,21 +587,12 @@ fn infobar_action(
         ("restart-required", "restart")
         | ("runtime-updated", "restart")
         | ("engine-unstable", "restart") => core.queue(AppAction::Restart),
-        ("update-available", "update") => win.open_display_or_focus(
-            core,
-            &format!(
-                "{}/{}",
-                crate::navigation::InternalPage::Settings.display_url(),
-                crate::navigation::internal::ABOUT_SECTION
-            ),
-        ),
-        ("gpu-unstable", "settings") => win.open_display_or_focus(
-            core,
-            &format!(
-                "{}/advanced",
-                crate::navigation::InternalPage::Settings.display_url()
-            ),
-        ),
+        ("update-available", "update") => {
+            win.open_display_or_focus(core, "velocity://settings/about")
+        }
+        ("gpu-unstable", "settings") => {
+            win.open_display_or_focus(core, "velocity://settings/advanced")
+        }
         ("proxy-down", "open_proxy") => {
             win.open_internal(core, crate::navigation::InternalPage::Proxy)
         }
@@ -676,5 +668,11 @@ mod tests {
         for kind in POPUP_KINDS {
             assert!(seen.insert(*kind), "duplicate popup kind: {kind}");
         }
+        for core_kind in ["omnibox", "main_menu", "tab_menu", "proxy", "downloads"] {
+            assert!(seen.contains(core_kind), "missing popup kind: {core_kind}");
+        }
+        assert_eq!(truncate_chars("абв", 3), "абв");
+        assert_eq!(truncate_chars("абв", 0), "");
+        assert!(is_valid_chrome_height(1e6));
     }
 }

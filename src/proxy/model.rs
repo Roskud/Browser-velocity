@@ -48,13 +48,22 @@ impl ProxyKind {
 
     /// Parses a scheme name as users write it.
     pub fn parse(value: &str) -> Option<ProxyKind> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "http" => Some(ProxyKind::Http),
-            "https" => Some(ProxyKind::Https),
-            "socks5" | "socks5h" | "socks" => Some(ProxyKind::Socks5),
-            "vless" => Some(ProxyKind::Vless),
-            "hysteria2" | "hy2" => Some(ProxyKind::Hysteria2),
-            _ => None,
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("http") {
+            Some(ProxyKind::Http)
+        } else if value.eq_ignore_ascii_case("https") {
+            Some(ProxyKind::Https)
+        } else if value.eq_ignore_ascii_case("socks5")
+            || value.eq_ignore_ascii_case("socks5h")
+            || value.eq_ignore_ascii_case("socks")
+        {
+            Some(ProxyKind::Socks5)
+        } else if value.eq_ignore_ascii_case("vless") {
+            Some(ProxyKind::Vless)
+        } else if value.eq_ignore_ascii_case("hysteria2") || value.eq_ignore_ascii_case("hy2") {
+            Some(ProxyKind::Hysteria2)
+        } else {
+            None
         }
     }
 
@@ -857,5 +866,17 @@ mod tests {
             "::ffff:192.0.2.1"
         );
         assert!(normalize_host("proxy.example.com.").is_err());
+    }
+
+    #[test]
+    fn format_endpoint_and_kind_parse_handle_ipv6_and_aliases() {
+        assert_eq!(format_endpoint("::1", 443), "[::1]:443");
+        assert_eq!(format_endpoint("[::1]", 443), "[::1]:443");
+        assert_eq!(format_endpoint("2001:db8::1", 8443), "[2001:db8::1]:8443");
+        assert_eq!(format_endpoint("example.com", 80), "example.com:80");
+        assert_eq!(ProxyKind::parse("  HY2  "), Some(ProxyKind::Hysteria2));
+        assert_eq!(ProxyKind::parse("Socks"), Some(ProxyKind::Socks5));
+        assert_eq!(ProxyKind::parse("VLESS"), Some(ProxyKind::Vless));
+        assert_eq!(ProxyKind::parse("shadowsocks"), None);
     }
 }

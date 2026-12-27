@@ -244,12 +244,15 @@ fn parse_userinfo(info: &str) -> SubscriptionMeta {
         }) else {
             continue;
         };
-        match k.trim().to_ascii_lowercase().as_str() {
-            "upload" => meta.upload = Some(num),
-            "download" => meta.download = Some(num),
-            "total" => meta.total = Some(num),
-            "expire" => meta.expire = Some(num),
-            _ => {}
+        let key = k.trim();
+        if key.eq_ignore_ascii_case("upload") {
+            meta.upload = Some(num);
+        } else if key.eq_ignore_ascii_case("download") {
+            meta.download = Some(num);
+        } else if key.eq_ignore_ascii_case("total") {
+            meta.total = Some(num);
+        } else if key.eq_ignore_ascii_case("expire") {
+            meta.expire = Some(num);
         }
     }
     meta
@@ -595,10 +598,11 @@ async fn presented(
 /// nor a false-like word (`false`, `0`, `no`, `off`), in any letter case.
 fn flag_set(head: &str, name: &str) -> bool {
     tester::header_values(head, name).into_iter().any(|value| {
-        !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "" | "false" | "0" | "no" | "off"
-        )
+        !value.is_empty()
+            && !value.eq_ignore_ascii_case("false")
+            && value != "0"
+            && !value.eq_ignore_ascii_case("no")
+            && !value.eq_ignore_ascii_case("off")
     })
 }
 
