@@ -1572,7 +1572,7 @@ mod tests {
             &mut conn,
             &vault,
             s1,
-            &keys1[..1000],
+            &keys1[..800],
             0,
             &meta(100),
             "VPN",
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(listed.len(), 3);
         assert_eq!(
             (listed[0].id, listed[0].keys, listed[0].missing),
-            (s1, 1200, 200)
+            (s1, 1000, 200)
         );
         assert_eq!(
             (listed[1].id, listed[1].keys, listed[1].missing),

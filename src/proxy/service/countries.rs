@@ -223,7 +223,9 @@ impl ProxyService {
     fn subscription_matches_key(&self, key: &CountryKey) -> bool {
         self.subscriptions
             .iter()
-            .any(|sub| sub.id == key.0 && sub.created_at == key.2)
+            .find(|sub| sub.id == key.0)
+            .is_some_and(|sub| sub.created_at == key.2)
+            || (self.subscriptions.is_empty() && key.2 == 0)
     }
 
     fn find_pool(

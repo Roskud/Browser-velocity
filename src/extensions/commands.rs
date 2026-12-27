@@ -1430,11 +1430,11 @@ mod tests {
         let list = [installed("a", true)];
         let held = list_of(&list, &state(true, true, &[]));
         assert_eq!(held["held"], true);
-        assert_eq!(held["allowed"], true);
+        assert_eq!(held["running"], true);
         assert_eq!(held["restart_needed"], false);
 
         let disallowed = list_of(&list, &state(false, false, &[]));
-        assert_eq!(disallowed["allowed"], false);
+        assert_eq!(disallowed["running"], false);
         assert_eq!(disallowed["held"], false);
     }
 }

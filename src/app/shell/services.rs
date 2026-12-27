@@ -451,14 +451,14 @@ mod tests {
         for (host, key, value) in [
             ("v0.example", crate::browser::volume::SITE_VOLUME_KEY, "0"),
             (
-                "v400.example",
+                "v300.example",
                 crate::browser::volume::SITE_VOLUME_KEY,
-                "400",
+                "300",
             ),
             (
-                "v401.example",
+                "v301.example",
                 crate::browser::volume::SITE_VOLUME_KEY,
-                "401",
+                "301",
             ),
             ("zmin.example", crate::browser::SITE_ZOOM_KEY, "0.25"),
             ("zmax.example", crate::browser::SITE_ZOOM_KEY, "5.0"),
@@ -474,8 +474,8 @@ mod tests {
         let loaded = load_startup_services(&conn);
         let (zoom, volume) = loaded.site_prefs.unwrap();
         assert_eq!(volume.get("v0.example"), Some(&0));
-        assert_eq!(volume.get("v400.example"), Some(&400));
-        assert!(!volume.contains_key("v401.example"));
+        assert_eq!(volume.get("v300.example"), Some(&300));
+        assert!(!volume.contains_key("v301.example"));
         assert_eq!(zoom.get("zmin.example"), Some(&0.25));
         assert_eq!(zoom.get("zmax.example"), Some(&5.0));
         assert!(!zoom.contains_key("zover.example"));

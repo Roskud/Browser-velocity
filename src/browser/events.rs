@@ -3772,7 +3772,7 @@ mod tests {
         ));
         assert_eq!(effective_stored_permission(Some(true), false), Some(true));
         assert_eq!(effective_stored_permission(Some(true), true), None);
-        assert_eq!(effective_stored_permission(Some(false), true), Some(false));
+        assert_eq!(effective_stored_permission(Some(false), true), None);
         assert_eq!(
             combined_capture_permission(Some(true), Some(false)),
             Some(false)

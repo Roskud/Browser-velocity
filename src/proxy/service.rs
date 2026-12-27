@@ -4589,6 +4589,7 @@ mod tests {
     fn two_thousand_profile_auto_country_and_pool_failover_stay_consistent() {
         let mut fx = fixture();
         fx.add_proxy(ProxyKind::Http, 8080, None);
+        fx.reload();
         let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
         fx.service.subscriptions = vec![super::super::subscriptions::Subscription {
             id: 1,
@@ -4625,6 +4626,13 @@ mod tests {
             })
             .collect();
         fx.service.replace_profiles(profiles);
+        if let Some(base_up) = fx.service.upstream(template.id) {
+            let mut up = (*base_up).clone();
+            up.id = 355;
+            if let Ok(mut map) = fx.service.shared.upstreams.write() {
+                map.insert(355, Arc::new(up));
+            }
+        }
         fx.service.subscription_pools = (0..20)
             .map(|i| crate::proxy::subscriptions::SavedPool {
                 subscription: 1,
@@ -4681,6 +4689,7 @@ mod tests {
     fn set_data_prunes_stale_checking_ids_and_apply_settings_filters_enabled() {
         let mut fx = fixture();
         fx.add_proxy(ProxyKind::Http, 8080, None);
+        fx.reload();
         let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
         let mut profiles = Vec::with_capacity(2000);
         let mut upstreams = HashMap::with_capacity(2000);

@@ -659,8 +659,10 @@ pub fn create_pre_migration_backup(
     if backup.symlink_metadata().is_ok() {
         return Ok(backup);
     }
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = backup.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}-{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
     let _ = std::fs::remove_file(&tmp);
     let escaped = tmp.to_string_lossy().replace('\'', "''");
@@ -670,6 +672,9 @@ pub fn create_pre_migration_backup(
     }
     if let Err(err) = std::fs::rename(&tmp, &backup) {
         let _ = std::fs::remove_file(&tmp);
+        if backup.symlink_metadata().is_ok() {
+            return Ok(backup);
+        }
         return Err(err.into());
     }
     Ok(backup)

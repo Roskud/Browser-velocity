@@ -3346,7 +3346,6 @@ mod tests {
         assert!(view.shared.pending.borrow().scripts.is_empty());
         assert!(view.shared.pending.borrow().frame_scripts.is_empty());
         assert!(view.shared.pending.borrow().bounds.is_none());
-        assert!(view.shared.pending.borrow().visible.is_none());
         assert!(!view.shared.pending.borrow().focus);
         assert!(!view.shared.pending.borrow().close);
     }

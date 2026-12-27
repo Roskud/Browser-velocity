@@ -2882,9 +2882,9 @@ mod tests {
         fail(&router, 2, 1);
         assert_eq!(router.rotate(SwitchReason::Manual), Some(1));
 
-        // All down falls back to cycling pool members in order (with Random/RR).
+        // All down falls back to cycling pool members in order (with RoundRobin).
         let mut cfg = rotation(&[10, 20, 30]);
-        cfg.rotation.strategy = RotationStrategy::Random;
+        cfg.rotation.strategy = RotationStrategy::RoundRobin;
         cfg.failover.failure_threshold = 1;
         router.configure(cfg);
         fail(&router, 10, 1);

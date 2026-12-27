@@ -1331,6 +1331,7 @@ mod tests {
             new_window: false,
             private_window: false,
             peek: true,
+            proxies: Vec::new(),
             ..config()
         };
         let menu = entries(&target, &cfg);
