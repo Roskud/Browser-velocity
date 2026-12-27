@@ -118,12 +118,17 @@ impl ToolbarTabs {
                         changes.push(json!({"id":tab.id, "at":at, "flags":row.flags}));
                         partial = true;
                     }
-                    continue;
+                } else {
+                    row.title.clone_from(&tab.title);
+                    row.url.clone_from(&tab.url);
+                    row.context.clone_from(&tab.context);
+                    row.flags = Flags::from(tab);
+                    changes.push(json!(row));
                 }
-            } else {
-                icons.add(tab);
-                reordered = true;
+                continue;
             }
+            icons.add(tab);
+            reordered = true;
             let row = Row::new(position, tab);
             changes.push(json!(row));
             rows.insert(tab.id, row);
@@ -324,5 +329,47 @@ mod tests {
         tabs.clear();
         assert_eq!(update(&mut cache, &tabs), json!({"tabs": []}));
         assert_eq!(update(&mut cache, &tabs), json!({"tab_changes": []}));
+    }
+
+    #[test]
+    fn two_hundred_fifty_six_tab_inplace_text_and_flag_updates_match_full_snapshot() {
+        let mut cache = ToolbarTabs::default();
+        let mut tabs: Vec<_> = (1..=256)
+            .map(|id| {
+                let mut tab = Tab::new(id, format!("https://s{id}.example/"));
+                tab.title = format!("Tab {id}");
+                tab.favicon = Some("shared".into());
+                tab
+            })
+            .collect();
+        update(&mut cache, &tabs);
+
+        // Mutate text/url/context in place on 5 tabs, flags on 3 tabs, and swap 2 tabs.
+        for i in [0, 50, 100, 150, 255] {
+            tabs[i].title = format!("Updated {i}");
+            tabs[i].url = format!("https://updated-{i}.example/");
+            tabs[i].context = "proxy:3".into();
+        }
+        tabs[10].loading = true;
+        tabs[20].muted = true;
+        tabs[30].state = TabState::Sleeping;
+        tabs.swap(5, 200);
+
+        let delta = update(&mut cache, &tabs);
+        assert_eq!(delta["tab_order"].as_array().unwrap().len(), 256);
+        assert_eq!(delta["tab_changes"].as_array().unwrap().len(), 8);
+        assert!(delta.get("tab_icons").is_none());
+
+        // Subsequent unchanged update produces an empty patch.
+        assert_eq!(update(&mut cache, &tabs), json!({"tab_changes": []}));
+        // Cached row count remains exact and updated row matches fresh snapshot.
+        let full = update(&mut ToolbarTabs::default(), &tabs);
+        let updated_row = delta["tab_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == 1)
+            .unwrap();
+        assert_eq!(updated_row, &full["tabs"][0]);
     }
 }

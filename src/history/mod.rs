@@ -639,10 +639,8 @@ pub fn hide_top_site(conn: &Connection, host: &str) -> Result<()> {
     if host.is_empty() {
         return Ok(());
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO newtab_hidden_sites (host) VALUES (?1)",
-        [host],
-    )?;
+    conn.prepare_cached("INSERT OR IGNORE INTO newtab_hidden_sites (host) VALUES (?1)")?
+        .execute([host])?;
     Ok(())
 }
 
@@ -793,15 +791,16 @@ pub fn delete_displayed(conn: &mut Connection, ids: &[i64], stamps: &[String]) -
 }
 
 pub fn delete_displayed_url(conn: &Connection, id: i64, url: &str) -> Result<bool> {
-    Ok(conn.execute(
-        "DELETE FROM history_urls WHERE id = ?1 AND url = ?2",
-        params![id, url],
-    )? == 1)
+    Ok(conn
+        .prepare_cached("DELETE FROM history_urls WHERE id = ?1 AND url = ?2")?
+        .execute(params![id, url])?
+        == 1)
 }
 
 /// Deletes a URL and all of its visits.
 pub fn delete_url(conn: &Connection, url_id: i64) -> Result<()> {
-    conn.execute("DELETE FROM history_urls WHERE id = ?1", [url_id])?;
+    conn.prepare_cached("DELETE FROM history_urls WHERE id = ?1")?
+        .execute([url_id])?;
     Ok(())
 }
 
@@ -995,18 +994,17 @@ pub fn add_newtab_site(
     };
     let host = crate::navigation::host_of(&url);
     let title = clean_newtab_title(title, &url, &host);
-    let position: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM newtab_sites",
-        [],
-        |row| row.get(0),
-    )?;
-    conn.execute(
-        "INSERT INTO newtab_sites (title, url, host, position, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![title, url, host, position, now_ms],
-    )?;
+    let (id, position): (i64, i64) = conn
+        .prepare_cached(
+            "INSERT INTO newtab_sites (title, url, host, position, created_at)
+             VALUES (?1, ?2, ?3, COALESCE((SELECT MAX(position) FROM newtab_sites), 0) + 1, ?4)
+             RETURNING id, position",
+        )?
+        .query_row(params![title, url, host, now_ms], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
     Ok(Some(NewTabSite {
-        id: conn.last_insert_rowid(),
+        id,
         title,
         url,
         host,
@@ -1026,35 +1024,45 @@ pub fn update_newtab_site(
     };
     let host = crate::navigation::host_of(&url);
     let title = clean_newtab_title(title, &url, &host);
-    let changed = conn.execute(
-        "UPDATE newtab_sites SET title = ?2, url = ?3, host = ?4 WHERE id = ?1",
-        params![id, title, url, host],
-    )?;
+    let changed = conn
+        .prepare_cached("UPDATE newtab_sites SET title = ?2, url = ?3, host = ?4 WHERE id = ?1")?
+        .execute(params![id, title, url, host])?;
     Ok(Ok(changed > 0))
 }
 
 /// Removes a manually pinned shortcut from `newtab_sites`.
 pub fn delete_newtab_site(conn: &Connection, id: i64) -> Result<bool> {
-    Ok(conn.execute("DELETE FROM newtab_sites WHERE id = ?1", [id])? > 0)
+    Ok(conn
+        .prepare_cached("DELETE FROM newtab_sites WHERE id = ?1")?
+        .execute([id])?
+        > 0)
 }
 
 /// Moves a shortcut to `index` in the order of the New Tab page (dragged
 /// there, or put back where it was by "Undo"). Returns whether it exists.
 pub fn move_newtab_site(conn: &mut Connection, id: i64, index: usize) -> Result<bool> {
     let tx = conn.transaction()?;
-    let mut ids: Vec<i64> = tx
-        .prepare("SELECT id FROM newtab_sites ORDER BY position, id")?
-        .query_map([], |row| row.get(0))?
+    let mut rows: Vec<(i64, i64)> = tx
+        .prepare_cached("SELECT id, position FROM newtab_sites ORDER BY position, id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+    let Some(from) = rows.iter().position(|(candidate, _)| *candidate == id) else {
         return Ok(false);
     };
-    let moved = ids.remove(from);
-    ids.insert(index.min(ids.len()), moved);
+    let target = index.min(rows.len() - 1);
+    if target == from {
+        return Ok(true);
+    }
+    let moved = rows.remove(from);
+    rows.insert(target, moved);
     {
-        let mut update = tx.prepare("UPDATE newtab_sites SET position = ?2 WHERE id = ?1")?;
-        for (position, id) in ids.iter().enumerate() {
-            update.execute(params![id, position as i64 + 1])?;
+        let mut update =
+            tx.prepare_cached("UPDATE newtab_sites SET position = ?2 WHERE id = ?1")?;
+        for (idx, (row_id, current_pos)) in rows.iter().enumerate() {
+            let expected = idx as i64 + 1;
+            if *current_pos != expected {
+                update.execute(params![row_id, expected])?;
+            }
         }
     }
     tx.commit()?;
@@ -1159,8 +1167,12 @@ pub fn bookmarked_hosts(conn: &Connection) -> Result<std::collections::HashSet<S
 
 /// Number of distinct URLs and of visits.
 pub fn counts(conn: &Connection) -> Result<(i64, i64)> {
-    let urls = conn.query_row("SELECT COUNT(*) FROM history_urls", [], |r| r.get(0))?;
-    let visits = conn.query_row("SELECT COUNT(*) FROM history_visits", [], |r| r.get(0))?;
+    let urls = conn
+        .prepare_cached("SELECT COUNT(*) FROM history_urls")?
+        .query_row([], |r| r.get(0))?;
+    let visits = conn
+        .prepare_cached("SELECT COUNT(*) FROM history_visits")?
+        .query_row([], |r| r.get(0))?;
     Ok((urls, visits))
 }
 
@@ -2927,5 +2939,131 @@ mod tests {
         ];
         assert!(merge_imported(&conn, &batch).is_err());
         assert!(find_url(&conn, "https://example.org/ok").unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_epoch_private_mode_never_clears_history_and_is_atomic() {
+        let mut conn = conn();
+        record_visit(
+            &conn,
+            "https://keep.example/",
+            "Keep",
+            100,
+            Transition::Link,
+        )
+        .unwrap();
+        let dl_id =
+            crate::downloads::insert(&conn, "https://keep.example/f.zip", "f.zip", "", 10, false)
+                .unwrap();
+        crate::downloads::finish(
+            &conn,
+            dl_id,
+            crate::downloads::DownloadState::Completed,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let epoch = ClearEpoch::default();
+        // Private clear must never touch browsing history or bump epoch.
+        assert_eq!(
+            epoch.clear_records(&mut conn, true, false, true).unwrap(),
+            None
+        );
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+        assert!(!epoch.stale());
+
+        // Trigger failure on downloads DELETE rolls back the history clear in the same tx.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_dl_clear BEFORE DELETE ON downloads
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(epoch.clear_records(&mut conn, true, true, false).is_err());
+        assert_eq!(counts(&conn).unwrap(), (1, 1));
+        assert!(!epoch.stale());
+
+        conn.execute_batch("DROP TRIGGER fail_dl_clear").unwrap();
+        let serial = epoch
+            .clear_records(&mut conn, true, true, false)
+            .unwrap()
+            .expect("normal history clear advances epoch");
+        assert_eq!(serial, 1);
+        assert!(epoch.stale());
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn move_newtab_site_skips_noop_writes_and_handles_clamping() {
+        let mut conn = conn();
+        let s1 = add_newtab_site(&conn, "One", "one.example", 1)
+            .unwrap()
+            .unwrap();
+        let s2 = add_newtab_site(&conn, "Two", "two.example", 2)
+            .unwrap()
+            .unwrap();
+        let s3 = add_newtab_site(&conn, "Three", "three.example", 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!((s1.position, s2.position, s3.position), (1, 2, 3));
+
+        let before = conn.total_changes();
+        assert!(move_newtab_site(&mut conn, s2.id, 1).unwrap());
+        assert_eq!(conn.total_changes(), before);
+        assert!(!move_newtab_site(&mut conn, 9999, 0).unwrap());
+
+        assert!(move_newtab_site(&mut conn, s3.id, 99).unwrap());
+        assert_eq!(conn.total_changes(), before);
+
+        assert!(move_newtab_site(&mut conn, s3.id, 0).unwrap());
+        let order: Vec<i64> = list_newtab_sites(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(order, vec![s3.id, s1.id, s2.id]);
+    }
+
+    #[test]
+    fn delete_displayed_rejects_stale_missing_and_mismatched_selections() {
+        let mut conn = conn();
+        record_visit(&conn, "https://a.example/", "A", 100, Transition::Link).unwrap();
+        record_visit(&conn, "https://b.example/", "B", 200, Transition::Link).unwrap();
+        let visits = query_visits(&conn, "", None, 10).unwrap();
+        assert!(!delete_displayed(&mut conn, &[], &[]).unwrap());
+        assert!(!delete_displayed(&mut conn, &[visits[0].visit_id], &[]).unwrap());
+        assert!(
+            !delete_displayed(&mut conn, &[visits[0].visit_id], &["wrongstamp".into()]).unwrap()
+        );
+        assert!(!delete_displayed(&mut conn, &[99999], &[visits[0].stamp()]).unwrap());
+        assert_eq!(counts(&conn).unwrap().1, 2);
+        assert!(delete_displayed(&mut conn, &[visits[0].visit_id], &[visits[0].stamp()]).unwrap());
+        assert_eq!(counts(&conn).unwrap().1, 1);
+    }
+
+    #[test]
+    fn add_newtab_site_rejects_unsafe_or_control_char_urls() {
+        let conn = conn();
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://a.example/\nbad",
+            "https://a.example/\0bad",
+        ] {
+            assert!(
+                add_newtab_site(&conn, "Bad", bad, 1).unwrap().is_none(),
+                "{bad:?}"
+            );
+        }
+        assert!(add_newtab_site(
+            &conn,
+            "Long",
+            &format!("https://a.example/{}", "x".repeat(2100)),
+            1
+        )
+        .unwrap()
+        .is_none());
     }
 }

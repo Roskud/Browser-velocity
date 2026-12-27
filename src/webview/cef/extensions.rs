@@ -303,6 +303,26 @@ fn removal_page_should_retry(
     code == ERR_ABORTED || (code == ERR_FILE_NOT_FOUND && !was_enabled && has_manifest)
 }
 
+/// Drops queued post-install `SetSites` / `SetEnabled` tasks belonging to a
+/// failed install so we do not issue doomed DevTools calls against it.
+fn skip_tasks_for_failed_install(tasks: &mut VecDeque<Task>, failed_id: &str) {
+    tasks.retain(|task| match task {
+        Task::SetSites(id, _) | Task::SetEnabled(id, _) => id != failed_id,
+        _ => true,
+    });
+}
+
+/// Queues `SetEnabled(id, false)` at the front unless an identical disable is
+/// already pending in `tasks`.
+fn queue_disable_rollback(tasks: &mut VecDeque<Task>, id: String) {
+    let already_disabling = tasks
+        .iter()
+        .any(|t| matches!(t, Task::SetEnabled(tid, false) if tid == &id));
+    if !already_disabling {
+        tasks.push_front(Task::SetEnabled(id, false));
+    }
+}
+
 impl Job {
     /// Primes the profile's proxy credentials first when needed, opening the
     /// manager page only once priming has settled so service workers do not
@@ -409,6 +429,9 @@ impl Job {
     }
 
     fn on_event(self: &Rc<Self>, event: ViewEvent) {
+        if self.finished.get() {
+            return;
+        }
         match &event {
             ViewEvent::Created
             | ViewEvent::Loaded(_)
@@ -504,10 +527,7 @@ impl Job {
                                 .refused
                                 .push((wanted.id.clone(), err));
                             // Skip queued post-install SetSites/SetEnabled for a failed install.
-                            job.tasks.borrow_mut().retain(|task| match task {
-                                Task::SetSites(id, _) | Task::SetEnabled(id, _) => id != &wanted.id,
-                                _ => true,
-                            });
+                            skip_tasks_for_failed_install(&mut job.tasks.borrow_mut(), &wanted.id);
                         }
                     }
                     job.next();
@@ -533,13 +553,7 @@ impl Job {
                             .refused
                             .push((id.clone(), format!("its sites could not be set: {err}")));
                         if rollback {
-                            let mut tasks = job.tasks.borrow_mut();
-                            let already_disabling = tasks
-                                .iter()
-                                .any(|t| matches!(t, Task::SetEnabled(tid, false) if tid == &id));
-                            if !already_disabling {
-                                tasks.push_front(Task::SetEnabled(id, false));
-                            }
+                            queue_disable_rollback(&mut job.tasks.borrow_mut(), id);
                         }
                     }
                     job.next();
@@ -616,11 +630,17 @@ impl Job {
     /// The report, from what the engine lists after everything was done.
     fn read_back(self: &Rc<Self>, list: &[EngineExtension]) {
         let mut report = self.report.borrow_mut();
+        let refused_ids: std::collections::HashSet<String> =
+            report.refused.iter().map(|(id, _)| id.clone()).collect();
+        let listed_by_id: std::collections::HashMap<&str, &EngineExtension> = list
+            .iter()
+            .map(|extension| (extension.id.as_str(), extension))
+            .collect();
         for wanted in &self.wanted {
-            if report.refused.iter().any(|(id, _)| *id == wanted.id) {
+            if refused_ids.contains(&wanted.id) {
                 continue;
             }
-            match list.iter().find(|extension| extension.id == wanted.id) {
+            match listed_by_id.get(wanted.id.as_str()).copied() {
                 Some(extension)
                     if crate::extensions::chromium::same_folder(&extension.path, &wanted.path) =>
                 {
@@ -643,7 +663,7 @@ impl Job {
         // Asked to go: gone only if the engine no longer lists it.
         let asked: Vec<String> = std::mem::take(&mut report.removed);
         for id in asked {
-            if list.iter().any(|extension| extension.id == id) {
+            if listed_by_id.contains_key(id.as_str()) {
                 report.refused.push((id, "the engine still has it".into()));
             } else {
                 report.removed.push(id);
@@ -683,6 +703,9 @@ impl Job {
         let written =
             std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, REMOVAL_DOCUMENT));
         if let Err(err) = written {
+            if let Some(made) = &made_folder {
+                let _ = std::fs::remove_dir(made);
+            }
             self.fail_removal(
                 id,
                 was_enabled,
@@ -767,6 +790,9 @@ impl Job {
     }
 
     fn on_removal_event(self: &Rc<Self>, event: ViewEvent) {
+        if self.finished.get() {
+            return;
+        }
         // The engine ended the page's load before it was done - the
         // extension (just installed or turned on) starting again: loaded
         // again a moment later, a few times.
@@ -1013,5 +1039,42 @@ mod tests {
             3
         ));
         assert!(!removal_page_should_retry(-1, true, false, false, 0));
+    }
+
+    #[test]
+    fn failed_install_drops_only_its_followup_tasks() {
+        let mut tasks = VecDeque::from([
+            Task::SetSites("ext_a".into(), Some(vec!["https://a.example".into()])),
+            Task::SetEnabled("ext_a".into(), false),
+            Task::SetSites("ext_b".into(), None),
+            Task::SetEnabled("ext_b".into(), true),
+            Task::Remove("ext_a".into()),
+            Task::Report,
+        ]);
+        skip_tasks_for_failed_install(&mut tasks, "ext_a");
+        let names: Vec<String> = tasks.iter().map(Task::name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "set ext_b sites=None",
+                "set ext_b enabled=true",
+                "remove ext_a",
+                "report",
+            ]
+        );
+    }
+
+    #[test]
+    fn disable_rollback_is_queued_at_front_without_duplicates() {
+        let mut tasks = VecDeque::from([Task::SetEnabled("ext_a".into(), true), Task::Report]);
+        queue_disable_rollback(&mut tasks, "ext_a".into());
+        assert!(matches!(
+            tasks.front(),
+            Some(Task::SetEnabled(id, false)) if id == "ext_a"
+        ));
+        assert_eq!(tasks.len(), 3);
+        // Calling again does not push a duplicate disable.
+        queue_disable_rollback(&mut tasks, "ext_a".into());
+        assert_eq!(tasks.len(), 3);
     }
 }

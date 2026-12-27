@@ -708,9 +708,12 @@ fn check_forwardable(head: &RequestHead<'_>) -> Result<(), (u16, &'static str)> 
             continue;
         }
         let colon = line.iter().position(|b| *b == b':').unwrap_or(0);
-        for token in String::from_utf8_lossy(&line[colon + 1..]).split(',') {
-            let token = token.trim().to_ascii_lowercase();
-            if STRUCTURAL_HEADERS.contains(&token.as_str()) {
+        for token in line[colon + 1..].split(|&b| b == b',') {
+            let token = token.trim_ascii();
+            if STRUCTURAL_HEADERS
+                .iter()
+                .any(|h| token.eq_ignore_ascii_case(h.as_bytes()))
+            {
                 return Err((400, "bad_request"));
             }
         }
@@ -824,9 +827,12 @@ fn closing_response_head(head: &[u8]) -> Option<Vec<u8>> {
             let name = line
                 .iter()
                 .position(|b| *b == b':')
-                .map(|colon| String::from_utf8_lossy(&line[..colon]).to_ascii_lowercase())
-                .unwrap_or_default();
-            if HOP_HEADERS.contains(&name.as_str()) {
+                .map(|colon| &line[..colon])
+                .unwrap_or(&[]);
+            if HOP_HEADERS
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
+            {
                 continue;
             }
         }
@@ -2614,7 +2620,7 @@ mod tests {
     #[test]
     fn response_heads_are_made_closing() {
         let rewritten = closing_response_head(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Authenticate: Basic\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nCONNECTION: keep-alive\r\nkeep-alive: timeout=5\r\nProxy-Authenticate: Basic\r\nProxy-Connection: keep-alive\r\n\r\n",
         )
         .unwrap();
         assert_eq!(

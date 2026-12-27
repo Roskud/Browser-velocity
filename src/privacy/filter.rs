@@ -247,14 +247,16 @@ pub const MAX_RULES: usize = 300_000;
 /// The longest name a DNS host - and so any entry of a list - can have.
 const MAX_DOMAIN_LEN: usize = 253;
 
-fn valid_domain(text: &str) -> Option<String> {
-    let domain = text.trim().trim_end_matches('.').to_ascii_lowercase();
+fn canonical_domain_slice(text: &str) -> Option<&str> {
+    let domain = text.trim().trim_end_matches('.');
     let ok = !domain.is_empty()
         && domain.len() <= MAX_DOMAIN_LEN
         && domain.contains('.')
         && domain.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -264,19 +266,51 @@ fn valid_domain(text: &str) -> Option<String> {
     ok.then_some(domain)
 }
 
+#[cfg(test)]
+fn valid_domain(text: &str) -> Option<String> {
+    canonical_domain_slice(text).map(str::to_ascii_lowercase)
+}
+
 /// Names a hosts file maps to the machine itself rather than to a host to
 /// block.
 fn is_local_name(name: &str) -> bool {
-    matches!(
-        name,
-        "localhost" | "localhost.localdomain" | "broadcasthost" | "local"
-    )
+    name.eq_ignore_ascii_case("localhost")
+        || name.eq_ignore_ascii_case("localhost.localdomain")
+        || name.eq_ignore_ascii_case("broadcasthost")
+        || name.eq_ignore_ascii_case("local")
 }
 
-/// Parses one line of a list. `Some((domains, is_exception))` for a line of
-/// host rules - a hosts-format line can name several hosts - and `None` for
-/// anything else.
-fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
+/// Inserts a validated domain slice into `set`, avoiding heap allocation when
+/// an already-lowercase entry is already present.
+fn insert_domain(raw: &str, set: &mut HashSet<String>, added: &mut usize, ignored: &mut usize) {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        if set.contains(raw) {
+            return;
+        }
+        if set.len() >= MAX_RULES {
+            *ignored += 1;
+        } else {
+            set.insert(raw.to_owned());
+            *added += 1;
+        }
+    } else {
+        let domain = raw.to_ascii_lowercase();
+        if set.contains(&domain) {
+            return;
+        }
+        if set.len() >= MAX_RULES {
+            *ignored += 1;
+        } else {
+            set.insert(domain);
+            *added += 1;
+        }
+    }
+}
+
+/// Parses one line of a list and invokes `visit` for each validated domain
+/// without allocating a `Vec`. Returns `Some(is_exception)` when at least one
+/// domain rule was emitted, or `None` for comments / non-host rules.
+fn parse_line<'a>(line: &'a str, mut visit: impl FnMut(&'a str, bool)) -> Option<bool> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('!') || line.starts_with('#') || line.starts_with('[') {
         return None;
@@ -290,14 +324,19 @@ fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
         // Options after `$` are accepted only when they do not narrow the
         // rule to something a host filter cannot express.
         let (pattern, options) = rest.split_once('$').unwrap_or((rest, ""));
-        if !options.is_empty() && options != "third-party" && options != "3p" {
+        if !options.is_empty()
+            && !options.eq_ignore_ascii_case("third-party")
+            && !options.eq_ignore_ascii_case("3p")
+        {
             return None;
         }
         let domain = pattern.strip_suffix('^').unwrap_or(pattern);
         if domain.contains(['/', '*', '^', '?', '=', ':']) {
             return None;
         }
-        return valid_domain(domain).map(|domain| (vec![domain], exception));
+        let domain = canonical_domain_slice(domain)?;
+        visit(domain, exception);
+        return Some(exception);
     }
     if body.contains("##") || body.contains("#@#") || body.contains(['/', '*', '^', '$', '|']) {
         // Cosmetic and path rules.
@@ -307,22 +346,26 @@ fn parse_line(line: &str) -> Option<(Vec<String>, bool)> {
     let body = body.split('#').next().unwrap_or(body);
     let mut fields = body.split_whitespace();
     let first = fields.next()?;
-    let names: Vec<&str> = if matches!(first, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+    let mut emitted = false;
+    if !exception && matches!(first, "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
         // Hosts format: `0.0.0.0 example.com`, and the same address for
         // several names on one line: `0.0.0.0 a.example b.example`.
-        fields.collect()
+        for name in fields {
+            if let Some(domain) = canonical_domain_slice(name).filter(|d| !is_local_name(d)) {
+                visit(domain, false);
+                emitted = true;
+            }
+        }
     } else if fields.next().is_none() {
         // A plain domain list: one name per line.
-        vec![first]
+        if let Some(domain) = canonical_domain_slice(first).filter(|d| !is_local_name(d)) {
+            visit(domain, exception);
+            emitted = true;
+        }
     } else {
         return None;
-    };
-    let domains: Vec<String> = names
-        .into_iter()
-        .filter_map(valid_domain)
-        .filter(|domain| !is_local_name(domain))
-        .collect();
-    (!domains.is_empty()).then_some((domains, exception))
+    }
+    emitted.then_some(exception)
 }
 
 impl FilterSet {
@@ -354,30 +397,22 @@ impl FilterSet {
             .unwrap_or(0);
         let text = &text[..cut];
         for line in text.lines() {
-            match parse_line(line) {
-                Some((domains, exception)) => {
+            let parsed = parse_line(line, |domain, exception| {
+                // The allow list is held to the same bound as the block list:
+                // either one alone could otherwise fill memory.
+                let (set, added) = if exception {
+                    (&mut self.allowed, &mut stats.allowed)
+                } else {
+                    (&mut self.blocked, &mut stats.blocked)
+                };
+                insert_domain(domain, set, added, &mut stats.ignored);
+            });
+            match parsed {
+                Some(exception) => {
                     // An exception for a host also lets through what rules of
                     // addresses would block on it.
                     if exception {
                         self.net.add_line(line);
-                    }
-                    // The allow list is held to the same bound as the block
-                    // list: either one alone could otherwise fill memory.
-                    let (set, added) = if exception {
-                        (&mut self.allowed, &mut stats.allowed)
-                    } else {
-                        (&mut self.blocked, &mut stats.blocked)
-                    };
-                    for domain in domains {
-                        if set.contains(&domain) {
-                            continue;
-                        }
-                        if set.len() >= MAX_RULES {
-                            stats.ignored += 1;
-                        } else {
-                            set.insert(domain);
-                            *added += 1;
-                        }
                     }
                 }
                 None => {
@@ -427,18 +462,31 @@ impl FilterSet {
     }
 
     fn listed(set: &HashSet<String>, host: &str) -> bool {
-        // The host itself, then each parent domain. A name longer than any
-        // entry can be is not looked up at all: hashing every suffix of a
-        // host of thousands of short labels would cost time quadratic in
-        // its length, on every request a page makes to it.
-        let mut candidate = host;
+        if set.is_empty() {
+            return false;
+        }
+        // Jump straight past oversized prefixes: no entry in `set` can be
+        // longer than `MAX_DOMAIN_LEN`, so any matching parent domain starts
+        // right after a `.` at or after `host.len() - MAX_DOMAIN_LEN - 1`.
+        let mut candidate = if host.len() > MAX_DOMAIN_LEN {
+            let start = host.len() - MAX_DOMAIN_LEN - 1;
+            let Some(dot) = host.as_bytes()[start..].iter().position(|&b| b == b'.') else {
+                return false;
+            };
+            &host[start + dot + 1..]
+        } else {
+            host
+        };
         loop {
-            if candidate.len() <= MAX_DOMAIN_LEN && set.contains(candidate) {
+            if !candidate.as_bytes().contains(&b'.') {
+                return false;
+            }
+            if set.contains(candidate) {
                 return true;
             }
             match candidate.split_once('.') {
-                Some((_, parent)) if parent.contains('.') => candidate = parent,
-                _ => return false,
+                Some((_, parent)) => candidate = parent,
+                None => return false,
             }
         }
     }
@@ -934,5 +982,90 @@ mod tests {
         assert!(!filter.should_block("localhost", "page.example", SUB));
         assert!(!filter.should_block("localhost.localdomain", "page.example", SUB));
         assert!(!filter.should_block("10.0.0.1", "page.example", SUB));
+    }
+
+    #[test]
+    fn valid_domain_rejects_leading_and_trailing_hyphens_and_accepts_punycode() {
+        assert_eq!(valid_domain("-bad.example.com"), None);
+        assert_eq!(valid_domain("bad-.example.com"), None);
+        assert_eq!(valid_domain("a.-.b"), None);
+        assert_eq!(
+            valid_domain("XN--E1AFMKFD.XN--P1AI.").as_deref(),
+            Some("xn--e1afmkfd.xn--p1ai")
+        );
+        assert_eq!(
+            valid_domain("_dmarc.example.com").as_deref(),
+            Some("_dmarc.example.com")
+        );
+    }
+
+    #[test]
+    fn listed_jumps_past_oversized_prefix_and_matches_exact_max_domain_boundary() {
+        let mut set = HashSet::new();
+        // Construct a domain of exact length MAX_DOMAIN_LEN (253):
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253.
+        let exact = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(exact.len(), MAX_DOMAIN_LEN);
+        set.insert(exact.clone());
+        let with_prefix = format!("sub.sub.{exact}");
+        assert!(FilterSet::listed(&set, &exact));
+        assert!(FilterSet::listed(&set, &with_prefix));
+        // Overlong host with no dot in the trailing MAX_DOMAIN_LEN + 1 bytes.
+        let no_dot_tail = format!("bad.{}", "x".repeat(MAX_DOMAIN_LEN + 5));
+        assert!(!FilterSet::listed(&set, &no_dot_tail));
+        assert!(!FilterSet::listed(&HashSet::new(), &exact));
+    }
+
+    #[test]
+    fn hosts_format_ignores_exception_prefix_and_case_insensitive_options_work() {
+        let mut filter = FilterSet::default();
+        let stats = filter.add_list(
+            "||block-upper.example^$THIRD-PARTY\n\
+             ||block-3p.example^$3P\n\
+             @@0.0.0.0 block-upper.example\n\
+             @@||block-3p.example^$3P\n",
+        );
+        assert_eq!(stats.blocked, 2);
+        assert_eq!(stats.allowed, 1);
+        assert!(filter.should_block("block-upper.example", "site.example", SUB));
+        assert!(!filter.should_block("block-3p.example", "site.example", SUB));
+    }
+
+    #[test]
+    fn exception_precedence_respects_host_allow_path_allow_and_page_allow() {
+        use crate::privacy::netrules::Kind::Script;
+        let mut filter = FilterSet::builtin();
+        filter.add_list(
+            "||custom-tracker.example^\n\
+             @@||custom-tracker.example/safe.js\n\
+             @@||trusted.example^$document\n",
+        );
+        assert!(filter.should_block_url(
+            "https://custom-tracker.example/track.js",
+            "custom-tracker.example",
+            "https://news.example/article",
+            "news.example",
+            Script,
+        ));
+        assert!(!filter.should_block_url(
+            "https://custom-tracker.example/safe.js",
+            "custom-tracker.example",
+            "https://news.example/article",
+            "news.example",
+            Script,
+        ));
+        assert!(!filter.should_block_url(
+            "https://custom-tracker.example/track.js",
+            "custom-tracker.example",
+            "https://trusted.example/page",
+            "trusted.example",
+            Script,
+        ));
     }
 }

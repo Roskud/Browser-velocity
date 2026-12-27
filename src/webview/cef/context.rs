@@ -264,20 +264,21 @@ pub fn unix_time(cef_us: i64) -> i64 {
 /// The address a cookie belongs to, as CEF's `set_cookie` wants it.
 pub fn cookie_url(cookie: &Cookie) -> String {
     let raw_host = cookie.host.trim_start_matches('.');
-    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
-        format!("[{raw_host}]")
-    } else {
-        raw_host.to_string()
-    };
+    let needs_brackets =
+        !raw_host.starts_with('[') && raw_host.parse::<std::net::Ipv6Addr>().is_ok();
     let scheme = if cookie.secure { "https" } else { "http" };
-    let path = if cookie.path.is_empty() {
-        "/"
+    let (prefix, path) = if cookie.path.is_empty() {
+        ("", "/")
     } else if cookie.path.starts_with('/') {
-        &cookie.path
+        ("", cookie.path.as_str())
     } else {
-        return format!("{scheme}://{host}/{}", cookie.path);
+        ("/", cookie.path.as_str())
     };
-    format!("{scheme}://{host}{path}")
+    if needs_brackets {
+        format!("{scheme}://[{raw_host}]{prefix}{path}")
+    } else {
+        format!("{scheme}://{raw_host}{prefix}{path}")
+    }
 }
 
 fn same_site(value: SameSite) -> sys::cef_cookie_same_site_t {
@@ -383,6 +384,14 @@ impl Context {
         cookies
             .iter()
             .filter(|cookie| {
+                if cookie.host.trim_start_matches('.').is_empty() {
+                    return false;
+                }
+                let path = if cookie.path.is_empty() {
+                    "/"
+                } else {
+                    cookie.path.as_str()
+                };
                 let record = cef::Cookie {
                     name: CefString::from(cookie.name.as_str()),
                     value: CefString::from(cookie.value.as_str()),
@@ -393,7 +402,7 @@ impl Context {
                     } else {
                         CefString::default()
                     },
-                    path: CefString::from(cookie.path.as_str()),
+                    path: CefString::from(path),
                     secure: i32::from(cookie.secure),
                     httponly: i32::from(cookie.http_only),
                     has_expires: i32::from(cookie.expires_unix_s.is_some()),
@@ -460,5 +469,38 @@ mod tests {
         assert_eq!(cookie_url(&cookie), "https://[::1]/api");
         cookie.host = "[2001:db8::1]".into();
         assert_eq!(cookie_url(&cookie), "https://[2001:db8::1]/api");
+        cookie.host = "example.com:8080".into();
+        cookie.secure = false;
+        assert_eq!(cookie_url(&cookie), "http://example.com:8080/api");
+        cookie.host = ".[2001:db8::2]".into();
+        cookie.path = "v1".into();
+        cookie.secure = true;
+        assert_eq!(cookie_url(&cookie), "https://[2001:db8::2]/v1");
+    }
+
+    #[test]
+    fn validate_webrtc_policy_accepts_only_supported_values() {
+        for valid in [
+            "default",
+            "default_public_and_private_interfaces",
+            "default_public_interface_only",
+            "disable_non_proxied_udp",
+        ] {
+            assert!(validate_webrtc_policy(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "DEFAULT", "block", "default "] {
+            assert!(validate_webrtc_policy(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn cef_time_and_unix_time_handle_extremes_and_pre_epoch() {
+        assert_eq!(cef_time(0), UNIX_EPOCH_US);
+        assert_eq!(unix_time(UNIX_EPOCH_US), 0);
+        // One microsecond before the Unix epoch floors to -1 (not 0).
+        assert_eq!(unix_time(UNIX_EPOCH_US - 1), -1);
+        assert_eq!(unix_time(cef_time(-86_400)), -86_400);
+        assert_eq!(cef_time(i64::MAX), i64::MAX);
+        assert_eq!(unix_time(i64::MIN), i64::MIN.div_euclid(1_000_000));
     }
 }

@@ -94,17 +94,29 @@ pub fn format_fingerprint(fingerprint: &[u8; 32]) -> String {
         .join(":")
 }
 
-/// Reads a fingerprint as [`format_fingerprint`] writes it.
+/// Reads a fingerprint as [`format_fingerprint`] writes it (32 colon-separated
+/// byte pairs) or as 64 contiguous hex digits.
 pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
-    let digits: String = text.chars().filter(|c| *c != ':').collect();
-    if digits.len() != 64 || !digits.is_ascii() {
-        return None;
-    }
+    let text = text.trim();
     let mut fingerprint = [0u8; 32];
-    for (index, byte) in fingerprint.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16).ok()?;
+    if text.len() == 64 {
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        for (index, byte) in fingerprint.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+        }
+        return Some(fingerprint);
     }
-    Some(fingerprint)
+    let mut count = 0;
+    for part in text.split(':') {
+        if count >= 32 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        fingerprint[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    (count == 32).then_some(fingerprint)
 }
 
 /// `User-Agent`s of VPN clients, tried in turn when the panel did not give
@@ -157,7 +169,7 @@ fn parse_update_hours(raw: &str) -> Option<u32> {
         value
             .parse::<f64>()
             .ok()
-            .filter(|h| h.is_finite())
+            .filter(|h| h.is_finite() && *h >= 0.0)
             .map(|h| h.round() as u32)
     })?;
     (1..=24 * 31).contains(&hours).then_some(hours)
@@ -179,6 +191,9 @@ fn decode_profile_title(raw: &str) -> Option<String> {
         .strip_prefix("base64:")
         .or_else(|| trimmed.strip_prefix("BASE64:"))
     {
+        if b64.len() > 4096 {
+            return None;
+        }
         let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
         let compact = compact.trim_end_matches('=');
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
@@ -330,7 +345,7 @@ fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
                 continue;
             }
         }
-        if links.len() + 1 + line.len() > MAX_TEXT_BYTES {
+        if links.len().saturating_add(1).saturating_add(line.len()) > MAX_TEXT_BYTES {
             break;
         }
         links.push('\n');
@@ -540,6 +555,7 @@ async fn fetch_with_agent(
                 let next = fetched
                     .location
                     .as_deref()
+                    .filter(|location| !location.chars().any(char::is_control))
                     .and_then(|location| url.join(location).ok())
                     .ok_or(FetchError::Status(fetched.status))?;
                 // Never from a protected address to an unprotected one.
@@ -616,6 +632,9 @@ fn panel_notice(head: &str) -> String {
         .strip_prefix("base64:")
         .or_else(|| raw.strip_prefix("BASE64:"))
     {
+        if encoded.len() > 4096 {
+            return String::new();
+        }
         let compact: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
         let compact = compact.trim_end_matches('=');
         base64::engine::general_purpose::STANDARD_NO_PAD
@@ -1242,5 +1261,33 @@ mod tests {
         assert_eq!(meta.download, None);
         assert_eq!(meta.total, None);
         assert_eq!(meta.expire, Some(100));
+    }
+
+    #[test]
+    fn parse_fingerprint_rejects_malformed_colons_and_signs() {
+        let hex64 = "aa".repeat(32);
+        assert_eq!(parse_fingerprint(&hex64), Some([0xaa; 32]));
+        assert_eq!(parse_fingerprint(&format!(":::::{hex64}")), None);
+        assert_eq!(parse_fingerprint(&format!("{hex64}:")), None);
+        assert_eq!(
+            parse_fingerprint(&format!("+a:{}", vec!["aa"; 31].join(":"))),
+            None
+        );
+        assert_eq!(
+            parse_fingerprint(&format!("aaa:{}", vec!["aa"; 31].join(":"))),
+            None
+        );
+    }
+
+    #[test]
+    fn oversized_base64_headers_and_invalid_update_hours_are_ignored() {
+        let huge = format!("base64:{}", "A".repeat(4100));
+        assert_eq!(decode_profile_title(&huge), None);
+        let head = format!("HTTP/1.1 200 OK\r\nannounce: {huge}\r\n");
+        assert_eq!(panel_notice(&head), "");
+        assert_eq!(parse_update_hours("0"), None);
+        assert_eq!(parse_update_hours("-12"), None);
+        assert_eq!(parse_update_hours("12.4"), Some(12));
+        assert_eq!(parse_update_hours("745"), None);
     }
 }

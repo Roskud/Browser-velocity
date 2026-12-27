@@ -437,12 +437,12 @@ pub fn is_loopback_destination(host: &str) -> bool {
 /// Normalizes a destination host from a request for matching: lower case,
 /// no brackets, no trailing dot.
 pub fn normalize_destination(host: &str) -> String {
-    let trimmed = host.trim();
+    let trimmed = host.trim().trim_end_matches('.');
     let unbracketed = trimmed
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(trimmed);
-    unbracketed.trim_end_matches('.').to_ascii_lowercase()
+    unbracketed.to_ascii_lowercase()
 }
 
 /// A rule ready for matching.

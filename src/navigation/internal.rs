@@ -40,9 +40,29 @@ impl UrlFlavor {
 
     /// Origin (no trailing slash) of a custom protocol in this flavor.
     pub fn origin(self, protocol: &str) -> String {
-        match self {
-            UrlFlavor::HttpsLocalhost => format!("https://{protocol}.localhost"),
-            UrlFlavor::CustomScheme => format!("{protocol}://localhost"),
+        self.origin_str(protocol).into_owned()
+    }
+
+    fn origin_str(self, protocol: &str) -> std::borrow::Cow<'static, str> {
+        match (self, protocol) {
+            (UrlFlavor::HttpsLocalhost, INTERNAL_PROTOCOL) => {
+                std::borrow::Cow::Borrowed("https://velocity-internal.localhost")
+            }
+            (UrlFlavor::HttpsLocalhost, UI_PROTOCOL) => {
+                std::borrow::Cow::Borrowed("https://velocity-ui.localhost")
+            }
+            (UrlFlavor::CustomScheme, INTERNAL_PROTOCOL) => {
+                std::borrow::Cow::Borrowed("velocity-internal://localhost")
+            }
+            (UrlFlavor::CustomScheme, UI_PROTOCOL) => {
+                std::borrow::Cow::Borrowed("velocity-ui://localhost")
+            }
+            (UrlFlavor::HttpsLocalhost, _) => {
+                std::borrow::Cow::Owned(format!("https://{protocol}.localhost"))
+            }
+            (UrlFlavor::CustomScheme, _) => {
+                std::borrow::Cow::Owned(format!("{protocol}://localhost"))
+            }
         }
     }
 }
@@ -217,7 +237,7 @@ fn split_protocol_url<'a>(
     protocol: &str,
     url: &'a str,
 ) -> Option<(&'a str, &'a str, &'a str)> {
-    let origin = flavor.origin(protocol);
+    let origin = flavor.origin_str(protocol);
     let head = url.get(..origin.len())?;
     if !head.eq_ignore_ascii_case(&origin) {
         return None;
@@ -354,7 +374,7 @@ pub fn error_page_url(flavor: UrlFlavor, failed_url: &str, code: &str, detail: &
 /// Extracts the failed navigation from an error-page platform URL.
 pub fn parse_error_page_url(flavor: UrlFlavor, url: &str) -> Option<ErrorPageInfo> {
     let (path, query, _) = split_protocol_url(flavor, INTERNAL_PROTOCOL, url)?;
-    if path != format!("/{}", InternalPage::Error.asset_path()) {
+    if path != "/pages/error.html" {
         return None;
     }
     let mut failed_url = None;
@@ -733,5 +753,45 @@ mod tests {
         ] {
             assert!(!targets_reserved_origin(ordinary), "{ordinary}");
         }
+    }
+
+    #[test]
+    fn origin_str_matches_origin_and_section_length_bounds() {
+        for flavor in [WIN, KIT] {
+            for proto in [INTERNAL_PROTOCOL, UI_PROTOCOL, "custom-proto"] {
+                assert_eq!(flavor.origin_str(proto).as_ref(), flavor.origin(proto));
+            }
+        }
+        let max_section = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        assert_eq!(
+            parse_display(&format!("velocity://settings/{max_section}")),
+            Some((InternalPage::Settings, max_section.clone()))
+        );
+        assert_eq!(
+            parse_display(&format!("velocity://settings/{too_long}")),
+            None
+        );
+        assert_eq!(
+            platform_to_display(
+                KIT,
+                &format!("velocity-internal://localhost/pages/settings.html#{too_long}")
+            ),
+            "velocity://settings"
+        );
+        assert_eq!(
+            platform_to_display(
+                KIT,
+                "velocity-internal://localhost/pages/settings.html#../x"
+            ),
+            "velocity://settings"
+        );
+        assert_eq!(
+            asset_path_of_request(
+                INTERNAL_PROTOCOL,
+                "velocity-internal://localhost./pages/newtab.html"
+            ),
+            None
+        );
     }
 }

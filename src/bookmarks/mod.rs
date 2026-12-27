@@ -447,11 +447,9 @@ pub fn search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Bookmark>
 }
 
 pub fn count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0",
-        [],
-        |r| r.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached("SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0")?
+        .query_row([], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -986,5 +984,66 @@ mod tests {
         assert!(append(&conn, BAR_ID, &entries).is_err());
         assert_eq!(count(&conn).unwrap(), 0);
         assert!(children(&conn, BAR_ID).unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_rolls_back_rename_when_target_parent_is_invalid() {
+        let mut conn = conn();
+        let leaf = add(&conn, BAR_ID, "Leaf", Some("https://leaf.example/"), None).unwrap();
+        assert!(matches!(
+            edit(&mut conn, leaf, Some("Renamed"), None, Some(leaf)),
+            Err(BookmarkError::ParentNotFolder)
+        ));
+        assert!(matches!(
+            edit(&mut conn, leaf, Some("Renamed"), None, Some(99_999)),
+            Err(BookmarkError::NotFound)
+        ));
+        assert_eq!(get(&conn, leaf).unwrap().title, "Leaf");
+    }
+
+    #[test]
+    fn remove_rolls_back_delete_when_renumber_fails() {
+        let conn = conn();
+        let first = add(&conn, BAR_ID, "First", Some("https://first.example/"), None).unwrap();
+        add(
+            &conn,
+            BAR_ID,
+            "Second",
+            Some("https://second.example/"),
+            None,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_bm_renumber BEFORE UPDATE ON bookmarks
+             BEGIN SELECT RAISE(ABORT, 'simulated renumber failure'); END;",
+        )
+        .unwrap();
+        assert!(remove(&conn, first).is_err());
+        assert_eq!(titles(&conn, BAR_ID), ["First", "Second"]);
+    }
+
+    #[test]
+    fn search_escapes_wildcards_and_folds_cyrillic_yo() {
+        let conn = conn();
+        add(
+            &conn,
+            BAR_ID,
+            "Ёлка 100%_ok",
+            Some("https://example.org/tree"),
+            None,
+        )
+        .unwrap();
+        add(
+            &conn,
+            BAR_ID,
+            "Other item",
+            Some("https://example.org/other"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(search(&conn, "елка", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "%_ok", 10).unwrap().len(), 1);
+        assert_eq!(search(&conn, "100%", 10).unwrap().len(), 1);
+        assert!(search(&conn, "___", 10).unwrap().is_empty());
     }
 }

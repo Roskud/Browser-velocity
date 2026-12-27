@@ -188,12 +188,17 @@
     (200 вкладок, `N+1`, WHATWG URL policy, `perf-bench.py` v2 + 13 тестов,
     VLESS/Hy2 zeroization, ZIP/CRX/импорт, supervisor/platform/tray/watchdog,
     UI perf/a11y и тест метаданных workflow).
-  - В работе (`[wave-v050-1]`, `main` @ `92081fb`, цель `v0.4.10`/`v0.5.0`):
+  - В работе (`[wave-v050-1..3]`, `main` @ `cefd1c7`, цель `v0.4.10`/`v0.5.0`):
     паритет `prepare-release.py` с `delta::safe_path()` (резервные имена
-    Windows, `.velocity-old`, дубликаты в ZIP, symlinks, формат версии),
-    проверка имён команд в `check-ipc-args.py`, строгий `is_installer()` и
-    `parse_manifest()`, лимит длины ключа в `ExternalPromptLimiter`. Сборки
-    остаются **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`). См.
+    Windows, `.velocity-old`, дубликаты в ZIP, symlinks, формат версии;
+    `27` тестов OK), проверка имён команд в `check-ipc-args.py`, строгий
+    `is_installer()` и `parse_manifest()`, лимит длины ключа в
+    `ExternalPromptLimiter`, редактирование `[IPv6]:port` в отчётах,
+    `--summary` / разбор этапов запуска из лога в `perf-bench.py` (`16` тестов
+    OK), харденинг импорта кук/сессий/профилей (control chars, ASCII-цифры
+    RFC3339, zeroize при ошибке UTF-8, `O(N+M)` дедупликация кук, лимиты SNSS).
+    Базовый прогон `6bb0343` дал `1,535 passed`. Сборки остаются
+    **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`). См.
     `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)

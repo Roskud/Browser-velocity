@@ -19,8 +19,12 @@ use serde::Serialize;
 
 /// Is `tld` (ASCII, any case) a delegated top-level domain?
 pub fn is_known_tld(tld: &str) -> bool {
-    let lower = tld.to_ascii_lowercase();
-    tld_data::TLDS.binary_search(&lower.as_str()).is_ok()
+    if tld.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = tld.to_ascii_lowercase();
+        tld_data::TLDS.binary_search(&lower.as_str()).is_ok()
+    } else {
+        tld_data::TLDS.binary_search(&tld).is_ok()
+    }
 }
 
 /// What the address bar should say about the connection to the current page.
@@ -97,13 +101,13 @@ pub fn display_url(url: &str) -> DisplayUrl {
     if !matches!(parsed.scheme(), "http" | "https") {
         return neutral(url, security);
     }
-    let shown_host = display_host(host);
+    let shown_host = display_host_cow(host);
     let mut short = String::with_capacity(url.len());
     let host_start = 0;
     short.push_str(&shown_host);
     if let Some(port) = parsed.port() {
-        short.push(':');
-        short.push_str(&port.to_string());
+        use std::fmt::Write;
+        let _ = write!(short, ":{port}");
     }
     let host_end = utf16_len(&short);
     let path = parsed.path();
@@ -211,43 +215,47 @@ fn is_icelandic_letter(c: char) -> bool {
 /// Everything else stays in its unambiguous punycode form. Every place that
 /// names a site to the user - the address bar, a permission or pop-up bar -
 /// names it through here, so all of them say the same.
-pub fn display_host(ascii_host: &str) -> String {
+fn display_host_cow(ascii_host: &str) -> std::borrow::Cow<'_, str> {
     if !ascii_host.contains("xn--") {
-        return ascii_host.to_string();
+        return std::borrow::Cow::Borrowed(ascii_host);
     }
     let (unicode, result) = idna::domain_to_unicode(ascii_host);
     if result.is_err() {
-        return ascii_host.to_string();
+        return std::borrow::Cow::Borrowed(ascii_host);
     }
-    let labels: Vec<&str> = unicode.trim_end_matches('.').split('.').collect();
-    let Some(tld) = labels.last() else {
-        return ascii_host.to_string();
+    let trimmed = unicode.trim_end_matches('.');
+    let Some(tld) = trimmed.rsplit('.').next().filter(|t| !t.is_empty()) else {
+        return std::borrow::Cow::Borrowed(ascii_host);
     };
     let tld_script = tld.chars().find_map(script_of);
-    let icelandic = *tld == "is";
-    for label in &labels {
+    let icelandic = tld == "is";
+    for label in trimmed.split('.') {
         let mut seen: Option<Script> = None;
         for c in label.chars() {
             if imitates_plain_letter(c) || (is_icelandic_letter(c) && !icelandic) {
-                return ascii_host.to_string();
+                return std::borrow::Cow::Borrowed(ascii_host);
             }
             let Some(script) = script_of(c) else { continue };
             if script == Script::Other {
-                return ascii_host.to_string();
+                return std::borrow::Cow::Borrowed(ascii_host);
             }
             match seen {
                 None => seen = Some(script),
                 Some(prev) if prev == script => {}
                 Some(Script::Han) if script == Script::Kana => {}
                 Some(Script::Kana) if script == Script::Han => {}
-                Some(_) => return ascii_host.to_string(),
+                Some(_) => return std::borrow::Cow::Borrowed(ascii_host),
             }
         }
         if matches!(seen, Some(Script::Cyrillic) | Some(Script::Greek)) && seen != tld_script {
-            return ascii_host.to_string();
+            return std::borrow::Cow::Borrowed(ascii_host);
         }
     }
-    unicode
+    std::borrow::Cow::Owned(unicode)
+}
+
+pub fn display_host(ascii_host: &str) -> String {
+    display_host_cow(ascii_host).into_owned()
 }
 
 /// Host of an http(s) URL, lower-cased, without port. Empty if none.
@@ -268,9 +276,10 @@ pub fn display_site(url: &str) -> String {
     let Some(host) = parsed.host_str() else {
         return String::new();
     };
+    let host = display_host_cow(host);
     match parsed.port() {
-        Some(port) => format!("{}:{port}", display_host(host)),
-        None => display_host(host),
+        Some(port) => format!("{host}:{port}"),
+        None => host.into_owned(),
     }
 }
 
@@ -791,5 +800,25 @@ mod tests {
         );
         assert_eq!(origin_of("velocity://settings"), None);
         assert_eq!(origin_of("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn display_url_handles_ipv6_query_fragment_and_emoji_paths() {
+        let ipv6 = display_url("https://[::1]:8443/api");
+        assert_eq!(ipv6.short, "[::1]:8443/api");
+        assert_eq!(emphasized(&ipv6), "[::1]:8443");
+        assert_eq!(ipv6.security, Security::Secure);
+        let query_only = display_url("https://example.com?a=1");
+        assert_eq!(query_only.short, "example.com/?a=1");
+        assert_eq!(emphasized(&query_only), "example.com");
+        let frag_only = display_url("https://example.com#top");
+        assert_eq!(frag_only.short, "example.com/#top");
+        assert_eq!(emphasized(&frag_only), "example.com");
+        let emoji = display_url("https://xn--e1afmkfd.xn--p1ai/🚀/ok");
+        assert_eq!(emphasized(&emoji), "пример.рф");
+        assert_eq!(display_site("https://[::1]:8443/api"), "[::1]:8443");
+        assert!(is_local_file_url("file:///C|/dir/a.html"));
+        assert!(!is_local_file_url(""));
+        assert!(is_local_file_url("file:///%2e/a.html"));
     }
 }

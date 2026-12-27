@@ -111,6 +111,27 @@ fn split_content_type(value: &str) -> (&str, Option<&str>) {
     (mime, charset)
 }
 
+/// Atomically reserves the next slice `(start, len)` from `body` of at most
+/// `max_bytes`, returning `None` at EOF or when no bytes are requested.
+fn next_chunk(body_len: usize, offset: &AtomicUsize, max_bytes: usize) -> Option<(usize, usize)> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let mut reserved = None;
+    let _ = offset.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |at| {
+        let left = body_len.saturating_sub(at);
+        let n = left.min(max_bytes);
+        if n == 0 {
+            reserved = None;
+            None
+        } else {
+            reserved = Some((at, n));
+            Some(at + n)
+        }
+    });
+    reserved
+}
+
 /// A script answered from memory (a blocked tracker's harmless stand-in).
 pub(super) fn script_response(body: &'static str) -> ResourceHandler {
     Asset::new(
@@ -189,18 +210,19 @@ wrap_resource_handler! {
             let Some(bytes_read) = bytes_read else {
                 return 0;
             };
-            let at = self.offset.load(Ordering::SeqCst);
-            let left = self.body.len().saturating_sub(at);
-            let n = left.min(bytes_to_read.max(0) as usize);
-            *bytes_read = n as i32;
-            if n == 0 || data_out.is_null() {
+            if data_out.is_null() {
                 *bytes_read = 0;
                 return 0;
             }
+            let max_bytes = bytes_to_read.max(0) as usize;
+            let Some((at, n)) = next_chunk(self.body.len(), &self.offset, max_bytes) else {
+                *bytes_read = 0;
+                return 0;
+            };
+            *bytes_read = n as i32;
             // SAFETY: CEF hands a buffer of `bytes_to_read` bytes, and `n` is
             // no more than that.
             unsafe { std::ptr::copy_nonoverlapping(self.body[at..].as_ptr(), data_out, n) };
-            self.offset.store(at + n, Ordering::SeqCst);
             1
         }
     }
@@ -208,7 +230,8 @@ wrap_resource_handler! {
 
 #[cfg(test)]
 mod tests {
-    use super::split_content_type;
+    use super::{next_chunk, split_content_type};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_type_and_its_charset_are_given_apart() {
@@ -225,5 +248,26 @@ mod tests {
             ("text/html", None)
         );
         assert_eq!(split_content_type("image/png"), ("image/png", None));
+        assert_eq!(
+            split_content_type(" text/javascript ; version=1.0 ; charset=iso-8859-1 ; "),
+            ("text/javascript", Some("iso-8859-1"))
+        );
+        assert_eq!(
+            split_content_type("text/html; charset=\"utf-8"),
+            ("text/html", Some("utf-8"))
+        );
+    }
+
+    #[test]
+    fn next_chunk_streams_exact_slices_and_stops_at_eof() {
+        let body = b"hello world";
+        let offset = AtomicUsize::new(0);
+        assert_eq!(next_chunk(body.len(), &offset, 0), None);
+        assert_eq!(offset.load(Ordering::SeqCst), 0);
+        assert_eq!(next_chunk(body.len(), &offset, 4), Some((0, 4)));
+        assert_eq!(next_chunk(body.len(), &offset, 4), Some((4, 4)));
+        assert_eq!(next_chunk(body.len(), &offset, 10), Some((8, 3)));
+        assert_eq!(next_chunk(body.len(), &offset, 4), None);
+        assert_eq!(offset.load(Ordering::SeqCst), body.len());
     }
 }

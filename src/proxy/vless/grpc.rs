@@ -191,6 +191,18 @@ pub async fn connect_with_fault<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut header = zeroize::Zeroizing::new(header);
+    if authority.is_empty()
+        || scheme.chars().any(char::is_control)
+        || authority.chars().any(char::is_control)
+        || service.chars().any(char::is_control)
+    {
+        return Err(ConnectError::new(
+            FailureKind::Protocol,
+            Stage::Proxy,
+            "the gRPC address contains a disallowed control character or empty host".to_string(),
+        ));
+    }
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!("{scheme}://{authority}/{service}/{STREAM}"))
@@ -206,7 +218,14 @@ where
                 format!("the gRPC request could not be made: {err}"),
             )
         })?;
-    h2link::connect_with_fault(io, request, Framing::Grpc, header, on_fault).await
+    h2link::connect_with_fault(
+        io,
+        request,
+        Framing::Grpc,
+        std::mem::take(&mut *header),
+        on_fault,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -302,5 +321,33 @@ mod tests {
             read_varint(&overflowing, &mut pos),
             Err(FrameError::NotHunk)
         );
+    }
+
+    #[test]
+    fn hunk_data_skips_fixed_fields_and_concatenates_chunks() {
+        // field 2 fixed64 (tag 0x11), field 1 "hi", field 3 fixed32 (tag 0x1d), field 1 "!"
+        let msg = [
+            0x11, 1, 2, 3, 4, 5, 6, 7, 8, 0x0a, 2, b'h', b'i', 0x1d, 1, 2, 3, 4, 0x0a, 1, b'!',
+        ];
+        assert_eq!(hunk_data(&msg), Ok(b"hi!".to_vec()));
+        assert_eq!(hunk_data(&[0x11, 1, 2, 3]), Err(FrameError::NotHunk));
+        assert_eq!(hunk_data(&[0x1d, 1, 2]), Err(FrameError::NotHunk));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_empty_or_control_address_parts() {
+        for (scheme, authority, service) in [
+            ("https", "", "svc"),
+            ("https", "example.com\r\n", "svc"),
+            ("https", "example.com", "svc\0"),
+            ("http\n", "example.com", "svc"),
+        ] {
+            let (client, _server) = tokio::io::duplex(64);
+            let err = connect(client, scheme, authority, service, b"secret".to_vec())
+                .await
+                .err()
+                .expect("invalid gRPC address must be rejected");
+            assert_eq!(err.kind, FailureKind::Protocol);
+        }
     }
 }

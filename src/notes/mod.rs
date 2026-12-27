@@ -178,4 +178,18 @@ mod tests {
         assert_eq!(notes[1].url.chars().count(), 4096);
         assert_eq!(notes[1].title.chars().count(), 500);
     }
+
+    #[test]
+    fn list_caps_at_list_limit_and_handles_missing_delete() {
+        let conn = db();
+        assert!(!delete(&conn, 12345).unwrap());
+        assert!(list(&conn).unwrap().is_empty());
+        for i in 0..(LIST_LIMIT + 15) {
+            add(&conn, &format!("note-{i}"), "", "", 50).unwrap();
+        }
+        let listed = list(&conn).unwrap();
+        assert_eq!(listed.len() as i64, LIST_LIMIT);
+        assert!(listed.windows(2).all(|w| w[0].id > w[1].id));
+        assert_eq!(listed[0].text, format!("note-{}", LIST_LIMIT + 14));
+    }
 }

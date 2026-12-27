@@ -60,9 +60,13 @@ pub(crate) struct TabSet {
     pub truncated: bool,
 }
 
-/// Whether an address is one of the web's (http or https).
+/// Whether an address is one of the web's (http or https) without control characters.
 fn is_web_address(url: &str) -> bool {
-    let lower = url.trim_start().to_ascii_lowercase();
+    let trimmed = url.trim_start();
+    if trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
@@ -129,6 +133,8 @@ pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
     const CMD_TAB_CLOSED: u8 = 16;
     const CMD_WINDOW_CLOSED: u8 = 17;
     const WINDOW_TYPE_NORMAL: i32 = 0;
+    const MAX_SNSS_TABS: usize = 50_000;
+    const MAX_SNSS_WINDOWS: usize = 4_096;
 
     #[derive(Default)]
     struct TabState {
@@ -187,10 +193,31 @@ pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
     let mut closed_tabs: HashSet<i32> = HashSet::new();
     let mut seen_seq = 0usize;
 
-    let mut ensure_window = |wid: i32| {
+    let mut ensure_window = |wid: i32| -> bool {
+        if !windows_order.contains_key(&wid) && windows_order.len() >= MAX_SNSS_WINDOWS {
+            return false;
+        }
         let len = windows_order.len();
-        *windows_order.entry(wid).or_insert(len)
+        windows_order.entry(wid).or_insert(len);
+        true
     };
+    fn ensure_tab<'a>(
+        tabs: &'a mut HashMap<i32, TabState>,
+        seen_seq: &mut usize,
+        tid: i32,
+    ) -> Option<&'a mut TabState> {
+        if !tabs.contains_key(&tid) && tabs.len() >= MAX_SNSS_TABS {
+            return None;
+        }
+        Some(tabs.entry(tid).or_insert_with(|| {
+            let seq = *seen_seq;
+            *seen_seq += 1;
+            TabState {
+                first_seen: seq,
+                ..TabState::default()
+            }
+        }))
+    }
 
     let mut off = 8usize;
     let mut records = 0usize;
@@ -217,73 +244,54 @@ pub(crate) fn chromium_tabs(bytes: &[u8]) -> Result<TabSet, Malformed> {
         match cmd {
             CMD_SET_TAB_WINDOW => {
                 if let (Some(wid), Some(tid)) = (i32_le(body, 0), i32_le(body, 4)) {
-                    ensure_window(wid);
+                    let _ = ensure_window(wid);
                     closed_tabs.remove(&tid);
-                    let entry = tabs.entry(tid).or_insert_with(|| {
-                        let seq = seen_seq;
-                        seen_seq += 1;
-                        TabState {
-                            first_seen: seq,
-                            ..TabState::default()
-                        }
-                    });
-                    entry.window_id = Some(wid);
+                    if let Some(entry) = ensure_tab(&mut tabs, &mut seen_seq, tid) {
+                        entry.window_id = Some(wid);
+                    }
                 }
             }
             CMD_SET_TAB_INDEX => {
                 if let (Some(tid), Some(index)) = (i32_le(body, 0), i32_le(body, 4)) {
-                    let entry = tabs.entry(tid).or_insert_with(|| {
-                        let seq = seen_seq;
-                        seen_seq += 1;
-                        TabState {
-                            first_seen: seq,
-                            ..TabState::default()
-                        }
-                    });
-                    entry.index = index;
+                    if let Some(entry) = ensure_tab(&mut tabs, &mut seen_seq, tid) {
+                        entry.index = index;
+                    }
                 }
             }
             CMD_UPDATE_NAV => {
                 if let Some((tid, nav_index, url, title)) = parse_nav_pickle(body) {
-                    let entry = tabs.entry(tid).or_insert_with(|| {
-                        let seq = seen_seq;
-                        seen_seq += 1;
-                        TabState {
-                            first_seen: seq,
-                            ..TabState::default()
-                        }
-                    });
-                    entry.navs.insert(nav_index, (url, title));
+                    if let Some(entry) = ensure_tab(&mut tabs, &mut seen_seq, tid) {
+                        entry.navs.insert(nav_index, (url, title));
+                    }
                 }
             }
             CMD_SELECTED_NAV => {
                 if let (Some(tid), Some(selected)) = (i32_le(body, 0), i32_le(body, 4)) {
-                    let entry = tabs.entry(tid).or_insert_with(|| {
-                        let seq = seen_seq;
-                        seen_seq += 1;
-                        TabState {
-                            first_seen: seq,
-                            ..TabState::default()
-                        }
-                    });
-                    entry.selected = Some(selected);
+                    if let Some(entry) = ensure_tab(&mut tabs, &mut seen_seq, tid) {
+                        entry.selected = Some(selected);
+                    }
                 }
             }
             CMD_SET_WINDOW_TYPE => {
                 if let (Some(wid), Some(wtype)) = (i32_le(body, 0), i32_le(body, 4)) {
-                    ensure_window(wid);
                     closed_windows.remove(&wid);
-                    window_types.insert(wid, wtype);
+                    if ensure_window(wid) {
+                        window_types.insert(wid, wtype);
+                    }
                 }
             }
             CMD_TAB_CLOSED => {
                 if let Some(tid) = i32_le(body, 0) {
-                    closed_tabs.insert(tid);
+                    if closed_tabs.len() < MAX_SNSS_TABS || closed_tabs.contains(&tid) {
+                        closed_tabs.insert(tid);
+                    }
                 }
             }
             CMD_WINDOW_CLOSED => {
                 if let Some(wid) = i32_le(body, 0) {
-                    closed_windows.insert(wid);
+                    if closed_windows.len() < MAX_SNSS_WINDOWS || closed_windows.contains(&wid) {
+                        closed_windows.insert(wid);
+                    }
                 }
             }
             _ => {}
@@ -608,5 +616,17 @@ mod tests {
         bytes.extend_from_slice(&snss_command(6, &body));
         let set = chromium_tabs(&bytes).unwrap();
         assert_eq!(set, TabSet::default());
+    }
+
+    #[test]
+    fn session_urls_with_control_characters_are_skipped() {
+        let set = tabs_of(
+            "{\"windows\":[{\"tabs\":[\
+                {\"index\":1,\"entries\":[{\"url\":\"https://evil.example/\\r\\nInjected\"}]},\
+                {\"index\":1,\"entries\":[{\"url\":\"https://ok.example/\"}]}\
+            ]}]}",
+        );
+        assert_eq!(link_urls(&set), ["https://ok.example/"]);
+        assert_eq!(set.skipped, 1);
     }
 }

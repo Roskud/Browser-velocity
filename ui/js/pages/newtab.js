@@ -110,13 +110,21 @@ input.addEventListener("keydown", (event) => {
     if (items.length === 0) return;
     event.preventDefault();
     const step = event.key === "ArrowDown" ? 1 : -1;
-    selected = (selected + step + items.length + (selected < 0 && step < 0 ? 1 : 0)) % items.length;
-    for (const [index, row] of Array.from(suggestions.children).entries()) {
-      row.classList.toggle("selected", index === selected);
-      row.setAttribute("aria-selected", String(index === selected));
+    const prev = suggestions.children[selected];
+    if (prev) {
+      prev.classList.remove("selected");
+      prev.setAttribute("aria-selected", "false");
     }
-    input.setAttribute("aria-activedescendant", suggestions.children[selected].id);
-    suggestions.children[selected].scrollIntoView({ block: "nearest" });
+    selected = (selected + step + items.length + (selected < 0 && step < 0 ? 1 : 0)) % items.length;
+    const next = suggestions.children[selected];
+    if (next) {
+      next.classList.add("selected");
+      next.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", next.id);
+      next.scrollIntoView({ block: "nearest" });
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
   } else if (event.key === "Enter") {
     event.preventDefault();
     const item = selected >= 0 ? items[selected] : null;

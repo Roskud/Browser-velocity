@@ -624,6 +624,47 @@ fn same_stored_cookie(cookie: &super::Cookie, stored: &crate::webview::host::Sto
         && same_expiry
 }
 
+#[cfg(any(windows, test))]
+fn filter_fresh_cookies(
+    mut cookies: Vec<super::Cookie>,
+    existing: &[crate::webview::host::StoredCookie],
+) -> (Vec<super::Cookie>, usize) {
+    let mut by_key: HashMap<(String, &str, &str), Vec<&crate::webview::host::StoredCookie>> =
+        HashMap::new();
+    for stored in existing {
+        by_key
+            .entry((
+                stored.domain.to_ascii_lowercase(),
+                stored.name.as_str(),
+                stored.path.as_str(),
+            ))
+            .or_default()
+            .push(stored);
+    }
+    let mut fresh = Vec::with_capacity(cookies.len());
+    let mut duplicates = 0usize;
+    for mut cookie in cookies.drain(..) {
+        let path = if cookie.path.starts_with('/') {
+            cookie.path.as_str()
+        } else {
+            "/"
+        };
+        let key = (cookie.host.to_ascii_lowercase(), cookie.name.as_str(), path);
+        let is_dup = by_key.get(&key).is_some_and(|matches| {
+            matches
+                .iter()
+                .any(|stored| same_stored_cookie(&cookie, stored))
+        });
+        if is_dup {
+            zeroize::Zeroize::zeroize(&mut cookie.value);
+            duplicates += 1;
+        } else {
+            fresh.push(cookie);
+        }
+    }
+    (fresh, duplicates)
+}
+
 fn finish_cookies(app: &mut App, outcome: CookieReport, mut report: Report, done: ReportDone) {
     app.core.migration_running = false;
     tracing::info!(
@@ -691,18 +732,9 @@ pub fn put_cookies(
                         };
                         let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
                             if let Ok(mut existing) = existing {
-                                let mut fresh = Vec::with_capacity(cookies_to_write.len());
-                                for mut cookie in cookies_to_write.drain(..) {
-                                    if existing
-                                        .iter()
-                                        .any(|stored| same_stored_cookie(&cookie, stored))
-                                    {
-                                        zeroize::Zeroize::zeroize(&mut cookie.value);
-                                        outcome.duplicates += 1;
-                                    } else {
-                                        fresh.push(cookie);
-                                    }
-                                }
+                                let (fresh, duplicates) =
+                                    filter_fresh_cookies(cookies_to_write, &existing);
+                                outcome.duplicates += duplicates;
                                 for item in &mut existing {
                                     zeroize::Zeroize::zeroize(&mut item.value);
                                 }
@@ -978,5 +1010,43 @@ mod tests {
             ..stored
         };
         assert!(!same_stored_cookie(&cookie, &changed_session));
+    }
+
+    #[test]
+    fn filter_fresh_cookies_deduplicates_case_insensitively_and_keeps_updates() {
+        let same = super::super::Cookie {
+            host: ".example.com".into(),
+            name: "SID".into(),
+            value: "secret".into(),
+            path: "relative-normalized".into(),
+            expires_unix_s: Some(2_000_000_000),
+            secure: true,
+            http_only: true,
+            same_site: super::super::SameSite::Unspecified,
+        };
+        let rotated = super::super::Cookie {
+            value: "rotated".into(),
+            ..same.clone()
+        };
+        let other_path = super::super::Cookie {
+            path: "/app".into(),
+            ..same.clone()
+        };
+        let existing = [crate::webview::host::StoredCookie {
+            name: "SID".into(),
+            value: "secret".into(),
+            domain: ".EXAMPLE.COM".into(),
+            path: "/".into(),
+            expires_unix_s: Some(2_000_000_001),
+            is_session: false,
+            secure: true,
+            http_only: true,
+            same_site: super::super::SameSite::Lax,
+        }];
+        let (fresh, duplicates) = filter_fresh_cookies(vec![same, rotated, other_path], &existing);
+        assert_eq!(duplicates, 1);
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[0].value, "rotated");
+        assert_eq!(fresh[1].path, "/app");
     }
 }

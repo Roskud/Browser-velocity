@@ -407,4 +407,63 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), kinds.len());
     }
+
+    #[test]
+    fn net_error_table_and_gateway_codes_are_complete() {
+        for (net_err, expected) in [
+            (-7, NavErrorKind::Timeout),
+            (-118, NavErrorKind::Timeout),
+            (-100, NavErrorKind::Offline),
+            (-106, NavErrorKind::Offline),
+            (-101, NavErrorKind::ConnectionLost),
+            (-103, NavErrorKind::ConnectionLost),
+            (-102, NavErrorKind::Unreachable),
+            (-104, NavErrorKind::Unreachable),
+            (-130, NavErrorKind::Unreachable),
+            (-109, NavErrorKind::Unreachable),
+            (-110, NavErrorKind::Certificate),
+            (-137, NavErrorKind::Dns),
+            (-200, NavErrorKind::Certificate),
+            (-201, NavErrorKind::Certificate),
+            (-206, NavErrorKind::Certificate),
+            (-320, NavErrorKind::BadResponse),
+            (-324, NavErrorKind::BadResponse),
+            (-999, NavErrorKind::Unknown),
+        ] {
+            assert_eq!(
+                classify_web_error(web_error_status_of_net_error(net_err)),
+                expected,
+                "{net_err}"
+            );
+        }
+        for code in [
+            "proxy_error",
+            "unreachable",
+            "tls_error",
+            "dns_failure",
+            "target_blocked",
+        ] {
+            assert_eq!(
+                code_for_gateway_problem(code),
+                Some("proxy_blocked"),
+                "{code}"
+            );
+        }
+        for kind in [
+            NavErrorKind::Dns,
+            NavErrorKind::Unreachable,
+            NavErrorKind::ConnectionLost,
+            NavErrorKind::Timeout,
+            NavErrorKind::Offline,
+            NavErrorKind::Certificate,
+            NavErrorKind::ProxyAuth,
+            NavErrorKind::AuthRequired,
+            NavErrorKind::BadResponse,
+            NavErrorKind::RedirectLoop,
+            NavErrorKind::ProxyBlocked,
+            NavErrorKind::Unknown,
+        ] {
+            assert!(kind.shows_error_page(), "{kind:?}");
+        }
+    }
 }

@@ -86,6 +86,12 @@ pub struct Traffic {
     header: Vec<u8>,
 }
 
+impl Drop for Traffic {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.id);
+    }
+}
+
 impl Traffic {
     pub fn new(id: [u8; 16]) -> Traffic {
         Traffic {
@@ -354,6 +360,14 @@ pub struct Padder {
     direct: bool,
 }
 
+impl Drop for Padder {
+    fn drop(&mut self) {
+        if let Some(ref mut id) = self.id {
+            zeroize::Zeroize::zeroize(id);
+        }
+    }
+}
+
 impl Padder {
     pub fn new(id: [u8; 16]) -> Padder {
         Padder {
@@ -395,14 +409,16 @@ impl Padder {
             }
             return via;
         };
-        let packets: Vec<&[u8]> = data.chunks(BLOCK_SIZE).collect();
-        for packet in &packets {
-            traffic.look_at(packet);
+        if traffic.to_look_at > 0 {
+            for packet in data.chunks(BLOCK_SIZE) {
+                traffic.look_at(packet);
+            }
         }
         if !self.padding {
             out.extend_from_slice(data);
             return via;
         }
+        let packets: Vec<&[u8]> = data.chunks(BLOCK_SIZE).collect();
         let complete = is_complete_records(data);
         let packets = reshape(packets);
         let last = packets.len().saturating_sub(1);
@@ -981,5 +997,28 @@ mod tests {
         assert!(!is_complete_records(&[0x16, 0x03, 0x03, 0x00, 0x01, 0x00]));
         assert!(!is_complete_records(&[0x17, 0x03]));
         assert!(is_complete_records(&[]));
+    }
+
+    #[test]
+    fn steady_state_write_passes_through_without_padding() {
+        let mut traffic = Traffic::new(ID);
+        let mut up = Padder::new(ID);
+        let mut out = Vec::new();
+        // Force padding off with non-TLS traffic.
+        for _ in 0..8 {
+            up.write(&mut traffic, Some(b"plain"), &mut fixed(0), &mut out);
+        }
+        assert!(!up.padding);
+        out.clear();
+        let payload = vec![0x42u8; BLOCK_SIZE + 123];
+        assert_eq!(
+            up.write(&mut traffic, Some(&payload), &mut fixed(0), &mut out),
+            Via::Outer
+        );
+        assert_eq!(out, payload);
+        // Zeroizing drop path leaves no panic on populated or empty Padder.
+        drop(Padder::new(ID));
+        drop(up);
+        drop(traffic);
     }
 }

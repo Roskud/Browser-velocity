@@ -393,12 +393,18 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 #[cfg(any(shell, test))]
 fn parse_iso_unix_s(s: &str) -> Option<i64> {
+    fn parse_ascii_digits(part: &str) -> Option<i64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    }
     let (date, rest) = s.split_once(['T', 't'])?;
     let mut d = date.split('-');
     let (year, month, day): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
+        parse_ascii_digits(d.next()?)?,
+        parse_ascii_digits(d.next()?)?,
+        parse_ascii_digits(d.next()?)?,
     );
     if d.next().is_some()
         || !(1..=9999).contains(&year)
@@ -414,7 +420,7 @@ fn parse_iso_unix_s(s: &str) -> Option<i64> {
         let (t, off) = rest.split_at(pos);
         let sign = if off.starts_with('+') { 1i64 } else { -1i64 };
         let (hh, mm) = off[1..].split_once(':')?;
-        let (h, m): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
+        let (h, m): (i64, i64) = (parse_ascii_digits(hh)?, parse_ascii_digits(mm)?);
         if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
             return None;
         }
@@ -423,9 +429,9 @@ fn parse_iso_unix_s(s: &str) -> Option<i64> {
     let time_hms = time_part.split('.').next()?;
     let mut t = time_hms.split(':');
     let (hour, min, sec): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
+        parse_ascii_digits(t.next()?)?,
+        parse_ascii_digits(t.next()?)?,
+        parse_ascii_digits(t.next()?)?,
     );
     if t.next().is_some()
         || !(0..=23).contains(&hour)
@@ -553,6 +559,10 @@ fn usable_reason(cookie: &Cookie, now_unix_s: i64) -> Result<(), SkipReason> {
     if host.is_empty()
         || cookie.name.is_empty()
         || cookie.name.len() + cookie.value.len() > MAX_COOKIE_BYTES
+        || cookie.host.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
+        || cookie.name.chars().any(|c| c.is_control() || c.is_ascii_whitespace())
+        || cookie.value.chars().any(char::is_control)
+        || cookie.path.chars().any(char::is_control)
         // The browser's own documents live under "*.localhost".
         || host == "localhost"
         || host.ends_with(".localhost")
@@ -705,12 +715,21 @@ fn strip_domain_binding(host: &str, mut bytes: Vec<u8>) -> Option<String> {
     // Since version 130 the encrypted text starts with the SHA-256 of the
     // cookie's domain, which binds the value to it; the value follows.
     let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
-    let value = match bytes.strip_prefix(digest.as_ref()) {
-        Some(rest) => rest.to_vec(),
-        None => bytes.clone(),
+    let value = if let Some(rest) = bytes.strip_prefix(digest.as_ref()) {
+        let stripped = rest.to_vec();
+        bytes.zeroize();
+        stripped
+    } else {
+        bytes
     };
-    bytes.zeroize();
-    String::from_utf8(value).ok()
+    match String::from_utf8(value) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            None
+        }
+    }
 }
 
 /// Shared AES-256-GCM decryption for versioned Chromium blobs (`v10`/`v11`/`v20`):
@@ -1467,5 +1486,52 @@ mod tests {
         assert_eq!(chromium_time_to_unix_s(i64::MIN), None);
         assert!(chromium_time_to_unix_s(i64::MAX).is_some());
         assert_eq!(chromium_time_to_unix_s(CHROMIUM_EPOCH_OFFSET_US), Some(0));
+    }
+
+    #[test]
+    fn usable_reason_rejects_control_chars_and_whitespace_in_cookie_fields() {
+        let base = Cookie {
+            host: ".example.com".into(),
+            name: "SID".into(),
+            value: "ok".into(),
+            path: "/".into(),
+            expires_unix_s: Some(NOW + 60),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+        };
+        assert_eq!(usable_reason(&base, NOW), Ok(()));
+        for bad in [
+            Cookie {
+                host: ".exa\rmple.com".into(),
+                ..base.clone()
+            },
+            Cookie {
+                host: ".example.com ".into(),
+                ..base.clone()
+            },
+            Cookie {
+                name: "SI\nD".into(),
+                ..base.clone()
+            },
+            Cookie {
+                name: "SID ".into(),
+                ..base.clone()
+            },
+            Cookie {
+                value: "ok\r\nX-Injected: 1".into(),
+                ..base.clone()
+            },
+            Cookie {
+                path: "/\0admin".into(),
+                ..base
+            },
+        ] {
+            assert_eq!(usable_reason(&bad, NOW), Err(SkipReason::Malformed));
+        }
+        assert_eq!(parse_iso_unix_s("+2026-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso_unix_s("2026-01-01T00:00:00++05:00"), None);
+        assert_eq!(parse_iso_unix_s("2026-01-01T00:00:00+05:+30"), None);
+        assert!(parse_iso_unix_s("2026-01-01T00:00:00+05:30").is_some());
     }
 }

@@ -145,6 +145,8 @@ fn room_above(anchor: Rect, align: PopupAlign) -> f64 {
 /// bottom of the window is laid out whole, to be shown above the point it
 /// was opened at, instead of squeezed into what is left below it.
 pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
+    let window_height = finite_or_zero(window_height).max(0.0);
+    let anchor = sanitize_rect(anchor);
     room_below(window_height, anchor, align).max(room_above(anchor, align))
 }
 
@@ -433,6 +435,22 @@ mod tests {
         );
         assert!(nan_rect.is_finite());
         assert!(nan_rect.width >= 1.0 && nan_rect.height >= 1.0);
+        // `popup_room` must also stay finite for hostile floats.
+        for (h, y, anchor_h) in [
+            (f64::NAN, 40.0, 20.0),
+            (f64::INFINITY, 40.0, 20.0),
+            (720.0, f64::NEG_INFINITY, 20.0),
+            (720.0, 40.0, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY, f64::NAN),
+        ] {
+            for align in [PopupAlign::Start, PopupAlign::End, PopupAlign::Cover] {
+                let room = popup_room(h, Rect::new(0.0, y, 100.0, anchor_h), align);
+                assert!(
+                    room.is_finite() && room >= 0.0,
+                    "{h}/{y}/{anchor_h}/{align:?} -> {room}"
+                );
+            }
+        }
     }
 
     #[test]

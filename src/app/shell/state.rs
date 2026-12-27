@@ -368,24 +368,41 @@ fn remember_in_favicon_cache(
     if limit == 0 {
         return false;
     }
-    let unchanged = favicons.get(host).map(String::as_str) == Some(data_url);
-    let exists = unchanged || favicons.contains_key(host);
+    let (exists, unchanged) = match favicons.get_mut(host) {
+        Some(existing) => {
+            if existing.as_str() == data_url {
+                (true, true)
+            } else {
+                existing.clear();
+                existing.push_str(data_url);
+                (true, false)
+            }
+        }
+        None => (false, false),
+    };
     let already_newest = exists && order.back().map(String::as_str) == Some(host);
     if !already_newest {
         if exists {
-            order.retain(|remembered| remembered != host);
-        } else if favicons.len() >= limit {
-            if let Some(evict) = order.pop_front() {
-                favicons.remove(&evict);
+            if let Some(pos) = order.iter().position(|remembered| remembered == host) {
+                if let Some(moved) = order.remove(pos) {
+                    order.push_back(moved);
+                }
+            } else {
+                order.push_back(host.to_string());
             }
+        } else {
+            if favicons.len() >= limit {
+                if let Some(evict) = order.pop_front() {
+                    favicons.remove(&evict);
+                }
+            }
+            order.push_back(host.to_string());
         }
-        order.push_back(host.to_string());
     }
-    if unchanged {
-        return false;
+    if !exists {
+        favicons.insert(host.to_string(), data_url.to_string());
     }
-    favicons.insert(host.to_string(), data_url.to_string());
-    true
+    !unchanged
 }
 
 /// As [`remember_in_favicon_cache`], but never overwrites a `host` already
@@ -741,19 +758,27 @@ impl Core {
     pub fn menu_config(&self) -> crate::browser::context_menu::MenuConfig {
         // A proxy switched off carries nothing: a tab opened through it
         // would only be refused, so it is not offered.
-        let mut proxies: Vec<_> = self
-            .proxy
-            .profiles()
-            .iter()
-            .filter(|proxy| proxy.enabled)
-            .collect();
-        proxies.sort_by_key(|proxy| !proxy.favorite);
+        let mut proxies = Vec::new();
+        let mut others = Vec::new();
+        for proxy in self.proxy.profiles() {
+            if !proxy.enabled {
+                continue;
+            }
+            if proxy.favorite {
+                proxies.push((proxy.id, proxy.name.clone()));
+            } else {
+                others.push((proxy.id, proxy.name.clone()));
+            }
+        }
+        let proxies = if proxies.is_empty() {
+            others
+        } else {
+            proxies.extend(others);
+            proxies
+        };
         crate::browser::context_menu::MenuConfig {
             search_engine: self.search_engine().name_in(&self.language),
-            proxies: proxies
-                .into_iter()
-                .map(|proxy| (proxy.id, proxy.name.clone()))
-                .collect(),
+            proxies,
             private_window: true,
             new_window: true,
             web_page: false,
@@ -1346,5 +1371,57 @@ mod tests {
             "1".into(),
         );
         assert!(empty.is_empty() && empty_order.is_empty());
+    }
+
+    #[test]
+    fn favicon_cache_at_full_limit_reuses_and_evicts_lru_without_drift() {
+        let mut favicons = HashMap::new();
+        let mut order = VecDeque::new();
+        for i in 0..FAVICON_CACHE_LIMIT {
+            assert!(remember_in_favicon_cache(
+                &mut favicons,
+                &mut order,
+                FAVICON_CACHE_LIMIT,
+                &format!("h{i}.example"),
+                "data:icon",
+            ));
+        }
+        // Touch h0 (changed) and h1 (identical): both move to back without growing cache.
+        assert!(remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            FAVICON_CACHE_LIMIT,
+            "h0.example",
+            "data:icon-updated",
+        ));
+        assert!(!remember_in_favicon_cache(
+            &mut favicons,
+            &mut order,
+            FAVICON_CACHE_LIMIT,
+            "h1.example",
+            "data:icon",
+        ));
+        // Insert 100 new hosts: h2..h101 are evicted; h0 and h1 remain.
+        for i in 0..100 {
+            remember_in_favicon_cache(
+                &mut favicons,
+                &mut order,
+                FAVICON_CACHE_LIMIT,
+                &format!("new{i}.example"),
+                "data:new",
+            );
+        }
+        assert_eq!(favicons.len(), FAVICON_CACHE_LIMIT);
+        assert_eq!(order.len(), FAVICON_CACHE_LIMIT);
+        assert_eq!(
+            favicons.get("h0.example").map(String::as_str),
+            Some("data:icon-updated")
+        );
+        assert!(favicons.contains_key("h1.example"));
+        assert!(!favicons.contains_key("h2.example"));
+        assert!(!favicons.contains_key("h101.example"));
+        assert!(favicons.contains_key("h102.example"));
+        let unique: HashSet<&String> = order.iter().collect();
+        assert_eq!(unique.len(), order.len());
     }
 }

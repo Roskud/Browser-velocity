@@ -164,6 +164,22 @@ fn dialog_tag(tab: TabId, request: u64) -> String {
 /// The longest message of a page a bar shows.
 const MAX_DIALOG_TEXT: usize = 1000;
 
+/// Returns `text` borrowed when it fits within `max_chars`, or truncated on a
+/// UTF-8 character boundary (optionally with a trailing ellipsis).
+fn truncate_chars(text: &str, max_chars: usize, ellipsis: bool) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(max_chars) {
+        None => std::borrow::Cow::Borrowed(text),
+        Some((cut, _)) => {
+            let mut out = String::with_capacity(cut + if ellipsis { '…'.len_utf8() } else { 0 });
+            out.push_str(&text[..cut]);
+            if ellipsis {
+                out.push('…');
+            }
+            std::borrow::Cow::Owned(out)
+        }
+    }
+}
+
 /// What the user's answer on a page's dialog bar is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialogAnswer {
@@ -234,13 +250,13 @@ pub struct ExternalAnswer {
 /// checkbox) on `bar` answers, if `bar` is an external-protocol bar.
 pub fn external_answer(bar: &Infobar, action: &str, checked: bool) -> Option<ExternalAnswer> {
     let (tab, _) = bar.tag.strip_prefix("external:")?.split_once(':')?;
-    let allow = action == "open";
     let param = |name: &str| bar.params.get(name).and_then(Value::as_str).unwrap_or("");
     let (origin, scheme, url) = (param("origin"), param("scheme"), param("url"));
+    let allow = action == "open" && !url.is_empty();
     Some(ExternalAnswer {
         tab: tab.parse().ok()?,
         url: url.to_string(),
-        allow: allow && !url.is_empty(),
+        allow,
         remember: (allow && checked && !origin.is_empty() && !scheme.is_empty())
             .then(|| (origin.to_string(), format!("external:{scheme}"))),
     })
@@ -378,11 +394,7 @@ impl Infobars {
         message: &str,
         default_text: &str,
     ) -> bool {
-        let mut chars = message.chars();
-        let mut text: String = chars.by_ref().take(MAX_DIALOG_TEXT).collect();
-        if chars.next().is_some() {
-            text.push('…');
-        }
+        let text = truncate_chars(message, MAX_DIALOG_TEXT, true);
         let site = if origin.is_empty() {
             String::new()
         } else {
@@ -419,7 +431,7 @@ impl Infobars {
         );
         if kind == "prompt" {
             if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
-                let value: String = default_text.chars().take(MAX_DIALOG_TEXT).collect();
+                let value = truncate_chars(default_text, MAX_DIALOG_TEXT, false);
                 bar.inputs = vec![field("text", &value, "dialog.answer", false)];
             }
         }
@@ -429,19 +441,13 @@ impl Infobars {
     /// Takes away the bar of a page's dialog the engine took back. Returns
     /// whether there was one.
     pub fn dialog_gone(&mut self, tab: TabId, request: u64) -> bool {
-        let tag = dialog_tag(tab, request);
-        let before = self.bars.len();
-        self.bars.retain(|bar| bar.tag != tag);
-        self.bars.len() != before
+        self.remove_tagged(&dialog_tag(tab, request))
     }
 
     /// Takes away the bar of a site's login its page no longer waits for.
     /// Returns whether there was one.
     pub fn login_gone(&mut self, tab: TabId, request: u64) -> bool {
-        let tag = login_tag(tab, request);
-        let before = self.bars.len();
-        self.bars.retain(|bar| bar.tag != tag);
-        self.bars.len() != before
+        self.remove_tagged(&login_tag(tab, request))
     }
 
     /// Asks, in a bar of `tab`, for the user name and password the site at
@@ -449,7 +455,7 @@ impl Infobars {
     /// for what is protected, shown as it says it). Returns whether the bar
     /// is new.
     pub fn ask_login(&mut self, tab: TabId, request: u64, origin: &str, realm: &str) -> bool {
-        let realm: String = realm.chars().take(200).collect();
+        let realm = truncate_chars(realm, 200, false);
         let tag = login_tag(tab, request);
         let (id, added) = self.add(
             Some(tab),
@@ -929,5 +935,54 @@ mod tests {
             bars.iter().last().unwrap().inputs[0].value.chars().count(),
             MAX_DIALOG_TEXT
         );
+    }
+
+    #[test]
+    fn dialog_variants_login_realm_truncation_and_forget_tab_keeping() {
+        let mut bars = Infobars::default();
+        assert!(bars.ask_dialog(5, 1, "", "beforeunload", "Unsaved", ""));
+        let unload = bars.iter().last().unwrap();
+        assert_eq!(unload.text_key, "dialog.beforeunload");
+        assert_eq!(unload.params["site"], "");
+        assert_eq!(unload.actions[0].label_key, "dialog.leave");
+        assert_eq!(unload.actions[1].label_key, "dialog.stay");
+
+        assert!(bars.ask_dialog(5, 2, "https://a.example", "weird", "Hello", ""));
+        assert_eq!(bars.iter().last().unwrap().text_key, "dialog.alert");
+
+        assert!(bars.ask_login(5, 3, "https://a.example", ""));
+        assert_eq!(bars.iter().last().unwrap().text_key, "login.ask");
+        let long_realm = "ж".repeat(250);
+        assert!(bars.ask_login(5, 4, "https://a.example", &long_realm));
+        let login = bars.iter().last().unwrap();
+        assert_eq!(login.text_key, "login.ask_realm");
+        assert_eq!(login.params["realm"].as_str().unwrap().chars().count(), 200);
+
+        bars.ask_permission(5, 7, "https://a.example", "geolocation");
+        bars.note_blocked_popup(5, "https://a.example", 1);
+        bars.ask_external(5, "https://a.example", "mailto", "Mail", "mailto:x@y");
+        bars.add(
+            Some(5),
+            "info",
+            &password_save_tag(5),
+            "password.save",
+            json!({}),
+            Vec::new(),
+        );
+        let (perms, changed) = bars.forget_tab_keeping(5, true);
+        assert!(changed);
+        assert_eq!(perms, vec![7]);
+        let kept: Vec<&str> = bars.iter().map(|b| b.tag.as_str()).collect();
+        assert_eq!(kept, vec!["external:5:mailto", "password-save:5"]);
+
+        // Empty URL must never allow an external launch even on "open".
+        let ext = bars.iter().next().unwrap().clone();
+        let empty_url = Infobar {
+            params: json!({ "origin": "https://a.example", "scheme": "mailto", "url": "" }),
+            ..ext
+        };
+        let empty_answer = external_answer(&empty_url, "open", true).unwrap();
+        assert!(!empty_answer.allow);
+        assert_eq!(empty_answer.remember, None);
     }
 }

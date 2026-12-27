@@ -156,7 +156,10 @@ wrap_render_process_handler! {
                 })
                 .unwrap_or_default();
             let players = extra_info.list(Some(&cef(PLAYER_EXCEPTIONS))).map(|sites| {
-                (0..sites.size()).map(|i| CefString::from(&sites.string(i)).to_string()).collect()
+                (0..sites.size())
+                    .map(|i| CefString::from(&sites.string(i)).to_string())
+                    .filter(|site| !site.is_empty())
+                    .collect()
             });
             if !scripts.is_empty() || players.is_some() {
                 let scripts = Rc::new(Scripts { common: scripts, players });
@@ -231,6 +234,12 @@ wrap_render_process_handler! {
             let Some(args) = message.argument_list() else {
                 return 1;
             };
+            if args.size() < 2
+                || args.get_type(0) != ValueType::INT
+                || args.get_type(1) != ValueType::STRING
+            {
+                return 1;
+            }
             let id = args.int(0);
             let script = CefString::from(&args.string(1)).to_string();
             let json = frame
@@ -249,12 +258,21 @@ fn message_with_id(name: &str, id: i32, text: &str) -> Option<ProcessMessage> {
     message(name, Some(id), text)
 }
 
-/// Reads `[id, text]` or `[text]`.
+/// Reads `[id, text]` or `[text]`, validating argument count and types.
 pub(super) fn read(message: &ProcessMessage, with_id: bool) -> Option<(i32, String)> {
     let args = message.argument_list()?;
     if with_id {
+        if args.size() < 2
+            || args.get_type(0) != ValueType::INT
+            || args.get_type(1) != ValueType::STRING
+        {
+            return None;
+        }
         Some((args.int(0), CefString::from(&args.string(1)).to_string()))
     } else {
+        if args.size() == 0 || args.get_type(0) != ValueType::STRING {
+            return None;
+        }
         Some((0, CefString::from(&args.string(0)).to_string()))
     }
 }

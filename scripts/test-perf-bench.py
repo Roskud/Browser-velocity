@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib.util
+import io
 import json
 import pathlib
 import sys
@@ -275,6 +277,137 @@ class FixtureServerAndCliTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 2)
+
+
+class StartupLogAndSummaryTests(unittest.TestCase):
+    def test_parse_startup_phases_from_log_offsets_dedup_and_edge_cases(self) -> None:
+        empty = pb.parse_startup_phases_from_log("")
+        self.assertEqual(empty, {"count": 0, "phases": [], "last_stage_ms": None})
+
+        log_text = "\n".join(
+            [
+                "not a timestamped line stage=\"ignored\"",
+                "2026-12-27T10:00:00.000Z INFO startup begin",
+                "2026-12-27T10:00:00.125Z INFO milestone stage=\"storage_ready\"",
+                "2026-12-27T99:00:00.000Z INFO bad timestamp stage=\"bad_ts\"",
+                "2026-12-27T10:00:00.375Z INFO milestone stage=\"cef_runtime_ready\"",
+                # Duplicate stage name keeps first occurrence.
+                "2026-12-27T10:00:05.000Z INFO duplicate stage=\"storage_ready\"",
+                # Clock moving backwards clamps elapsed offset to 0.0 ms.
+                "2026-12-26T23:59:59.000Z INFO skewed stage=\"clock_skew\"",
+                "2026-12-27T10:00:01.000Z INFO milestone stage=\"chrome_ready\"",
+            ]
+        )
+        parsed = pb.parse_startup_phases_from_log(log_text)
+        self.assertEqual(parsed["count"], 4)
+        self.assertEqual(parsed["last_stage_ms"], 1000.0)
+        self.assertEqual(
+            parsed["phases"],
+            [
+                {"name": "storage_ready", "ms": 125.0},
+                {"name": "cef_runtime_ready", "ms": 375.0},
+                {"name": "clock_skew", "ms": 0.0},
+                {"name": "chrome_ready", "ms": 1000.0},
+            ],
+        )
+
+    def test_format_summary_table_renders_all_sections_and_regression_flags(self) -> None:
+        report = {
+            "schema_version": 2,
+            "dry_run": True,
+            "tab_scaling": [
+                {
+                    "tabs": 3,
+                    "sample": {
+                        "process_count": 5,
+                        "private_bytes": 150 * 1024 * 1024,
+                        "working_set_bytes": 210 * 1024 * 1024,
+                        "handle_count": 420,
+                        "thread_count": 32,
+                    },
+                }
+            ],
+            "cycles_and_soak": {
+                "metrics_summary": {
+                    "private_bytes": {"p50": 100.0, "p95": 140.5, "p99": 155.2},
+                    "handle_count": {"p50": None, "p95": None, "p99": None},
+                },
+                "leak_analysis": {
+                    "private_bytes": {"slope_per_minute": 2.25, "regressed": True},
+                    "working_set_bytes": {"slope_per_minute": 0.1, "regressed": False},
+                    "handle_count": {"slope_per_minute": 0.0, "regressed": False},
+                    "thread_count": {"slope_per_minute": 0.0, "regressed": False},
+                    "process_count": {"slope_per_minute": 0.0, "regressed": False},
+                },
+            },
+            "startup_summary": {
+                "cef_init_ms": 200.0,
+                "total_startup_ms": 450.0,
+                "milestones": [{"name": "chrome_ready", "ms": 450.0}],
+            },
+            "log_startup_phases": {
+                "count": 2,
+                "last_stage_ms": 510.0,
+                "phases": [
+                    {"name": "storage_ready", "ms": 20.0},
+                    {"name": "window_shown", "ms": 510.0},
+                ],
+            },
+        }
+        table = pb.format_summary_table(report)
+        self.assertIn("Velocity Perf Report (schema v2, dry_run=True)", table)
+        self.assertIn("Tab Scaling:", table)
+        self.assertIn("150.0", table)
+        self.assertIn("REGRESSED", table)
+        self.assertIn("OK", table)
+        self.assertIn("|        - |        - |        - |", table)
+        self.assertIn("cef_init_ms=200.0, total_ms=450.0", table)
+        self.assertIn("Log Startup Stages (2 stages, last=510.0 ms):", table)
+        self.assertIn("window_shown: 510.0 ms", table)
+
+    def test_cli_summary_and_log_file_flags_in_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            log_path = tmp_path / "velocity.log"
+            st_path = tmp_path / "selftest.json"
+            out_path = tmp_path / "report.json"
+            log_path.write_text(
+                "2026-12-27T12:00:00.000Z INFO start stage=\"boot\"\n"
+                "2026-12-27T12:00:00.420Z INFO ready stage=\"ui_ready\"\n",
+                encoding="utf-8",
+            )
+            st_path.write_text(
+                json.dumps({"startup": {"cef_runtime_start": 10, "cef_runtime_ready": 210}}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = pb.main(
+                    [
+                        "--binary",
+                        str(tmp_path / "velocity.exe"),
+                        "--output",
+                        str(out_path),
+                        "--log-file",
+                        str(log_path),
+                        "--selftest-report",
+                        str(st_path),
+                        "--tab-counts",
+                        "1",
+                        "--cycles",
+                        "0",
+                        "--summary",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["log_startup_phases"]["count"], 2)
+            self.assertEqual(data["log_startup_phases"]["last_stage_ms"], 420.0)
+            stdout = buf.getvalue()
+            self.assertIn("Tab Scaling:", stdout)
+            self.assertIn("Log Startup Stages (2 stages, last=420.0 ms):", stdout)
+            self.assertIn("ui_ready: 420.0 ms", stdout)
 
 
 if __name__ == "__main__":

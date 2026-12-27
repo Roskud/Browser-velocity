@@ -183,9 +183,13 @@ impl AnswerReader {
             let head_end = find_head_end(data).filter(|&n| n <= super::upstream::MAX_HEAD_BYTES)?;
             let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
             let status = parse_status_line(data)?;
-            let chunked = header(&head, "transfer-encoding")
-                .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-            let length = parse_content_length(&head);
+            let te = header_values(&head, "transfer-encoding");
+            let chunked = te.len() == 1 && te[0].eq_ignore_ascii_case("chunked");
+            let length = if te.is_empty() {
+                parse_content_length(&head)
+            } else {
+                None
+            };
             self.head = Some((head_end, status, length, chunked));
         }
         let (head_end, status, length, chunked) = self.head?;
@@ -329,8 +333,11 @@ async fn fetch_tracked(
 ) -> Result<Fetched, FetchError> {
     let host = url
         .host_str()
-        .ok_or_else(|| FetchError::BadUrl("the check address has no host".into()))?
-        .trim_matches(['[', ']'])
+        .ok_or_else(|| FetchError::BadUrl("the check address has no host".into()))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
         .to_string();
     let secure = match url.scheme() {
         "https" => true,
@@ -375,14 +382,16 @@ async fn fetch_tracked(
     };
     let ready = timings.ready;
 
-    let mut request = format!(
-        "{} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
-         Accept: */*\r\nConnection: close\r\n",
-        if client.body.is_some() { "POST" } else { "GET" },
-        if forward { url.as_str() } else { origin_form },
-        user_agent(client.agent),
-    )
-    .into_bytes();
+    let mut request = zeroize::Zeroizing::new(
+        format!(
+            "{} {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
+             Accept: */*\r\nConnection: close\r\n",
+            if client.body.is_some() { "POST" } else { "GET" },
+            if forward { url.as_str() } else { origin_form },
+            user_agent(client.agent),
+        )
+        .into_bytes(),
+    );
     if let Some(body) = &client.body {
         if body.content_type.chars().any(char::is_control) {
             return Err(FetchError::Exchange(
@@ -426,7 +435,7 @@ async fn fetch_tracked(
         |err: std::io::Error| FetchError::Exchange(format!("the connection broke: {err}"));
     let sent_at = Instant::now();
     let written = stream.write_all(&request).await;
-    zeroize::Zeroize::zeroize(&mut request);
+    drop(request);
     written.map_err(exchange)?;
     stream.flush().await.map_err(exchange)?;
 
@@ -1155,5 +1164,21 @@ mod tests {
             decode_chunked(b"5;ext=1\r\nhello\r\n0\r\n\r\n", 1024),
             Some(b"hello".to_vec())
         );
+    }
+
+    #[test]
+    fn answer_reader_rejects_ambiguous_transfer_encoding() {
+        let gzip_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(complete_body(gzip_chunked, 1024), None);
+        assert_eq!(body_at_eof(gzip_chunked, 1024), None);
+
+        let with_length = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(complete_body(with_length, 1024), None);
+        assert_eq!(body_at_eof(with_length, 1024), None);
+
+        let duplicate = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(complete_body(duplicate, 1024), None);
+        assert_eq!(body_at_eof(duplicate, 1024), None);
     }
 }

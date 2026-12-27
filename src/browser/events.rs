@@ -2144,11 +2144,11 @@ impl BrowserWindow {
             Command::Home => {
                 if let Some(id) = active {
                     let home = if core.settings.homepage.is_empty() {
-                        crate::settings::DEFAULT_HOMEPAGE
+                        crate::settings::DEFAULT_HOMEPAGE.to_string()
                     } else {
-                        core.settings.homepage.as_str()
+                        core.settings.homepage.clone()
                     };
-                    self.navigate_input(core, id, home, false);
+                    self.navigate_input(core, id, &home, false);
                 }
                 self.focus_content();
             }

@@ -31,6 +31,9 @@ pub struct Pixels {
 impl Pixels {
     /// A rectangle of the layout's (in DIPs) at `scale` pixels per DIP.
     pub fn from_layout(rect: Rect, scale: f64) -> Pixels {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Pixels::default();
+        }
         let x = (rect.x * scale).round() as i32;
         let y = (rect.y * scale).round() as i32;
         Pixels {
@@ -808,7 +811,7 @@ wrap_download_image_callback! {
                 let bytes = image.as_png(1.0, 1, Some(&mut width), Some(&mut height))?;
                 let mut buffer = vec![0u8; bytes.size()];
                 let read = bytes.data(Some(&mut buffer), 0);
-                buffer.truncate(read);
+                buffer.truncate(read.min(buffer.len()));
                 (!buffer.is_empty()).then_some(buffer)
             });
             if let Some(done) = self.done.borrow_mut().take() {
@@ -1063,7 +1066,6 @@ wrap_life_span_handler! {
             self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
-                revisit_manager();
             }
             if self.shared.browser.borrow_mut().take().is_some() {
                 super::browser_gone();
@@ -1467,31 +1469,7 @@ wrap_dialog_handler! {
             let descriptions: Vec<String> = accept_descriptions
                 .map(|list| list.clone().into_iter().collect())
                 .unwrap_or_default();
-            let accept = filters
-                .iter()
-                .enumerate()
-                .filter_map(|(index, filter)| {
-                    let patterns: Vec<String> = extensions
-                        .get(index)
-                        .map(String::as_str)
-                        .unwrap_or(filter)
-                        .split(';')
-                        .filter_map(|extension| {
-                            let extension = extension.trim().trim_start_matches('*');
-                            extension.starts_with('.').then(|| format!("*{extension}"))
-                        })
-                        .collect();
-                    (!patterns.is_empty()).then(|| {
-                        let spec = patterns.join(";");
-                        let label = descriptions
-                            .get(index)
-                            .filter(|label| !label.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| spec.clone());
-                        (label, spec)
-                    })
-                })
-                .collect();
+            let accept = file_dialog_accept(&filters, &extensions, &descriptions);
             let id = self.shared.wait(Waiting::Files(callback.clone()));
             self.shared.send(ViewEvent::FileDialog {
                 id,
@@ -1908,9 +1886,12 @@ wrap_client! {
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _source_process: ProcessId,
+            source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
+            if source_process != ProcessId::RENDERER {
+                return 0;
+            }
             let (Some(frame), Some(message)) = (frame, message) else {
                 return 0;
             };
@@ -1918,11 +1899,13 @@ wrap_client! {
             match name.as_str() {
                 super::ipc::IPC => {
                     if let Some((_, body)) = super::ipc::read(message, false) {
-                        self.shared.send(ViewEvent::Ipc {
-                            source_url: CefString::from(&frame.url()).to_string(),
-                            main_frame: frame.is_main() == 1,
-                            body,
-                        });
+                        if body.len() <= crate::security::ipc::MAX_MESSAGE_BYTES {
+                            self.shared.send(ViewEvent::Ipc {
+                                source_url: CefString::from(&frame.url()).to_string(),
+                                main_frame: frame.is_main() == 1,
+                                body,
+                            });
+                        }
                     }
                     1
                 }
@@ -2098,17 +2081,18 @@ fn document_scripts(options: &Options) -> Option<DictionaryValue> {
     if scripts.is_empty() && options.player_exceptions.is_none() {
         return None;
     }
-    let list = list_value_create()?;
-    list.set_size(scripts.len());
-    for (index, script) in scripts.iter().enumerate() {
-        list.set_string(index, Some(&CefString::from(script.as_str())));
-    }
     let extra = dictionary_value_create()?;
-    let mut list = list;
-    extra.set_list(
-        Some(&CefString::from(super::ipc::DOCUMENT_SCRIPTS)),
-        Some(&mut list),
-    );
+    if !scripts.is_empty() {
+        let mut list = list_value_create()?;
+        list.set_size(scripts.len());
+        for (index, script) in scripts.iter().enumerate() {
+            list.set_string(index, Some(&CefString::from(script.as_str())));
+        }
+        extra.set_list(
+            Some(&CefString::from(super::ipc::DOCUMENT_SCRIPTS)),
+            Some(&mut list),
+        );
+    }
     if let Some(sites) = &options.player_exceptions {
         let mut exceptions = list_value_create()?;
         exceptions.set_size(sites.len());
@@ -2557,7 +2541,7 @@ impl ContentView {
 
     /// Zoom as a factor (1.0 is 100 %); CEF's level is a power of 1.2.
     pub fn set_zoom(&self, factor: f64) {
-        let level = factor.max(0.01).ln() / 1.2f64.ln();
+        let level = zoom_level(factor);
         self.with_browser(|browser| {
             if let Some(host) = browser.host() {
                 host.set_zoom_level(level);
@@ -2745,7 +2729,8 @@ impl ContentView {
                 return;
             }
             let answer: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-            let number = |key: &str| answer[key].as_i64().unwrap_or(0) as i32;
+            let number =
+                |key: &str| answer[key].as_i64().unwrap_or(0).clamp(0, i32::MAX as i64) as i32;
             shared.send(ViewEvent::FindResult {
                 matches: number("matches"),
                 active: number("active"),
@@ -2851,6 +2836,53 @@ impl ContentView {
             }
         });
     }
+}
+
+/// Converts a zoom factor to Chromium's base-1.2 zoom level, returning `0.0`
+/// (100%) for non-finite or non-positive factors and clamping extreme values.
+fn zoom_level(factor: f64) -> f64 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return 0.0;
+    }
+    factor.clamp(0.01, 10.0).ln() / 1.2f64.ln()
+}
+
+/// Converts CEF's parallel file-dialog filter lists into `(label, "*.ext;...")`
+/// pairs, rejecting malformed or wildcard-only extension patterns.
+fn file_dialog_accept(
+    filters: &[String],
+    extensions: &[String],
+    descriptions: &[String],
+) -> Vec<(String, String)> {
+    (0..filters.len().max(extensions.len()))
+        .filter_map(|index| {
+            let fallback = filters.get(index).map(String::as_str).unwrap_or("");
+            let source = extensions
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or(fallback);
+            let patterns: Vec<String> = source
+                .split(';')
+                .filter_map(|extension| {
+                    let extension = extension.trim().trim_start_matches('*');
+                    (extension.len() > 1
+                        && extension.starts_with('.')
+                        && !extension.contains(['*', '?', ';', '\0'])
+                        && !extension.chars().any(char::is_whitespace))
+                    .then(|| format!("*{extension}"))
+                })
+                .collect();
+            (!patterns.is_empty()).then(|| {
+                let spec = patterns.join(";");
+                let label = descriptions
+                    .get(index)
+                    .filter(|label| !label.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| spec.clone());
+                (label, spec)
+            })
+        })
+        .collect()
 }
 
 fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> bool {
@@ -3217,5 +3249,51 @@ mod tests {
     fn download_target_normalizes_separators_for_windows() {
         let converted = download_target(std::path::Path::new("C:/Users/alice/Downloads/file.zip"));
         assert_eq!(converted.to_string(), r"C:\Users\alice\Downloads\file.zip");
+    }
+
+    #[test]
+    fn zoom_level_handles_non_finite_and_out_of_range_factors() {
+        assert_eq!(zoom_level(f64::NAN), 0.0);
+        assert_eq!(zoom_level(f64::INFINITY), 0.0);
+        assert_eq!(zoom_level(f64::NEG_INFINITY), 0.0);
+        assert_eq!(zoom_level(0.0), 0.0);
+        assert_eq!(zoom_level(-2.0), 0.0);
+        assert!((zoom_level(1.0) - 0.0).abs() < 1e-12);
+        assert!((zoom_level(1.2) - 1.0).abs() < 1e-12);
+        assert!((zoom_level(0.0001) - zoom_level(0.01)).abs() < 1e-12);
+        assert!((zoom_level(1000.0) - zoom_level(10.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn file_dialog_accept_filters_malformed_patterns_and_handles_missing_filters() {
+        let accept = file_dialog_accept(
+            &["image/png".into()],
+            &[
+                ".png; *.jpg; .; .bad*ext; .bad?ext; .a b; txt".into(),
+                ".pdf;.DOCX".into(),
+            ],
+            &["Images".into()],
+        );
+        assert_eq!(
+            accept,
+            vec![
+                ("Images".into(), "*.png;*.jpg".into()),
+                ("*.pdf;*.DOCX".into(), "*.pdf;*.DOCX".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_scale_rejects_non_finite_and_non_positive_values() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(Pixels::from_layout(rect, 0.0), Pixels::default());
+        assert_eq!(Pixels::from_layout(rect, -1.5), Pixels::default());
+        assert_eq!(Pixels::from_layout(rect, f64::NAN), Pixels::default());
+        assert_eq!(Pixels::from_layout(rect, f64::INFINITY), Pixels::default());
     }
 }

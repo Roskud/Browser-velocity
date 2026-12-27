@@ -1425,10 +1425,12 @@ async function loadSavedPasswords() {
 function drawSavedPasswords() {
   const all = savedPasswords.list || [];
   const words = savedPasswords.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const matches = all.filter((entry) => {
-    const text = `${entry.site} ${entry.username}`.toLocaleLowerCase();
-    return words.every((word) => text.includes(word));
-  });
+  const matches = words.length
+    ? all.filter((entry) => {
+        const text = `${entry.site} ${entry.username}`.toLocaleLowerCase();
+        return words.every((word) => text.includes(word));
+      })
+    : all;
   // Keep the keyboard focus on the same button of the same entry.
   const focused = document.activeElement;
   const spot = focused && savedPasswordList.contains(focused) ? { id: focused.dataset.id, action: focused.dataset.action } : null;
@@ -3113,7 +3115,7 @@ function focusSpot() {
 
 function restoreFocus(spot) {
   if (!spot || pane.contains(document.activeElement)) return;
-  let target = spot.field ? pane.querySelector(`[data-field="${spot.field}"]`) : null;
+  let target = spot.field ? pane.querySelector(`[data-field="${CSS.escape(spot.field)}"]`) : null;
   if (target && target.value !== spot.value) {
     target.value = spot.value;
     // Saved when the field is left (see commitCarried).
@@ -3123,7 +3125,7 @@ function restoreFocus(spot) {
     const item = [...pane.querySelectorAll(".row")].find((node) => rowName(node) === spot.name);
     if (!item) return;
     // The same control: by its name, else by its place among the row's.
-    const named = spot.action ? item.querySelector(`[data-action="${spot.action}"]`) : null;
+    const named = spot.action ? item.querySelector(`[data-action="${CSS.escape(spot.action)}"]`) : null;
     target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : named || [item, ...item.querySelectorAll(CONTROLS)][spot.index];
   }
   // A control that cannot be used now does not get the focus - nor does

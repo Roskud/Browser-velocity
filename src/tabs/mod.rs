@@ -322,9 +322,17 @@ impl TabStrip {
         self.next_id = self.next_id.max(id + 1);
         self.tabs.insert(index, tab);
         if activate || self.active.is_none() {
-            self.activate(id);
+            self.active = Some(id);
+            self.push_mru(id);
         }
         index
+    }
+
+    fn push_mru(&mut self, id: TabId) {
+        if self.mru.last() != Some(&id) {
+            self.mru.retain(|t| *t != id);
+            self.mru.push(id);
+        }
     }
 
     /// Makes `id` the active tab. Returns false if it does not exist.
@@ -333,33 +341,30 @@ impl TabStrip {
             return false;
         }
         self.active = Some(id);
-        if self.mru.last() != Some(&id) {
-            self.mru.retain(|t| *t != id);
-            self.mru.push(id);
-        }
+        self.push_mru(id);
         true
     }
 
     /// Activate a tab in a running window. Restoring strip order alone
     /// must not rewrite persisted timestamps or invalidate input checks.
     pub fn activate_at(&mut self, id: TabId, now_ms: i64) -> bool {
-        let previous = self.active_id();
-        if !self.activate(id) {
+        let Some(new_index) = self.index_of(id) else {
             return false;
-        }
+        };
+        let previous = self.active;
+        self.active = Some(id);
+        self.push_mru(id);
         // Time spent in the foreground never counts towards either
         // inactivity threshold, even if the page was open for hours.
-        if let Some(left) = previous
-            .filter(|&old| old != id)
-            .and_then(|old| self.get_mut(old))
-        {
-            left.last_active_ms = now_ms;
+        if let Some(old) = previous.filter(|&old| old != id) {
+            if let Some(left) = self.get_mut(old) {
+                left.last_active_ms = now_ms;
+            }
         }
-        if let Some(tab) = self.get_mut(id) {
-            tab.last_active_ms = now_ms;
-            // The user can type again, invalidating any earlier probe.
-            tab.input_check = InputCheck::Unchecked;
-        }
+        let tab = &mut self.tabs[new_index];
+        tab.last_active_ms = now_ms;
+        // The user can type again, invalidating any earlier probe.
+        tab.input_check = InputCheck::Unchecked;
         true
     }
 
@@ -410,7 +415,8 @@ impl TabStrip {
                     .map(|t| t.id),
             };
             if let Some(next) = next {
-                self.activate(next);
+                self.active = Some(next);
+                self.push_mru(next);
                 activated = Some(next);
             }
         }
@@ -1181,5 +1187,42 @@ mod tests {
             let tab = strip.get(*id).unwrap();
             assert!(!tab.pinned && !tab.loading && tab.input_check != InputCheck::Unsaved);
         }
+    }
+
+    #[test]
+    fn two_hundred_fifty_six_tab_activate_close_and_mru_invariants() {
+        let (mut strip, ids) = strip_with(256);
+        // Visit every 4th tab and verify MRU has no duplicates and tracks timestamps.
+        for (step, &id) in ids.iter().step_by(4).enumerate() {
+            let now = 10_000 + step as i64 * 100;
+            strip.get_mut(id).unwrap().input_check = InputCheck::Clean;
+            assert!(strip.activate_at(id, now));
+            assert_eq!(strip.get(id).unwrap().last_active_ms, now);
+            assert_eq!(strip.get(id).unwrap().input_check, InputCheck::Unchecked);
+        }
+        let mru_set: std::collections::HashSet<TabId> = strip.mru().iter().copied().collect();
+        assert_eq!(mru_set.len(), strip.mru().len());
+
+        // Closing active tab returns to its opener when opener was the previous MRU tab.
+        let opener = ids[12];
+        assert!(strip.activate_at(opener, 50_000));
+        let child_id = strip.allocate_id();
+        let mut child = Tab::new(child_id, "https://child.example/");
+        child.opener = Some(opener);
+        strip.insert(child, InsertAt::AfterOpener(opener), true);
+        assert_eq!(strip.active_id(), Some(child_id));
+        let outcome = strip.close(child_id, 51_000).unwrap();
+        assert_eq!(outcome.activated, Some(opener));
+        assert!(!strip.mru().contains(&child_id));
+
+        // Closing 100 tabs from the front never leaves stale IDs in MRU.
+        for &id in &ids[..100] {
+            strip.close(id, 60_000).unwrap();
+        }
+        assert_eq!(strip.len(), 156);
+        for &id in strip.mru() {
+            assert!(strip.get(id).is_some(), "stale MRU id {id}");
+        }
+        assert_eq!(strip.closed().count(), CLOSED_TABS_LIMIT);
     }
 }

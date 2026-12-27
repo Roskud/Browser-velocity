@@ -379,14 +379,14 @@ const COLUMNS: &str = "id, url, path, mime, total_bytes, received_bytes, state, 
 /// The largest number a download was ever recorded under (0: none), including
 /// rows that have since been cleared.
 pub fn max_id(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT MAX(
-            COALESCE((SELECT MAX(id) FROM downloads), 0),
-            COALESCE((SELECT highest FROM download_id_seq WHERE singleton = 1), 0)
-         )",
-        [],
-        |row| row.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "SELECT MAX(
+                COALESCE((SELECT MAX(id) FROM downloads), 0),
+                COALESCE((SELECT highest FROM download_id_seq WHERE singleton = 1), 0)
+             )",
+        )?
+        .query_row([], |row| row.get(0))?)
 }
 
 /// Where a download was made: in a private window or not, and in which
@@ -449,7 +449,9 @@ pub fn insert_with_origin(
 ) -> Result<i64> {
     conn.execute_batch("SAVEPOINT download_insert")?;
     let outcome = (|| -> Result<i64> {
-        let id = max_id(conn)? + 1;
+        let id = max_id(conn)?
+            .checked_add(1)
+            .ok_or_else(|| crate::storage::Error::Invalid("download id overflow".into()))?;
         insert_with_id(conn, id, url, path, mime, total_bytes, origin)?;
         Ok(id)
     })();
@@ -590,12 +592,14 @@ pub fn record_file_size(conn: &Connection, id: i64, path: &str, size: i64) -> Re
     if size <= 0 {
         return Ok(false);
     }
-    Ok(conn.execute(
-        "UPDATE downloads SET total_bytes=?3, received_bytes=?3
-          WHERE id=?1 AND path=?2 AND state='completed'
-          AND (total_bytes<>?3 OR received_bytes<>?3)",
-        params![id, path, size],
-    )? != 0)
+    Ok(conn
+        .prepare_cached(
+            "UPDATE downloads SET total_bytes=?3, received_bytes=?3
+              WHERE id=?1 AND path=?2 AND state='completed'
+              AND (total_bytes<>?3 OR received_bytes<>?3)",
+        )?
+        .execute(params![id, path, size])?
+        != 0)
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
@@ -734,16 +738,16 @@ pub fn retryable(download: &Download) -> bool {
 
 /// Removes an entry from the list (the file on disk is left alone).
 pub fn remove(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
+    conn.prepare_cached("DELETE FROM downloads WHERE id = ?1")?
+        .execute([id])?;
     Ok(())
 }
 
 /// Clears finished downloads from the list.
 pub fn clear_finished(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM downloads WHERE state NOT IN ('in_progress', 'paused')",
-        [],
-    )?)
+    Ok(conn
+        .prepare_cached("DELETE FROM downloads WHERE state NOT IN ('in_progress', 'paused')")?
+        .execute([])?)
 }
 
 /// Clears finished downloads strictly for the caller's window mode (`private`).
@@ -751,39 +755,40 @@ pub fn clear_finished_for_mode(
     conn: &rusqlite::Connection,
     private: bool,
 ) -> crate::storage::Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')",
-        [private],
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')",
+        )?
+        .execute([private])?)
 }
 
 /// Clears entries started in `from_ms..to_ms`, except running ones.
 pub fn clear_range(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM downloads WHERE started_at >= ?1 AND started_at < ?2
-             AND state NOT IN ('in_progress', 'paused')",
-        params![from_ms, to_ms],
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "DELETE FROM downloads WHERE started_at >= ?1 AND started_at < ?2
+                 AND state NOT IN ('in_progress', 'paused')",
+        )?
+        .execute(params![from_ms, to_ms])?)
 }
 
 /// Transfers from a previous run cannot be resumed and are marked interrupted.
 /// Leave files alone: their names do not prove that they still belong to the
 /// old transfer, and another application or the user may have replaced them.
 pub fn mark_stale_interrupted(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE downloads SET state = 'interrupted', error = 'browser_closed', ended_at = ?1
-         WHERE state IN ('in_progress', 'paused')",
-        [now_ms()],
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "UPDATE downloads SET state = 'interrupted', error = 'browser_closed', ended_at = ?1
+             WHERE state IN ('in_progress', 'paused')",
+        )?
+        .execute([now_ms()])?)
 }
 
 /// Number of running downloads.
 pub fn active_count(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM downloads WHERE state IN ('in_progress', 'paused')",
-        [],
-        |r| r.get(0),
-    )?)
+    Ok(conn
+        .prepare_cached("SELECT COUNT(*) FROM downloads WHERE state IN ('in_progress', 'paused')")?
+        .query_row([], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -1972,5 +1977,106 @@ mod tests {
         let clean = sanitize_filename(&long);
         assert!(clean.ends_with(".gz"));
         assert!(clean.encode_utf16().count() <= 150);
+    }
+
+    #[test]
+    fn insert_with_origin_overflow_and_trigger_failure_leave_state_clean() {
+        let conn = conn();
+        conn.execute(
+            "UPDATE download_id_seq SET highest = ?1 WHERE singleton = 1",
+            [i64::MAX],
+        )
+        .unwrap();
+        assert!(insert(&conn, "https://a.example/x", "x.bin", "", 1, false).is_err());
+
+        conn.execute(
+            "UPDATE download_id_seq SET highest = 5 WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_dl_insert BEFORE INSERT ON downloads
+             BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
+        )
+        .unwrap();
+        assert!(insert(&conn, "https://a.example/y", "y.bin", "", 1, false).is_err());
+        assert_eq!(max_id(&conn).unwrap(), 5);
+        assert_eq!(active_count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn range_private_stale_and_file_size_guards_behave_accurately() {
+        let conn = conn();
+        let active_pub = insert(&conn, "https://a.example/act", "act.bin", "", 10, false).unwrap();
+        let done_pub = insert(&conn, "https://a.example/done", "done.pdf", "", 10, false).unwrap();
+        let active_priv =
+            insert(&conn, "https://a.example/p-act", "pact.bin", "", 10, true).unwrap();
+        let done_priv =
+            insert(&conn, "https://a.example/p-done", "pdone.pdf", "", 10, true).unwrap();
+        finish(&conn, done_pub, DownloadState::Completed, None, None).unwrap();
+        finish(&conn, done_priv, DownloadState::Completed, None, None).unwrap();
+        conn.execute(
+            "UPDATE downloads SET started_at = 1000 WHERE id = ?1",
+            [done_pub],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE downloads SET started_at = 2000 WHERE id = ?1",
+            [active_pub],
+        )
+        .unwrap();
+
+        // record_file_size ignores non-positive sizes, wrong paths, and active rows.
+        assert!(!record_file_size(&conn, done_pub, "done.pdf", 0).unwrap());
+        assert!(!record_file_size(&conn, done_pub, "other.pdf", 50).unwrap());
+        assert!(!record_file_size(&conn, active_pub, "act.bin", 50).unwrap());
+        assert!(record_file_size(&conn, done_pub, "done.pdf", 50).unwrap());
+        assert!(!record_file_size(&conn, done_pub, "done.pdf", 50).unwrap());
+
+        // clear_range deletes only finished entries inside [from, to).
+        assert_eq!(clear_range(&conn, 500, 3000).unwrap(), 1);
+        assert!(get(&conn, done_pub).unwrap().is_none());
+        assert!(get(&conn, active_pub).unwrap().is_some());
+
+        // forget_private(false) leaves active private rows; true removes them too.
+        assert_eq!(forget_private(&conn, false).unwrap(), 1);
+        assert!(get(&conn, done_priv).unwrap().is_none());
+        assert!(get(&conn, active_priv).unwrap().is_some());
+
+        // mark_stale_interrupted transitions only active rows.
+        assert_eq!(mark_stale_interrupted(&conn).unwrap(), 2);
+        assert_eq!(active_count(&conn).unwrap(), 0);
+        assert_eq!(
+            get(&conn, active_pub).unwrap().unwrap().state,
+            DownloadState::Interrupted
+        );
+        assert_eq!(forget_private(&conn, true).unwrap(), 1);
+        assert!(get(&conn, active_priv).unwrap().is_none());
+    }
+
+    #[test]
+    fn open_decision_reclassifies_from_path_ignoring_stale_danger_field() {
+        let dl = Download {
+            id: 1,
+            url: "https://a.example/x".into(),
+            path: r"C:\Downloads\innocent.exe. ".into(),
+            mime: "application/pdf".into(),
+            total_bytes: 10,
+            received_bytes: 10,
+            state: DownloadState::Completed,
+            danger: Danger::Safe,
+            error: None,
+            started_at: 1,
+            ended_at: Some(2),
+            private: false,
+            context: crate::tabs::DEFAULT_CONTEXT.into(),
+        };
+        assert_eq!(open_decision(&dl), OpenDecision::Confirm);
+        let pending = Download {
+            state: DownloadState::InProgress,
+            path: r"C:\Downloads\report.pdf".into(),
+            ..dl
+        };
+        assert_eq!(open_decision(&pending), OpenDecision::Refuse);
     }
 }

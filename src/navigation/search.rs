@@ -112,7 +112,7 @@ impl SearchEngine {
     /// keeps its own name, a custom one the host of its address.
     pub fn name_in(&self, language: &str) -> String {
         match (self.id.as_str(), language) {
-            ("yandex", "ru") => "Яндекс".into(),
+            ("yandex", "ru" | "uk") => "Яндекс".into(),
             _ => self.name.clone(),
         }
     }
@@ -192,10 +192,12 @@ mod tests {
     fn an_engine_is_named_as_the_interface_names_it() {
         let yandex = SearchEngine::builtin("yandex").unwrap();
         assert_eq!(yandex.name_in("ru"), "Яндекс");
+        assert_eq!(yandex.name_in("uk"), "Яндекс");
         assert_eq!(yandex.name_in("en"), "Yandex");
         for id in BUILTIN_ENGINES.iter().filter(|id| **id != "yandex") {
             let engine = SearchEngine::builtin(id).unwrap();
             assert_eq!(engine.name_in("ru"), engine.name, "{id}");
+            assert_eq!(engine.name_in("uk"), engine.name, "{id}");
         }
         let settings = Settings {
             custom_search_url: "https://search.example/?query=%s".into(),
@@ -207,7 +209,7 @@ mod tests {
             "search.example"
         );
         // The dictionaries say the same.
-        for (file, name) in [("ru", "Яндекс"), ("en", "Yandex")] {
+        for (file, name) in [("ru", "Яндекс"), ("uk", "Яндекс"), ("en", "Yandex")] {
             let path = format!("{}/ui/i18n/{file}.js", env!("CARGO_MANIFEST_DIR"));
             let dictionary = std::fs::read_to_string(path).unwrap();
             assert!(

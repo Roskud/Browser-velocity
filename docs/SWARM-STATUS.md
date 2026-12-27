@@ -10,9 +10,9 @@ Single source of truth for the active engineering state on **`main`**.
   - `Windows - release build, CEF self-test, installer` (`160853312052`):
     **PASS** (`35m51s`)
   - `Publish the release` (`160866109574`): **PASS** (`0m50s`)
-- **Active branch head**: `92081fb` (owner commits `9ec65cc` & `92081fb`
-  refreshing `site/`); `[wave-v050-1]` in progress targeting **`v0.4.10` /
-  `v0.5.0`**.
+- **Active branch head**: `cefd1c7` (`[wave-v050-1]` committed at `6bb0343` with
+  `1,535 passed` unit tests; `[wave-v050-2]` committed at `cefd1c7`);
+  `[wave-v050-3]` in progress targeting **`v0.4.10` / `v0.5.0`**.
 - **Previous official releases**:
   - `v0.4.8`: run `51248545658` (`01bbfdc`), published `2026-12-23T05:20:19Z` (`5` assets, 5/5 GREEN).
   - `v0.4.7`: run `51143267593` (`e79eb2c`), published `2026-12-22T19:41:53Z` (`5` assets, 5/5 GREEN).
@@ -78,14 +78,14 @@ Single source of truth for the active engineering state on **`main`**.
 | Check | Status | Notes |
 | --- | --- | --- |
 | `python scripts/check-ipc-args.py` | **PASS** | `171 commands used by the UI, 0 suspicious` |
-| `python scripts/test-release-packaging.py` | **PASS** | `25 tests OK` (incl. CRLF/LF parity test) |
-| `python scripts/test-perf-bench.py -v` | **PASS** | `13 tests OK` (schema v2, p50/p95/p99, OLS leak slope, startup timings) |
+| `python scripts/test-release-packaging.py` | **PASS** | `27 tests OK` (incl. CRLF/LF parity & `delta::safe_path()` parity) |
+| `python scripts/test-perf-bench.py -v` | **PASS** | `16 tests OK` (schema v2, p50/p95/p99, OLS leak slope, startup log & `--summary`) |
 | `cargo fmt --all -- --check` | **PASS** | Exit `0` across Waves 1–2 (`c2faad8`, `6dc1977`) |
 | `cargo check --lib --no-default-features --tests` | **Waves 1–2 PASS** | 0 non-CEF errors & 0 new warnings (baseline CEF-only errors remain) |
 | Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
 | Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
 | Official `v0.4.9` Windows CEF 158 CI (run `52019035161`) | **PASS (5/5 GREEN)** | Published `2026-12-26T23:53:02Z` (`72405d3`, `5` assets) |
-| `[wave-v050-1]` batch (`main` @ `92081fb`) | **In progress** | Hardening `prepare-release`, `check-ipc-args`, `update`, `url_policy`, plus peer waves |
+| `[wave-v050-1..3]` batches (`main` @ `cefd1c7`) | **In progress** | `6bb0343` (`1,535 passed`), `cefd1c7` (IPv6+port redaction, startup log/`--summary`, supervisor rotation guard), `[wave-v050-3]` (migration hardening + `test-perf-bench.py`) |
 
 ## Open Risks & Limitations
 

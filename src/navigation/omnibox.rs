@@ -65,19 +65,24 @@ pub(crate) const ENGINE_PAGES: &[&str] = &[
     "components",
 ];
 
-/// Removes characters browsers strip from URLs (tab, CR, LF) and trims.
-fn sanitize(input: &str) -> String {
-    input
+/// Removes characters browsers strip from URLs (tab, CR, LF, NUL) and trims.
+fn sanitize(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'\t' | b'\r' | b'\n' | 0))
+    {
+        return std::borrow::Cow::Borrowed(input.trim());
+    }
+    let cleaned: String = input
         .chars()
         .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '\0'))
-        .collect::<String>()
-        .trim()
-        .to_string()
+        .collect();
+    std::borrow::Cow::Owned(cleaned.trim().to_string())
 }
 
 /// Splits `scheme:rest` if the text really starts with a URL scheme (and is
 /// not `host:port`).
-fn split_scheme(text: &str) -> Option<(String, &str)> {
+fn split_scheme(text: &str) -> Option<(std::borrow::Cow<'_, str>, &str)> {
     let colon = text.find(':')?;
     let (scheme, rest) = (&text[..colon], &text[colon + 1..]);
     let mut chars = scheme.chars();
@@ -87,7 +92,11 @@ fn split_scheme(text: &str) -> Option<(String, &str)> {
     {
         return None;
     }
-    let scheme = scheme.to_ascii_lowercase();
+    let scheme = if scheme.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(scheme.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(scheme)
+    };
     if rest.starts_with("//") {
         return Some((scheme, rest));
     }
@@ -109,7 +118,7 @@ fn split_scheme(text: &str) -> Option<(String, &str)> {
         "file",
     ];
     OPAQUE_SCHEMES
-        .contains(&scheme.as_str())
+        .contains(&scheme.as_ref())
         .then_some((scheme, rest))
 }
 
@@ -194,15 +203,22 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
     if is_ipv4(host) {
         return Some(HostKind::PlainHttp);
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if !labels.iter().all(|l| valid_label(l)) {
-        return None;
+    let mut label_count = 0usize;
+    let mut all_numeric_labels = true;
+    for label in host.split('.') {
+        if !valid_label(label) {
+            return None;
+        }
+        label_count += 1;
+        if all_numeric_labels && !label.bytes().all(|b| b.is_ascii_digit()) {
+            all_numeric_labels = false;
+        }
     }
-    if labels.len() == 1 {
+    if label_count == 1 {
         // A bare number is not a host name, whatever follows it: "10:30" is
         // a time and "3/4" a fraction, not the addresses 0.0.0.10 and
         // 0.0.0.3 that a URL parser would make of them.
-        if host.chars().all(|c| c.is_ascii_digit()) {
+        if all_numeric_labels {
             return None;
         }
         // A single word is a search unless it is clearly meant as a host
@@ -210,7 +226,7 @@ fn classify_host_input(text: &str) -> Option<HostKind> {
         return (has_path || port.is_some()).then_some(HostKind::PlainHttp);
     }
     // Purely numeric dotted input that is not an IPv4 address ("3.14", "1.2.3").
-    if labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
+    if all_numeric_labels {
         return None;
     }
     let ascii = idna::domain_to_ascii(host).ok()?;
@@ -242,12 +258,18 @@ fn drive_path_url(text: &str) -> Option<String> {
         return None;
     }
     // `#` and `?` are part of a file name, not a fragment or a query.
-    let path = text
-        .replace('\\', "/")
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F");
-    Some(format!("file:///{path}"))
+    let mut url = String::with_capacity(8 + text.len());
+    url.push_str("file:///");
+    for ch in text.chars() {
+        match ch {
+            '\\' => url.push('/'),
+            '%' => url.push_str("%25"),
+            '#' => url.push_str("%23"),
+            '?' => url.push_str("%3F"),
+            other => url.push(other),
+        }
+    }
+    Some(url)
 }
 
 fn search(engine: &SearchEngine, query: &str) -> NavTarget {
@@ -312,7 +334,7 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
     }
 
     if let Some((scheme, rest)) = split_scheme(&text) {
-        return match scheme.as_str() {
+        return match scheme.as_ref() {
             "http" | "https" => match normalized(&text) {
                 Some(url) => NavTarget::Url {
                     url,
@@ -330,7 +352,9 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                             https_upgraded: false,
                         },
                         Some(_) => NavTarget::Blocked(BlockReason::RemoteFile),
-                        None => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
+                        None => {
+                            NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme.into_owned()))
+                        }
                     }
                 }
             }
@@ -342,7 +366,7 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                 "version" | "about" => NavTarget::Internal {
                     display: InternalPage::About.display_url(),
                 },
-                _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
+                _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme.into_owned())),
             },
             "view-source" => match resolve_input(rest, engine, options) {
                 NavTarget::Url { url, .. }
@@ -353,7 +377,7 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                         https_upgraded: false,
                     }
                 }
-                _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
+                _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme.into_owned())),
             },
             "javascript" | "vbscript" => NavTarget::Blocked(BlockReason::JavascriptUrl),
             "data" => NavTarget::Blocked(BlockReason::DataUrl),
@@ -368,10 +392,10 @@ fn interpret(input: &str, engine: &SearchEngine, options: &ResolveOptions) -> Na
                         https_upgraded: false,
                     }
                 } else {
-                    NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme))
+                    NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme.into_owned()))
                 }
             }
-            _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme)),
+            _ => NavTarget::Blocked(BlockReason::UnsupportedScheme(scheme.into_owned())),
         };
     }
 
@@ -997,5 +1021,25 @@ mod tests {
             resolve("chrome://gpu?x=1"),
             NavTarget::Blocked(BlockReason::UnsupportedScheme(_))
         ));
+    }
+
+    #[test]
+    fn sanitize_drive_path_escaping_and_label_length_boundaries() {
+        assert!(matches!(
+            sanitize("  example.com  "),
+            std::borrow::Cow::Borrowed("example.com")
+        ));
+        assert_eq!(sanitize("  ex\tamp\r\nle\0.com "), "example.com");
+        assert_eq!(
+            drive_path_url(r"C:\dir\100%#a?b.html").as_deref(),
+            Some("file:///C:/dir/100%25%23a%3Fb.html")
+        );
+        let max_label = format!("{}.com", "a".repeat(63));
+        let too_long_label = format!("{}.com", "a".repeat(64));
+        assert_eq!(
+            resolve(&max_label),
+            url(&format!("https://{max_label}/"), true)
+        );
+        assert!(is_search(&resolve(&too_long_label)));
     }
 }

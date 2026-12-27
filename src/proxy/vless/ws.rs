@@ -95,6 +95,7 @@ pub async fn connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let header = zeroize::Zeroizing::new(header);
     if host.chars().any(char::is_control) || path.chars().any(char::is_control) {
         return Err(failed(
             "the WebSocket host or path contains a disallowed control character",
@@ -124,7 +125,7 @@ where
             {
                 break search_from + pos + 4;
             }
-            if received.len() > MAX_HEAD {
+            if received.len() >= MAX_HEAD {
                 return Err(failed(
                     "the server's answer to the WebSocket request is too long",
                 ));
@@ -226,10 +227,10 @@ async fn uplink<IO: AsyncWrite + Unpin>(
     server: Arc<Mutex<WriteHalf<IO>>>,
     mut from_app: impl AsyncRead + Unpin,
     mode: Mode,
-    mut header: Vec<u8>,
+    header: zeroize::Zeroizing<Vec<u8>>,
 ) {
     let sent = send(&server, mode, 0x2, &header).await;
-    zeroize::Zeroize::zeroize(&mut header);
+    drop(header);
     if sent.is_err() {
         return;
     }
@@ -327,7 +328,10 @@ impl Frames {
         } else {
             None
         };
-        let end = at + length as usize;
+        let end = usize::try_from(length)
+            .ok()
+            .and_then(|length| at.checked_add(length))
+            .ok_or(TooLarge)?;
         if b.len() < end {
             return Ok(None);
         }
@@ -394,25 +398,33 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
     let mut incoming = leftover;
     loop {
         if !incoming.is_empty() {
-            let data: Vec<Vec<u8>> = match mode {
-                Mode::Raw => vec![std::mem::take(&mut incoming)],
+            match mode {
+                Mode::Raw => {
+                    let payload = std::mem::take(&mut incoming);
+                    let Ok(out) = header.payload(payload) else {
+                        return;
+                    };
+                    if !out.is_empty() && to_app.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
                 Mode::Framed => {
                     frames.push(&incoming);
                     incoming.clear();
-                    let mut data = Vec::new();
                     loop {
                         match frames.next_frame() {
-                            Ok(Some(Frame::Data(payload))) => data.push(payload),
+                            Ok(Some(Frame::Data(payload))) => {
+                                let Ok(out) = header.payload(payload) else {
+                                    return;
+                                };
+                                if !out.is_empty() && to_app.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
                             Ok(Some(Frame::Ping(payload))) => {
                                 let _ = send(&server_write, mode, 0xA, &payload).await;
                             }
                             Ok(Some(Frame::Close)) | Err(TooLarge) => {
-                                for payload in data {
-                                    let Ok(out) = header.payload(payload) else {
-                                        return;
-                                    };
-                                    let _ = to_app.write_all(&out).await;
-                                }
                                 let _ = to_app.shutdown().await;
                                 return;
                             }
@@ -420,15 +432,6 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
                             Ok(None) => break,
                         }
                     }
-                    data
-                }
-            };
-            for payload in data {
-                let Ok(out) = header.payload(payload) else {
-                    return;
-                };
-                if !out.is_empty() && to_app.write_all(&out).await.is_err() {
-                    return;
                 }
             }
         }
@@ -633,5 +636,42 @@ mod tests {
             .err()
             .expect("NUL in host must be rejected");
         assert_eq!(err.kind, FailureKind::Protocol);
+    }
+
+    #[tokio::test]
+    async fn raw_mode_streams_payload_after_vless_header() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                server.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            server
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x00\x00early")
+                .await
+                .unwrap();
+            let mut req = [0u8; 3];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"REQ");
+            server.write_all(b"-more").await.unwrap();
+        });
+        let mut stream = connect(client, "cdn.example", "/up", Mode::Raw, b"REQ".to_vec())
+            .await
+            .unwrap();
+        let mut got = [0u8; 10];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"early-more");
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn frames_reject_64bit_overflow_length() {
+        let mut frames = Frames::default();
+        let mut head = vec![0x82, 127];
+        head.extend_from_slice(&u64::MAX.to_be_bytes());
+        frames.push(&head);
+        assert_eq!(frames.next_frame(), Err(TooLarge));
     }
 }

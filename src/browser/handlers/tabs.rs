@@ -652,7 +652,7 @@ fn omnibox_query(
     }
 
     // 3. Internal pages by name.
-    if lower.chars().count() >= 3 {
+    if lower.chars().nth(2).is_some() {
         for (page, names) in INTERNAL_SUGGESTIONS {
             if names.iter().any(|name| name.starts_with(&lower)) {
                 items.push(json!({
@@ -673,7 +673,8 @@ fn omnibox_query(
                 tracing::warn!(%err, "bookmark search failed during omnibox query");
                 Vec::new()
             });
-            let mut suggestions = history::suggest(conn, &search_text, now_ms(), 6)?;
+            let now = now_ms();
+            let mut suggestions = history::suggest(conn, &search_text, now, 6)?;
             // Nothing in the history for it, and it reads as a site's name
             // typed on the Russian layout ("нщгегиу"): what that would be in
             // Latin letters ("youtube") is looked for instead. Offered as
@@ -682,7 +683,7 @@ fn omnibox_query(
                 if let Some(latin) =
                     crate::navigation::omnibox::latin_from_russian_layout(search_text.trim())
                 {
-                    suggestions = history::suggest(conn, &latin, now_ms(), 4)?;
+                    suggestions = history::suggest(conn, &latin, now, 4)?;
                     for suggestion in &mut suggestions {
                         suggestion.host_prefix_match = false;
                     }
@@ -803,5 +804,23 @@ mod tests {
         assert_eq!(row["id"], 42);
         assert_eq!(row["url"], "https://example.org/");
         assert_eq!(row["title"], "Example");
+    }
+
+    #[test]
+    fn list_tab_projection_scales_to_256_tabs_without_favicon_payload() {
+        let tabs: Vec<_> = (1..=256)
+            .map(|id| {
+                let mut tab = crate::tabs::Tab::new(id, format!("https://s{id}.example/"));
+                tab.title = format!("Tab {id}");
+                tab.favicon = Some("data:image/png;base64,LARGE".repeat(20));
+                tab
+            })
+            .collect();
+        let projected: Vec<ListTab<'_>> = tabs.iter().map(ListTab::from).collect();
+        let json = serde_json::to_string(&projected).unwrap();
+        assert!(!json.contains("favicon"));
+        assert!(!json.contains("data:image"));
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 256);
     }
 }
