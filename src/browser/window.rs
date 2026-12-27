@@ -74,6 +74,9 @@ impl ChromeHeight {
     /// when `sent` is the number of the last snapshot sent. Returns whether
     /// the height changed, so that the page is to move.
     fn take_report(&mut self, height: f64, rev: u64, sent: u64) -> bool {
+        if !height.is_finite() {
+            return false;
+        }
         // A document cannot have rendered a snapshot that was never sent.
         let rev = rev.min(sent);
         // Measured before a snapshot whose height is already followed: it
@@ -3193,6 +3196,12 @@ mod tests {
         // Half a pixel is not worth moving the page for.
         assert!(!toolbar.take_report(399.6, 2, 2));
         assert!(toolbar.take_report(0.0, 2, 2));
+        // Non-finite heights (NaN / Inf) must never poison ChromeHeight or advance rev.
+        let before = toolbar;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!toolbar.take_report(bad, 9, 9), "{bad}");
+            assert_eq!(toolbar, before);
+        }
     }
 
     #[test]

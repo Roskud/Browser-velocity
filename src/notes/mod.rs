@@ -45,7 +45,9 @@ pub fn add(
         .execute(params![text, url, title, now_ms])?;
         let id = conn.last_insert_rowid();
         conn.prepare_cached(
-            "DELETE FROM notes WHERE id NOT IN (SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT ?1)",
+            "DELETE FROM notes WHERE id IN (
+                SELECT id FROM notes ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?1
+             )",
         )?
         .execute([MAX_NOTES])?;
         Ok(id)
@@ -191,5 +193,33 @@ mod tests {
         assert_eq!(listed.len() as i64, LIST_LIMIT);
         assert!(listed.windows(2).all(|w| w[0].id > w[1].id));
         assert_eq!(listed[0].text, format!("note-{}", LIST_LIMIT + 14));
+    }
+
+    #[test]
+    fn add_with_full_retention_only_prunes_oldest_same_ms_tie() {
+        let conn = db();
+        let mut first_id = 0;
+        for i in 0..MAX_NOTES {
+            let id = add(&conn, &format!("same-{i}"), "", "", 777)
+                .unwrap()
+                .unwrap();
+            if i == 0 {
+                first_id = id;
+            }
+        }
+        let newest = add(&conn, "overflow", "", "", 777).unwrap().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_NOTES);
+        let has_first: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE id = ?1",
+                [first_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_first, 0);
+        assert_eq!(list(&conn).unwrap()[0].id, newest);
     }
 }

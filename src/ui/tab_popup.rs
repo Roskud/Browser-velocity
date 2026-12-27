@@ -309,4 +309,19 @@ mod tests {
             .all(|t| t.get("favicon").is_none()));
         assert_eq!(search(&strip, true)["closed"], json!([]));
     }
+
+    #[test]
+    fn menu_exact_limits_omit_overflow_fields() {
+        let strip = sample(2);
+        let data = menu(
+            &strip,
+            1,
+            (1..=MAX_MENU_WINDOWS as u64).map(|i| (i, "Win")),
+            (1..=MAX_MENU_PROXIES as i64).map(|i| (i, "Proxy")),
+        );
+        assert_eq!(data["windows"].as_array().unwrap().len(), MAX_MENU_WINDOWS);
+        assert!(data.get("windows_more").is_none());
+        assert_eq!(data["proxies"].as_array().unwrap().len(), MAX_MENU_PROXIES);
+        assert!(data.get("proxies_more").is_none());
+    }
 }

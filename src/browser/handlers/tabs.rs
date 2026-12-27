@@ -64,6 +64,10 @@ impl<'a> From<&'a crate::tabs::Tab> for ListTab<'a> {
     }
 }
 
+fn valid_tab_search_query(query: &str) -> bool {
+    query.len() <= 2048 && query.split_whitespace().nth(16).is_none()
+}
+
 /// Zero-allocation case-insensitive substring check for ASCII haystacks and
 /// needles, falling back to Unicode `history::fold` otherwise.
 fn matches_folded(haystack: &str, folded_needle: &str) -> bool {
@@ -451,7 +455,7 @@ pub fn handle(
                         .and_then(Value::as_u64)
                         .unwrap_or_default();
                     if let Some(index) = win.tab_search_index(generation) {
-                        if query.len() <= 2048 && query.split_whitespace().count() <= 16 {
+                        if valid_tab_search_query(query) {
                             let query = query.to_owned();
                             if crate::ui::tab_popup::queue_search(move || {
                                 let result = index.upgrade().map(|index| index.ranked(&query));
@@ -858,5 +862,16 @@ mod tests {
         assert!(!json.contains("data:image"));
         let value: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value.as_array().unwrap().len(), 256);
+    }
+
+    #[test]
+    fn valid_tab_search_query_enforces_byte_and_word_caps() {
+        assert!(valid_tab_search_query(""));
+        assert!(valid_tab_search_query(&"a".repeat(2048)));
+        assert!(!valid_tab_search_query(&"a".repeat(2049)));
+        let sixteen_words = (0..16).map(|_| "word").collect::<Vec<_>>().join(" ");
+        let seventeen_words = (0..17).map(|_| "word").collect::<Vec<_>>().join(" ");
+        assert!(valid_tab_search_query(&sixteen_words));
+        assert!(!valid_tab_search_query(&seventeen_words));
     }
 }

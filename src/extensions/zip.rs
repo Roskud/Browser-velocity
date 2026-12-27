@@ -725,4 +725,40 @@ mod tests {
             Some(ZipError::Unsupported("the ZIP64 format"))
         );
     }
+
+    #[test]
+    fn multi_disk_eocd_and_bad_central_signature_are_rejected() {
+        let good = archive(&[File::new("a.txt", b"hello")]);
+        let eocd = good.len() - EOCD_LEN;
+        let mut multi_disk = good.clone();
+        multi_disk[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            open(&multi_disk).err(),
+            Some(ZipError::Unsupported("an archive in several parts"))
+        );
+        let mut mismatched_counts = good.clone();
+        mismatched_counts[eocd + 8..eocd + 10].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            open(&mismatched_counts).err(),
+            Some(ZipError::Unsupported("an archive in several parts"))
+        );
+        let directory = u32_at(&good, eocd + 16).unwrap() as usize;
+        let mut bad_sig = good;
+        bad_sig[directory..directory + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(
+            open(&bad_sig).err(),
+            Some(ZipError::Damaged("an entry of the directory is not one"))
+        );
+    }
+
+    #[test]
+    fn eocd_with_maximum_comment_length_still_opens() {
+        let mut bytes = archive(&[File::stored("note.txt", b"ok")]);
+        let comment = vec![b'c'; usize::from(u16::MAX)];
+        let len = bytes.len();
+        bytes[len - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes.extend_from_slice(&comment);
+        let parsed = open(&bytes).unwrap();
+        assert_eq!(parsed.read(&parsed.entries()[0]).unwrap(), b"ok");
+    }
 }

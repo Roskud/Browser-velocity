@@ -1465,9 +1465,9 @@ function drawSavedPasswords() {
   const focused = document.activeElement;
   const spot = focused && savedPasswordList.contains(focused) ? { id: focused.dataset.id, action: focused.dataset.action } : null;
   mount(savedPasswordList, matches.slice(0, PASSWORD_LIST_LIMIT).map(passwordItem));
-  if (spot) {
-    const again = [...savedPasswordList.querySelectorAll("button")].find(
-      (node) => node.dataset.id === spot.id && node.dataset.action === spot.action
+  if (spot && spot.id && spot.action) {
+    const again = savedPasswordList.querySelector(
+      `button[data-id="${CSS.escape(spot.id)}"][data-action="${CSS.escape(spot.action)}"]`
     );
     if (again) again.focus({ preventScroll: true });
   }
@@ -2059,11 +2059,15 @@ function defaultBrowserSection() {
   );
 }
 
+function defaultBrowserSignature(state) {
+  return state ? `${state.supported ? 1 : 0}:${state.is_default}` : "";
+}
+
 async function refreshDefaultBrowser() {
   if (document.visibilityState !== "visible" || defaultBrowser.opening) return;
-  const before = JSON.stringify(defaultBrowser.state);
+  const before = defaultBrowserSignature(defaultBrowser.state);
   await loadDefaultBrowser();
-  if (JSON.stringify(defaultBrowser.state) !== before) render();
+  if (defaultBrowserSignature(defaultBrowser.state) !== before) render();
 }
 
 // ---- Updates and the browser itself ------------------------------------------

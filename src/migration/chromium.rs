@@ -216,8 +216,8 @@ pub(crate) fn read_history(conn: &Connection) -> Result<HistorySet, Unusable> {
         set.pages.push(ImportedPage {
             url,
             title: row.get::<_, String>(1).unwrap_or_default(),
-            visit_count: row.get::<_, i64>(2).unwrap_or(1),
-            typed_count: row.get::<_, i64>(3).unwrap_or(0),
+            visit_count: row.get::<_, i64>(2).unwrap_or(1).max(0),
+            typed_count: row.get::<_, i64>(3).unwrap_or(0).max(0),
             last_visit: chromium_time_to_unix_ms(time),
         });
     }
@@ -263,12 +263,14 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE urls (url BLOB, title TEXT, visit_count INT, typed_count INT, last_visit_time INT, hidden INT NOT NULL DEFAULT 0);
              INSERT INTO urls VALUES (X'FFFE', 'bad', 1, 0, 13348540800000000, 0);
-             INSERT INTO urls VALUES ('https://ok.example/', 'OK', 2, 1, 13348540800000000, 0);",
+             INSERT INTO urls VALUES ('https://ok.example/', 'OK', -3, -1, 13348540800000000, 0);",
         )
         .unwrap();
         let set = read_history(&conn).unwrap();
         assert_eq!(set.skipped, 1);
         assert_eq!(set.pages.len(), 1);
         assert_eq!(set.pages[0].url, "https://ok.example/");
+        assert_eq!(set.pages[0].visit_count, 0);
+        assert_eq!(set.pages[0].typed_count, 0);
     }
 }

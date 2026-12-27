@@ -168,21 +168,21 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
         return Door::Challenge;
     };
     let mut credentials = None;
-    let mut saw_auth = false;
-    let mut kept = String::with_capacity(text.len());
+    let mut auth_span: Option<(usize, usize)> = None;
+    let mut offset = 0usize;
     for (line_idx, line) in text.split_inclusive("\r\n").enumerate() {
+        let end = offset + line.len();
         if line_idx > 0 {
             let (name, value) = line.split_once(':').unwrap_or((line, ""));
             if name.trim().eq_ignore_ascii_case("proxy-authorization") {
-                if saw_auth {
+                if auth_span.is_some() {
                     return Door::Challenge;
                 }
-                saw_auth = true;
+                auth_span = Some((offset, end));
                 credentials = basic(value.trim());
-                continue;
             }
         }
-        kept.push_str(line);
+        offset = end;
     }
     let Some((context, mut key)) = credentials else {
         return Door::Challenge;
@@ -198,10 +198,19 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
     if asks_for_primer(text) {
         Door::Primed { context }
     } else {
+        let stripped = match auth_span {
+            Some((start, end)) => {
+                let mut out = Vec::with_capacity(head.len() - (end - start));
+                out.extend_from_slice(&head[..start]);
+                out.extend_from_slice(&head[end..]);
+                out
+            }
+            None => head.to_vec(),
+        };
         Door::Through {
             context,
             port,
-            head: kept.into_bytes(),
+            head: stripped,
         }
     }
 }
@@ -232,7 +241,7 @@ fn asks_for_primer(head: &str) -> bool {
             .rsplit_once(':')
             .map_or(authority, |(host, _)| host)
     };
-    host.eq_ignore_ascii_case(PRIMER_HOST)
+    host.trim_end_matches('.').eq_ignore_ascii_case(PRIMER_HOST)
 }
 
 fn basic(value: &str) -> Option<(String, String)> {
@@ -477,6 +486,9 @@ mod tests {
         assert!(!asks_for_primer(userinfo));
         assert!(asks_for_primer(
             "GET HTTP://velocity-front.invalid/ HTTP/1.1"
+        ));
+        assert!(asks_for_primer(
+            "GET http://velocity-front.invalid.:80/ HTTP/1.1"
         ));
         assert!(!has_route("proxy:does-not-exist"));
         assert!(secondary_login("proxy:does-not-exist").is_none());

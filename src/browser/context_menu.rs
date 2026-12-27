@@ -131,7 +131,7 @@ fn excerpt(text: &str, max_chars: usize) -> String {
 
 /// Collapses whitespace (a selection can span lines) and trims in one pass.
 fn single_line(text: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     for word in text.split_whitespace() {
         if !out.is_empty() {
             out.push(' ');
@@ -139,6 +139,15 @@ fn single_line(text: &str) -> String {
         out.push_str(word);
     }
     out
+}
+
+/// Cuts `text` to at most `max_chars` characters on a UTF-8 boundary with a
+/// single allocation.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => text[..cut].to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 /// Collapses whitespace and collects at most `max_chars` characters, stopping
@@ -296,9 +305,7 @@ fn entries_with_link(
             if !target.editable {
                 out.push(entry(
                     label_key::TRANSLATE_SELECTION,
-                    ContextAction::TranslateSelection(
-                        selection.trim().chars().take(10_001).collect(),
-                    ),
+                    ContextAction::TranslateSelection(truncate_chars(selection.trim(), 10_001)),
                 ));
             }
         }
@@ -1209,5 +1216,62 @@ mod tests {
         assert_eq!(strip_mnemonic("  &&Save &Exit  "), "&Save Exit");
         assert_eq!(strip_mnemonic("Копировать"), "Копировать");
         assert_eq!(strip_mnemonic("&"), "");
+    }
+
+    #[test]
+    fn translate_selection_truncation_engine_icons_and_toggle_states() {
+        let target = ContextTarget {
+            selection: Some("я".repeat(10_050)),
+            ..ContextTarget::default()
+        };
+        let built = build(
+            &target,
+            &MenuConfig {
+                web_page: true,
+                ..config()
+            },
+            &[],
+        );
+        let translated = built
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                ContextAction::TranslateSelection(s) => Some(s),
+                _ => None,
+            })
+            .expect("translate action");
+        assert_eq!(translated.chars().count(), 10_001);
+        assert!(!built.actions.contains(&ContextAction::CapturePage));
+
+        let image = ContextTarget {
+            is_image: true,
+            source_url: Some("https://cdn.example/a.png".into()),
+            ..ContextTarget::default()
+        };
+        assert!(!build(
+            &image,
+            &MenuConfig {
+                web_page: true,
+                ..config()
+            },
+            &[]
+        )
+        .actions
+        .contains(&ContextAction::SavePdf));
+
+        let mut check_item = engine_item("spell", "Spell", 9, "radio");
+        check_item.checked = true;
+        check_item.enabled = false;
+        let menu = build(&ContextTarget::default(), &config(), &[check_item]);
+        assert_eq!(menu.rows[0].checked, Some(true));
+        assert!(!menu.rows[0].enabled);
+
+        assert_eq!(engine_item_icon("forward"), "forward");
+        assert_eq!(engine_item_icon("reload"), "reload");
+        assert_eq!(engine_item_icon("saveImageAs"), "download");
+        assert_eq!(engine_item_icon("print"), "printer");
+        assert_eq!(engine_item_icon("pasteAndMatchStyle"), "copy");
+        assert_eq!(engine_item_icon("copyMediaLocation"), "link");
+        assert_eq!(engine_item_icon("inspectElement"), "code");
     }
 }

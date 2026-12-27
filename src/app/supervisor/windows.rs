@@ -248,7 +248,11 @@ fn append_supervisor_log(dir: &Path, message: &str, max_bytes: u64) {
         return;
     }
     let log_path = dir.join("supervisor.log");
-    let current_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let current_len = match fs::symlink_metadata(&log_path) {
+        Ok(meta) if meta.file_type().is_file() => meta.len(),
+        Ok(_) => return,
+        Err(_) => 0,
+    };
     if max_bytes > 0 && current_len >= max_bytes {
         let old_path = dir.join("supervisor.log.old");
         let _ = fs::remove_file(&old_path);

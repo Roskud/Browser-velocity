@@ -978,20 +978,21 @@ pub fn handle(
             if !is_valid_id(&asked.id) {
                 return Some(Err(CmdError::not_found("no such extension")));
             }
-            if !is_valid_id(&asked.id) {
-                return Some(Err(CmdError::not_found("no such extension")));
-            }
             let sites = match asked.sites {
                 None => None,
                 Some(list) => {
                     if list.len() > store::MAX_SITES {
                         return Some(Err(CmdError::invalid("too many sites")));
                     }
-                    let mut hosts = Vec::new();
+                    let mut hosts = Vec::with_capacity(list.len());
+                    let mut seen = std::collections::HashSet::with_capacity(list.len());
                     for text in &list {
                         match store::site_host(text) {
-                            Some(host) if !hosts.contains(&host) => hosts.push(host),
-                            Some(_) => {}
+                            Some(host) => {
+                                if seen.insert(host.clone()) {
+                                    hosts.push(host);
+                                }
+                            }
                             None => return Some(Err(CmdError::invalid("not a site"))),
                         }
                     }

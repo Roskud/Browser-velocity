@@ -40,12 +40,13 @@ let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
 const siteDrafts = new Map();
+let installedIds = new Set();
 let listRevision = 0;
 function acceptList(next) {
   listRevision++;
   data = next;
-  const installed = new Set(data.extensions.map(item => item.id));
-  for (const id of siteDrafts.keys()) if (!installed.has(id)) siteDrafts.delete(id);
+  installedIds = new Set((data.extensions || []).map(item => item.id));
+  for (const id of siteDrafts.keys()) if (!installedIds.has(id)) siteDrafts.delete(id);
 }
 // The versions of the store the extensions could be brought to (by id), as
 // the last check found; none until the user asks.
@@ -613,8 +614,7 @@ function render() {
 
 function recommendedSection() {
   if (!data.supported) return null;
-  const installed = new Set((data.extensions || []).map((extension) => extension.id));
-  const items = RECOMMENDED.filter((item) => !installed.has(item.id));
+  const items = RECOMMENDED.filter((item) => !installedIds.has(item.id));
   if (items.length === 0) return null;
   return h("div.ext-recommended-block", h("h2.ext-subhead", { text: t("ext.recommended.title") }), items.map(recommendedCard));
 }

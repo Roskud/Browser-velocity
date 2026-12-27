@@ -68,7 +68,7 @@ pub(crate) fn read_bookmarks(
             };
             if let Ok(guid) = row.get::<_, String>(4) {
                 if guid == TOOLBAR || ROOTS.iter().any(|(known, _)| *known == guid) {
-                    roots.insert(guid, id);
+                    roots.entry(guid).or_insert(id);
                 }
             }
             children.entry(parent).or_default().push(Row {
@@ -198,10 +198,80 @@ pub(crate) fn read_history(conn: &Connection) -> Result<HistorySet, Unusable> {
         set.pages.push(ImportedPage {
             url,
             title: row.get::<_, String>(1).unwrap_or_default(),
-            visit_count: row.get::<_, i64>(2).unwrap_or(1),
-            typed_count: row.get::<_, i64>(3).unwrap_or(0),
+            visit_count: row.get::<_, i64>(2).unwrap_or(1).max(0),
+            typed_count: row.get::<_, i64>(3).unwrap_or(0).max(0),
             last_visit: firefox_time_to_unix_ms(time),
         });
     }
     Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE moz_places (
+                id INTEGER PRIMARY KEY, url BLOB, title TEXT,
+                visit_count INTEGER DEFAULT 0, typed INTEGER DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0, last_visit_date INTEGER
+             );
+             CREATE TABLE moz_bookmarks (
+                id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER,
+                parent INTEGER, position INTEGER, title TEXT, guid TEXT
+             );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn read_bookmarks_handles_cycles_duplicate_roots_and_empty_folders() {
+        let conn = places_db();
+        conn.execute_batch(
+            "INSERT INTO moz_places (id, url, title) VALUES
+                (1, 'https://bar.example/', 'Bar'),
+                (2, 'https://loop.example/', 'Loop'),
+                (3, 'place:queryType=1', 'Smart');
+             INSERT INTO moz_bookmarks VALUES
+                (10, 2, NULL, 1, 0, 'Toolbar', 'toolbar_____'),
+                (11, 2, NULL, 1, 1, 'DupToolbar', 'toolbar_____'),
+                (12, 1, 1, 10, 0, 'Bar', 'b1'),
+                (13, 1, 3, 10, 1, 'Smart', 'b2'),
+                (14, 2, NULL, 10, 2, 'Empty', 'f-empty'),
+                (15, 2, NULL, 1, 2, 'Menu', 'menu________'),
+                (16, 2, NULL, 15, 0, 'A', 'fa'),
+                (17, 2, NULL, 16, 0, 'B', 'fb'),
+                (18, 1, 2, 17, 0, 'Loop', 'b3');",
+        )
+        .unwrap();
+        // Close a folder cycle (A has parent B? Simulate via B referencing A as child id).
+        conn.execute("UPDATE moz_bookmarks SET parent = 17 WHERE id = 16", [])
+            .unwrap();
+        let set = read_bookmarks(&conn, Language::English).unwrap();
+        assert_eq!(set.bar.len(), 1);
+        assert_eq!(set.skipped, 1, "place: query skipped");
+        assert!(set.roots.is_empty(), "isolated cycle has no reachable root");
+    }
+
+    #[test]
+    fn read_history_clamps_negative_counts_and_skips_bad_urls() {
+        let conn = places_db();
+        conn.execute_batch(
+            "INSERT INTO moz_places (id, url, title, visit_count, typed, hidden, last_visit_date) VALUES
+                (1, X'FFFE', 'Bad', 2, 0, 0, 1700000000000000),
+                (2, 'https://ok.example/', 'OK', 5, -2, 0, 1700000001000000),
+                (3, 'https://hidden.example/', 'Hidden', 5, 1, 1, 1700000002000000);",
+        )
+        .unwrap();
+        let set = read_history(&conn).unwrap();
+        assert_eq!(set.skipped, 1);
+        assert_eq!(set.pages.len(), 1);
+        assert_eq!(set.pages[0].url, "https://ok.example/");
+        assert_eq!(set.pages[0].visit_count, 5);
+        assert_eq!(set.pages[0].typed_count, 0);
+        assert_eq!(set.pages[0].last_visit, 1_700_000_001_000);
+    }
 }

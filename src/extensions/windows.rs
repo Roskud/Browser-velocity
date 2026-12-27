@@ -716,17 +716,16 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     let Some(mut rest) = text.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
+    let Some(last) = parts.next_back() else {
         return rest.is_empty();
     };
-    for part in middle {
+    for part in parts {
         match rest.find(part) {
             Some(at) => rest = &rest[at + part.len()..],
             None => return false,
         }
     }
-    rest.ends_with(last) && rest.len() >= last.len()
+    rest.ends_with(last)
 }
 
 /// The size of a window whose extension names none.
@@ -1368,6 +1367,10 @@ mod tests {
         assert!(!glob_matches("abc", "abcd"));
         assert!(glob_matches("abc", "abc"));
         assert!(!glob_matches("a*bc", "abc*"));
+        assert!(!glob_matches("a*a", "a"));
+        assert!(glob_matches("a**c", "abdc"));
+        assert!(glob_matches("prefix*", "prefix/anything"));
+        assert!(glob_matches("*suffix", "anything/suffix"));
     }
 
     #[test]

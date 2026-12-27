@@ -238,15 +238,15 @@ pub fn body_meta(text: &str) -> BodyMeta {
         if value.is_empty() {
             continue;
         }
-        match key.trim().to_ascii_lowercase().as_str() {
-            "profile-title" if meta.title.is_none() => meta.title = Some(value.to_string()),
-            "subscription-userinfo" if meta.userinfo.is_none() => {
-                meta.userinfo = Some(value.to_string())
-            }
-            "profile-update-interval" if meta.update_interval.is_none() => {
-                meta.update_interval = Some(value.to_string())
-            }
-            _ => {}
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("profile-title") && meta.title.is_none() {
+            meta.title = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("subscription-userinfo") && meta.userinfo.is_none() {
+            meta.userinfo = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("profile-update-interval")
+            && meta.update_interval.is_none()
+        {
+            meta.update_interval = Some(value.to_string());
         }
     }
     meta
@@ -266,7 +266,8 @@ pub fn has_link_line(text: &str) -> bool {
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            && !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
     })
 }
 
@@ -353,10 +354,18 @@ fn unsupported(protocol: &str, name: &str) -> String {
 
 /// Outbounds that only route (no server): left out without a word.
 fn is_routing_only(kind: &str) -> bool {
-    matches!(
-        kind,
-        "freedom" | "blackhole" | "dns" | "direct" | "block" | "selector" | "urltest" | "loopback"
-    )
+    [
+        "freedom",
+        "blackhole",
+        "dns",
+        "direct",
+        "block",
+        "selector",
+        "urltest",
+        "loopback",
+    ]
+    .iter()
+    .any(|name| kind.eq_ignore_ascii_case(name))
 }
 
 // ------------------------------------------------------------------- JSON --
@@ -448,32 +457,33 @@ fn outbound_link(ob: &Value, name: &str, lines: &mut Vec<String>) {
         name
     };
     if let Some(protocol) = ob.get("protocol").and_then(Value::as_str) {
-        let protocol = protocol.to_ascii_lowercase();
-        if is_routing_only(&protocol) {
+        if is_routing_only(protocol) {
             return;
         }
-        match protocol.as_str() {
-            "vless" => xray_servers(ob, name, true, lines),
-            "hysteria" | "hysteria2" | "hy2" => xray_servers(ob, name, false, lines),
-            other => lines.push(unsupported(other, name)),
+        if protocol.eq_ignore_ascii_case("vless") {
+            xray_servers(ob, name, true, lines);
+        } else if protocol.eq_ignore_ascii_case("hysteria")
+            || protocol.eq_ignore_ascii_case("hysteria2")
+            || protocol.eq_ignore_ascii_case("hy2")
+        {
+            xray_servers(ob, name, false, lines);
+        } else {
+            lines.push(unsupported(&protocol.to_ascii_lowercase(), name));
         }
     } else if let Some(kind) = ob.get("type").and_then(Value::as_str) {
-        let kind = kind.to_ascii_lowercase();
-        if is_routing_only(&kind) {
+        if is_routing_only(kind) {
             return;
         }
-        match kind.as_str() {
-            "vless" => {
-                if let Some(line) = singbox_vless(ob, name) {
-                    lines.push(line);
-                }
+        if kind.eq_ignore_ascii_case("vless") {
+            if let Some(line) = singbox_vless(ob, name) {
+                lines.push(line);
             }
-            "hysteria2" | "hy2" => {
-                if let Some(line) = singbox_hysteria2(ob, name) {
-                    lines.push(line);
-                }
+        } else if kind.eq_ignore_ascii_case("hysteria2") || kind.eq_ignore_ascii_case("hy2") {
+            if let Some(line) = singbox_hysteria2(ob, name) {
+                lines.push(line);
             }
-            other => lines.push(unsupported(other, name)),
+        } else {
+            lines.push(unsupported(&kind.to_ascii_lowercase(), name));
         }
     }
 }
@@ -865,7 +875,10 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
                 let rest = trimmed["proxies:".len()..].trim();
                 // `proxies: [{..}, {..}]` on one line.
                 if rest.starts_with('[') {
-                    let inner = rest.trim_start_matches('[').trim_end_matches(']');
+                    let inner = rest
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(&rest[1..]);
                     for chunk in inner.split("},") {
                         if items.len() >= max_items {
                             break;
@@ -1411,5 +1424,19 @@ mod tests {
             .join("\n");
         assert!(links(&over).is_some());
         assert_eq!(links(&format!("{over}\n{{broken")), None);
+    }
+
+    #[test]
+    fn mixed_case_schemes_and_body_meta_skip_extra_allocations() {
+        assert!(has_link_line("VLESS://id@host:443#n"));
+        assert!(!has_link_line("HTTPS://panel.example/sub"));
+        assert!(!has_link_line("Http://panel.example/sub"));
+        let meta = body_meta("#PROFILE-TITLE: My VPN\n#Subscription-Userinfo: total=100\n#PROFILE-UPDATE-INTERVAL: 6\n");
+        assert_eq!(meta.title.as_deref(), Some("My VPN"));
+        assert_eq!(meta.userinfo.as_deref(), Some("total=100"));
+        assert_eq!(meta.update_interval.as_deref(), Some("6"));
+        assert!(is_routing_only("DIRECT"));
+        assert!(is_routing_only("Freedom"));
+        assert!(!is_routing_only("VLESS"));
     }
 }

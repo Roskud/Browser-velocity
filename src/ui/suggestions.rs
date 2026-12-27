@@ -1,6 +1,8 @@
 //! Final ordering and payload size for the two omnibox consumers.
 use crate::{navigation::InternalPage, security::Principal};
-use serde_json::{json, Value};
+use serde_json::Value;
+
+const ICON_KEYS: [&str; 9] = ["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"];
 
 /// Promote before truncation, even if the matching history entry would
 /// normally fall outside the visible rows. Move the array with its icons.
@@ -12,14 +14,17 @@ pub fn reply(caller: Principal, mut items: Vec<Value>, autocomplete: Option<Stri
         }
     }
     items.truncate(if new_tab { 7 } else { 9 });
-    let mut result = json!({});
-    result["items"] = Value::Array(items);
-    result["autocomplete"] = if new_tab {
-        Value::Null
-    } else {
-        autocomplete.into()
-    };
-    result
+    let mut result = serde_json::Map::with_capacity(3);
+    result.insert("items".into(), Value::Array(items));
+    result.insert(
+        "autocomplete".into(),
+        if new_tab {
+            Value::Null
+        } else {
+            autocomplete.into()
+        },
+    );
+    Value::Object(result)
 }
 
 /// Resolve only visible rows after promotion. Borrow image bytes for
@@ -31,16 +36,21 @@ pub fn reply_with_icons<'a>(
     lookup: impl Fn(&Value) -> Option<&'a str>,
 ) -> Value {
     let mut result = reply(caller, items, autocomplete);
-    let mut keys = std::collections::HashMap::new();
+    let mut keys: std::collections::HashMap<&'a str, std::borrow::Cow<'static, str>> =
+        std::collections::HashMap::new();
     let mut icons = serde_json::Map::new();
     for row in result["items"].as_array_mut().into_iter().flatten() {
         if let Some(data) = lookup(row).filter(|data| !data.is_empty()) {
             let key = keys.entry(data).or_insert_with(|| {
-                let key = format!("i{}", icons.len());
-                icons.insert(key.clone(), Value::from(data));
+                let idx = icons.len();
+                let key = match ICON_KEYS.get(idx) {
+                    Some(&k) => std::borrow::Cow::Borrowed(k),
+                    None => std::borrow::Cow::Owned(format!("i{idx}")),
+                };
+                icons.insert(key.clone().into_owned(), Value::from(data));
                 key
             });
-            row["icon_key"] = Value::String(key.clone());
+            row["icon_key"] = Value::String(key.clone().into_owned());
         }
     }
     result["icons"] = Value::Object(icons);
@@ -50,6 +60,7 @@ pub fn reply_with_icons<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn promotion_survives_both_display_limits_and_keeps_other_rows_in_order() {
@@ -111,5 +122,29 @@ mod tests {
         assert!(items[3].get("icon_key").is_none());
         assert_eq!(icons[items[0]["icon_key"].as_str().unwrap()], icon_a);
         assert_eq!(icons[items[2]["icon_key"].as_str().unwrap()], icon_b);
+    }
+
+    #[test]
+    fn newtab_truncates_before_icon_lookup_and_skips_empty_icons() {
+        let rows = (0..12).map(|id| json!({"tab_id": id})).collect();
+        let result = reply_with_icons(
+            Principal::Page(InternalPage::NewTab),
+            rows,
+            Some("ignored".into()),
+            |row| {
+                let id = row["tab_id"].as_u64().unwrap();
+                assert!(id < 7, "newtab must truncate before icon lookup: {id}");
+                if id == 0 {
+                    Some("")
+                } else {
+                    Some("data:ok")
+                }
+            },
+        );
+        assert!(result["autocomplete"].is_null());
+        assert_eq!(result["items"].as_array().unwrap().len(), 7);
+        assert!(result["items"][0].get("icon_key").is_none());
+        assert_eq!(result["icons"].as_object().unwrap().len(), 1);
+        assert_eq!(result["icons"]["i0"], "data:ok");
     }
 }

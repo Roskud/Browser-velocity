@@ -149,25 +149,32 @@ fn is_reserved_device(component: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
+        .trim_end_matches(' ');
     let mut letters = stem.chars();
-    let port = matches!(
-        (
-            letters.next(),
-            letters.next(),
-            letters.next(),
-            letters.next(),
-            letters.next()
-        ),
-        (Some('C'), Some('O'), Some('M'), Some(digit), None)
-            | (Some('L'), Some('P'), Some('T'), Some(digit), None)
-            if digit.is_ascii_digit() || matches!(digit, '\u{b9}' | '\u{b2}' | '\u{b3}')
-    );
-    port || matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    )
+    let port = match (
+        letters.next(),
+        letters.next(),
+        letters.next(),
+        letters.next(),
+        letters.next(),
+    ) {
+        (Some(a), Some(b), Some(c), Some(digit), None) => {
+            (digit.is_ascii_digit() || matches!(digit, '\u{b9}' | '\u{b2}' | '\u{b3}'))
+                && ((a.eq_ignore_ascii_case(&'c')
+                    && b.eq_ignore_ascii_case(&'o')
+                    && c.eq_ignore_ascii_case(&'m'))
+                    || (a.eq_ignore_ascii_case(&'l')
+                        && b.eq_ignore_ascii_case(&'p')
+                        && c.eq_ignore_ascii_case(&'t')))
+        }
+        _ => false,
+    };
+    port || stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
 }
 
 /// A name from a package as a path that may be created under the directory
@@ -185,9 +192,8 @@ pub fn safe_path(name: &str) -> Option<String> {
     if name.is_empty() || name.encode_utf16().count() > MAX_PATH_CHARS {
         return None;
     }
-    let mut components = Vec::new();
-    for component in name.split('/') {
-        if component.is_empty()
+    let valid = name.split('/').all(|component| {
+        !(component.is_empty()
             || component == "."
             || component == ".."
             || component.ends_with('.')
@@ -196,13 +202,9 @@ pub fn safe_path(name: &str) -> Option<String> {
             || is_reserved_device(component)
             || component.chars().any(|c| {
                 c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            })
-        {
-            return None;
-        }
-        components.push(component);
-    }
-    Some(components.join("/"))
+            }))
+    });
+    valid.then(|| name.to_string())
 }
 
 /// Files that are not part of an extension, wherever they lie: left by
@@ -226,13 +228,17 @@ fn is_reserved_top_level(path: &str) -> bool {
 }
 
 fn icon_type(path: &str) -> Option<&'static str> {
-    let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
+    let extension = path.rsplit_once('.')?.1;
+    if extension.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if extension.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else {
+        None
     }
 }
 
@@ -280,8 +286,8 @@ impl Package {
                 _ => return Err(ManifestError::Missing.into()),
             }
         };
-        let mut files = Vec::new();
-        let mut seen = HashSet::new();
+        let mut files = Vec::with_capacity(archive.entries().len());
+        let mut seen = HashSet::with_capacity(archive.entries().len());
         let mut left_out = 0;
         for entry in archive.entries() {
             if entry.is_directory {
@@ -306,7 +312,7 @@ impl Package {
         } else {
             Origin::Zip
         };
-        Package::assemble(files, left_out, origin, proven, languages)
+        Package::assemble(files, left_out, origin, proven, languages, true)
     }
 
     /// Reads an unpacked extension from a folder. Links are not followed.
@@ -361,7 +367,7 @@ impl Package {
                 files.push((path, content));
             }
         }
-        Package::assemble(files, left_out, Origin::Folder, None, languages)
+        Package::assemble(files, left_out, Origin::Folder, None, languages, false)
     }
 
     fn assemble(
@@ -370,13 +376,16 @@ impl Package {
         origin: Origin,
         proven_key: Option<Vec<u8>>,
         languages: &[&str],
+        duplicates_checked: bool,
     ) -> Result<Package, PackageError> {
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        // Windows would make one file of two names that differ in case.
-        let mut seen = HashSet::new();
-        for (path, _) in &files {
-            if !seen.insert(path.to_lowercase()) {
-                return Err(PackageError::DuplicateName(clip(path)));
+        if !duplicates_checked {
+            // Windows would make one file of two names that differ in case.
+            let mut seen = HashSet::with_capacity(files.len());
+            for (path, _) in &files {
+                if !seen.insert(path.to_lowercase()) {
+                    return Err(PackageError::DuplicateName(clip(path)));
+                }
             }
         }
         let file = |path: &str| {
@@ -1031,5 +1040,24 @@ mod tests {
             matches!(err, PackageError::DuplicateName(_)),
             "expected DuplicateName before inflate, got {err:?}"
         );
+    }
+
+    #[test]
+    fn reserved_device_names_cover_case_variants_ports_and_console_aliases() {
+        for bad in [
+            "conin$",
+            "CONOUT$.txt",
+            "com0.js",
+            "lpt\u{b2}.js",
+            "Aux .html",
+        ] {
+            assert!(is_reserved_device(bad), "expected reserved: {bad}");
+        }
+        for ok in ["console.js", "command.js", "lpt10.js", "null.js", "com.js"] {
+            assert!(!is_reserved_device(ok), "expected allowed: {ok}");
+        }
+        assert_eq!(icon_type("icons/icon.PNG"), Some("image/png"));
+        assert_eq!(icon_type("icons/icon.JpEg"), Some("image/jpeg"));
+        assert_eq!(icon_type("icons/icon.svg"), None);
     }
 }

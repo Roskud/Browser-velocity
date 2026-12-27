@@ -45,9 +45,10 @@ impl Pin {
     fn allows_plain(&self, host: &str) -> bool {
         self.plain_host_suffix.is_some_and(|suffix| {
             suffix.starts_with('.')
-                && host.len() > suffix.len()
-                && host.ends_with(suffix)
                 && !host.starts_with('.')
+                && host.len() > suffix.len()
+                && host.as_bytes()[host.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
         })
     }
 }
@@ -1556,5 +1557,22 @@ mod tests {
             capped.push(b"5\r\nhello\r\n0\r\n\r\n", &mut tiny_emit),
             Err(DownloadError::Exchange(_))
         ));
+    }
+
+    #[test]
+    fn pin_allows_plain_is_case_insensitive_and_rejects_apex_or_leading_dot() {
+        let pin = Pin {
+            sha256: [0u8; 32],
+            plain_host_suffix: Some(".example.com"),
+        };
+        assert!(pin.allows_plain("cdn.EXAMPLE.COM"));
+        assert!(pin.allows_plain("a.b.example.com"));
+        assert!(!pin.allows_plain("example.com"));
+        assert!(!pin.allows_plain(".example.com"));
+        assert!(!pin.allows_plain("evilexample.com"));
+        assert!(content_range_is("bytes 10-19/*", 10, 10));
+        assert!(!content_range_is("bytes 10-19/15", 10, 10));
+        assert!(!content_range_is("bytes 10-19/20", 10, 11));
+        assert!(!content_range_is("items 10-19/20", 10, 10));
     }
 }

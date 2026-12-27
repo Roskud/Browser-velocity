@@ -168,3 +168,34 @@ fn workflows_declare_explicit_permissions_and_avoid_legacy_node20_actions() {
         "expected at least 7 workflows, checked {checked}"
     );
 }
+
+#[test]
+fn ci_and_perf_stress_workflows_keep_security_and_harness_gates() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let ci = std::fs::read_to_string(dir.join("ci.yml")).unwrap();
+    for required in [
+        "python3 scripts/test-release-packaging.py",
+        "python3 scripts/test-perf-bench.py",
+        "scripts/test-sign-release.py",
+        "python3 scripts/check-ipc-args.py",
+        "Sign checksums when provisioned",
+    ] {
+        assert!(ci.contains(required), "ci.yml missing gate: {required}");
+    }
+
+    let perf = std::fs::read_to_string(dir.join("perf-stress.yml")).unwrap();
+    assert!(perf.contains("workflow_dispatch:"));
+    assert!(!perf.contains("\n  push:"));
+    assert!(!perf.contains("\n  pull_request:"));
+    for required in [
+        "python scripts/test-perf-bench.py",
+        "python scripts/perf-bench.py",
+        "dist/perf/report.json",
+        "dist/perf/report.md",
+    ] {
+        assert!(
+            perf.contains(required),
+            "perf-stress.yml missing step: {required}"
+        );
+    }
+}

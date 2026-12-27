@@ -199,22 +199,25 @@ impl Pattern {
             }
             let mut glob = String::with_capacity(body.len());
             let mut prev_star = false;
+            let mut has_literal = false;
             for c in body.chars().map(|c| c.to_ascii_lowercase()) {
                 if c == '*' {
                     if !prev_star {
                         glob.push('*');
                         prev_star = true;
                     }
-                } else {
-                    glob.push(c);
-                    prev_star = false;
+                    continue;
                 }
+                if !(c.is_ascii_alphanumeric() || "-._".contains(c)) {
+                    return Err(invalid());
+                }
+                if c != '.' {
+                    has_literal = true;
+                }
+                glob.push(c);
+                prev_star = false;
             }
-            let ok = glob
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-._*".contains(c))
-                && glob.chars().any(|c| c != '*' && c != '.');
-            return if ok {
+            return if has_literal {
                 Ok(Pattern::Glob(glob))
             } else {
                 Err(invalid())
@@ -428,10 +431,21 @@ pub fn is_local_destination(host: &str) -> bool {
 /// A remote proxy can never reach this machine's loopback interface (such as
 /// local OAuth callback servers).
 pub fn is_loopback_destination(host: &str) -> bool {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let trimmed = host.trim().trim_end_matches('.');
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return unmap(ip).is_loopback();
     }
-    host == "localhost" || host.ends_with(".localhost")
+    unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .len()
+            .checked_sub(".localhost".len())
+            .is_some_and(|start| {
+                unbracketed.as_bytes()[start..].eq_ignore_ascii_case(b".localhost")
+            })
 }
 
 /// Normalizes a destination host from a request for matching: lower case,
@@ -960,5 +974,21 @@ mod tests {
         assert_eq!(first_match(&compiled, "fd42::1").unwrap().id, 9002);
         assert!(first_match(&compiled, "miss.example.invalid").is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn is_loopback_handles_brackets_case_and_trailing_dot_without_alloc() {
+        assert!(is_loopback_destination("[::1]"));
+        assert!(is_loopback_destination("[::ffff:127.0.0.1]"));
+        assert!(is_loopback_destination("LOCALHOST."));
+        assert!(is_loopback_destination("App.LocalHost."));
+        assert!(!is_loopback_destination("notlocalhost"));
+        assert!(!is_loopback_destination("example.com"));
+        assert_eq!(
+            Pattern::parse("*A***B*.Example.COM").unwrap(),
+            Pattern::Glob("*a*b*.example.com".into())
+        );
+        assert!(Pattern::parse("*.*").is_err());
+        assert!(Pattern::parse("*bad/char*").is_err());
     }
 }

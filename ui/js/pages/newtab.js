@@ -405,7 +405,9 @@ async function loadSites() {
   mount(sites, ...siteList.map(siteTile), addSiteButton());
   if (focused) {
     // Match by identity, not position, after a reorder or favicon update.
-    const target = [...sites.children].find(tile => tile.dataset.siteId === focused.dataset.siteId);
+    const target = focused.dataset?.siteId
+      ? sites.querySelector(`[data-site-id="${CSS.escape(focused.dataset.siteId)}"]`)
+      : null;
     target?.focus({ preventScroll: true });
   }
 }

@@ -114,6 +114,18 @@ impl Records<'_> {
                 return (fields, quoted);
             };
             if quoted {
+                let start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let b = self.bytes[self.pos];
+                    if matches!(b, b'"' | b'\r' | b'\n') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos > start {
+                    field.extend_from_slice(&self.bytes[start..self.pos]);
+                    continue;
+                }
                 if byte == b'"' {
                     if self.bytes.get(self.pos + 1) == Some(&b'"') {
                         field.push(b'"');
@@ -126,14 +138,9 @@ impl Records<'_> {
                 }
                 // A line break inside quotes is part of the field, as written.
                 let breaks = self.break_at(self.pos);
-                if breaks > 0 {
-                    field.extend_from_slice(&self.bytes[self.pos..self.pos + breaks]);
-                    self.pos += breaks;
-                    self.line += 1;
-                } else {
-                    field.push(byte);
-                    self.pos += 1;
-                }
+                field.extend_from_slice(&self.bytes[self.pos..self.pos + breaks]);
+                self.pos += breaks;
+                self.line += 1;
                 continue;
             }
             match byte {
@@ -147,17 +154,25 @@ impl Records<'_> {
                     began_quoted = false;
                     self.pos += 1;
                 }
-                _ => {
+                b'\r' | b'\n' => {
                     let breaks = self.break_at(self.pos);
-                    if breaks > 0 {
-                        self.pos += breaks;
-                        self.line += 1;
-                        fields.push(text(&mut field));
-                        return (fields, false);
-                    }
-                    // Anything else, a quote in the middle of a field included.
-                    field.push(byte);
+                    self.pos += breaks;
+                    self.line += 1;
+                    fields.push(text(&mut field));
+                    return (fields, false);
+                }
+                _ => {
+                    // Copy the entire contiguous run of plain bytes in one slice copy.
+                    // A quote inside an unquoted field stays literal, matching RFC quirks.
+                    let start = self.pos;
                     self.pos += 1;
+                    while self.pos < self.bytes.len() {
+                        if matches!(self.bytes[self.pos], b',' | b'\r' | b'\n') {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    field.extend_from_slice(&self.bytes[start..self.pos]);
                 }
             }
         }
@@ -326,5 +341,38 @@ mod tests {
         assert_eq!(only_unclosed.len(), 1);
         assert_eq!(only_unclosed[0].line, 1);
         assert!(only_unclosed[0].unclosed);
+    }
+
+    #[test]
+    fn parses_five_thousand_row_export_accurately_with_quotes_and_multiline() {
+        use std::fmt::Write as _;
+        let mut buf = String::from("\u{feff}url,username,password\r\n");
+        for i in 0..5_000 {
+            let sep = match i % 3 {
+                0 => "\r\n",
+                1 => "\n",
+                _ => "\r",
+            };
+            if i % 10 == 0 {
+                let _ = write!(
+                    buf,
+                    "https://s{i}.example,\"user,\"\"{i}\"\"\",\"pw\nline2\"{sep}"
+                );
+            } else if i % 7 == 0 {
+                let _ = write!(buf, "https://s{i}.example,пароль{i},ab\"c{sep}");
+            } else {
+                let _ = write!(buf, "https://s{i}.example,u{i},p{i}{sep}");
+            }
+        }
+        buf.push_str("https://tail.example,\"unclosed");
+        let parsed: Vec<Record> = records(&buf).collect();
+        // 1 header + 5,000 rows + 1 trailing unclosed row.
+        assert_eq!(parsed.len(), 5_002);
+        assert_eq!(parsed[0].fields, vec!["url", "username", "password"]);
+        assert_eq!(parsed[1].fields[1], "user,\"0\"");
+        assert_eq!(parsed[1].fields[2], "pw\nline2");
+        assert_eq!(parsed[8].fields[1], "пароль7");
+        assert_eq!(parsed[8].fields[2], "ab\"c");
+        assert!(parsed.last().unwrap().unclosed);
     }
 }

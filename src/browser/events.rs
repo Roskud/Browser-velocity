@@ -3258,7 +3258,11 @@ fn file_name(path: &str) -> String {
 /// addresses - the download's own URL need not be byte-identical to the
 /// one the error page shows (a redirect along the way, say).
 fn stale_error_page_for(tab_has_error: bool, tab_url: &str, download_url: &str) -> bool {
-    tab_has_error && navigation::host_of(tab_url) == navigation::host_of(download_url)
+    if !tab_has_error {
+        return false;
+    }
+    let tab_host = navigation::host_of(tab_url);
+    !tab_host.is_empty() && tab_host == navigation::host_of(download_url)
 }
 
 fn combined_capture_permission(camera: Option<bool>, microphone: Option<bool>) -> Option<bool> {
@@ -3728,5 +3732,15 @@ mod tests {
         assert_eq!(save_page_host("not a url"), "page");
         let long_host = format!("https://{}.example/", "a".repeat(80));
         assert_eq!(save_page_host(&long_host).len(), 60);
+        assert_eq!(save_page_host(""), "page");
+        assert!(!stale_error_page_for(true, "not-a-url", ""));
+        assert!(!stale_error_page_for(
+            false,
+            "https://a.example/",
+            "https://a.example/file.zip"
+        ));
+        assert_eq!(file_name(r"C:\Users\me\a.zip"), "a.zip");
+        assert_eq!(file_name("/tmp/b.pdf"), "b.pdf");
+        assert_eq!(file_name("plain.txt"), "plain.txt");
     }
 }

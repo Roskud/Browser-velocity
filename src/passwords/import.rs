@@ -68,14 +68,12 @@ struct Columns {
 
 impl Columns {
     fn from_header(header: &[String]) -> std::result::Result<Columns, SkipReason> {
-        let names: Vec<String> = header
-            .iter()
-            .map(|name| name.trim().to_lowercase())
-            .collect();
         let find = |candidates: &[&str]| {
-            candidates
-                .iter()
-                .find_map(|wanted| names.iter().position(|name| name.as_str() == *wanted))
+            candidates.iter().find_map(|wanted| {
+                header
+                    .iter()
+                    .position(|name| name.trim().eq_ignore_ascii_case(wanted))
+            })
         };
         Ok(Columns {
             site: find(&SITE_COLUMNS).ok_or(SkipReason::NoSiteColumn)?,
@@ -98,11 +96,10 @@ pub fn normalize_site(raw: &str) -> std::result::Result<String, SkipReason> {
         .filter(|host| !host.is_empty())
         .ok_or(SkipReason::BadAddress)?;
     // The default port of the scheme is not a port of the site.
-    let port = url
-        .port()
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
-    Ok(format!("{scheme}://{host}{port}"))
+    Ok(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// A row ready to store. The password is a [`Secret`] from the moment it
@@ -748,5 +745,35 @@ mod tests {
                 "пароль\r\nс\rпереносом".into()
             )]
         );
+    }
+
+    #[test]
+    fn imports_five_thousand_passwords_with_duplicates_and_skips() {
+        let mut conn = db();
+        let vault = Scramble;
+        let mut text = String::from("Login_URI,LOGIN_USERNAME,LOGIN_PASSWORD,note\n");
+        for i in 0..5_000 {
+            match i % 25 {
+                0 => {
+                    let _ = writeln!(text, "ftp://bad{i}.example,u{i},pw{i},skip");
+                }
+                1 => {
+                    let _ = writeln!(text, "https://dup.example,same,pw{i},dup");
+                }
+                _ => {
+                    let _ = writeln!(text, "https://site{i}.example:8443/login,u{i},pw{i},ok");
+                }
+            }
+        }
+        let report = import_csv(&mut conn, &vault, &text).unwrap();
+        // 5000 / 25 = 200 skipped (ftp), 200 dup rows (1 imported + 199 duplicates), 4600 unique.
+        assert_eq!(report.skipped.len(), 200);
+        assert_eq!(report.imported, 4_601);
+        assert_eq!(report.duplicates, 199);
+        assert_eq!(report.not_read, 0);
+        let page = store::search(&conn, "site4999", 5).unwrap();
+        assert_eq!(page.total, 4_601);
+        assert_eq!(page.matched, 1);
+        assert_eq!(page.passwords[0].site, "https://site4999.example:8443");
     }
 }

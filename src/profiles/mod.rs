@@ -85,11 +85,17 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
 const COLUMNS: &str = "id, name, color, created_at, last_used, position";
 
 pub(crate) fn clean_name(name: &str) -> Result<String> {
-    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+    let mut cleaned = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(word);
+    }
+    if cleaned.is_empty() || cleaned.chars().count() > 40 || cleaned.chars().any(char::is_control) {
         return Err(ProfileError::InvalidName);
     }
-    Ok(name)
+    Ok(cleaned)
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Profile>> {
@@ -154,7 +160,7 @@ fn forget_builtin_name(conn: &Connection) -> Result<()> {
 }
 
 fn slug(name: &str) -> String {
-    let mut slug = String::new();
+    let mut slug = String::with_capacity(name.len().min(20));
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             slug.push(c.to_ascii_lowercase());
@@ -188,19 +194,17 @@ pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
     if !PROFILE_COLORS.contains(&color) {
         return Err(ProfileError::InvalidColor);
     }
-    let position: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(position), -1) + 1 FROM profiles",
-        [],
-        |r| r.get(0),
+    let position: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(position), -1) + 1 FROM profiles")?
+        .query_row([], |r| r.get(0))?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO profiles (id, name, color, created_at, last_used, position)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
     )?;
     for _ in 0..8 {
         let id = format!("{}-{}", slug(&name), random_suffix());
         debug_assert!(is_valid_profile_id(&id));
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO profiles (id, name, color, created_at, last_used, position)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-            params![id, name, color, now_ms(), position],
-        )?;
+        let inserted = insert.execute(params![id, name, color, now_ms(), position])?;
         if inserted == 1 {
             return get(conn, &id);
         }
@@ -212,10 +216,10 @@ pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
 
 pub fn rename(conn: &Connection, id: &str, name: &str) -> Result<()> {
     let name = clean_name(name)?;
-    match conn.execute(
-        "UPDATE profiles SET name = ?2 WHERE id = ?1",
-        params![id, name],
-    )? {
+    match conn
+        .prepare_cached("UPDATE profiles SET name = ?2 WHERE id = ?1")?
+        .execute(params![id, name])?
+    {
         0 => Err(ProfileError::NotFound),
         _ => Ok(()),
     }
@@ -225,10 +229,10 @@ pub fn set_color(conn: &Connection, id: &str, color: &str) -> Result<()> {
     if !PROFILE_COLORS.contains(&color) {
         return Err(ProfileError::InvalidColor);
     }
-    match conn.execute(
-        "UPDATE profiles SET color = ?2 WHERE id = ?1",
-        params![id, color],
-    )? {
+    match conn
+        .prepare_cached("UPDATE profiles SET color = ?2 WHERE id = ?1")?
+        .execute(params![id, color])?
+    {
         0 => Err(ProfileError::NotFound),
         _ => Ok(()),
     }
@@ -236,10 +240,8 @@ pub fn set_color(conn: &Connection, id: &str, color: &str) -> Result<()> {
 
 /// Records that a profile was just used.
 pub fn touch(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE profiles SET last_used = ?2 WHERE id = ?1",
-        params![id, now_ms()],
-    )?;
+    conn.prepare_cached("UPDATE profiles SET last_used = ?2 WHERE id = ?1")?
+        .execute(params![id, now_ms()])?;
     Ok(())
 }
 
@@ -320,7 +322,8 @@ pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        conn.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
+        conn.prepare_cached("DELETE FROM profiles WHERE id = ?1")?
+            .execute([id])?;
         Ok(())
     })();
 
@@ -624,5 +627,48 @@ mod tests {
         delete(&conn, &paths, &work.id).unwrap();
         assert!(!work_paths.dir().exists());
         assert!(matches!(get(&conn, &work.id), Err(ProfileError::NotFound)));
+    }
+
+    #[test]
+    fn hundred_twenty_profiles_create_list_rename_last_used_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let mut ids = std::collections::HashSet::with_capacity(121);
+        ids.insert(DEFAULT_PROFILE_ID.to_string());
+        let mut created = Vec::with_capacity(120);
+        for i in 0..120 {
+            let name = if i % 2 == 0 {
+                format!("  Work   {i:03}  ")
+            } else {
+                format!("Профиль {i:03}")
+            };
+            let color = PROFILE_COLORS[i % PROFILE_COLORS.len()];
+            let p = create(&conn, &name, color).unwrap();
+            assert!(is_valid_profile_id(&p.id));
+            assert!(ids.insert(p.id.clone()), "duplicate id {}", p.id);
+            assert_eq!(p.position, (i + 1) as i64);
+            created.push(p.id);
+        }
+        assert_eq!(list(&conn).unwrap().len(), 121);
+
+        rename(&conn, &created[50], "  Renamed   50 ").unwrap();
+        set_color(&conn, &created[50], PROFILE_COLORS[4]).unwrap();
+        let updated = get(&conn, &created[50]).unwrap();
+        assert_eq!(updated.name, "Renamed 50");
+        assert_eq!(updated.color, PROFILE_COLORS[4]);
+
+        touch(&conn, &created[119]).unwrap();
+        assert_eq!(last_used(&conn).unwrap().id, created[119]);
+
+        for id in &created {
+            delete(&conn, &paths, id).unwrap();
+        }
+        assert_eq!(list(&conn).unwrap().len(), 1);
+        assert!(matches!(
+            delete(&conn, &paths, DEFAULT_PROFILE_ID),
+            Err(ProfileError::LastProfile)
+        ));
     }
 }

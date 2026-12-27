@@ -90,6 +90,17 @@ impl MissingFavicons {
     }
 }
 
+fn unique_non_empty_hosts<'a>(hosts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for host in hosts {
+        if !host.is_empty() && seen.insert(host) {
+            out.push(host.to_string());
+        }
+    }
+    out
+}
+
 fn collect_bookmark_tree_hosts(nodes: &[bookmarks::BookmarkNode], out: &mut Vec<String>) {
     fn visit(nodes: &[bookmarks::BookmarkNode], seen: &mut std::collections::HashSet<String>) {
         for node in nodes {
@@ -683,13 +694,13 @@ pub fn handle(
             core.db_then(
                 |conn| {
                     let sites = history::list_newtab_sites(conn)?;
-                    let hosts: Vec<String> = sites.iter().map(|site| site.host.clone()).collect();
+                    let hosts = unique_non_empty_hosts(sites.iter().map(|site| site.host.as_str()));
                     let icons = history::favicons_of(conn, &hosts)?;
                     Ok((sites, icons))
                 },
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|(sites, icons)| {
-                        let mut missing_urls = Vec::new();
+                        let mut missing = MissingFavicons::default();
                         let reply = newtab_reply(sites, grouped, |site| {
                             let icon = app
                                 .core
@@ -697,12 +708,12 @@ pub fn handle(
                                 .map(AsRef::as_ref)
                                 .or_else(|| icons.get(&site.host).map(String::as_str));
                             if prefetch_icons && icon.is_none() {
-                                missing_urls.push(site.url.clone());
+                                missing.push(&site.host, &site.url);
                             }
                             icon
                         });
-                        if !missing_urls.is_empty() {
-                            app.core.prefetch_missing_favicons(missing_urls);
+                        if !missing.urls.is_empty() {
+                            app.core.prefetch_missing_favicons(missing.urls);
                         }
                         reply
                     }))
@@ -2058,6 +2069,67 @@ mod bookmark_tests {
             hosts,
             vec!["docs.rs".to_string(), "example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn unique_non_empty_hosts_deduplicates_preserving_first_seen_order() {
+        let hosts = super::unique_non_empty_hosts([
+            "",
+            "example.com",
+            "docs.rs",
+            "example.com",
+            "",
+            "rust-lang.org",
+            "docs.rs",
+        ]);
+        assert_eq!(hosts, vec!["example.com", "docs.rs", "rust-lang.org"]);
+    }
+
+    #[test]
+    fn row_icons_and_newtab_reply_group_shared_hosts_and_preserve_legacy_shape() {
+        let sites = vec![
+            crate::history::NewTabSite {
+                id: 1,
+                title: "A1".into(),
+                url: "https://a.example/1".into(),
+                host: "a.example".into(),
+                position: 0,
+            },
+            crate::history::NewTabSite {
+                id: 2,
+                title: "A2".into(),
+                url: "https://a.example/2".into(),
+                host: "a.example".into(),
+                position: 1,
+            },
+            crate::history::NewTabSite {
+                id: 3,
+                title: "NoIcon".into(),
+                url: "https://none.example/".into(),
+                host: "none.example".into(),
+                position: 2,
+            },
+        ];
+        let lookup = |site: &crate::history::NewTabSite| {
+            (site.host == "a.example").then_some("data:image/png;base64,SHARED")
+        };
+
+        let grouped = super::newtab_reply(sites.clone(), true, lookup);
+        assert_eq!(grouped["icons"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            grouped["icons"]["a.example"],
+            "data:image/png;base64,SHARED"
+        );
+        assert!(grouped["items"][0].get("favicon").is_none());
+        assert_eq!(grouped["items"][0]["host"], "a.example");
+        assert_eq!(grouped["items"][2]["host"], "none.example");
+
+        let legacy = super::newtab_reply(sites, false, lookup);
+        let rows = legacy.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["favicon"], "data:image/png;base64,SHARED");
+        assert_eq!(rows[1]["favicon"], "data:image/png;base64,SHARED");
+        assert!(rows[2]["favicon"].is_null());
     }
 }
 

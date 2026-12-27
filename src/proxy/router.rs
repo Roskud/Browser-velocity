@@ -641,57 +641,69 @@ impl Router {
 
     /// Next proxy of the rotation after `after`, per strategy.
     fn pick_next(compiled: &Compiled, dynamic: &Dynamic, after: Option<i64>) -> Option<i64> {
-        let rotation = &compiled.config.rotation;
-        let healthy: Vec<i64> = compiled
-            .pool
-            .iter()
-            .copied()
-            .filter(|id| !rotation.skip_unhealthy || !Self::is_down(dynamic, *id))
-            .collect();
-        // With every member down there is nothing better than carrying on in
-        // order; a down proxy may have recovered.
-        let candidates = if healthy.is_empty() {
-            &compiled.pool
-        } else {
-            &healthy
-        };
-        if candidates.is_empty() {
+        let pool = &compiled.pool;
+        if pool.is_empty() {
             return None;
         }
-        let others: Vec<i64> = candidates
-            .iter()
-            .copied()
-            .filter(|id| Some(*id) != after)
-            .collect();
-        if others.is_empty() {
-            return candidates.first().copied();
+        let skip_unhealthy = compiled.config.rotation.skip_unhealthy;
+        let is_healthy = |id: i64| !skip_unhealthy || !Self::is_down(dynamic, id);
+        let mut any_healthy = false;
+        let mut other_healthy = 0usize;
+        let mut other_all = 0usize;
+        let mut first_healthy = None;
+        for &id in pool {
+            let healthy = is_healthy(id);
+            if healthy {
+                if !any_healthy {
+                    first_healthy = Some(id);
+                }
+                any_healthy = true;
+            }
+            if Some(id) != after {
+                other_all += 1;
+                if healthy {
+                    other_healthy += 1;
+                }
+            }
         }
-        match rotation.strategy {
+        let use_healthy = any_healthy;
+        let eligible = |id: i64| Some(id) != after && (!use_healthy || is_healthy(id));
+        let other_count = if use_healthy {
+            other_healthy
+        } else {
+            other_all
+        };
+        if other_count == 0 {
+            // Only `after` itself (or a single-member pool) is eligible.
+            return if use_healthy {
+                first_healthy
+            } else {
+                pool.first().copied()
+            };
+        }
+        match compiled.config.rotation.strategy {
             RotationStrategy::RoundRobin => {
                 // First eligible candidate after the current one in pool order.
-                let position = after.and_then(|a| compiled.pool.iter().position(|id| *id == a));
-                let eligible = |id: &i64| {
-                    Some(*id) != after
-                        && (healthy.is_empty()
-                            || !rotation.skip_unhealthy
-                            || !Self::is_down(dynamic, *id))
-                };
+                let position = after.and_then(|a| pool.iter().position(|id| *id == a));
                 match position {
-                    Some(position) => compiled
-                        .pool
+                    Some(position) => pool
                         .iter()
                         .cycle()
                         .skip(position + 1)
-                        .take(compiled.pool.len())
-                        .find(|id| eligible(id))
-                        .copied(),
-                    None => others.first().copied(),
+                        .take(pool.len())
+                        .copied()
+                        .find(|&id| eligible(id)),
+                    None => pool.iter().copied().find(|&id| eligible(id)),
                 }
             }
-            RotationStrategy::Random => Some(others[(random_u64() % others.len() as u64) as usize]),
-            RotationStrategy::LowestLatency => others
+            RotationStrategy::Random => {
+                let target = (random_u64() % other_count as u64) as usize;
+                pool.iter().copied().filter(|&id| eligible(id)).nth(target)
+            }
+            RotationStrategy::LowestLatency => pool
                 .iter()
                 .copied()
+                .filter(|&id| eligible(id))
                 .min_by_key(|id| compiled.config.latency.get(id).copied().unwrap_or(u32::MAX)),
         }
     }
@@ -2847,5 +2859,39 @@ mod tests {
             router.decide(Scope::Default, "localhost"),
             Decision::Direct { why: Why::Local }
         ));
+    }
+
+    #[test]
+    fn pick_next_handles_all_strategies_single_member_and_all_down_fallback() {
+        // Single-member pool returns itself.
+        let router = Router::new();
+        router.configure(rotation(&[7]));
+        assert_eq!(router.rotate(SwitchReason::Manual), None);
+        assert_eq!(router.status().current, Some(7));
+
+        // LowestLatency skips down members and excludes `after`.
+        let mut cfg = rotation(&[1, 2, 3]);
+        cfg.rotation.strategy = RotationStrategy::LowestLatency;
+        cfg.failover.failure_threshold = 1;
+        cfg.latency.insert(1, 50);
+        cfg.latency.insert(2, 10);
+        cfg.latency.insert(3, 25);
+        router.configure(cfg);
+        assert_eq!(router.status().current, Some(2));
+        assert_eq!(router.rotate(SwitchReason::Manual), Some(3));
+        fail(&router, 2, 1);
+        assert_eq!(router.rotate(SwitchReason::Manual), Some(1));
+
+        // All down falls back to cycling pool members in order (with Random/RR).
+        let mut cfg = rotation(&[10, 20, 30]);
+        cfg.rotation.strategy = RotationStrategy::Random;
+        cfg.failover.failure_threshold = 1;
+        router.configure(cfg);
+        fail(&router, 10, 1);
+        fail(&router, 20, 1);
+        fail(&router, 30, 1);
+        let picked = router.rotate(SwitchReason::Manual).unwrap();
+        assert!([10, 20, 30].contains(&picked));
+        assert_ne!(picked, 10);
     }
 }

@@ -280,6 +280,12 @@ fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 fn read_instance_info(path: &Path) -> io::Result<InstanceInfo> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "instance file is not a regular file",
+        ));
+    }
     let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_INSTANCE_FILE_BYTES + 1)
@@ -290,7 +296,15 @@ fn read_instance_info(path: &Path) -> io::Result<InstanceInfo> {
             "instance file is too large",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let info: InstanceInfo = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if info.port == 0 || info.token.is_empty() || info.token.len() > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "instance file contains invalid endpoint metadata",
+        ));
+    }
+    Ok(info)
 }
 
 /// Hands a request to the running instance of a profile.
@@ -515,6 +529,20 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        for bad in [
+            r#"{"pid":1,"port":0,"token":"abc"}"#.to_string(),
+            r#"{"pid":1,"port":8080,"token":""}"#.to_string(),
+            format!(r#"{{"pid":1,"port":8080,"token":"{}"}}"#, "a".repeat(257)),
+        ] {
+            fs::write(&file, bad).unwrap();
+            assert_eq!(
+                read_instance_info(&file)
+                    .err()
+                    .expect("invalid endpoint metadata should fail")
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
 
         let counter = Arc::new(AtomicUsize::new(0));
         let s1 = try_acquire_conn_slot(&counter, 2).unwrap();

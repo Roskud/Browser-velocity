@@ -112,6 +112,7 @@ impl FilterPlan {
             self.catch_all = true;
             ops.push(FilterOp::Add(CATCH_ALL.to_string()));
         }
+        self.pending.reserve(added.saturating_mul(2));
         self.pending.extend(patterns);
         ops
     }
@@ -119,7 +120,8 @@ impl FilterPlan {
     /// Up to `budget` further operations, to be applied in order. The last
     /// one removes the catch-all pattern.
     pub fn next_ops(&mut self, budget: usize) -> Vec<FilterOp> {
-        let mut ops = Vec::new();
+        let extra = usize::from(self.catch_all && !self.catch_all_for_good);
+        let mut ops = Vec::with_capacity(budget.min(self.pending.len()).saturating_add(extra));
         while ops.len() < budget {
             match self.pending.pop_front() {
                 Some(pattern) => {
@@ -372,5 +374,21 @@ mod tests {
         assert!(plan.add_domains(refs(&[])).is_empty());
         assert!(plan.add_domains(refs(&list)).is_empty());
         assert!(plan.next_ops(16).is_empty());
+    }
+
+    #[test]
+    fn at_once_boundary_switches_from_direct_to_catch_all() {
+        let eight = domains(FilterPlan::AT_ONCE);
+        let (plan, ops) = FilterPlan::new(refs(&eight), 500);
+        assert_eq!(ops.len(), FilterPlan::AT_ONCE * 2);
+        assert!(plan.is_settled() && !plan.sees_everything());
+
+        let nine = domains(FilterPlan::AT_ONCE + 1);
+        let (mut plan, ops) = FilterPlan::new(refs(&nine), 500);
+        assert_eq!(ops, vec![FilterOp::Add(CATCH_ALL.to_string())]);
+        assert!(!plan.is_settled() && plan.sees_everything());
+        // Zero budget leaves catch-all in place while patterns remain pending.
+        assert!(plan.next_ops(0).is_empty());
+        assert!(!plan.is_settled() && plan.sees_everything());
     }
 }

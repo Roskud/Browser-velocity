@@ -32,10 +32,35 @@ pub struct SearchPage {
     pub matched: usize,
 }
 
-/// Stream metadata in display order. Never select the protected blob.
+fn row_str<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> rusqlite::Result<&'a str> {
+    let value = row.get_ref(col)?;
+    value.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(col, value.data_type(), Box::new(err))
+    })
+}
+
+/// Case-insensitive substring check matching `haystack.to_lowercase().contains(lower_needle)`
+/// without allocating when both inputs are ASCII.
+fn contains_lower(haystack: &str, lower_needle: &str) -> bool {
+    if haystack.is_ascii() && lower_needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = lower_needle.as_bytes();
+        return n.is_empty()
+            || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)));
+    }
+    haystack.to_lowercase().contains(lower_needle)
+}
+
+/// Stream metadata in display order. Never select the protected blob, and avoid
+/// allocating Strings for rows that are filtered out or past `limit`.
 pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<SearchPage> {
     let folded = query.to_lowercase();
-    let words: Vec<_> = folded.split_whitespace().collect();
+    let mut words: Vec<&str> = Vec::new();
+    for word in folded.split_whitespace() {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
     let mut page = SearchPage {
         passwords: Vec::new(),
         total: 0,
@@ -45,26 +70,27 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<SearchPage
         "SELECT id, site, username, created_ms FROM saved_passwords
          ORDER BY site, username COLLATE NOCASE, id",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(SavedPassword {
-            id: row.get(0)?,
-            site: row.get(1)?,
-            username: row.get(2)?,
-            created_ms: row.get(3)?,
-        })
-    })?;
-    for row in rows {
-        let entry = row?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
         page.total += 1;
         if !words.is_empty() {
-            let text = format!("{} {}", entry.site, entry.username).to_lowercase();
-            if !words.iter().all(|word| text.contains(word)) {
+            let site = row_str(row, 1)?;
+            let username = row_str(row, 2)?;
+            if !words
+                .iter()
+                .all(|word| contains_lower(site, word) || contains_lower(username, word))
+            {
                 continue;
             }
         }
         page.matched += 1;
         if page.passwords.len() < limit {
-            page.passwords.push(entry);
+            page.passwords.push(SavedPassword {
+                id: row.get(0)?,
+                site: row.get(1)?,
+                username: row.get(2)?,
+                created_ms: row.get(3)?,
+            });
         }
     }
     Ok(page)
@@ -898,5 +924,61 @@ mod tests {
             SaveOutcome::Changed
         );
         assert!(for_sites(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_five_thousand_passwords_filters_counts_and_orders_accurately() {
+        let conn = db();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO saved_passwords(site, username, secret, created_ms)
+                     VALUES (?1, ?2, x'01', ?3)",
+                )
+                .unwrap();
+            for i in 0..5_000i64 {
+                let (site, user) = if i % 10 == 0 {
+                    (
+                        format!("https://bank-{:03}.example", i % 50),
+                        format!("Пользователь_{i:04}"),
+                    )
+                } else {
+                    (
+                        format!("https://app-{:03}.example", i % 100),
+                        format!("User_{i:04}"),
+                    )
+                };
+                insert.execute(params![site, user, i]).unwrap();
+            }
+            drop(insert);
+            tx.commit().unwrap();
+        }
+        // Empty search with small limit returns exact total/matched and bounded page.
+        let top = search(&conn, "", 25).unwrap();
+        assert_eq!(
+            (top.total, top.matched, top.passwords.len()),
+            (5_000, 5_000, 25)
+        );
+
+        // Duplicate and mixed-case ASCII words match across site and username.
+        let ascii = search(&conn, "APP-007 app-007 USER_0", 10).unwrap();
+        assert_eq!(ascii.total, 5_000);
+        assert_eq!(ascii.matched, 10);
+        assert_eq!(ascii.passwords.len(), 10);
+        assert!(ascii
+            .passwords
+            .iter()
+            .all(|p| p.site.contains("app-007") && p.username.contains("User_0")));
+
+        // Cyrillic case-insensitive cross-field search.
+        let cyr = search(&conn, "пользователь bank-000", 5).unwrap();
+        assert_eq!(cyr.total, 5_000);
+        assert_eq!(cyr.matched, 100);
+        assert_eq!(cyr.passwords.len(), 5);
+        assert!(cyr
+            .passwords
+            .iter()
+            .all(|p| p.site == "https://bank-000.example"));
     }
 }

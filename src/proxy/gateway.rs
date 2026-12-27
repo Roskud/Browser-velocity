@@ -246,7 +246,7 @@ fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
         {
             return None;
         }
-        headers.push((String::from_utf8_lossy(name).to_ascii_lowercase(), line));
+        headers.push((std::str::from_utf8(name).ok()?.to_ascii_lowercase(), line));
     }
     Some(RequestHead {
         method,
@@ -267,9 +267,9 @@ fn header_value<'a>(head: &'a RequestHead<'_>, name: &str) -> Option<&'a [u8]> {
 
 /// Splits the authority of a `CONNECT` request.
 fn parse_authority(authority: &str) -> Option<Target> {
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        (host, tail.strip_prefix(':')?)
+        (host, tail.strip_prefix(':')?, true)
     } else {
         let (host, port) = authority.rsplit_once(':')?;
         // Unbracketed IPv6 literals are ambiguous in CONNECT authorities
@@ -277,12 +277,16 @@ fn parse_authority(authority: &str) -> Option<Target> {
         if host.contains(':') {
             return None;
         }
-        (host, port)
+        (host, port, false)
     };
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    if bracketed {
+        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(Target::new(ip.to_string(), port));
+    }
     let host = normalize_destination(host);
     let valid = !host.is_empty()
         && host.len() <= 255
@@ -775,21 +779,29 @@ fn forwarded_request(
     proxy_authorization: Option<&crate::security::Secret>,
 ) -> Vec<u8> {
     let upgrade = header_value(head, "upgrade").is_some();
-    // Headers named by `Connection` are hop-by-hop as well.
-    let mut dropped: Vec<String> = HOP_HEADERS.iter().map(|h| h.to_string()).collect();
-    if let Some(value) = header_value(head, "connection") {
-        for token in String::from_utf8_lossy(value).split(',') {
-            let token = token.trim().to_ascii_lowercase();
-            if !token.is_empty() && !(upgrade && token == "upgrade") {
-                dropped.push(token);
-            }
+    let connection = header_value(head, "connection");
+    let is_dropped = |name: &str| {
+        if upgrade && name == "upgrade" {
+            return false;
         }
-    }
+        if HOP_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return true;
+        }
+        connection.is_some_and(|value| {
+            value.split(|&b| b == b',').any(|token| {
+                let token = token.trim_ascii();
+                !token.is_empty() && token.eq_ignore_ascii_case(name.as_bytes())
+            })
+        })
+    };
     let mut out = Vec::with_capacity(1024);
-    out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", head.method, request_target).as_bytes());
+    out.extend_from_slice(head.method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(request_target.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\n");
     let mut has_host = false;
     for (name, line) in &head.headers {
-        if dropped.iter().any(|d| d == name) && !(upgrade && name == "upgrade") {
+        if is_dropped(name) {
             continue;
         }
         has_host |= name == "host";
@@ -797,7 +809,9 @@ fn forwarded_request(
         out.extend_from_slice(b"\r\n");
     }
     if !has_host {
-        out.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
+        out.extend_from_slice(b"Host: ");
+        out.extend_from_slice(host_header.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     if let Some(value) = proxy_authorization {
         out.extend_from_slice(b"Proxy-Authorization: ");
@@ -2641,5 +2655,32 @@ mod tests {
         assert_eq!(parse_authority("2001:db8::1:443"), None);
         assert_eq!(parse_authority("example.com:+443"), None);
         assert_eq!(parse_authority("example.com:0"), None);
+        assert_eq!(parse_authority("[not::an::ip]:443"), None);
+        assert_eq!(parse_authority("[example.com]:443"), None);
+        assert_eq!(parse_authority("[2001:DB8::1.]:443"), None);
+    }
+
+    #[test]
+    fn forwarded_request_strips_hop_and_connection_named_headers_preserving_upgrade() {
+        let raw = b"GET http://example.com/ws HTTP/1.1\r\n\
+            Upgrade: websocket\r\n\
+            Connection: keep-alive, Upgrade, X-Secret-Hop\r\n\
+            X-Secret-Hop: drop-me\r\n\
+            Keep-Alive: timeout=5\r\n\
+            Proxy-Authorization: Basic old\r\n\
+            X-Keep: yes\r\n\r\n";
+        let head = parse_request_head(raw).unwrap();
+        let auth = crate::security::Secret::new("Basic new");
+        let built =
+            String::from_utf8(forwarded_request(&head, "/ws", "example.com", Some(&auth))).unwrap();
+        assert!(built.starts_with("GET /ws HTTP/1.1\r\n"));
+        assert!(built.contains("Upgrade: websocket\r\n"));
+        assert!(built.contains("X-Keep: yes\r\n"));
+        assert!(built.contains("Host: example.com\r\n"));
+        assert!(built.contains("Proxy-Authorization: Basic new\r\n"));
+        assert!(built.contains("Connection: Upgrade\r\n"));
+        assert!(!built.contains("X-Secret-Hop"));
+        assert!(!built.contains("Keep-Alive"));
+        assert!(!built.contains("Basic old"));
     }
 }
