@@ -3300,6 +3300,14 @@ fn save_page_host(url: &str) -> String {
     else {
         return "page".to_string();
     };
+    // A compressed IPv6 run is a single separator in the file name.
+    let normalized;
+    let trimmed = if trimmed.starts_with('[') && trimmed.contains("::") {
+        normalized = trimmed.replacen("::", ":", 1);
+        normalized.as_str()
+    } else {
+        trimmed
+    };
     // Only letters, digits, dots and dashes of the site go into the name.
     trimmed
         .chars()
@@ -3709,6 +3717,7 @@ mod tests {
             "sub.example.com"
         );
         assert_eq!(save_page_host("https://[::1]/index"), "__1_");
+        assert_eq!(save_page_host("https://[2001:db8::1]/"), "_2001_db8_1_");
         assert_eq!(save_page_host("https://www./"), "page");
         assert_eq!(save_page_host("velocity://settings"), "settings");
         assert_eq!(save_page_host("not a url"), "page");

@@ -117,19 +117,19 @@ fn next_chunk(body_len: usize, offset: &AtomicUsize, max_bytes: usize) -> Option
     if max_bytes == 0 {
         return None;
     }
-    let mut reserved = None;
-    let _ = offset.try_update(Ordering::SeqCst, Ordering::SeqCst, |at| {
-        let left = body_len.saturating_sub(at);
-        let n = left.min(max_bytes);
+    // try_update requires Rust 1.95. Keep the same reservation semantics
+    // on the project's MSRV, including retries after a competing read.
+    let mut at = offset.load(Ordering::SeqCst);
+    loop {
+        let n = body_len.saturating_sub(at).min(max_bytes);
         if n == 0 {
-            reserved = None;
-            None
-        } else {
-            reserved = Some((at, n));
-            Some(at + n)
+            return None;
         }
-    });
-    reserved
+        match offset.compare_exchange_weak(at, at + n, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some((at, n)),
+            Err(current) => at = current,
+        }
+    }
 }
 
 /// A script answered from memory (a blocked tracker's harmless stand-in).
