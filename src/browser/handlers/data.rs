@@ -347,10 +347,10 @@ fn commit_settings_batch(
     restart
 }
 
-fn merge_live_favicons(
+fn merge_live_favicons<'a>(
     hosts: Vec<String>,
     icons: &mut std::collections::HashMap<String, String>,
-    lookup: impl Fn(&str) -> Option<&str>,
+    lookup: impl Fn(&str) -> Option<&'a str>,
 ) {
     for host in hosts {
         if let Some(icon) = lookup(&host) {

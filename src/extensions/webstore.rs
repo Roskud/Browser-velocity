@@ -313,8 +313,7 @@ fn parse_extension_version(version: &str) -> Option<[u64; 4]> {
         return None;
     }
     let mut out = [0u64; 4];
-    let mut count = 0usize;
-    for part in version.split('.') {
+    for (count, part) in version.split('.').enumerate() {
         if count == 4
             || part.is_empty()
             || part.len() > 10
@@ -323,7 +322,6 @@ fn parse_extension_version(version: &str) -> Option<[u64; 4]> {
             return None;
         }
         out[count] = part.parse::<u64>().ok()?;
-        count += 1;
     }
     Some(out)
 }

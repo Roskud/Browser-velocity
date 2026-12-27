@@ -750,7 +750,7 @@ fn parse_id(text: &str) -> Result<[u8; 16], LinkError> {
             continue;
         }
         let nibble = hex_value(byte).ok_or(LinkError::BadId)?;
-        if digit_count % 2 == 0 {
+        if digit_count.is_multiple_of(2) {
             high = nibble;
         } else {
             id[digit_count / 2] = (high << 4) | nibble;

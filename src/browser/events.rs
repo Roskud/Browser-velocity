@@ -2131,8 +2131,8 @@ impl BrowserWindow {
             }
             Command::Home => {
                 if let Some(id) = active {
-                    let home = home_url_or_default(&core.settings.homepage);
-                    self.navigate_input(core, id, home, false);
+                    let home = home_url_or_default(&core.settings.homepage).to_string();
+                    self.navigate_input(core, id, &home, false);
                 }
                 self.focus_content();
             }
