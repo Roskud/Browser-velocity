@@ -1155,4 +1155,67 @@ mod tests {
             assert!(desc.contains(&format!("build {build}")));
         }
     }
+
+    #[test]
+    fn open_download_dir_missing_path_returns_not_found() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("definitely-does-not-exist");
+        let (send, receive) = mpsc::channel();
+        open_download_dir(&missing, move |result| send.send(result).unwrap());
+        assert_eq!(
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn shell_execute_outcome_negative_codes_fail_as_other() {
+        for neg in [-1, isize::MIN] {
+            let err = shell_execute_outcome(neg).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "{neg}");
+        }
+    }
+
+    #[test]
+    fn open_external_url_rejects_empty_dangerous_and_control_char_urls() {
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://:pass@example.com/",
+            "https://example.com/\tpath",
+            "https://example.com/\0path",
+        ] {
+            let err = open_external_url(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn wait_for_shell_reports_disconnected_thread() {
+        let err = wait_for_shell(
+            || panic!("simulated shell thread panic"),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn session_facts_returns_expected_platform_keys() {
+        let facts = session_facts();
+        assert!(facts.is_object());
+        #[cfg(windows)]
+        for key in ["session_id", "interactive_window_station", "elevated"] {
+            assert!(facts.get(key).is_some(), "missing {key}");
+        }
+        #[cfg(not(windows))]
+        for key in ["display", "wayland_display"] {
+            assert!(facts.get(key).is_some(), "missing {key}");
+        }
+    }
 }

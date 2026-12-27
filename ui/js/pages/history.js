@@ -202,8 +202,10 @@ function render(start = 0) {
     const nodes = [];
     // Continue the existing last day instead of recreating every earlier
     // checkbox, icon, event listener and link on every page of results.
-    let day = start ? dayKey(visits[start - 1].visit_time) : null;
-    let group = start ? list.lastElementChild : null;
+    const liveGroup = start && list.lastElementChild?.classList.contains("list") ? list.lastElementChild : null;
+    let day = liveGroup ? dayKey(visits[start - 1].visit_time) : null;
+    let group = liveGroup;
+    let liveBatch = null;
     for (let i = start; i < visits.length; i++) {
       const visit = visits[i];
       const key = dayKey(visit.visit_time);
@@ -213,10 +215,19 @@ function render(start = 0) {
         group = h("div.list");
         nodes.push(group);
       }
-      group.appendChild(visitRow(visit));
+      if (group === liveGroup) {
+        if (!liveBatch) liveBatch = document.createDocumentFragment();
+        liveBatch.appendChild(visitRow(visit));
+      } else {
+        group.appendChild(visitRow(visit));
+      }
     }
-    if (start) list.append(...nodes);
-    else mount(list, nodes);
+    if (liveBatch) liveGroup.appendChild(liveBatch);
+    if (start) {
+      if (nodes.length) list.append(...nodes);
+    } else {
+      mount(list, nodes);
+    }
   }
   more.hidden = exhausted;
   showStats();

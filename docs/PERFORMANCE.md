@@ -510,3 +510,6 @@ python scripts/perf-bench.py --binary target/release/velocity.exe --output dist/
   после записи отчётов. DRY RUN и MEASURE ONLY не означают прохождение
   порогов. Ручной perf-stress.yml выводит отчёт в Job Summary и публикует
   оба файла в velocity-perf-stress-report даже при превышении бюджета.
+  При сбое внутри цикла или soak частичные `samples` и `close_ms` сохраняются
+  в отчёте (если при этом падает и завершение процесса, добавляется
+  `teardown_error`, не скрывающий исходную причину).

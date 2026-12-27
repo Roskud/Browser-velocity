@@ -437,6 +437,12 @@ impl App {
             return;
         }
         let open_count = self.windows.values().filter(|win| !win.closing).count();
+        if open_count < 2 {
+            if !self.core.window_list.is_empty() {
+                self.core.window_list.clear();
+            }
+            return;
+        }
         let unchanged = self.core.window_list.len() == open_count
             && self.core.window_list.iter().all(|entry| {
                 self.windows.get(&entry.id).is_some_and(|win| {
@@ -1163,29 +1169,7 @@ impl App {
                 win.broadcast_page_event("onboarding.completed", &json!({}));
             }
         }
-        let appearance = keys.iter().any(|k| {
-            matches!(
-                k.as_str(),
-                "theme"
-                    | "accent"
-                    | "density"
-                    | "language"
-                    | "ui_animations"
-                    | "floating_tabs"
-                    | "translucent_surfaces"
-                    | "tab_animations"
-                    | "popup_animations"
-                    | "page_animations"
-                    | "ui_font_size"
-                    | "corner_style"
-                    | "tinted_chrome"
-                    | "tab_close_buttons"
-                    | "thin_scrollbars"
-                    | "menu_icons"
-                    | "newtab_background"
-                    | "newtab_clock"
-            )
-        });
+        let appearance = keys.iter().any(|k| is_appearance_setting(k));
         if keys.iter().any(|k| k == "language") {
             let language = state::resolve_language(&self.core.settings.language);
             if language != self.core.language {
@@ -1197,16 +1181,17 @@ impl App {
         }
         // The content filter and the engine's tracking prevention follow
         // their settings at once; no restart is involved.
-        if keys.iter().any(|k| k == "adblock_enabled") {
+        let adblock = keys.iter().any(|k| k == "adblock_enabled");
+        if adblock {
             self.core
                 .filter
                 .set_enabled(self.core.settings.adblock_enabled);
         }
         #[cfg(windows)]
-        if keys.iter().any(|k| k == "adblock_enabled") {
+        if adblock {
             self.refresh_cosmetics();
         }
-        if self.core.settings.adblock_enabled && keys.iter().any(|k| k == "adblock_enabled") {
+        if adblock && self.core.settings.adblock_enabled {
             // Views created while blocking was off never registered the list.
             for win in self.windows.values() {
                 for (_, view) in win.views() {
@@ -1217,12 +1202,13 @@ impl App {
         }
         let tracking = keys.iter().any(|k| k == "tracking_prevention");
         let theme = keys.iter().any(|k| k == "theme");
+        let website_theme = keys.iter().any(|k| k == "website_theme");
         if theme {
             // The "system" theme comes out as the system looks now.
             self.core.system_dark = platform::system_prefers_dark();
         }
-        let look = self.core.appearance();
-        let config = self.core.ui_config();
+        let look = (theme || website_theme).then(|| self.core.appearance());
+        let config = appearance.then(|| self.core.ui_config());
         let dir = keys
             .iter()
             .any(|k| k == "download_dir")
@@ -1238,7 +1224,7 @@ impl App {
         let changes = json!({ "keys": keys });
         for win in self.windows.values_mut() {
             win.mark_dirty();
-            if theme || keys.iter().any(|k| k == "website_theme") {
+            if let Some(look) = look {
                 win.apply_appearance(look);
             }
             if tracking {
@@ -1248,10 +1234,10 @@ impl App {
                     view.set_tracking_prevention(self.core.settings.tracking_prevention);
                 }
             }
-            if appearance {
-                win.chrome_event("ui.config", &config);
-                win.overlay_event("ui.config", &config);
-                win.broadcast_page_event("ui.config", &config);
+            if let Some(config) = &config {
+                win.chrome_event("ui.config", config);
+                win.overlay_event("ui.config", config);
+                win.broadcast_page_event("ui.config", config);
             }
             win.broadcast_page_event("settings.changed", &changes);
             if widgets && !win.private {
@@ -1310,13 +1296,21 @@ impl App {
                 }
                 let private_only = !app.windows.values().any(|win| !win.private);
                 if app.core.settings.may_prefetch_site_icons(private_only) {
-                    let missing_urls = bar
-                        .items
-                        .iter()
-                        .filter(|item| app.core.favicon_for_host(&item.host).is_none())
-                        .filter_map(|item| item.url.clone())
-                        .collect::<Vec<_>>();
-                    app.core.prefetch_missing_favicons(missing_urls);
+                    let mut seen_hosts = std::collections::HashSet::new();
+                    let mut missing_urls = Vec::new();
+                    for item in &bar.items {
+                        if !item.host.is_empty()
+                            && app.core.favicon_for_host(&item.host).is_none()
+                            && seen_hosts.insert(item.host.as_str())
+                        {
+                            if let Some(url) = item.url.as_deref() {
+                                missing_urls.push(url.to_string());
+                            }
+                        }
+                    }
+                    if !missing_urls.is_empty() {
+                        app.core.prefetch_missing_favicons(missing_urls);
+                    }
                 }
                 app.core.bookmarks_other = other;
                 app.core.bookmarks_loaded = true;
@@ -1370,12 +1364,13 @@ impl App {
             } else {
                 ("info", "infobar.restart_required")
             };
-            let shown = win
-                .infobars
-                .iter()
-                .find(|bar| bar.tag == "restart-required")
-                .map(|bar| bar.text_key.clone());
-            if wanted && shown.as_deref() == Some(key) {
+            let same = wanted
+                && win
+                    .infobars
+                    .iter()
+                    .find(|bar| bar.tag == "restart-required")
+                    .is_some_and(|bar| bar.text_key == key);
+            if same {
                 continue;
             }
             win.remove_infobars_tagged("restart-required");
@@ -2499,6 +2494,30 @@ const SPARE_SETTINGS: &[&str] = &[
 /// Is the spare view to be made again (or let go of) after a change of
 /// `keys`? Only for the settings it depends on: making it again for others
 /// is a view made for nothing, and the window waits while one is made.
+fn is_appearance_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "theme"
+            | "accent"
+            | "density"
+            | "language"
+            | "ui_animations"
+            | "floating_tabs"
+            | "translucent_surfaces"
+            | "tab_animations"
+            | "popup_animations"
+            | "page_animations"
+            | "ui_font_size"
+            | "corner_style"
+            | "tinted_chrome"
+            | "tab_close_buttons"
+            | "thin_scrollbars"
+            | "menu_icons"
+            | "newtab_background"
+            | "newtab_clock"
+    )
+}
+
 fn spare_view_follows(keys: &[String]) -> bool {
     keys.iter()
         .any(|key| SPARE_SETTINGS.contains(&key.as_str()))
@@ -3123,5 +3142,30 @@ mod tests {
         assert!(!should_pump_on_wait_cancelled(future, now));
         assert!(!should_pump_on_wait_cancelled(None, now));
         assert!(should_pump_on_wait_cancelled(due, now));
+    }
+
+    #[test]
+    fn appearance_settings_match_only_ui_config_keys() {
+        let config = serde_json::json!({
+            "theme": null, "accent": null, "density": null, "language": null,
+            "ui_animations": null, "floating_tabs": null, "translucent_surfaces": null,
+            "tab_animations": null, "popup_animations": null, "page_animations": null,
+            "ui_font_size": null, "corner_style": null, "tinted_chrome": null,
+            "tab_close_buttons": null, "thin_scrollbars": null, "menu_icons": null,
+            "newtab_background": null, "newtab_clock": null,
+        });
+        for key in config.as_object().unwrap().keys() {
+            assert!(super::is_appearance_setting(key), "{key}");
+        }
+        for key in [
+            "homepage",
+            "download_dir",
+            "proxy_mode",
+            "adblock_enabled",
+            "onboarding_completed",
+            "website_theme",
+        ] {
+            assert!(!super::is_appearance_setting(key), "{key}");
+        }
     }
 }

@@ -85,7 +85,7 @@ pub fn history() -> Vec<(&'static str, u64)> {
 pub fn arm(limit: Duration, expired: impl FnOnce(&'static str, Duration) + Send + 'static) {
     ARMED.store(true, Ordering::SeqCst);
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let deadline = Instant::now() + limit;
+    let deadline = Instant::now().checked_add(limit);
     let spawned = thread::Builder::new()
         .name("velocity-watchdog".into())
         .spawn(move || {
@@ -105,7 +105,7 @@ pub fn arm(limit: Duration, expired: impl FnOnce(&'static str, Duration) + Send 
                         "a start-up step is slow"
                     );
                 }
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
                     tracing::error!(stage, seconds = running.as_secs(), "watchdog expired");
                     expired(stage, running);
                     return;
@@ -659,5 +659,50 @@ mod tests {
         // Backwards clock (`now < busy_since`) saturates to 0 and never reports Stuck.
         assert_eq!(watch.look(5000, 1000, None), None);
         assert_eq!(watch.look(0, 6000, None), None);
+    }
+
+    #[test]
+    fn stall_watch_exact_limit_boundary_and_over_without_last_stall() {
+        let mut watch = StallWatch::new(2000);
+        // Idle UI never triggers regardless of timestamp.
+        assert_eq!(watch.look(0, 50_000, None), None);
+        // One ms below threshold stays quiet; exact threshold triggers.
+        assert_eq!(watch.look(1000, 2999, None), None);
+        assert_eq!(watch.look(1000, 3000, None), Some(StallNews::Stuck(2000)));
+        // Missing `last_stall` falls back to `seen`.
+        assert_eq!(
+            watch.look(0, 4200, None),
+            Some(StallNews::Over {
+                ms: None,
+                seen: 2000
+            })
+        );
+        // Subsequent stall starts fresh.
+        assert_eq!(watch.look(5000, 7000, None), Some(StallNews::Stuck(2000)));
+    }
+
+    #[test]
+    fn tally_caps_distinct_keys_at_256_and_still_counts_existing() {
+        TALLY.with(|cell| cell.borrow_mut().counts.clear());
+        for i in 0..300 {
+            record_tally(&format!("k{i}"));
+        }
+        record_tally("k0");
+        TALLY.with(|cell| {
+            let tally = cell.borrow();
+            assert_eq!(tally.counts.len(), 256);
+            assert_eq!(tally.counts.get("k0"), Some(&2));
+            assert!(!tally.counts.contains_key("k299"));
+        });
+    }
+
+    #[test]
+    fn bounded_label_handles_exact_64_ascii_and_multibyte_boundaries() {
+        let ascii64 = "a".repeat(64);
+        assert_eq!(bounded_label(&ascii64), ascii64.as_str());
+        assert_eq!(bounded_label(&"a".repeat(65)), ascii64.as_str());
+        let cyr64 = "я".repeat(64);
+        assert_eq!(bounded_label(&cyr64), cyr64.as_str());
+        assert_eq!(bounded_label(&"я".repeat(65)), cyr64.as_str());
     }
 }

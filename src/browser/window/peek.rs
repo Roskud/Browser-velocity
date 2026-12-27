@@ -152,9 +152,9 @@ impl BrowserWindow {
                     "language": crate::app::shell::state::translate_target(&core.settings, &core.language),
                     // The currency a sum is converted into.
                     "currency": if core.settings.newtab_currency.is_empty() {
-                        crate::widgets::currency_for_language(&core.language).to_string()
+                        crate::widgets::currency_for_language(&core.language)
                     } else {
-                        core.settings.newtab_currency.clone()
+                        core.settings.newtab_currency.as_str()
                     },
                 });
                 self.selection_opened = Some(Instant::now());
@@ -293,9 +293,10 @@ impl BrowserWindow {
             self.close_overlay(core, "the preview became a tab");
         }
         let id = self.strip.allocate_id();
-        let mut tab = Tab::new(id, peek.url.clone());
-        tab.title = peek.title.clone();
-        tab.context = peek.context.clone();
+        let url = peek.url;
+        let mut tab = Tab::new(id, url.as_str());
+        tab.title = peek.title;
+        tab.context = peek.context;
         tab.last_active_ms = crate::storage::now_ms();
         let at = if self.strip.get(peek.opener).is_some() {
             tab.opener = Some(peek.opener);
@@ -303,11 +304,10 @@ impl BrowserWindow {
         } else {
             InsertAt::AfterActive
         };
-        tab.favicon = core.favicon_for_url(&peek.url).cloned().or(peek.favicon);
+        tab.favicon = core.favicon_for_url(&url).cloned().or(peek.favicon);
         self.strip.insert(tab, at, false);
         core.metrics.count_tab_created();
         let loading = peek.loading;
-        let url = peek.url.clone();
         self.install_view(id, peek.view, 1.0, false, &url);
         if let Some(tab) = self.strip.get_mut(id) {
             tab.loading = loading;
@@ -407,8 +407,10 @@ impl BrowserWindow {
                 request,
                 data_url: data,
             } if request.applies_to(&peek.url) => {
-                peek.favicon = Some(data.into());
-                self.peek_changed();
+                if should_update_peek_favicon(peek.favicon.as_deref(), &data) {
+                    peek.favicon = Some(data.into());
+                    self.peek_changed();
+                }
             }
             ViewEvent::LoadFinished { url } => {
                 let display = core.to_display_url(&url);
@@ -453,6 +455,10 @@ impl BrowserWindow {
 /// Returns `(changed, host_changed)` for a preview URL or load-start event.
 /// Same-document URL changes (`started_load == false`) keep the current
 /// loading state and avoid redundant `peek.state` updates when unchanged.
+fn should_update_peek_favicon(current: Option<&str>, next: &str) -> bool {
+    current != Some(next)
+}
+
 fn peek_url_transition(
     current_url: &str,
     current_loading: bool,
@@ -524,5 +530,12 @@ mod tests {
             peek_url_transition("https://a.example/one", true, "https://a.example/one", true),
             (false, false)
         );
+    }
+
+    #[test]
+    fn identical_favicon_does_not_trigger_peek_state_update() {
+        assert!(super::should_update_peek_favicon(None, "data:a"));
+        assert!(!super::should_update_peek_favicon(Some("data:a"), "data:a"));
+        assert!(super::should_update_peek_favicon(Some("data:a"), "data:b"));
     }
 }

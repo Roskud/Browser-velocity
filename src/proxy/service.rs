@@ -2189,14 +2189,14 @@ impl ProxyService {
             })
             .collect();
         drop(upstreams_guard);
-        let mut groups: Vec<&str> = self
+        let groups: Vec<&str> = self
             .profiles
             .iter()
             .map(|p| p.group.as_str())
             .filter(|g| !g.is_empty())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
-        groups.sort_unstable();
-        groups.dedup();
         let mut reply = json!({
             "auto_country": settings.proxy_auto_country,
             "mode": settings.proxy_mode,
@@ -4525,5 +4525,160 @@ mod tests {
             .service
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert_eq!(quick["countries"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn track_checks_deduplicates_and_detaches_retracked_ids_without_leaking_batches() {
+        let mut service = ProxyService::new();
+        let first = service.track_checks(&[10, 20, 10, 30]).unwrap();
+        let second = service.track_checks(&[20, 40]).unwrap();
+        assert_ne!(first, second);
+        let (pending, batches) = service.manager.pending_and_batch_counts();
+        assert_eq!((pending, batches), (4, 2));
+
+        let ok = CheckResult {
+            ok: true,
+            status: CheckStatus::Ok,
+            latency_ms: Some(15),
+            ..CheckResult::failed(CheckStatus::Refused, "test", 0)
+        };
+        // Completing 10 and 30 finishes `first` (its detached member 20 no longer strands it).
+        let e10 = service.check_event(10, &ok);
+        assert_eq!(e10["progress"]["token"], first);
+        assert_eq!(e10["progress"]["total"], 2);
+        assert!(e10["progress"].get("retry").is_none());
+        let e30 = service.check_event(30, &ok);
+        assert_eq!(e30["progress"]["token"], first);
+        assert_eq!(e30["progress"]["done"], 2);
+        assert_eq!(e30["progress"]["retry"], json!([]));
+
+        // Completing 20 belongs to `second`, not `first`.
+        let e20 = service.check_event(20, &ok);
+        assert_eq!(e20["progress"]["token"], second);
+        assert_eq!(e20["progress"]["done"], 1);
+        let e40 = service.check_event(40, &ok);
+        assert_eq!(e40["progress"]["token"], second);
+        assert_eq!(e40["progress"]["done"], 2);
+        assert_eq!(e40["progress"]["retry"], json!([]));
+        assert_eq!(service.manager.pending_and_batch_counts(), (0, 0));
+
+        // Detaching the sole member of a batch cleans up the emptied batch immediately.
+        let _solo = service.track_checks(&[99]).unwrap();
+        let replacement = service.track_checks(&[99]).unwrap();
+        assert_eq!(service.manager.pending_and_batch_counts(), (1, 1));
+        assert_eq!(
+            service.check_event(99, &ok)["progress"]["token"],
+            replacement
+        );
+        assert_eq!(service.manager.pending_and_batch_counts(), (0, 0));
+    }
+
+    #[test]
+    fn filtered_ids_rejects_null_and_prevents_cross_field_matches() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8080, Some(("alice", PASSWORD)));
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        fx.service.replace_profiles(vec![ProxyProfile {
+            id: 1,
+            name: "alpha".into(),
+            host: "beta.example".into(),
+            ..template
+        }]);
+        assert!(fx.service.filtered_ids("alpha\0beta", "", false).is_empty());
+        assert!(fx.service.filtered_ids("alphabeta", "", false).is_empty());
+        assert_eq!(fx.service.filtered_ids("alpha", "", false), vec![1]);
+        assert_eq!(fx.service.filtered_ids("beta.example", "", false), vec![1]);
+    }
+
+    #[test]
+    fn two_thousand_profile_auto_country_and_pool_failover_stay_consistent() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8080, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        fx.service.subscriptions = vec![super::super::subscriptions::Subscription {
+            id: 1,
+            title: "Big".into(),
+            host: "panel.example".into(),
+            group: "VPN".into(),
+            auto_update: true,
+            interval_hours: 1,
+            upload: None,
+            download: None,
+            total: None,
+            expire: None,
+            updated_at: None,
+            attempted_at: None,
+            last_error: None,
+            created_at: 100,
+            keys: 2000,
+            vless_countries: None,
+            missing: 0,
+        }];
+        let profiles: Vec<ProxyProfile> = (1..=2000i64)
+            .map(|id| ProxyProfile {
+                id,
+                name: match id % 4 {
+                    0 => format!("🇩🇪 Node {id}"),
+                    1 => format!("🇳🇱 Node {id}"),
+                    2 => format!("🇫🇮 Node {id}"),
+                    _ => format!("Relay {id}"),
+                },
+                subscription_id: Some(1),
+                subscription_missing: id % 20 == 0,
+                group: format!("G{}", id % 10),
+                ..template.clone()
+            })
+            .collect();
+        fx.service.replace_profiles(profiles);
+        fx.service.subscription_pools = (0..20)
+            .map(|i| crate::proxy::subscriptions::SavedPool {
+                subscription: 1,
+                key: format!("pool:{i}"),
+                label: format!("Pool {i}"),
+                members: ((i * 100 + 1)..=((i + 1) * 100)).collect(),
+            })
+            .collect();
+
+        // Stale created_at returns empty for both country and pool keys.
+        let stale_country = (1, "DE".to_string(), 999);
+        let stale_pool = (1, "pool:3".to_string(), 999);
+        assert!(fx.service.country_ids(&stale_country).is_empty());
+        assert!(fx.service.country_ids(&stale_pool).is_empty());
+
+        let pool_key = (1, "pool:3".to_string(), 100);
+        let pool_ids = fx.service.country_ids(&pool_key);
+        // 100 members (301..=400), minus 5 subscription_missing (320,340,360,380,400).
+        assert_eq!(pool_ids.len(), 95);
+        assert!(!pool_ids.contains(&320));
+
+        // Fastest healthy member wins in both country_ids and manager_state/group_updates.
+        let mut fast = CheckResult::failed(CheckStatus::Ok, "", 0);
+        fast.ok = true;
+        fast.status = CheckStatus::Ok;
+        fast.latency_ms = Some(7);
+        fx.service.on_checked(355, &fast);
+        assert_eq!(fx.service.country_ids(&pool_key)[0], 355);
+
+        let state = fx.service.manager_state(&fx.settings, true);
+        assert_eq!(state["groups"].as_array().unwrap().len(), 10);
+        assert_eq!(state["proxies"].as_array().unwrap().len(), 2000);
+        let rev = fx.service.manager_revision();
+        let delta = fx.service.group_updates(rev, &[355]);
+        assert!(!delta["updates"].as_array().unwrap().is_empty());
+
+        // finish_country_check ignores stale created_at even when checking set is empty.
+        fx.settings.proxy_mode = ProxyMode::Fixed;
+        fx.settings.proxy_auto_country = Some(stale_pool);
+        fx.service.finish_country_check(&fx.settings, 355);
+        assert_eq!(fx.service.shared.router.status().current, None);
+
+        // With valid pool key, finish_country_check waits until all checking pool members finish.
+        fx.settings.proxy_auto_country = Some(pool_key);
+        fx.service.checking.insert(301);
+        fx.service.finish_country_check(&fx.settings, 355);
+        assert_eq!(fx.service.shared.router.status().current, None);
+        fx.service.checking.remove(&301);
+        fx.service.finish_country_check(&fx.settings, 355);
+        assert_eq!(fx.service.shared.router.status().current, Some(355));
     }
 }

@@ -251,6 +251,15 @@ pub fn all_urls(conn: &Connection) -> Result<std::collections::HashSet<String>> 
 
 /// Changes title and/or URL.
 pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>) -> Result<()> {
+    update_inner(conn, id, title, url).map(|_| ())
+}
+
+fn update_inner(
+    conn: &Connection,
+    id: i64,
+    title: Option<&str>,
+    url: Option<&str>,
+) -> Result<Option<i64>> {
     let existing = get(conn, id)?;
     if existing.parent_id.is_none() {
         return Err(BookmarkError::RootIsFixed);
@@ -272,7 +281,7 @@ pub fn update(conn: &Connection, id: i64, title: Option<&str>, url: Option<&str>
         "UPDATE bookmarks SET title = ?2, url = ?3, search_text = ?4 WHERE id = ?1",
     )?
     .execute(params![id, title, url, search_text(&title, url.as_deref())])?;
-    Ok(())
+    Ok(existing.parent_id)
 }
 
 /// What the dialog of a bookmark or folder changes at once: its name (and
@@ -290,9 +299,9 @@ pub fn edit(
     // Without the transaction, a refused move would leave the rename
     // behind while the user is told that saving failed.
     let tx = conn.transaction()?;
-    update(&tx, id, title, url)?;
+    let current_parent = update_inner(&tx, id, title, url)?;
     if let Some(parent) = parent {
-        if get(&tx, id)?.parent_id != Some(parent) {
+        if current_parent != Some(parent) {
             move_to(&tx, id, parent, None)?;
         }
     }
@@ -341,7 +350,7 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
         return Err(BookmarkError::RootIsFixed);
     };
     require_folder(conn, new_parent)?;
-    if is_descendant(conn, new_parent, id)? {
+    if old_parent != new_parent && is_descendant(conn, new_parent, id)? {
         return Err(BookmarkError::Cycle);
     }
     // A savepoint is a transaction when none is open (move_to called
@@ -349,16 +358,45 @@ pub fn move_to(conn: &Connection, id: i64, new_parent: i64, position: Option<i64
     // one otherwise (through edit). Without it, a failure partway through
     // detach/renumber/reinsert leaves the bookmark orphaned with parent_id = NULL.
     with_savepoint(conn, "bookmark_move", || {
+        if old_parent == new_parent {
+            let mut rows: Vec<(i64, i64)> = conn
+                .prepare_cached(
+                    "SELECT id, position FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id",
+                )?
+                .query_map([old_parent], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some(from) = rows.iter().position(|(row_id, _)| *row_id == id) else {
+                return Err(BookmarkError::NotFound);
+            };
+            let target = position.map_or(rows.len() - 1, |p| {
+                p.clamp(0, rows.len() as i64 - 1) as usize
+            });
+            if target != from {
+                let moved = rows.remove(from);
+                rows.insert(target, moved);
+            }
+            let mut update =
+                conn.prepare_cached("UPDATE bookmarks SET position = ?2 WHERE id = ?1")?;
+            for (expected, (row_id, current)) in rows.into_iter().enumerate() {
+                let expected = expected as i64;
+                if current != expected {
+                    update.execute(params![row_id, expected])?;
+                }
+            }
+            return Ok(());
+        }
         // Detach, close the gap, then insert at the requested slot.
         conn.prepare_cached("UPDATE bookmarks SET parent_id = NULL, position = -1 WHERE id = ?1")?
             .execute([id])?;
         renumber(conn, old_parent)?;
         let count = child_count(conn, new_parent)?;
         let position = position.map_or(count, |p| p.clamp(0, count));
-        conn.prepare_cached(
-            "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
-        )?
-        .execute(params![new_parent, position])?;
+        if position < count {
+            conn.prepare_cached(
+                "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+            )?
+            .execute(params![new_parent, position])?;
+        }
         conn.prepare_cached("UPDATE bookmarks SET parent_id = ?2, position = ?3 WHERE id = ?1")?
             .execute(params![id, new_parent, position])?;
         Ok(())
@@ -1045,5 +1083,109 @@ mod tests {
         assert_eq!(search(&conn, "%_ok", 10).unwrap().len(), 1);
         assert_eq!(search(&conn, "100%", 10).unwrap().len(), 1);
         assert!(search(&conn, "___", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn move_to_same_parent_is_minimal_and_noop_when_unchanged() {
+        let conn = conn();
+        let data: Vec<(String, String)> = (0..500)
+            .map(|i| (format!("M{i:03}"), format!("https://m.example/{i}")))
+            .collect();
+        let entries: Vec<NewBookmark<'_>> = data
+            .iter()
+            .map(|(t, u)| NewBookmark {
+                title: t,
+                url: Some(u),
+            })
+            .collect();
+        let ids = append(&conn, BAR_ID, &entries).unwrap();
+
+        // Moving to the same slot performs zero writes.
+        let before = conn.total_changes();
+        move_to(&conn, ids[10], BAR_ID, Some(10)).unwrap();
+        assert_eq!(conn.total_changes(), before);
+
+        // Moving the last item with None performs zero writes.
+        move_to(&conn, ids[499], BAR_ID, None).unwrap();
+        assert_eq!(conn.total_changes(), before);
+
+        // Adjacent swap touches only the 2 swapped rows (not all 500).
+        move_to(&conn, ids[10], BAR_ID, Some(11)).unwrap();
+        assert_eq!(conn.total_changes() - before, 2);
+
+        // Moving from index 2 to 5 touches only indices 2..=5 (4 rows).
+        let before_shift = conn.total_changes();
+        move_to(&conn, ids[2], BAR_ID, Some(5)).unwrap();
+        assert_eq!(conn.total_changes() - before_shift, 4);
+
+        let items = children(&conn, BAR_ID).unwrap();
+        assert_eq!(items.len(), 500);
+        assert_eq!(items[5].id, ids[2]);
+        assert_eq!(items[10].id, ids[11]);
+        assert_eq!(items[11].id, ids[10]);
+        for (idx, item) in items.iter().enumerate() {
+            assert_eq!(item.position, idx as i64);
+        }
+
+        // Cross-parent append to tail does not run a shift update.
+        let other = add(
+            &conn,
+            OTHER_ID,
+            "Existing",
+            Some("https://o.example/"),
+            None,
+        )
+        .unwrap();
+        let before_cross = conn.total_changes();
+        move_to(&conn, ids[499], OTHER_ID, None).unwrap();
+        // detach (1) + reattach (1); BAR_ID tail removal shifts 0 rows, OTHER_ID append shifts 0 rows.
+        assert_eq!(conn.total_changes() - before_cross, 2);
+        assert_eq!(
+            children(&conn, OTHER_ID)
+                .unwrap()
+                .iter()
+                .map(|b| (b.id, b.position))
+                .collect::<Vec<_>>(),
+            [(other, 0), (ids[499], 1)]
+        );
+    }
+
+    #[test]
+    fn move_to_repairs_non_contiguous_positions_on_same_parent_move() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "A", Some("https://a.example/"), None).unwrap();
+        let b = add(&conn, BAR_ID, "B", Some("https://b.example/"), None).unwrap();
+        let c = add(&conn, BAR_ID, "C", Some("https://c.example/"), None).unwrap();
+        conn.execute_batch(&format!(
+            "UPDATE bookmarks SET position = 10 WHERE id = {a};
+             UPDATE bookmarks SET position = 10 WHERE id = {b};
+             UPDATE bookmarks SET position = 99 WHERE id = {c};"
+        ))
+        .unwrap();
+        // Even with target == from, non-contiguous positions are normalized to 0..3.
+        move_to(&conn, b, BAR_ID, Some(1)).unwrap();
+        let listed = children(&conn, BAR_ID).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|row| (row.id, row.position))
+                .collect::<Vec<_>>(),
+            [(a, 0), (b, 1), (c, 2)]
+        );
+    }
+
+    #[test]
+    fn move_to_rejects_corrupt_cycle_on_cross_parent_move() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "A", None, None).unwrap();
+        let b = add(&conn, a, "B", None, None).unwrap();
+        let c = add(&conn, OTHER_ID, "C", None, None).unwrap();
+        // Inject a corrupt parent cycle between a and b, then attempt moving c under b.
+        conn.execute("UPDATE bookmarks SET parent_id = ?2 WHERE id = ?1", [a, b])
+            .unwrap();
+        assert!(matches!(
+            move_to(&conn, c, b, None),
+            Err(BookmarkError::Cycle)
+        ));
     }
 }

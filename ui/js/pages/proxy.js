@@ -673,11 +673,30 @@ function proxyRow(proxy) {
   ]);
 }
 
+const PROXY_RENDER_CHUNK = 120;
+let proxyVisibleLimit = PROXY_RENDER_CHUNK;
+let proxyFilterSignature = "";
+let proxyMoreObserver = null;
+
+function stopProxyMoreObserver() {
+  if (proxyMoreObserver) {
+    proxyMoreObserver.disconnect();
+    proxyMoreObserver = null;
+  }
+}
+
 function syncProxySelectAll() {
   const table = main.querySelector(".proxy-table");
   if (!table) return;
   const header = table.querySelector("thead input.check");
   if (!header) return;
+  if (displayedProfiles.length) {
+    let checked = 0;
+    for (const proxy of displayedProfiles) if (selected.has(proxy.id)) checked++;
+    header.checked = checked === displayedProfiles.length;
+    header.indeterminate = checked > 0 && checked < displayedProfiles.length;
+    return;
+  }
   const boxes = table.querySelectorAll("tbody input.check");
   let checked = 0;
   for (const box of boxes) if (box.checked) checked++;
@@ -939,7 +958,13 @@ function proxiesView() {
       }
     }
     displayedProfiles = rows;
+    const nextFilterSig = `${showServers ? "1" : "0"}|${filter.text.trim()}|${filter.group}|${filter.favorites ? "1" : "0"}`;
+    if (nextFilterSig !== proxyFilterSignature) {
+      proxyFilterSignature = nextFilterSig;
+      proxyVisibleLimit = PROXY_RENDER_CHUNK;
+    }
     count.textContent = tn("proxy.pool", rows.length);
+    stopProxyMoreObserver();
     profileRows.clear();
     if (state.proxies.length === 0) {
       const empty = emptyState("proxy", t("pm.empty.title"), t("pm.empty.text"));
@@ -956,7 +981,7 @@ function proxiesView() {
     } else if (rows.length === 0) {
       mount(table, emptyState("search", t("pm.no_match"), ""));
     } else {
-      const picked = rows.reduce((count, proxy) => count + (selected.has(proxy.id) ? 1 : 0), 0);
+      const picked = rows.reduce((total, proxy) => total + (selected.has(proxy.id) ? 1 : 0), 0);
       const all = h("input.check", {
         type: "checkbox",
         checked: picked === rows.length,
@@ -972,6 +997,47 @@ function proxiesView() {
         for (const box of table.querySelectorAll("tbody input.check")) box.checked = all.checked;
         renderBulkBar();
       });
+      let shown = Math.min(rows.length, proxyVisibleLimit);
+      const tbody = h("tbody", rows.slice(0, shown).map(listedRow));
+      let footer = null;
+      if (shown < rows.length) {
+        const counter = h("span.muted.proxy-more-count", { text: `${shown} / ${rows.length}` });
+        const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
+        const appendMore = () => {
+          if (!tbody.isConnected || shown >= rows.length) {
+            stopProxyMoreObserver();
+            return;
+          }
+          const nextEnd = Math.min(rows.length, shown + PROXY_RENDER_CHUNK);
+          const fragment = document.createDocumentFragment();
+          for (let i = shown; i < nextEnd; i++) fragment.appendChild(listedRow(rows[i]));
+          tbody.appendChild(fragment);
+          shown = nextEnd;
+          proxyVisibleLimit = Math.max(proxyVisibleLimit, shown);
+          if (shown >= rows.length) {
+            stopProxyMoreObserver();
+            footer.remove();
+          } else {
+            counter.textContent = `${shown} / ${rows.length}`;
+          }
+        };
+        moreBtn.addEventListener("click", appendMore);
+        footer = h("div.proxy-table-more", counter, moreBtn);
+        if (typeof IntersectionObserver === "function") {
+          const root = document.querySelector(".main");
+          proxyMoreObserver = new IntersectionObserver(
+            (entries) => {
+              if (!table.isConnected) {
+                stopProxyMoreObserver();
+                return;
+              }
+              if (entries.some((entry) => entry.isIntersecting)) appendMore();
+            },
+            { root, rootMargin: "240px 0px" }
+          );
+          proxyMoreObserver.observe(footer);
+        }
+      }
       mount(
         table,
         h(
@@ -989,11 +1055,9 @@ function proxiesView() {
               h("th.tight")
             )
           ),
-          h(
-            "tbody",
-            rows.map(listedRow)
-          )
-        )
+          tbody
+        ),
+        footer
       );
     }
   };
@@ -3683,6 +3747,7 @@ function render() {
       end: node.selectionEnd,
     });
   }
+  stopProxyMoreObserver();
   profileRows.clear();
   mount(main, views[current]());
   if (ruleFocus) {

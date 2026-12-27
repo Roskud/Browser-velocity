@@ -164,6 +164,22 @@ pub fn find(conn: &Connection, vault: &dyn SecretVault, url: &str) -> Result<Opt
     Ok(None)
 }
 
+fn with_savepoint<T>(conn: &Connection, name: &str, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    match body() {
+        Ok(value) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+            ));
+            Err(err)
+        }
+    }
+}
+
 /// Keeps a subscription the user added: a new one, or the same address
 /// again, whose settings then become those given now. Returns its id.
 pub fn remember(
@@ -179,18 +195,21 @@ pub fn remember(
         .take(super::model::MAX_GROUP)
         .collect();
     if let Some(id) = find(conn, vault, new.url)? {
-        conn.execute(
-            "UPDATE proxy_subscriptions
-             SET device = ?2, trusted = ?3, allow_insecure = ?4,
-                 group_name = CASE WHEN ?5 <> '' THEN ?5 ELSE group_name END
-             WHERE id = ?1",
-            params![id, new.device, new.trusted, new.allow_insecure, group],
-        )?;
-        // Added again by hand: whatever was in it is wanted again.
-        conn.execute(
-            "DELETE FROM proxy_subscription_dropped WHERE subscription_id = ?1",
-            [id],
-        )?;
+        with_savepoint(conn, "proxy_sub_remember", || {
+            conn.execute(
+                "UPDATE proxy_subscriptions
+                 SET device = ?2, trusted = ?3, allow_insecure = ?4,
+                     group_name = CASE WHEN ?5 <> '' THEN ?5 ELSE group_name END
+                 WHERE id = ?1",
+                params![id, new.device, new.trusted, new.allow_insecure, group],
+            )?;
+            // Added again by hand: whatever was in it is wanted again.
+            conn.execute(
+                "DELETE FROM proxy_subscription_dropped WHERE subscription_id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })?;
         return Ok(id);
     }
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM proxy_subscriptions", [], |row| {
@@ -269,10 +288,17 @@ pub fn list(conn: &Connection) -> Result<Vec<Subscription>> {
         "SELECT s.id, s.title, s.host, s.group_name, s.auto_update, s.interval_hours,
                 s.upload, s.download, s.total, s.expire, s.updated_at, s.attempted_at,
                 s.last_error, s.created_at,
-                (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id),
-                (SELECT COUNT(*) FROM proxies p WHERE p.subscription_id = s.id
-                                                  AND p.subscription_missing = 1), s.vless_countries
-         FROM proxy_subscriptions s ORDER BY s.created_at, s.id",
+                COALESCE(c.total, 0), COALESCE(c.missing, 0), s.vless_countries
+         FROM proxy_subscriptions s
+         LEFT JOIN (
+             SELECT subscription_id,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN subscription_missing = 1 THEN 1 ELSE 0 END) AS missing
+             FROM proxies
+             WHERE subscription_id IS NOT NULL
+             GROUP BY subscription_id
+         ) c ON c.subscription_id = s.id
+         ORDER BY s.created_at, s.id",
     )?;
     let rows = stmt.query_map([], |row| {
         let number = |index: usize| -> rusqlite::Result<Option<u64>> {
@@ -405,11 +431,13 @@ pub fn delete(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<boo
     let Some(blob) = blob else {
         return Ok(false);
     };
-    conn.execute(
-        "UPDATE proxies SET subscription_missing = 0 WHERE subscription_id = ?1",
-        [id],
-    )?;
-    let deleted = conn.execute("DELETE FROM proxy_subscriptions WHERE id = ?1", [id])? > 0;
+    let deleted = with_savepoint(conn, "proxy_sub_delete", || {
+        conn.execute(
+            "UPDATE proxies SET subscription_missing = 0 WHERE subscription_id = ?1",
+            [id],
+        )?;
+        Ok(conn.execute("DELETE FROM proxy_subscriptions WHERE id = ?1", [id])? > 0)
+    })?;
     vault.forget(&blob);
     Ok(deleted)
 }
@@ -1444,5 +1472,127 @@ mod tests {
         assert!(apply(&mut conn, &vault, id, &extra, 0, &meta(400), "VPN", 40).is_err());
         assert_eq!(store::count(&conn).unwrap(), total as i64);
         assert_eq!(list(&conn).unwrap()[0].updated_at, Some(20));
+    }
+
+    #[test]
+    fn delete_and_remember_roll_back_atomically_on_trigger_failure() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let keys = read(&vless("a.example", 443, UUID_A, "A"));
+        apply(&mut conn, &vault, id, &keys, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        let pid = store::list(&conn).unwrap()[0].id;
+        // Mark the key missing, then simulate DELETE failure on proxy_subscriptions.
+        conn.execute(
+            "UPDATE proxies SET subscription_missing = 1 WHERE id = ?1",
+            [pid],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_sub_delete BEFORE DELETE ON proxy_subscriptions
+             BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;",
+        )
+        .unwrap();
+        assert!(delete(&conn, &vault, id).is_err());
+        assert_eq!(list(&conn).unwrap().len(), 1);
+        assert!(
+            store::get(&conn, pid)
+                .unwrap()
+                .unwrap()
+                .subscription_missing
+        );
+        assert!(source(&conn, &vault, id).unwrap().is_some());
+
+        // Simulate dropped-table failure during re-add (remember).
+        conn.execute(
+            "INSERT INTO proxy_subscription_dropped (subscription_id, kind, host, port) VALUES (?1, 'vless', 'a.example', 443)",
+            [id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_drop_clear BEFORE DELETE ON proxy_subscription_dropped
+             BEGIN SELECT RAISE(ABORT, 'simulated drop clear failure'); END;",
+        )
+        .unwrap();
+        let changed = NewSubscription {
+            device: false,
+            group: "Other",
+            ..new()
+        };
+        assert!(remember(&conn, &vault, &changed, 2).is_err());
+        let after = source(&conn, &vault, id).unwrap().unwrap();
+        assert!(after.device);
+        assert_eq!(after.group, "VPN");
+    }
+
+    #[test]
+    fn list_counts_match_across_two_thousand_profiles() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let s1 = remember(&conn, &vault, &new(), 1).unwrap();
+        let s2 = remember(
+            &conn,
+            &vault,
+            &NewSubscription {
+                url: "https://panel2.example/sub",
+                ..new()
+            },
+            2,
+        )
+        .unwrap();
+        let s_empty = remember(
+            &conn,
+            &vault,
+            &NewSubscription {
+                url: "https://empty.example/sub",
+                ..new()
+            },
+            3,
+        )
+        .unwrap();
+        let text1: String = (0..1200)
+            .map(|i| vless(&format!("a{i}.example"), 443, UUID_A, &format!("A{i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text2: String = (0..800)
+            .map(|i| vless(&format!("b{i}.example"), 443, UUID_B, &format!("B{i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let keys1 = read(&text1);
+        let keys2 = read(&text2);
+        apply(&mut conn, &vault, s1, &keys1, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        apply(&mut conn, &vault, s2, &keys2, 0, &meta(100), "VPN", 10)
+            .unwrap()
+            .unwrap();
+        apply(
+            &mut conn,
+            &vault,
+            s1,
+            &keys1[..1000],
+            0,
+            &meta(100),
+            "VPN",
+            20,
+        )
+        .unwrap()
+        .unwrap();
+        let listed = list(&conn).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            (listed[0].id, listed[0].keys, listed[0].missing),
+            (s1, 1200, 200)
+        );
+        assert_eq!(
+            (listed[1].id, listed[1].keys, listed[1].missing),
+            (s2, 800, 0)
+        );
+        assert_eq!(
+            (listed[2].id, listed[2].keys, listed[2].missing),
+            (s_empty, 0, 0)
+        );
     }
 }

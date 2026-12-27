@@ -193,6 +193,12 @@ impl Removal {
     }
 }
 
+impl Drop for Removal {
+    fn drop(&mut self) {
+        self.clean_up();
+    }
+}
+
 /// Carries out `order` in `context`, through a hidden page made in the
 /// window `parent`. `done` gets what the engine did.
 pub fn carry_out(
@@ -246,6 +252,9 @@ pub fn carry_out(
     });
     let ready = job.clone();
     context.when_ready(move |outcome| {
+        if ready.finished.get() {
+            return;
+        }
         if let Err(err) = outcome {
             return ready.fail(format!("the engine's profile is not ready: {err}"));
         }
@@ -328,6 +337,9 @@ impl Job {
     /// manager page only once priming has settled so service workers do not
     /// race `407` authentication.
     fn start(self: &Rc<Self>) {
+        if self.finished.get() {
+            return;
+        }
         if self.proxy_login.is_some() {
             self.prime();
         } else {
@@ -473,6 +485,9 @@ impl Job {
         then: impl FnOnce(&Rc<Self>, Result<Value, String>) + 'static,
     ) {
         let Some(view) = self.view.borrow().clone() else {
+            if !self.finished.get() {
+                self.fail("the manager page is gone".into());
+            }
             return;
         };
         let job = self.clone();

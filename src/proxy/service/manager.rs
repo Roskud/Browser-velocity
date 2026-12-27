@@ -74,10 +74,33 @@ struct Batch {
     service_error: bool,
 }
 
+impl Batch {
+    fn done(&self) -> usize {
+        self.ok + self.unreachable + self.failed
+    }
+}
+
 impl Manager {
     pub(super) fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.search.take();
+    }
+
+    fn detach_pending(&mut self, id: i64) {
+        let Some(old_token) = self.pending.remove(&id) else {
+            return;
+        };
+        if let Some(batch) = self.batches.get_mut(&old_token) {
+            batch.total = batch.total.saturating_sub(1);
+            if batch.total == 0 || batch.done() >= batch.total {
+                self.batches.remove(&old_token);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_and_batch_counts(&self) -> (usize, usize) {
+        (self.pending.len(), self.batches.len())
     }
 
     pub(super) fn complete(&mut self, id: i64, result: &CheckResult) -> Option<Value> {
@@ -106,10 +129,10 @@ impl Manager {
                     | CheckStatus::BadResponse
             );
         }
-        let done = batch.ok + batch.unreachable + batch.failed;
+        let done = batch.done();
         let mut progress = json!({"token":token, "total":batch.total, "done":done,
             "ok":batch.ok, "unreachable":batch.unreachable, "failed":batch.failed});
-        if done == batch.total {
+        if done >= batch.total {
             progress["retry"] = json!(batch.retry);
             progress["service_error"] = batch.service_error.into();
             self.batches.remove(&token);
@@ -132,15 +155,16 @@ impl ProxyService {
         let needle = text.trim().to_lowercase();
         let rows = self.manager.search.get_or_init(|| {
             let mut rows = Vec::with_capacity(self.profiles.len());
-            for favorite in [true, false] {
-                rows.extend(
-                    self.profiles
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| p.favorite == favorite)
-                        .map(|(i, p)| SearchRow::new(i, p)),
-                );
+            let mut others = Vec::new();
+            for (i, p) in self.profiles.iter().enumerate() {
+                let row = SearchRow::new(i, p);
+                if p.favorite {
+                    rows.push(row);
+                } else {
+                    others.push(row);
+                }
             }
+            rows.extend(others);
             rows
         });
         rows.iter()
@@ -154,21 +178,32 @@ impl ProxyService {
             .collect()
     }
 
-    /// check() has already excluded duplicate and in-flight IDs. Each
-    /// completion belongs to at most one batch, even across manager windows.
+    /// check() normally excludes duplicate and in-flight IDs, but track_checks
+    /// still deduplicates and detaches any prior batch entry so no batch can
+    /// ever stay stranded with `done < total`.
     pub fn track_checks(&mut self, started: &[i64]) -> Option<u64> {
-        if started.is_empty() {
+        let mut seen = HashSet::with_capacity(started.len());
+        let unique: Vec<i64> = started
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        if unique.is_empty() {
             return None;
         }
-        self.manager.next_batch += 1;
+        self.manager.next_batch = self.manager.next_batch.wrapping_add(1);
+        if self.manager.next_batch == 0 {
+            self.manager.next_batch = 1;
+        }
         let token = self.manager.next_batch;
-        self.manager
-            .pending
-            .extend(started.iter().map(|&id| (id, token)));
+        for &id in &unique {
+            self.manager.detach_pending(id);
+            self.manager.pending.insert(id, token);
+        }
         self.manager.batches.insert(
             token,
             Batch {
-                total: started.len(),
+                total: unique.len(),
                 ..Batch::default()
             },
         );

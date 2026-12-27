@@ -224,12 +224,23 @@ function itemRow(item) {
   );
 }
 
+const BOOKMARK_RENDER_CHUNK = 200;
+let bookmarkMoreObserver = null;
+
+function stopBookmarkMoreObserver() {
+  if (bookmarkMoreObserver) {
+    bookmarkMoreObserver.disconnect();
+    bookmarkMoreObserver = null;
+  }
+}
+
 const visibleRows = new Map();
 
 function render(focusFolder = false) {
   const currentCrumb = '[aria-current="location"]';
   const previous = crumbs.querySelector(currentCrumb);
   const keepFolderFocus = previous && document.activeElement === previous;
+  stopBookmarkMoreObserver();
   visibleRows.clear();
   // The other root is reached from the bar. Keep the return path visible.
   const path = view.path[0]?.id === 2 ? [{ id: 1 }, ...view.path] : view.path;
@@ -257,22 +268,65 @@ function render(focusFolder = false) {
   if (!items.length) {
     mount(list, found ? emptySearch(t("bm.no_match"), search, runSearch) : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
-    mount(
-      list,
-      items.map((item) => {
-        const row = itemRow(item);
-        visibleRows.set(item.id, row);
-        // Only the rows of the folder on screen are in an order to change.
-        if (!found && current && !ROOTS.has(item.id)) {
-          row.tabIndex = 0;
-          draggable(row, item, siblings, current.id);
-          dropTarget(row, item, siblings, current.id);
-        }
-        return row;
-      })
-    );
+    const buildRow = (item) => {
+      const row = itemRow(item);
+      visibleRows.set(item.id, row);
+      // Only the rows of the folder on screen are in an order to change.
+      if (!found && current && !ROOTS.has(item.id)) {
+        row.tabIndex = 0;
+        draggable(row, item, siblings, current.id);
+        dropTarget(row, item, siblings, current.id);
+      }
+      return row;
+    };
+    let initial = Math.min(items.length, BOOKMARK_RENDER_CHUNK);
     if (focusAfterLoad != null) {
-      const again = list.querySelector(`.list-item[data-id="${focusAfterLoad}"]`);
+      const targetIndex = items.findIndex((entry) => entry.id === focusAfterLoad);
+      if (targetIndex >= initial) {
+        initial = Math.min(items.length, Math.ceil((targetIndex + 1) / BOOKMARK_RENDER_CHUNK) * BOOKMARK_RENDER_CHUNK);
+      }
+    }
+    const nodes = items.slice(0, initial).map(buildRow);
+    let footer = null;
+    if (initial < items.length) {
+      let shown = initial;
+      const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
+      const appendMore = () => {
+        if (!footer?.isConnected || shown >= items.length) {
+          stopBookmarkMoreObserver();
+          return;
+        }
+        const nextEnd = Math.min(items.length, shown + BOOKMARK_RENDER_CHUNK);
+        const fragment = document.createDocumentFragment();
+        for (let i = shown; i < nextEnd; i++) fragment.appendChild(buildRow(items[i]));
+        list.insertBefore(fragment, footer);
+        shown = nextEnd;
+        if (shown >= items.length) {
+          stopBookmarkMoreObserver();
+          footer.remove();
+        }
+      };
+      moreBtn.addEventListener("click", appendMore);
+      footer = h("div.tools.center", moreBtn);
+      nodes.push(footer);
+      if (typeof IntersectionObserver === "function") {
+        const root = document.querySelector(".main");
+        bookmarkMoreObserver = new IntersectionObserver(
+          (entries) => {
+            if (!list.isConnected) {
+              stopBookmarkMoreObserver();
+              return;
+            }
+            if (entries.some((entry) => entry.isIntersecting)) appendMore();
+          },
+          { root, rootMargin: "240px 0px" }
+        );
+        bookmarkMoreObserver.observe(footer);
+      }
+    }
+    mount(list, nodes);
+    if (focusAfterLoad != null) {
+      const again = list.querySelector(`.list-item[data-id="${CSS.escape(String(focusAfterLoad))}"]`);
       focusAfterLoad = null;
       if (again) again.focus();
     }

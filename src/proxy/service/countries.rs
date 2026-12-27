@@ -220,16 +220,29 @@ impl ProxyService {
         p.enabled && !p.subscription_missing && !self.unusable.contains(&p.id)
     }
 
+    fn subscription_matches_key(&self, key: &CountryKey) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|sub| sub.id == key.0 && sub.created_at == key.2)
+    }
+
+    fn find_pool(
+        &self,
+        subscription: i64,
+        key: &str,
+    ) -> Option<&crate::proxy::subscriptions::SavedPool> {
+        self.subscription_pools
+            .iter()
+            .find(|pool| pool.subscription == subscription && pool.key == key)
+    }
+
     fn belongs_to_auto_group(&self, key: &CountryKey, p: &ProxyProfile) -> bool {
         if p.subscription_id != Some(key.0) {
             return false;
         }
         if key.1.starts_with("pool:") {
-            self.subscription_pools.iter().any(|pool| {
-                pool.subscription == key.0
-                    && pool.key == key.1
-                    && pool.members.binary_search(&p.id).is_ok()
-            })
+            self.find_pool(key.0, &key.1)
+                .is_some_and(|pool| pool.members.binary_search(&p.id).is_ok())
         } else {
             region(&p.name).as_ref() == Some(&key.1)
         }
@@ -251,22 +264,31 @@ impl ProxyService {
 
     /// Applying one route needs neither labels nor rankings from other subscriptions.
     pub fn country_ids(&self, key: &CountryKey) -> Vec<i64> {
-        let created = self
-            .subscriptions
-            .iter()
-            .find(|sub| sub.id == key.0)
-            .map(|sub| sub.created_at)
-            .unwrap_or_default();
-        if key.2 != created {
+        if !self.subscription_matches_key(key) {
             return Vec::new();
         }
         let down = self.shared.router.status().down;
-        let mut members: Vec<_> = self
-            .profiles
-            .iter()
-            .filter(|p| self.country_candidate(p) && self.belongs_to_auto_group(key, p))
-            .map(|p| (rank(p, &down), p.id))
-            .collect();
+        let mut members: Vec<_> = if key.1.starts_with("pool:") {
+            let Some(pool) = self.find_pool(key.0, &key.1) else {
+                return Vec::new();
+            };
+            pool.members
+                .iter()
+                .filter_map(|&id| self.profile(id))
+                .filter(|p| p.subscription_id == Some(key.0) && self.country_candidate(p))
+                .map(|p| (rank(p, &down), p.id))
+                .collect()
+        } else {
+            self.profiles
+                .iter()
+                .filter(|p| {
+                    p.subscription_id == Some(key.0)
+                        && self.country_candidate(p)
+                        && region(&p.name).as_ref() == Some(&key.1)
+                })
+                .map(|p| (rank(p, &down), p.id))
+                .collect()
+        };
         members.sort_by_key(|item| item.0);
         members.into_iter().map(|(_, id)| id).collect()
     }
@@ -441,12 +463,27 @@ impl ProxyService {
         let Some(key) = &settings.proxy_auto_country else {
             return;
         };
-        let belongs = |p: &ProxyProfile| self.belongs_to_auto_group(key, p);
+        if !self.subscription_matches_key(key) {
+            return;
+        }
+        let is_pool = key.1.starts_with("pool:");
+        let pool = is_pool.then(|| self.find_pool(key.0, &key.1)).flatten();
+        if is_pool && pool.is_none() {
+            return;
+        }
+        let belongs = |p: &ProxyProfile| {
+            p.subscription_id == Some(key.0)
+                && match pool {
+                    Some(pool) => pool.members.binary_search(&p.id).is_ok(),
+                    None => region(&p.name).as_ref() == Some(&key.1),
+                }
+        };
         if self.profile(id).is_some_and(belongs)
             && !self
-                .profiles
+                .checking
                 .iter()
-                .any(|p| self.checking.contains(&p.id) && belongs(p))
+                .filter_map(|&cid| self.profile(cid))
+                .any(belongs)
         {
             self.apply_settings(settings);
         }

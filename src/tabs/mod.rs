@@ -137,7 +137,11 @@ impl Tab {
 
     /// Proxy profile id for tabs bound to a proxy container.
     pub fn proxy_id(&self) -> Option<i64> {
-        self.context.strip_prefix("proxy:")?.parse().ok()
+        let rest = self.context.strip_prefix("proxy:")?;
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse().ok().filter(|&id| id > 0)
     }
 }
 
@@ -1074,8 +1078,10 @@ mod tests {
         assert_eq!(tab.proxy_id(), None);
         tab.context = "proxy:42".into();
         assert_eq!(tab.proxy_id(), Some(42));
-        tab.context = "proxy:x".into();
-        assert_eq!(tab.proxy_id(), None);
+        for invalid in ["proxy:", "proxy:0", "proxy:+42", "proxy:-1", "proxy:x"] {
+            tab.context = invalid.into();
+            assert_eq!(tab.proxy_id(), None, "{invalid}");
+        }
     }
 
     #[test]

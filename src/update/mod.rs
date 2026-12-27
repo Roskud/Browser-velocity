@@ -631,8 +631,10 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 }
 
 /// The checksum published for `filename` in a `SHA256SUMS.txt`, lower-case
-/// hex, if it names that file. Each line is `<hex>  <filename>`.
+/// hex, if it names that file unambiguously. Returns `None` if conflicting
+/// checksums appear for the same file. Each line is `<hex>  <filename>`.
 pub fn published_checksum(sums_txt: &str, filename: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for line in sums_txt.lines() {
         let line = line.trim();
         let Some((hex, name)) = line.split_once(char::is_whitespace) else {
@@ -643,11 +645,17 @@ pub fn published_checksum(sums_txt: &str, filename: &str) -> Option<String> {
             continue;
         }
         let hex = hex.trim();
-        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(hex.to_ascii_lowercase());
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lower = hex.to_ascii_lowercase();
+        match &found {
+            Some(prev) if prev != &lower => return None,
+            Some(_) => {}
+            None => found = Some(lower),
         }
     }
-    None
+    found
 }
 
 /// The SHA-256 of `bytes`, as lower-case hex.
@@ -1230,5 +1238,13 @@ mod tests {
             Some("a".repeat(64).as_str())
         );
         assert_eq!(published_checksum(&sums, "missing.exe"), None);
+        // Identical duplicate line is accepted; conflicting duplicates fail closed.
+        let same_dup = format!("{hex}  velocity.exe\n{hex}  velocity.exe\n");
+        assert_eq!(
+            published_checksum(&same_dup, "velocity.exe").as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        let conflict = format!("{hex}  velocity.exe\n{}  velocity.exe\n", "b".repeat(64));
+        assert_eq!(published_checksum(&conflict, "velocity.exe"), None);
     }
 }

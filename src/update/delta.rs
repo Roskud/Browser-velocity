@@ -211,14 +211,15 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
 }
 
 /// The files of `manifest` that `dir` does not already hold as they should
-/// be. A file of the right size is hashed; one of another size is not.
+/// be. A regular file (never a symlink) of the right size is hashed; anything
+/// else is planned for fetch.
 pub fn plan<'a>(manifest: &'a Manifest, dir: &Path) -> Vec<&'a FileEntry> {
     manifest
         .files
         .iter()
         .filter(|file| {
             let path = local_path(dir, &file.path);
-            match fs::metadata(&path) {
+            match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() && meta.len() == file.size => {
                     file_sha256(&path).map_or(true, |digest| digest != file.sha256)
                 }
@@ -1306,5 +1307,17 @@ mod tests {
             parse_manifest(&serde_json::to_vec(&bad_archive).unwrap()),
             Err(DeltaError::Manifest(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_treats_symlink_as_needing_replacement() {
+        let dir = TempDir::new("plan-symlink");
+        let real = dir.0.join("real.exe");
+        fs::write(&real, b"real bytes").unwrap();
+        let link = dir.0.join(exe_name());
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let m = manifest(vec![entry(exe_name(), b"real bytes")]);
+        assert_eq!(plan(&m, &dir.0).len(), 1);
     }
 }

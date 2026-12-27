@@ -424,18 +424,22 @@ fn keys_preview(text: &str, allow_insecure: bool) -> Value {
             }),
         })
         .collect();
+    let (mut usable, mut needs_consent) = (0usize, 0usize);
+    for key in &read.keys {
+        match &key.outcome {
+            Ok(_) => usable += 1,
+            Err(err) if err.code() == "insecure_needs_consent" => needs_consent += 1,
+            Err(_) => {}
+        }
+    }
     json!({
         "subscription": subscription.is_some(),
         "device_eligible": subscription.is_some_and(|url| url.scheme() == "https"),
         "total": read.keys.len(),
-        "usable": read.keys.iter().filter(|key| key.outcome.is_ok()).count(),
+        "usable": usable,
         "truncated": read.truncated,
         "limit": keys::MAX_KEYS,
-        "needs_consent": read
-            .keys
-            .iter()
-            .filter(|key| key.outcome.as_ref().is_err_and(|err| err.code() == "insecure_needs_consent"))
-            .count(),
+        "needs_consent": needs_consent,
         "keys": list,
     })
 }
@@ -1072,6 +1076,8 @@ pub fn handle(
         "proxy.archive_export" => {
             let request = parse!(ArchiveRequest);
             let password = request.password.map(Secret::new);
+            let known_subs: std::collections::HashSet<i64> =
+                core.proxy.subscriptions().iter().map(|s| s.id).collect();
             if password
                 .as_ref()
                 .is_some_and(|p| !portable::valid_password(p.expose()))
@@ -1079,7 +1085,7 @@ pub fn handle(
                 || request
                     .subscriptions
                     .iter()
-                    .any(|choice| !core.proxy.subscriptions().iter().any(|s| s.id == choice.id))
+                    .any(|choice| !known_subs.contains(&choice.id))
             {
                 return Some(Err(invalid(
                     "archive_invalid",
@@ -1656,5 +1662,19 @@ mod tests {
         let long = "я".repeat(400);
         let capped = bounded_error_text(&long);
         assert_eq!(capped.chars().count(), 256);
+    }
+
+    #[test]
+    fn keys_preview_counts_usable_and_insecure_consent_in_one_pass() {
+        let text = [
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@ok.example:443?encryption=none&security=tls&sni=ok.example&type=tcp#Ok",
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@insec.example:443?encryption=none&security=tls&allowInsecure=1&sni=insec.example&type=tcp#Insec",
+            "ftp://bad.example",
+        ]
+        .join("\n");
+        let preview = keys_preview(&text, false);
+        assert_eq!(preview["total"], json!(3));
+        assert_eq!(preview["usable"], json!(1));
+        assert_eq!(preview["needs_consent"], json!(1));
     }
 }

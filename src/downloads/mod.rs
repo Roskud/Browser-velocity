@@ -376,6 +376,24 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
 const COLUMNS: &str = "id, url, path, mime, total_bytes, received_bytes, state, error, \
      started_at, ended_at, private, context";
 
+const QUALIFIED_COLUMNS: &str = "downloads.id, downloads.url, downloads.path, downloads.mime, \
+     downloads.total_bytes, downloads.received_bytes, downloads.state, downloads.error, \
+     downloads.started_at, downloads.ended_at, downloads.private, downloads.context";
+
+/// Case-insensitive substring check matching `history::fold(haystack).contains(folded_needle)`
+/// without allocating when both inputs are ASCII.
+fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
+    if haystack.is_ascii() && folded_needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = folded_needle.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        return n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    crate::history::fold(haystack).contains(folded_needle)
+}
+
 /// The largest number a download was ever recorded under (0: none), including
 /// rows that have since been cleared.
 pub fn max_id(conn: &Connection) -> Result<i64> {
@@ -675,7 +693,7 @@ pub fn list_before(
                     Box::new(error),
                 )
             })?;
-            Ok(crate::history::fold(text).contains(&needle))
+            Ok(contains_folded(text, &needle))
         };
         if !matches(1)? && !matches(2)? {
             continue;
@@ -707,10 +725,10 @@ pub fn recent(conn: &Connection, private: bool, live: &[i64]) -> Result<Vec<Down
         let missing_json = serde_json::to_string(&missing)
             .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM downloads
-             WHERE id IN (SELECT value FROM json_each(?1))
-               AND private = ?2
-               AND state IN ('in_progress', 'paused')"
+            "SELECT {QUALIFIED_COLUMNS} FROM json_each(?1) j
+             CROSS JOIN downloads ON downloads.id = j.value
+             WHERE downloads.private = ?2
+               AND downloads.state IN ('in_progress', 'paused')"
         ))?;
         let extra = stmt
             .query_map(params![missing_json, private], row_to_download)?
@@ -2078,5 +2096,101 @@ mod tests {
             ..dl
         };
         assert_eq!(open_decision(&pending), OpenDecision::Refuse);
+    }
+
+    #[test]
+    fn contains_folded_matches_unicode_yo_and_ascii_fast_path() {
+        for (haystack, needle, expected) in [
+            ("https://Example.COM/Report.PDF", "report.pdf", true),
+            ("https://example.com/a", "", true),
+            ("short", "much-longer-needle", false),
+            ("C:\\Загрузки\\Отчёт.pdf", "отчет", true),
+            ("C:\\Загрузки\\Ёлка.zip", "елка", true),
+            ("C:\\Загрузки\\100%_ok.txt", "%_ok", true),
+            ("C:\\Загрузки\\notes.txt", "отчёт", false),
+        ] {
+            assert_eq!(
+                contains_folded(haystack, needle),
+                expected,
+                "{haystack:?} vs {needle:?}"
+            );
+            assert_eq!(
+                contains_folded(haystack, needle),
+                crate::history::fold(haystack).contains(needle)
+            );
+        }
+    }
+
+    #[test]
+    fn recent_plan_uses_primary_key_lookup_for_missing_live_ids() {
+        let conn = conn();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {QUALIFIED_COLUMNS} FROM json_each(?1) j
+             CROSS JOIN downloads ON downloads.id = j.value
+             WHERE downloads.private = ?2
+               AND downloads.state IN ('in_progress', 'paused')"
+        );
+        let plan: String = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(params!["[1,2]", false], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(plan.contains("INTEGER PRIMARY KEY"), "{plan}");
+        assert!(!plan.contains("downloads_private_started"), "{plan}");
+    }
+
+    #[test]
+    fn list_before_large_filtered_search_pages_without_gaps() {
+        let conn = conn();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..1_200i64 {
+                let private = i % 10 == 0;
+                let path = if i % 4 == 0 {
+                    format!("/d/Отчёт_{i}.pdf")
+                } else if i % 3 == 0 {
+                    format!("/d/Report_{i}.PDF")
+                } else {
+                    format!("/d/other_{i}.bin")
+                };
+                insert(
+                    &tx,
+                    &format!("https://dl.example/{i}"),
+                    &path,
+                    "",
+                    100,
+                    private,
+                )
+                .unwrap();
+            }
+            // Force many rows to share the same timestamp to exercise cursor tie-breaking.
+            tx.execute("UPDATE downloads SET started_at = 5000", [])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = list_before(&conn, "отчет", 50, 0, false, cursor).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            let last = page.last().unwrap();
+            cursor = Some((last.started_at, last.id));
+            seen.extend(page.into_iter().map(|d| d.id));
+        }
+        // i in 0..1200 with i % 4 == 0 (300 rows) minus i % 20 == 0 (60 private rows) = 240 rows.
+        assert_eq!(seen.len(), 240);
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.reverse();
+        assert_eq!(seen, sorted);
+
+        let ascii = list(&conn, "REPORT_", 1000, 0, false).unwrap();
+        // i % 3 == 0 and i % 4 != 0 (300 rows) minus i % 30 == 0 and i % 4 != 0 (20 rows) = 280 rows.
+        assert_eq!(ascii.len(), 280);
     }
 }

@@ -42,7 +42,7 @@ impl IconRequest {
 
 #[derive(Default)]
 pub struct IconRequests {
-    active: Option<(u64, Arc<AtomicBool>)>,
+    active: Option<(u64, IconSite, Arc<AtomicBool>)>,
 }
 
 impl IconRequests {
@@ -66,16 +66,18 @@ impl IconRequests {
         if self
             .active
             .as_ref()
-            .is_some_and(|(last, paused)| *last == fingerprint || paused.load(Ordering::Acquire))
+            .is_some_and(|(last, last_origin, paused)| {
+                *last == fingerprint || (*last_origin == origin && paused.load(Ordering::Acquire))
+            })
         {
             return None;
         }
         let paused = Arc::new(AtomicBool::new(false));
         let request = IconRequest {
-            origin,
+            origin: origin.clone(),
             paused: Arc::downgrade(&paused),
         };
-        self.active = Some((fingerprint, paused));
+        self.active = Some((fingerprint, origin, paused));
         Some(request)
     }
 }
@@ -350,6 +352,7 @@ pub fn sanitize_svg_icon(bytes: &[u8]) -> Option<&[u8]> {
     const FORBIDDEN_SNIPPETS: &[&str] = &[
         "<!doctype",
         "<!entity",
+        "<?xml-stylesheet",
         "<script",
         "</script",
         "<foreignobject",
@@ -811,5 +814,33 @@ mod tests {
         let second = state.begin("https://b.example/", &shared).unwrap();
         assert!(!first.applies_to("https://a.example/"));
         assert!(second.applies_to("https://b.example/"));
+    }
+
+    #[test]
+    fn refusal_pause_does_not_leak_to_a_different_origin_and_svg_rejects_xml_stylesheet() {
+        let mut state = IconRequests::default();
+        let a_icons = strings(&["https://a.example/favicon.ico"]);
+        let a_req = state.begin("https://a.example/login", &a_icons).unwrap();
+        assert!(!a_req.accept_status(429));
+        // Same origin stays paused even for different icon URLs.
+        assert!(state
+            .begin(
+                "https://a.example/other",
+                &strings(&["https://a.example/alt.png"])
+            )
+            .is_none());
+        // Navigating to a different origin unblocks favicon requests cleanly.
+        let b_req = state
+            .begin(
+                "https://b.example/",
+                &strings(&["https://b.example/favicon.ico"]),
+            )
+            .unwrap();
+        assert!(b_req.applies_to("https://b.example/page"));
+        assert!(!a_req.applies_to("https://a.example/login"));
+
+        let xsl_svg =
+            br#"<?xml-stylesheet type="text/xsl" href="https://evil.example/x.xsl"?><svg></svg>"#;
+        assert_eq!(icon_data_url_from_bytes(xsl_svg), None);
     }
 }

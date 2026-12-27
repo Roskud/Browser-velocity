@@ -1445,4 +1445,23 @@ fn two_hundred_tabs_share_ten_cached_images() {
         let host = crate::navigation::host_of(&tab.url);
         assert!(Arc::ptr_eq(tab.favicon.as_ref().unwrap(), &icons[&host]));
     }
+    // Identical refresh keeps the exact Arc allocation; changed data replaces it.
+    let before = icons["h0.example"].clone();
+    assert!(!remember_in_favicon_cache(
+        &mut icons,
+        &mut order,
+        10,
+        "h0.example",
+        &before,
+    ));
+    assert!(Arc::ptr_eq(&icons["h0.example"], &before));
+    assert!(remember_in_favicon_cache(
+        &mut icons,
+        &mut order,
+        10,
+        "h0.example",
+        "data:updated",
+    ));
+    assert!(!Arc::ptr_eq(&icons["h0.example"], &before));
+    assert_eq!(icons["h0.example"].as_ref(), "data:updated");
 }

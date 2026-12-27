@@ -369,4 +369,24 @@ mod tests {
         assert_eq!(buf[127], 0);
         assert_eq!(String::from_utf16(&buf[..127]).unwrap(), exact);
     }
+
+    #[test]
+    fn tooltip_copy_handles_empty_cyrillic_and_all_emoji_boundaries() {
+        let mut buf = [0xFFFFu16; 128];
+        copy_tooltip_utf16(&mut buf, "");
+        assert_eq!(buf[0], 0);
+
+        let cyr = "ж".repeat(130);
+        copy_tooltip_utf16(&mut buf, &cyr);
+        assert_eq!(buf[127], 0);
+        assert_eq!(String::from_utf16(&buf[..127]).unwrap(), "ж".repeat(127));
+
+        let emojis = "🚀".repeat(80);
+        copy_tooltip_utf16(&mut buf, &emojis);
+        assert_eq!(buf[126], 0);
+        assert_eq!(String::from_utf16(&buf[..126]).unwrap(), "🚀".repeat(63));
+
+        assert_eq!(labels(""), labels("en"));
+        assert_eq!(labels("RU"), labels("en"));
+    }
 }

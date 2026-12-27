@@ -188,18 +188,22 @@
     (200 вкладок, `N+1`, WHATWG URL policy, `perf-bench.py` v2 + 13 тестов,
     VLESS/Hy2 zeroization, ZIP/CRX/импорт, supervisor/platform/tray/watchdog,
     UI perf/a11y и тест метаданных workflow).
-  - В работе (`[wave-v050-1..3]`, `main` @ `cefd1c7`, цель `v0.4.10`/`v0.5.0`):
-    паритет `prepare-release.py` с `delta::safe_path()` (резервные имена
-    Windows, `.velocity-old`, дубликаты в ZIP, symlinks, формат версии;
-    `27` тестов OK), проверка имён команд в `check-ipc-args.py`, строгий
-    `is_installer()` и `parse_manifest()`, лимит длины ключа в
-    `ExternalPromptLimiter`, редактирование `[IPv6]:port` в отчётах,
-    `--summary` / разбор этапов запуска из лога в `perf-bench.py` (`16` тестов
-    OK), харденинг импорта кук/сессий/профилей (control chars, ASCII-цифры
-    RFC3339, zeroize при ошибке UTF-8, `O(N+M)` дедупликация кук, лимиты SNSS).
-    Базовый прогон `6bb0343` дал `1,535 passed`. Сборки остаются
-    **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`). См.
-    `docs/SWARM-STATUS.md`.
+  - **Официальный выпуск `v0.5.0`** (`2ca719d01e6a7777b720d3cdbaac154ab41af963`,
+    run `52136510978`, публикация `2026-12-27T18:04:10Z`, `5` артефактов,
+    **5/5 GREEN**): включены волны `[wave-v050-1..3]` (паритет
+    `prepare-release.py` с `delta::safe_path()`, проверка имён команд в
+    `check-ipc-args.py`, редактирование `[IPv6]:port`, харденинг импорта кук и
+    SNSS, `O(N+M)` дедупликация кук, `test-perf-bench.py` `24` теста OK),
+    миграция горячих путей в Rust (`docs/RUST-MIGRATION.md`), стенд циклов
+    закрытия вкладок (`scripts/perf-bench.py`), проекты
+    [CEF-SANDBOX.md](CEF-SANDBOX.md) и [UPDATE-SIGNING.md](UPDATE-SIGNING.md).
+    Шаг `Sign checksums when provisioned` прошёл как no-op; сборки остаются
+    **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
+  - В работе (`[wave-v051-1]`, `main` @ `2ca719d`, цель `v0.5.1`/`v0.6.0`):
+    редактирование заголовков `Basic`/`Token`/`Digest` в отчётах, отказ при
+    конфликтующих дубликатах в `SHA256SUMS.txt`, `symlink_metadata` в
+    `delta::plan()`, сохранение частичных диагностик `perf-bench.py` при сбое
+    остановки браузера. См. `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

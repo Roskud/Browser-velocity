@@ -1,19 +1,20 @@
-# Velocity Browser — Swarm Status (`main`, v0.4.9 released)
+# Velocity Browser — Swarm Status (`main`, v0.5.0 released)
 
 Single source of truth for the active engineering state on **`main`**.
-- **Official release `v0.4.9`**: **RELEASED & GREEN** — GitHub Actions run
-  `52019035161` (commit **`72405d3daf48ccd1b58f467dffc9b98fdd9a6216`**),
-  published `2026-12-26T23:53:02Z` (`5` release assets, 5/5 GREEN):
-  - `Core (Linux) - fmt, clippy, tests` (`160853355113`): **PASS** (`1m19s`)
-  - `Windows - clippy, unit tests` (`160853314606`): **PASS** (`3m51s`)
-  - `UI (Chromium) - interface tests` (`160853313639`): **PASS** (`4m03s`)
-  - `Windows - release build, CEF self-test, installer` (`160853312052`):
-    **PASS** (`35m51s`)
-  - `Publish the release` (`160866109574`): **PASS** (`0m50s`)
-- **Active branch head**: `cefd1c7` (`[wave-v050-1]` committed at `6bb0343` with
-  `1,535 passed` unit tests; `[wave-v050-2]` committed at `cefd1c7`);
-  `[wave-v050-3]` in progress targeting **`v0.4.10` / `v0.5.0`**.
+- **Official release `v0.5.0`**: **RELEASED & GREEN** — GitHub Actions run
+  `52136510978` (commit **`2ca719d01e6a7777b720d3cdbaac154ab41af963`**),
+  published `2026-12-27T18:04:10Z` (`5` release assets, 5/5 GREEN; signing
+  step `Sign checksums when provisioned` ran as a no-op — **unsigned**):
+  - `Core (Linux) - fmt, clippy, tests` (`161244273535`): **PASS** (`1m38s`)
+  - `Windows - clippy, unit tests` (`161244274319`): **PASS** (`14m25s`)
+  - `UI (Chromium) - interface tests` (`161244332178`): **PASS** (`4m10s`)
+  - `Windows - release build, CEF self-test, installer` (`161244271982`):
+    **PASS** (`31m27s`)
+  - `Publish the release` (`161256488957`): **PASS** (`0m40s`)
+- **Active branch head**: `2ca719d`; **`[wave-v051-1]`** in progress targeting
+  **`v0.5.1` / `v0.6.0`**.
 - **Previous official releases**:
+  - `v0.4.9`: run `52019035161` (`72405d3`), published `2026-12-26T23:53:02Z` (`5` assets, 5/5 GREEN).
   - `v0.4.8`: run `51248545658` (`01bbfdc`), published `2026-12-23T05:20:19Z` (`5` assets, 5/5 GREEN).
   - `v0.4.7`: run `51143267593` (`e79eb2c`), published `2026-12-22T19:41:53Z` (`5` assets, 5/5 GREEN).
 - All work proceeds exclusively on `main` (no `swarm/*` branch references).
@@ -77,15 +78,16 @@ Single source of truth for the active engineering state on **`main`**.
 
 | Check | Status | Notes |
 | --- | --- | --- |
-| `python scripts/check-ipc-args.py` | **PASS** | `171 commands used by the UI, 0 suspicious` |
+| `python scripts/check-ipc-args.py` | **PASS** | `173 commands used by the UI, 0 suspicious` |
 | `python scripts/test-release-packaging.py` | **PASS** | `27 tests OK` (incl. CRLF/LF parity & `delta::safe_path()` parity) |
-| `python scripts/test-perf-bench.py -v` | **PASS** | `16 tests OK` (schema v2, p50/p95/p99, OLS leak slope, startup log & `--summary`) |
+| `python scripts/test-perf-bench.py -v` | **PASS** | `24 tests OK` (schema v2, p50/p95/p99, OLS leak slope, regression gates, startup log & `--summary`) |
 | `cargo fmt --all -- --check` | **PASS** | Exit `0` across Waves 1–2 (`c2faad8`, `6dc1977`) |
 | `cargo check --lib --no-default-features --tests` | **Waves 1–2 PASS** | 0 non-CEF errors & 0 new warnings (baseline CEF-only errors remain) |
 | Official `v0.4.8` Windows CEF 158 CI (run `51248545658`) | **PASS (5/5 GREEN)** | Published `2026-12-23T05:20:19Z` (`01bbfdc`, `5` assets) |
 | Stability & Event-Loop Sprint CI (`232f103`, runs `52011837188` + `52011837155`) | **PASS (6/6 GREEN)** | `idle (37 s)`: `0 ms`; `at rest after browsing`: `5,312 ms → 1,281 ms` (`browser 3,328 → 625 ms`, `utility 859 → 94 ms`, `extension 141 → 47 ms`, `gpu 0 ms`); `asked for`: `4,358 → 660 / 10 s`; `watchdog total`: `12,233 → 1,351`; `8/8` sites; `WM_CLOSE 466 ms`; step 20 `installed copy` (`ad_rules_block_paths_and_hide_elements`) **PASS** |
 | Official `v0.4.9` Windows CEF 158 CI (run `52019035161`) | **PASS (5/5 GREEN)** | Published `2026-12-26T23:53:02Z` (`72405d3`, `5` assets) |
-| `[wave-v050-1..3]` batches (`main` @ `cefd1c7`) | **In progress** | `6bb0343` (`1,535 passed`), `cefd1c7` (IPv6+port redaction, startup log/`--summary`, supervisor rotation guard), `[wave-v050-3]` (migration hardening + `test-perf-bench.py`) |
+| Official `v0.5.0` Windows CEF 158 CI (run `52136510978`) | **PASS (5/5 GREEN)** | Published `2026-12-27T18:04:10Z` (`2ca719d`, `5` assets: setup.exe 138.9 MB, portable ZIP 183.4 MB, `SHA256SUMS.txt`, `update-manifest.json`, `LICENSES-THIRD-PARTY.txt`; **unsigned**) |
+| `[wave-v051-1]` batch (`main` @ `2ca719d`) | **In progress** | Auth-header redaction (`Basic`/`Token`/`Digest`), conflicting `SHA256SUMS.txt` fail-closed, `delta::plan()` `symlink_metadata`, `perf-bench.py` partial-diagnostic teardown safety, plus peer waves |
 
 ## Open Risks & Limitations
 
@@ -97,8 +99,9 @@ Single source of truth for the active engineering state on **`main`**.
 3. **Ed25519 release signing not provisioned** — `RELEASE_SIGNING_PUBLIC_KEY`
    is `None` and CI does not yet generate/publish `SHA256SUMS.txt.sig`.
 4. **Long-running 50–100+ tab / soak tests not yet executed** — workflow and
-   script are ready for manual dispatch; note `perf-bench.py` currently opens
-   tabs via single-instance IPC and settles without an automated close-tab CLI.
+   script (`scripts/perf-bench.py` with guarded Windows `Ctrl+1`/`Ctrl+9`/`Ctrl+W`
+   cycles and regression budgets) are ready for manual dispatch on a dedicated
+   interactive Windows desktop.
 5. **Intermittent `ad_rules_block_paths_and_hide_elements` failure — FIXED & VERIFIED in `232f103` (`52011837188`)**:
    cache-busting `/ok`, gating `eval_with_result` to 1 in-flight, and waiting
    for `shield=off` landed in `4d71843`; step 20 (`Install, run the installed
@@ -112,14 +115,16 @@ Single source of truth for the active engineering state on **`main`**.
 
 ## Next Concrete Tasks
 
-1. Integrate and verify `[wave-v050-1]` across full Windows CEF 158, Linux,
+1. Integrate and verify `[wave-v051-1]` across full Windows CEF 158, Linux,
    and Chromium UI CI on `main` (unsigned — `RELEASE_SIGNING_PUBLIC_KEY` remains
    `None`).
 2. Dispatch `.github/workflows/perf-stress.yml` (`1,3,5,10,20,50,100`,
-   10 cycles, 30–60m soak) and analyze retained private bytes / handles.
-3. Add a controlled test-only tab-close hook (or self-test mode) so
-   `scripts/perf-bench.py` can execute true open-20 / switch / close-19 cycles.
-4. Provision Ed25519 release signing key in CI + populate
-   `RELEASE_SIGNING_PUBLIC_KEY` in `src/update/mod.rs` (and Authenticode cert
-   when available).
-5. Design and test Windows CEF sandbox enablement (`no_sandbox: 0`).
+   10 cycles, 30–60m soak) on a dedicated Windows desktop and analyze retained
+   private bytes / handles / `close_ms` p95 & p99.
+3. Implement CEF 158 Windows sandbox bootstrap per `docs/CEF-SANDBOX.md`
+   (`no_sandbox: 0`) and validate child processes in CI.
+4. Provision Ed25519 release signing key in CI per `docs/UPDATE-SIGNING.md` +
+   populate `RELEASE_SIGNING_PUBLIC_KEY` in `src/update/mod.rs` (and Authenticode
+   cert when available).
+5. Stabilize `uBlock Origin Lite` popup timing in `the_users_extensions_run_and_go`
+   (flaked once during `v0.5.0` CI).

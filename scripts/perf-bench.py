@@ -752,6 +752,7 @@ def _run_cycles_and_soak(
     )
     samples: list[dict[str, Any]] = []
     close_ms = []
+    partial: dict[str, Any] | None = None
     try:
         time.sleep(8.0)
         if cycles:
@@ -815,11 +816,28 @@ def _run_cycles_and_soak(
             "leak_analysis": analyze_leaks([s for s in samples if s["phase"] == "soak"], private_mb_per_min=leak_slope_mb_per_min),
         }
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as err:
-        return {"error": "Cycle/soak interrupted: " + fault(err),
-                "samples": samples, "close_ms": close_ms, "leak_analysis": {}}
+        partial = {
+            "error": "Cycle/soak interrupted: " + fault(err),
+            "samples": samples,
+            "close_ms": close_ms,
+            "leak_analysis": {},
+        }
     finally:
-        _stop_tree(proc)
+        try:
+            _stop_tree(proc)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as teardown_err:
+            if partial is None:
+                raise
+            partial["teardown_error"] = fault(teardown_err)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
         shutil.rmtree(temp_dir, ignore_errors=True)
+    assert partial is not None
+    return partial
 
 
 def evaluate(report, args):
@@ -833,6 +851,8 @@ def evaluate(report, args):
         errors.append("Incomplete tab scaling")
     if run.get("error"):
         errors.append(run["error"])
+    if run.get("teardown_error"):
+        errors.append("Teardown failed: " + run["teardown_error"])
     for row in [x["sample"] for x in report["tab_scaling"]] + samples:
         if row.get("error") or any(not _is_finite_number(row.get(k)) or row[k] <= 0
                                    for k in ("process_count", "private_bytes", "handle_count", "thread_count")):
@@ -865,13 +885,17 @@ def evaluate(report, args):
                     check("Last − first settled: " + label,
                           (settled[-1][key] - settled[0][key]) / unit, limit)
     if args.soak_minutes:
-        points = [s for s in samples if s["phase"] == "soak"]
+        points = [s for s in samples if s.get("phase") == "soak"]
+        leaks = run.get("leak_analysis") or {}
         if (len(points) < 3 or any(not _is_finite_number(p.get("ts")) for p in points)
                 or any(b["ts"] <= a["ts"] for a, b in zip(points, points[1:]))):
             errors.append("Not enough timed soak samples")
         elif not errors:
             for field in ("private_bytes", "handle_count", "thread_count"):
-                slope = run["leak_analysis"][field]
+                slope = leaks.get(field)
+                if not slope:
+                    errors.append("Missing soak leak analysis: " + field)
+                    continue
                 check("Soak " + field + "/min", slope["slope_per_minute"], slope["threshold_per_minute"])
     status = "INVALID" if errors else "FAIL" if any(not c["passed"] for c in checks) else "PASS" if checks else "MEASURE ONLY"
     return {"status": status, "checks": checks, "errors": errors}
@@ -892,9 +916,13 @@ def markdown(report):
     if not report["dry_run"]:
         lines += ["", "| Phase | Private MiB | Handles | Threads | Processes |", "|---|---:|---:|---:|---:|"]
         rows = [(str(x["tabs"]) + " tabs", x["sample"]) for x in report["tab_scaling"]]
-        rows.extend((s["phase"], s) for s in report["cycles_and_soak"]["samples"] if s["phase"] != "soak")
+        rows.extend((s.get("phase", "unknown"), s) for s in report["cycles_and_soak"]["samples"] if s.get("phase") != "soak")
         for label, s in rows:
-            lines.append(f"| {label} | {s['private_bytes']/1024**2:.2f} | {s['handle_count']} | {s['thread_count']} | {s['process_count']} |")
+            priv = f"{s['private_bytes']/1024**2:.2f}" if _is_finite_number(s.get("private_bytes")) else "-"
+            handles = str(s.get("handle_count", "-"))
+            threads = str(s.get("thread_count", "-"))
+            procs = str(s.get("process_count", "-"))
+            lines.append(f"| {label} | {priv} | {handles} | {threads} | {procs} |")
     return "\n".join(lines) + "\n"
 
 

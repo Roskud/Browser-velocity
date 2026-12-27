@@ -47,6 +47,18 @@ fn apply_held(wanted: &mut [Wanted], held: bool) {
     }
 }
 
+/// Merges engine refusals with missing-file problems for `installed`/`wanted`
+/// (missing files supersede engine refusals for the same id).
+fn build_extension_problems(
+    report: &EngineReport,
+    installed: &[store::Installed],
+    wanted: &[Wanted],
+) -> HashMap<String, String> {
+    let mut problems: HashMap<String, String> = report.refused.iter().cloned().collect();
+    problems.extend(store::files_missing_problems(installed, wanted));
+    problems
+}
+
 impl Core {
     /// How extensions stand in this run, as the toolbar and its menu say.
     pub fn extension_state(&self) -> super::toolbar::EngineState {
@@ -262,12 +274,11 @@ impl App {
                 self.extension_windows.apis_may_have_been_reset(context);
             }
             if context == DEFAULT_CONTEXT {
-                let mut problems: HashMap<String, String> =
-                    report.refused.iter().cloned().collect();
-                problems.extend(store::files_missing_problems(
+                let problems = build_extension_problems(
+                    report,
                     &self.core.extensions_installed,
                     &self.core.extensions_wanted,
-                ));
+                );
                 if problems != self.core.extension_problems {
                     self.core.extension_problems = problems;
                     self.extensions_changed();
@@ -320,5 +331,69 @@ mod tests {
             unavailable: Some("engine busy".into()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn build_extension_problems_merges_refusals_and_missing_files() {
+        let installed = [
+            store::Installed {
+                id: "missing".into(),
+                name: "Missing".into(),
+                version: "1.0".into(),
+                description: String::new(),
+                enabled: true,
+                pinned: false,
+                sites: None,
+                directory: "1".into(),
+                origin: "zip".into(),
+                source: String::new(),
+                verified: false,
+                manifest_version: 3,
+                assessment: serde_json::Value::Null,
+                options_page: None,
+                popup_page: None,
+                icon: None,
+                installed_at: 0,
+                updated_at: 0,
+            },
+            store::Installed {
+                id: "ok".into(),
+                name: "Ok".into(),
+                version: "1.0".into(),
+                description: String::new(),
+                enabled: true,
+                pinned: false,
+                sites: None,
+                directory: "1".into(),
+                origin: "zip".into(),
+                source: String::new(),
+                verified: false,
+                manifest_version: 3,
+                assessment: serde_json::Value::Null,
+                options_page: None,
+                popup_page: None,
+                icon: None,
+                installed_at: 0,
+                updated_at: 0,
+            },
+        ];
+        let wanted_now = [wanted("ok", true)];
+        let report = EngineReport {
+            refused: vec![
+                ("ok".into(), "engine refused".into()),
+                ("missing".into(), "stale refusal".into()),
+            ],
+            ..Default::default()
+        };
+        let problems = build_extension_problems(&report, &installed, &wanted_now);
+        assert_eq!(
+            problems.get("ok").map(String::as_str),
+            Some("engine refused")
+        );
+        assert_eq!(
+            problems.get("missing").map(String::as_str),
+            Some("its files are missing")
+        );
+        assert_eq!(problems.len(), 2);
     }
 }

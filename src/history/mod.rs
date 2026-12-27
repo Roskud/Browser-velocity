@@ -245,7 +245,7 @@ fn merge_pages(conn: &Connection, pages: &[ImportedPage]) -> Result<MergeStats> 
     )?;
     // Rows this call has dealt with: the same address a second time in
     // `pages` is merged into its row without being counted again.
-    let mut counted = std::collections::HashSet::new();
+    let mut counted = std::collections::HashSet::with_capacity(pages.len());
     for page in pages {
         if !should_record(&page.url) || page.last_visit <= 0 {
             stats.skipped += 1;
@@ -658,7 +658,7 @@ fn delete_visits(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<usize> {
     let mut affected: Vec<i64> = {
-        let mut del = conn.prepare(&format!(
+        let mut del = conn.prepare_cached(&format!(
             "DELETE FROM history_visits AS v WHERE {removed} RETURNING url_id"
         ))?;
         let rows = del.query_map(params, |row| row.get::<_, i64>(0))?;
@@ -3078,5 +3078,103 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn delete_range_and_counts_on_large_history_stay_consistent() {
+        let mut conn = conn();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..1_500i64 {
+                let url = format!("https://s{}.example/p{i}", i % 100);
+                record_visit(&tx, &url, &format!("Page {i}"), i * 10, Transition::Link).unwrap();
+                if i % 3 == 0 {
+                    record_visit(
+                        &tx,
+                        &url,
+                        &format!("Page {i}"),
+                        i * 10 + 100_000,
+                        Transition::Typed,
+                    )
+                    .unwrap();
+                }
+            }
+            // One reload-only URL with 0 visits.
+            record_visit(
+                &tx,
+                "https://reload-only.example/",
+                "R",
+                500_000,
+                Transition::Reload,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(counts(&conn).unwrap(), (1_501, 2_000));
+        // Delete the first 500 Link visits (timestamps 0..5_000).
+        let removed = delete_range(&mut conn, 0, 5_000).unwrap();
+        assert_eq!(removed, 500);
+        // Reload-only URL is dropped too; among i in 0..500, multiples of 3 (167) retain their Typed visit.
+        assert_eq!(counts(&conn).unwrap(), (1_167, 1_500));
+        let kept = find_url(&conn, "https://s0.example/p0").unwrap().unwrap();
+        assert_eq!(
+            (kept.visit_count, kept.typed_count, kept.last_visit),
+            (1, 1, 100_000)
+        );
+        assert!(find_url(&conn, "https://s1.example/p1").unwrap().is_none());
+        assert!(find_url(&conn, "https://reload-only.example/")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delete_visits_rolls_back_cleanly_on_partial_failure() {
+        let mut conn = conn();
+        record_visit(&conn, "https://a.example/", "A", 10, Transition::Link).unwrap();
+        record_visit(&conn, "https://b.example/", "B", 20, Transition::Link).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_url_cleanup BEFORE DELETE ON history_urls
+             BEGIN SELECT RAISE(ABORT, 'simulated cleanup failure'); END;",
+        )
+        .unwrap();
+        assert!(delete_range(&mut conn, 0, 100).is_err());
+        assert_eq!(counts(&conn).unwrap(), (2, 2));
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn favicons_of_and_startup_favicons_handle_large_cache_and_www_fallback() {
+        let conn = conn();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..600i64 {
+                tx.execute(
+                    "INSERT INTO favicons (host, data, updated_at) VALUES (?1, ?2, ?3)",
+                    params![
+                        format!("www.s{i:04}.example"),
+                        format!("icon-{i}"),
+                        (i % 50) * 10
+                    ],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let startup = startup_favicons(&conn).unwrap();
+        assert_eq!(startup.len(), 400);
+        // Verify exact DESC updated_at, ASC host tie-breaking.
+        assert_eq!(startup[0].0, "www.s0049.example");
+        assert_eq!(startup[1].0, "www.s0099.example");
+
+        let wanted = vec![
+            "s0049.example".to_string(),
+            "www.s0099.example".to_string(),
+            "missing.example".to_string(),
+            String::new(),
+        ];
+        let found = favicons_of(&conn, &wanted).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["s0049.example"], "icon-49");
+        assert_eq!(found["www.s0099.example"], "icon-99");
     }
 }

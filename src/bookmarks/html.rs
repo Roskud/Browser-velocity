@@ -20,8 +20,8 @@ pub struct ImportStats {
 /// The most bookmarks and folders one import of a file adds.
 pub const MAX_IMPORT_ITEMS: usize = 50_000;
 
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn push_escaped(out: &mut String, text: &str) {
+    out.reserve(text.len());
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -32,6 +32,12 @@ fn escape(text: &str) -> String {
             _ => out.push(c),
         }
     }
+}
+
+#[cfg(test)]
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_escaped(&mut out, text);
     out
 }
 
@@ -120,13 +126,15 @@ fn write_folder(
     by_parent: &mut std::collections::HashMap<Option<i64>, Vec<ExportItem>>,
     parent: i64,
     depth: usize,
+    spaces: &str,
     out: &mut String,
 ) {
+    use std::fmt::Write as _;
+
     // Limit whitespace, not the contents of the backup. Keep the traversal on
     // the heap so deeply nested folders do not grow the call stack, and remove
     // each folder's children when entered so a corrupt cycle cannot loop.
     const MAX_INDENT_LEVELS: usize = 64;
-    let spaces = "    ".repeat(MAX_INDENT_LEVELS);
     let indent = |level: usize| &spaces[..4 * level.min(MAX_INDENT_LEVELS)];
     let initial = by_parent.remove(&Some(parent)).unwrap_or_default();
     let mut stack = vec![initial.into_iter()];
@@ -143,18 +151,21 @@ fn write_folder(
         let indent = indent(level);
         let added = item.created_at / 1000;
         if item.is_folder {
-            out.push_str(&format!(
-                "{indent}<DT><H3 ADD_DATE=\"{added}\">{}</H3>\n{indent}<DL><p>\n",
-                escape(&item.title)
-            ));
+            out.push_str(indent);
+            let _ = write!(out, "<DT><H3 ADD_DATE=\"{added}\">");
+            push_escaped(out, &item.title);
+            out.push_str("</H3>\n");
+            out.push_str(indent);
+            out.push_str("<DL><p>\n");
             let nested = by_parent.remove(&Some(item.id)).unwrap_or_default();
             stack.push(nested.into_iter());
         } else if let Some(url) = &item.url {
-            out.push_str(&format!(
-                "{indent}<DT><A HREF=\"{}\" ADD_DATE=\"{added}\">{}</A>\n",
-                escape(url),
-                escape(&item.title)
-            ));
+            out.push_str(indent);
+            out.push_str("<DT><A HREF=\"");
+            push_escaped(out, url);
+            let _ = write!(out, "\" ADD_DATE=\"{added}\">");
+            push_escaped(out, &item.title);
+            out.push_str("</A>\n");
         }
     }
 }
@@ -162,16 +173,19 @@ fn write_folder(
 /// Serializes all bookmarks as a Netscape bookmark file using a single SQL query.
 pub fn export_html(conn: &Connection) -> Result<String> {
     let mut by_parent = load_export_map(conn)?;
-    let mut out = String::from(
+    let total_items: usize = by_parent.values().map(Vec::len).sum();
+    let mut out = String::with_capacity(256 + total_items.saturating_mul(96));
+    out.push_str(
         "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
          <!-- This is an automatically generated file. -->\n\
          <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
          <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
+    let spaces = "    ".repeat(64);
     out.push_str("    <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n    <DL><p>\n");
-    write_folder(&mut by_parent, BAR_ID, 2, &mut out);
+    write_folder(&mut by_parent, BAR_ID, 2, &spaces, &mut out);
     out.push_str("    </DL><p>\n");
-    write_folder(&mut by_parent, OTHER_ID, 1, &mut out);
+    write_folder(&mut by_parent, OTHER_ID, 1, &spaces, &mut out);
     out.push_str("</DL><p>\n");
     Ok(out)
 }
@@ -299,64 +313,57 @@ fn import_html_inner(conn: &Connection, html: &str, parent_id: i64) -> Result<Im
         let name = tag
             .split(|c: char| c.is_ascii_whitespace())
             .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
+            .unwrap_or("");
+        let is_h3 = name.eq_ignore_ascii_case("h3");
+        let is_a = name.eq_ignore_ascii_case("a");
         // One more entry than the import takes: what is left is reported,
         // not silently dropped.
-        if matches!(name.as_str(), "h3" | "a")
-            && stats.bookmarks + stats.folders >= MAX_IMPORT_ITEMS
-        {
+        if (is_h3 || is_a) && stats.bookmarks + stats.folders >= MAX_IMPORT_ITEMS {
             stats.truncated = true;
             break;
         }
-        match name.as_str() {
-            "h3" => {
-                let end = text_end(after_tag, "</h3");
-                let title = unescape(strip_tags(&after_tag[..end]).trim());
-                let is_toolbar = attribute(tag, "personal_toolbar_folder")
-                    .map(|v| v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                let current = *stack.last().unwrap_or(&parent_id);
-                flush!();
-                // Top level = directly inside the file's outermost <DL>.
-                pending = Some(if is_toolbar && stack.len() <= 2 && parent_id == OTHER_ID {
-                    BAR_ID
-                } else {
-                    stats.folders += 1;
-                    add(conn, current, &title, None, None)?
-                });
-                rest = &after_tag[end..];
-                continue;
+        if is_h3 {
+            let end = text_end(after_tag, "</h3");
+            let title = unescape(strip_tags(&after_tag[..end]).trim());
+            let is_toolbar = attribute(tag, "personal_toolbar_folder")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let current = *stack.last().unwrap_or(&parent_id);
+            flush!();
+            // Top level = directly inside the file's outermost <DL>.
+            pending = Some(if is_toolbar && stack.len() <= 2 && parent_id == OTHER_ID {
+                BAR_ID
+            } else {
+                stats.folders += 1;
+                add(conn, current, &title, None, None)?
+            });
+            rest = &after_tag[end..];
+            continue;
+        } else if name.eq_ignore_ascii_case("dl") {
+            flush!();
+            stack.push(
+                pending
+                    .take()
+                    .unwrap_or(*stack.last().unwrap_or(&parent_id)),
+            );
+        } else if name.eq_ignore_ascii_case("/dl") {
+            flush!();
+            if stack.len() > 1 {
+                stack.pop();
             }
-            "dl" => {
-                flush!();
-                stack.push(
-                    pending
-                        .take()
-                        .unwrap_or(*stack.last().unwrap_or(&parent_id)),
-                );
-            }
-            "/dl" => {
-                flush!();
-                if stack.len() > 1 {
-                    stack.pop();
+        } else if is_a {
+            let end = text_end(after_tag, "</a");
+            let title = unescape(strip_tags(&after_tag[..end]).trim());
+            match attribute(tag, "href") {
+                Some(url) if is_allowed_url(&url) => {
+                    let title = if title.is_empty() { url.clone() } else { title };
+                    pending_bookmarks.push((title, url));
+                    stats.bookmarks += 1;
                 }
+                _ => stats.skipped += 1,
             }
-            "a" => {
-                let end = text_end(after_tag, "</a");
-                let title = unescape(strip_tags(&after_tag[..end]).trim());
-                match attribute(tag, "href") {
-                    Some(url) if is_allowed_url(&url) => {
-                        let title = if title.is_empty() { url.clone() } else { title };
-                        pending_bookmarks.push((title, url));
-                        stats.bookmarks += 1;
-                    }
-                    _ => stats.skipped += 1,
-                }
-                rest = &after_tag[end..];
-                continue;
-            }
-            _ => {}
+            rest = &after_tag[end..];
+            continue;
         }
         rest = after_tag;
     }
@@ -798,5 +805,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["One", "Two"]
         );
+    }
+
+    #[test]
+    fn export_and_import_large_flat_folder_roundtrips_order() {
+        let source = conn();
+        let data: Vec<(String, String)> = (0..2_000)
+            .map(|i| {
+                (
+                    format!("Title \"{i}\" & <tag>"),
+                    format!("https://large.example/{i}?a=1&b=2"),
+                )
+            })
+            .collect();
+        let entries: Vec<NewBookmark<'_>> = data
+            .iter()
+            .map(|(t, u)| NewBookmark {
+                title: t,
+                url: Some(u),
+            })
+            .collect();
+        append(&source, BAR_ID, &entries).unwrap();
+        let exported = export_html(&source).unwrap();
+        let target = conn();
+        let stats = import_html(&target, &exported, OTHER_ID).unwrap();
+        assert_eq!(
+            stats,
+            ImportStats {
+                bookmarks: 2_000,
+                folders: 0,
+                skipped: 0,
+                truncated: false,
+            }
+        );
+        let imported = children(&target, BAR_ID).unwrap();
+        assert_eq!(imported.len(), 2_000);
+        assert_eq!(imported[0].title, "Title \"0\" & <tag>");
+        assert_eq!(
+            imported[0].url.as_deref(),
+            Some("https://large.example/0?a=1&b=2")
+        );
+        assert_eq!(imported[1_999].title, "Title \"1999\" & <tag>");
     }
 }

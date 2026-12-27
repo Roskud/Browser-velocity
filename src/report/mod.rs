@@ -522,10 +522,12 @@ fn redact_secret_fields(line: &str) -> String {
                 offset = end;
             }
         }
-        let Some((_at, end)) = matched else {
+        let Some((at, end)) = matched else {
             out.push_str(rest);
             break;
         };
+        let is_auth_header = rest[at..end].eq_ignore_ascii_case("authorization")
+            || rest[at..end].eq_ignore_ascii_case("proxy-authorization");
         out.push_str(&rest[..end]);
         let after = &rest[end..];
         let after_delim = &after[1..];
@@ -534,22 +536,20 @@ fn redact_secret_fields(line: &str) -> String {
             .unwrap_or(after_delim.len());
         let val_src = &after_delim[ws_len..];
         out.push_str(&after[..1 + ws_len]);
-        // Keep the scheme prefix intact for `Authorization: Bearer <redacted>`.
-        let (val_src, remainder_after_scheme) = if val_src.len() >= 7
-            && val_src[..6].eq_ignore_ascii_case("bearer")
-            && val_src[6..].starts_with(|c: char| c.is_whitespace())
-        {
-            let scheme_ws = val_src[6..]
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(val_src[6..].len());
-            (&val_src[6 + scheme_ws..], true)
-        } else {
-            (val_src, false)
+        // Keep auth scheme prefixes intact while redacting credentials that follow
+        // (e.g. `Authorization: Bearer/Basic/Token/Digest <redacted>`).
+        let (scheme_prefix, val_src, is_digest) = match split_auth_scheme(val_src, is_auth_header) {
+            Some((prefix, rest_after)) => (Some(prefix), rest_after, prefix == "Digest "),
+            None => (None, val_src, false),
         };
-        if remainder_after_scheme {
-            out.push_str("Bearer ");
+        if let Some(prefix) = scheme_prefix {
+            out.push_str(prefix);
         }
-        let (val, remainder) = take_secret_value(val_src);
+        let (val, remainder) = if is_digest {
+            take_digest_value(val_src)
+        } else {
+            take_secret_value(val_src)
+        };
         let lower_val = val.to_ascii_lowercase();
         let benign = val.is_empty()
             || matches!(
@@ -564,6 +564,39 @@ fn redact_secret_fields(line: &str) -> String {
         rest = remainder;
     }
     out
+}
+
+fn split_auth_scheme(src: &str, allow_non_bearer: bool) -> Option<(&'static str, &str)> {
+    const SCHEMES: &[(&str, &str, bool)] = &[
+        ("bearer", "Bearer ", true),
+        ("basic", "Basic ", false),
+        ("token", "Token ", false),
+        ("digest", "Digest ", false),
+    ];
+    for &(name, canonical, always) in SCHEMES {
+        if !always && !allow_non_bearer {
+            continue;
+        }
+        let len = name.len();
+        if src.len() > len
+            && src.is_char_boundary(len)
+            && src[..len].eq_ignore_ascii_case(name)
+            && src[len..].starts_with(|c: char| c.is_whitespace())
+        {
+            let ws = src[len..]
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(src[len..].len());
+            return Some((canonical, &src[len + ws..]));
+        }
+    }
+    None
+}
+
+fn take_digest_value(src: &str) -> (&str, &str) {
+    let end = src
+        .find(|c: char| matches!(c, ';' | ')' | ']' | '}'))
+        .unwrap_or(src.len());
+    (&src[..end], &src[end..])
 }
 
 fn take_secret_value(src: &str) -> (&str, &str) {
@@ -1090,6 +1123,38 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
                 None
             ),
             "passphrase=<redacted> secret_key=<redacted> bearer_token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redacts_basic_token_digest_and_short_bearer_auth_headers() {
+        assert_eq!(
+            sanitize("Proxy-Authorization: Basic dXNlcjpwYXNz", None),
+            "Proxy-Authorization: Basic <redacted>"
+        );
+        assert_eq!(
+            sanitize("Authorization: basic dXNlcjpwYXNz", None),
+            "Authorization: Basic <redacted>"
+        );
+        assert_eq!(
+            sanitize("Authorization: Token ghp_secret123", None),
+            "Authorization: Token <redacted>"
+        );
+        assert_eq!(
+            sanitize("Authorization: Bearer abcde", None),
+            "Authorization: Bearer <redacted>"
+        );
+        assert_eq!(
+            sanitize(
+                "Authorization: Digest username=\"alice\", realm=\"proxy\", response=\"deadbeef\"; retry=0",
+                None
+            ),
+            "Authorization: Digest <redacted>; retry=0"
+        );
+        // Multi-byte UTF-8 immediately after header colon never panics.
+        assert_eq!(
+            sanitize("Authorization: ятокен", None),
+            "Authorization: <redacted>"
         );
     }
 }

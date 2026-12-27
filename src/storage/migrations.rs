@@ -575,6 +575,24 @@ BEGIN
 END;
 "#,
     },
+    Migration {
+        version: 22,
+        name: "indexes for favicons, bookmarks, and history visit paging",
+        // 1. startup_favicons orders by (updated_at DESC, host) LIMIT 400;
+        //    without this index SQLite scans every base64 icon blob page.
+        // 2. bookmarks::count and bookmarks::search filter is_folder = 0 and
+        //    sort by created_at DESC; this partial index serves count as a
+        //    covering scan and avoids temp B-tree sorting on common searches.
+        // 3. history::query_visits pages by (visit_time DESC, id DESC); adding
+        //    id DESC eliminates the temp B-tree for same-millisecond ties
+        //    while keeping range deletes as covering index seeks.
+        sql: r#"
+CREATE INDEX favicons_updated ON favicons(updated_at DESC, host);
+CREATE INDEX bookmarks_items_created ON bookmarks(created_at DESC) WHERE is_folder = 0;
+DROP INDEX history_visits_time;
+CREATE INDEX history_visits_time ON history_visits(visit_time DESC, id DESC);
+"#,
+    },
 ];
 
 /// Schema of the installation-wide database (`global.db`).
@@ -825,7 +843,7 @@ mod tests {
              VALUES(11, 12, 'safe.example', 'block', 1, 'keep');",
         )
         .unwrap();
-        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 3);
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 4);
         let filter: Option<String> = conn
             .query_row(
                 "SELECT vless_countries FROM proxy_subscriptions WHERE id=17",
@@ -1147,7 +1165,7 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 1);
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 2);
         let highest: i64 = conn
             .query_row("SELECT highest FROM download_id_seq", [], |r| r.get(0))
             .unwrap();
@@ -1241,5 +1259,94 @@ mod tests {
                 .unwrap();
             assert_eq!(rule_proxy, Some(5));
         }
+    }
+
+    #[test]
+    fn hot_queries_use_migration_22_indexes_without_temp_sort() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let favicons = plan(
+            "WITH recent AS MATERIALIZED (
+                SELECT host, updated_at FROM favicons ORDER BY updated_at DESC, host LIMIT 400
+             )
+             SELECT r.host, f.data FROM recent r JOIN favicons f ON r.host = f.host
+             ORDER BY r.updated_at DESC, r.host",
+        );
+        assert!(
+            favicons.contains("COVERING INDEX favicons_updated"),
+            "{favicons}"
+        );
+        assert!(!favicons.contains("TEMP B-TREE"), "{favicons}");
+
+        let bm_count = plan("SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0");
+        assert!(
+            bm_count.contains("COVERING INDEX bookmarks_items_created"),
+            "{bm_count}"
+        );
+
+        let bm_search = plan(
+            "SELECT id FROM bookmarks
+             WHERE is_folder = 0 AND search_text LIKE '%abc%' ESCAPE '\\'
+             ORDER BY created_at DESC LIMIT 50",
+        );
+        assert!(bm_search.contains("bookmarks_items_created"), "{bm_search}");
+        assert!(!bm_search.contains("TEMP B-TREE"), "{bm_search}");
+
+        let visits = plan(
+            "SELECT v.id, u.url FROM history_visits v
+             JOIN history_urls u ON u.id = v.url_id
+             WHERE v.visit_time <= 999 AND (v.visit_time < 999 OR v.id < 999)
+             ORDER BY v.visit_time DESC, v.id DESC LIMIT 100",
+        );
+        assert!(visits.contains("history_visits_time"), "{visits}");
+        assert!(!visits.contains("TEMP B-TREE"), "{visits}");
+
+        let del_range = plan(
+            "DELETE FROM history_visits AS v
+             WHERE v.visit_time >= 100 AND v.visit_time < 200 RETURNING url_id",
+        );
+        assert!(
+            del_range.contains("COVERING INDEX history_visits_time"),
+            "{del_range}"
+        );
+    }
+
+    #[test]
+    fn upgrade_from_21_builds_v22_indexes_and_preserves_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v21 = Schema {
+            migrations: &PROFILE_MIGRATIONS[..21],
+            ..PROFILE_SCHEMA
+        };
+        migrate(&mut conn, &v21).unwrap();
+        conn.execute_batch(
+            "INSERT INTO favicons (host, data, updated_at) VALUES ('a.example', 'icon', 10);
+             INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+                 VALUES (1, 0, 0, 'BM', 'https://a.example/', 'bm https://a.example/', 20);
+             INSERT INTO history_urls (url, title, host, search_text, visit_count, typed_count, last_visit)
+                 VALUES ('https://a.example/', 'A', 'a.example', 'https://a.example/ a', 1, 0, 30);
+             INSERT INTO history_visits (url_id, visit_time, transition) VALUES (1, 30, 0);",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn, &PROFILE_SCHEMA).unwrap(), 1);
+        assert_eq!(schema_version(&conn).unwrap(), 22);
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM favicons),
+                        (SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0),
+                        (SELECT COUNT(*) FROM history_visits)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1, 1));
     }
 }

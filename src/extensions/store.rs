@@ -621,11 +621,13 @@ pub fn site_host(text: &str) -> Option<String> {
         Some(host) => (true, host),
         None => (false, text),
     };
+    let host = host.trim_end_matches('.');
     let valid = !host.is_empty()
         && host.len() <= MAX_SITE_LEN
         && host.contains('.')
         && host.split('.').all(|label| {
             !label.is_empty()
+                && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -807,13 +809,15 @@ pub fn synced_after(
     for id in &report.removed {
         synced.remove(id);
     }
-    let still_there = |id: &str| {
-        report.listed.iter().any(|listed| listed == id)
-            || report.present.iter().any(|(present, _)| present == id)
-            || report.refused.iter().any(|(refused, _)| refused == id)
-    };
+    let still_there: std::collections::HashSet<&str> = report
+        .listed
+        .iter()
+        .map(String::as_str)
+        .chain(report.present.iter().map(|(id, _)| id.as_str()))
+        .chain(report.refused.iter().map(|(id, _)| id.as_str()))
+        .collect();
     for id in known.iter().chain(given.keys()) {
-        if !still_there(id) {
+        if !still_there.contains(id.as_str()) {
             synced.remove(id);
         }
     }
@@ -1769,17 +1773,24 @@ mod site_tests {
             Some("example.com")
         );
         assert_eq!(site_host("*.example.com").as_deref(), Some("*.example.com"));
+        assert_eq!(
+            site_host("https://Example.COM./path").as_deref(),
+            Some("example.com")
+        );
+        let long_label = format!("{}.example.com", "a".repeat(64));
         for bad in [
             "",
             "localhost",
             "exa mple.com",
             "*.",
+            ".",
             "a..b",
             "javascript:alert(1)",
             "*://x/*",
             "-bad.example.com",
             "bad-.example.com",
             "a.-.b",
+            long_label.as_str(),
         ] {
             assert_eq!(site_host(bad), None, "{bad}");
         }

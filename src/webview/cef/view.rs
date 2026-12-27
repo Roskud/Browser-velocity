@@ -605,6 +605,9 @@ struct Shared {
     browser: RefCell<Option<Browser>>,
     /// CEF still uses its platform delegate after OnAfterCreated returns.
     /// Commands that can tear it down wait for the next UI task.
+    /// Whether the browser has closed (`on_before_close` ran), preventing
+    /// stale clones from queueing commands onto `pending` forever.
+    closed: Cell<bool>,
     commands_ready: Cell<bool>,
     close_source: Cell<Option<CloseSource>>,
     pending: RefCell<Pending>,
@@ -633,6 +636,20 @@ impl Shared {
         self.next_waiting.set(id.wrapping_add(1).max(1));
         self.waiting.borrow_mut().insert(id, waiting);
         id
+    }
+
+    /// Every eval still waiting receives an empty string (the page or renderer
+    /// is gone).
+    fn drain_evals(&self) {
+        let waiting: Vec<EvalDone> = self
+            .evals
+            .borrow_mut()
+            .drain()
+            .map(|(_, (done, _))| done)
+            .collect();
+        for done in waiting {
+            done(String::new());
+        }
     }
 
     /// Every question still open is answered "no" (the page is going).
@@ -1063,6 +1080,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
+            self.shared.closed.set(true);
             self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
@@ -1087,16 +1105,9 @@ wrap_life_span_handler! {
                 done(Err("the page closed".into()));
             }
             // Scripts still waiting get nothing.
-            let waiting: Vec<EvalDone> = self
-                .shared
-                .evals
-                .borrow_mut()
-                .drain()
-                .map(|(_, (done, _))| done)
-                .collect();
-            for done in waiting {
-                done(String::new());
-            }
+            self.shared.drain_evals();
+            self.shared.pending.borrow_mut().scripts.clear();
+            self.shared.pending.borrow_mut().frame_scripts.clear();
             self.shared.send(ViewEvent::Closed);
         }
     }
@@ -1739,6 +1750,9 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
+            // Pending eval callbacks belong to the terminated renderer and
+            // would otherwise wait until timeout before waking callers.
+            self.shared.drain_evals();
             self.shared.send(ViewEvent::RendererGone {
                 status: status.get_raw(),
                 code: error_code,
@@ -2191,6 +2205,7 @@ impl ContentView {
             next_devtools: Cell::new(1),
             devtools_observer: RefCell::new(None),
             browser: RefCell::new(None),
+            closed: Cell::new(false),
             commands_ready: Cell::new(false),
             close_source: Cell::new(None),
             pending: RefCell::new(Pending::default()),
@@ -2266,6 +2281,9 @@ impl ContentView {
     }
 
     fn ask(&self, change: impl FnOnce(&mut Pending)) {
+        if self.shared.closed.get() {
+            return;
+        }
         let mut pending = Pending::default();
         if self.shared.commands_ready.get() && self.shared.browser.borrow().is_some() {
             change(&mut pending);
@@ -3295,5 +3313,28 @@ mod tests {
         assert_eq!(Pixels::from_layout(rect, -1.5), Pixels::default());
         assert_eq!(Pixels::from_layout(rect, f64::NAN), Pixels::default());
         assert_eq!(Pixels::from_layout(rect, f64::INFINITY), Pixels::default());
+    }
+
+    #[test]
+    fn closed_view_ignores_queued_commands_and_drains_pending_evals() {
+        let view = prepared_view();
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let sink = got.clone();
+        view.shared.evals.borrow_mut().insert(
+            1,
+            (
+                Box::new(move |value| sink.borrow_mut().push(value)),
+                std::time::Instant::now(),
+            ),
+        );
+        view.shared.drain_evals();
+        assert_eq!(*got.borrow(), vec![String::new()]);
+        assert!(view.shared.evals.borrow().is_empty());
+
+        view.shared.closed.set(true);
+        view.eval("window.x = 1");
+        view.eval_in_frames("window.y = 2");
+        assert!(view.shared.pending.borrow().scripts.is_empty());
+        assert!(view.shared.pending.borrow().frame_scripts.is_empty());
     }
 }
