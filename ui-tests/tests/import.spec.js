@@ -696,3 +696,16 @@ test("cookies can be pasted from textarea or clipboard and detailed skip/duplica
   await expect(card.locator(".notice.danger")).toContainText("Не удалось прочитать буфер обмена");
   expect(errors).toEqual([]);
 });
+
+test("extension selection uses host-projected positions and counts", async ({ page }) => {
+  const choice = { offered: 6, defaults: [1], first: [0, 1, 2, 3, 4, 5], limit: 32 };
+  const errors = await open(page, { "migration.extensions": { ...EDGE_EXTENSIONS, choice } });
+  const boxes = page.locator(".import-extension input");
+  await expect(boxes.nth(0)).not.toBeChecked();
+  await expect(boxes.nth(1)).toBeChecked();
+  await expect(page.locator(".import-extensions-count")).toHaveText("Выбрано: 1 из 6");
+  await page.locator('[data-action="extensions-all"]').click();
+  await expect(page.locator(".import-extension input:checked")).toHaveCount(6);
+  await expect(boxes.nth(6)).toBeDisabled();
+  expect(errors).toEqual([]);
+});

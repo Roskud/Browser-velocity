@@ -173,24 +173,43 @@ impl ExtensionSet {
     /// never a path. `installed` is the version of each extension Velocity
     /// has, by identifier.
     pub fn told(&self, installed: &HashMap<&str, &str>) -> Value {
-        let extensions: Vec<Value> = self
-            .extensions
-            .iter()
-            .map(|extension| {
-                json!({
-                    "id": extension.id,
-                    "name": extension.name,
-                    "version": extension.version,
-                    "store": extension.origin.word(),
-                    "enabled": extension.enabled,
-                    "pinned": extension.pinned,
-                    "by_program": extension.by_program,
-                    "blocked": extension.withheld.map(Withheld::code),
-                    "installed": installed.get(extension.id.as_str()),
-                })
-            })
-            .collect();
-        json!({ "extensions": extensions, "truncated": self.truncated })
+        let limit = crate::extensions::MAX_OFFERS;
+        let mut defaults = Vec::new();
+        let mut first = Vec::new();
+        let mut offered = 0;
+        let mut rows = Vec::with_capacity(self.extensions.len());
+        for (index, extension) in self.extensions.iter().enumerate() {
+            let version = installed.get(extension.id.as_str());
+            if extension.offered() {
+                offered += 1;
+                if first.len() < limit {
+                    first.push(index);
+                }
+                if defaults.len() < limit
+                    && matches!(extension.origin, Origin::Store(_))
+                    && extension.enabled
+                    && !extension.by_program
+                    && version.is_none()
+                {
+                    defaults.push(index);
+                }
+            }
+            rows.push(json!({
+                "id": extension.id,
+                "name": extension.name,
+                "version": extension.version,
+                "store": extension.origin.word(),
+                "enabled": extension.enabled,
+                "pinned": extension.pinned,
+                "by_program": extension.by_program,
+                "blocked": extension.withheld.map(Withheld::code),
+                "installed": version,
+            }));
+        }
+        let mut reply = json!({"truncated": self.truncated,
+            "choice":{"offered":offered,"defaults":defaults,"first":first,"limit":limit}});
+        reply["extensions"] = Value::Array(rows);
+        reply
     }
 }
 
@@ -707,21 +726,23 @@ impl Handover {
     /// be fetched from, and whether it was on and on the toolbar there. The
     /// folder of an unpacked one is not among it.
     pub fn told(&self) -> Value {
-        let items: Vec<Value> = self
-            .items
-            .iter()
-            .map(|item| {
-                json!({
-                    "id": item.id,
-                    "name": item.name,
-                    "version": item.version,
-                    "store": item.origin.word(),
-                    "enabled": item.enabled,
-                    "pinned": item.pinned,
-                })
-            })
-            .collect();
-        json!({ "browser": self.browser, "items": items })
+        let mut stores = Vec::new();
+        let mut folders = Vec::new();
+        let mut items = Vec::with_capacity(self.items.len());
+        for (i, item) in self.items.iter().enumerate() {
+            match item.origin {
+                Origin::Store(_) => stores.push(i),
+                Origin::Unpacked => folders.push(i),
+                Origin::Other => {}
+            }
+            items.push(json!({
+                "id": item.id, "name": item.name, "version": item.version,
+                "store": item.origin.word(), "enabled": item.enabled, "pinned": item.pinned,
+            }));
+        }
+        let mut reply = json!({"browser": self.browser, "stores":stores, "folders":folders});
+        reply["items"] = Value::Array(items);
+        reply
     }
 }
 
@@ -765,23 +786,38 @@ impl ExtensionChoices {
         max: usize,
     ) -> Result<usize, HandoverError> {
         let read = self.read.get(source).ok_or(HandoverError::NotRead)?;
-        let mut wanted: Vec<&str> = Vec::new();
+        let mut wanted = HashSet::new();
+        let mut ordered = Vec::new();
         for id in ids {
-            if !wanted.contains(&id.as_str()) {
-                wanted.push(id);
+            if wanted.insert(id.as_str()) {
+                if wanted.len() > max {
+                    return Err(HandoverError::Count);
+                }
+                ordered.push(id.as_str());
             }
         }
-        if wanted.is_empty() || wanted.len() > max {
+        if ordered.is_empty() {
             return Err(HandoverError::Count);
         }
-        let mut items = Vec::with_capacity(wanted.len());
-        for id in wanted {
-            let found = read
-                .iter()
-                .find(|extension| extension.id == id && extension.offered())
-                .ok_or(HandoverError::NotOffered)?;
-            items.push(found.clone());
+        let mut available = HashMap::with_capacity(ordered.len());
+        for item in read {
+            if item.offered() && wanted.contains(item.id.as_str()) {
+                available.entry(item.id.as_str()).or_insert(item);
+                if available.len() == ordered.len() {
+                    break;
+                }
+            }
         }
+        let items: Vec<_> = ordered
+            .into_iter()
+            .map(|id| {
+                available
+                    .get(id)
+                    .copied()
+                    .cloned()
+                    .ok_or(HandoverError::NotOffered)
+            })
+            .collect::<Result<_, _>>()?;
         let count = items.len();
         self.handover = Some(Handover {
             browser: browser.to_string(),
@@ -811,6 +847,49 @@ impl ExtensionChoices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_projection_bounds_selection_and_excludes_blocked_and_installed_defaults() {
+        let mut extensions: Vec<_> = (0..500)
+            .map(|id| FoundExtension {
+                id: id.to_string(),
+                name: format!("Extension {id}"),
+                version: "1".into(),
+                origin: Origin::Store(Store::ChromeWebStore),
+                enabled: true,
+                pinned: false,
+                by_program: false,
+                withheld: None,
+                folder: None,
+            })
+            .collect();
+        extensions[0].withheld = Some(Withheld::Policy);
+        extensions[1].by_program = true;
+        extensions[2].enabled = false;
+        extensions[3].origin = Origin::Unpacked;
+        let set = ExtensionSet {
+            extensions,
+            truncated: false,
+        };
+        let reply = set.told(&HashMap::from([("4", "1")]));
+        let choice = &reply["choice"];
+        assert_eq!(choice["offered"], 499);
+        assert_eq!(choice["first"], json!((1..=32).collect::<Vec<_>>()));
+        assert_eq!(choice["defaults"], json!((5..=36).collect::<Vec<_>>()));
+        assert!(choice.to_string().len() < 256);
+        let mut choices = ExtensionChoices::default();
+        choices.set("profile", set.extensions);
+        let ids = ["499", "3", "499", "5"].map(str::to_string);
+        assert_eq!(choices.hand_over("profile", "Browser", &ids, 32), Ok(3));
+        let batch = choices.take().unwrap().told();
+        assert_eq!(batch["stores"], json!([0, 2]));
+        assert_eq!(batch["folders"], json!([1]));
+        assert_eq!(batch["items"][0]["id"], "499");
+        assert_eq!(
+            choices.hand_over("profile", "Browser", &["0".into()], 32),
+            Err(HandoverError::NotOffered)
+        );
+    }
 
     #[test]
     fn an_unpacked_extensions_folder_must_be_on_a_disk_of_this_computer() {

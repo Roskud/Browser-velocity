@@ -510,21 +510,32 @@ const chosenAtFirst = (item) =>
   !item.blocked && (item.store === "chrome_web_store" || item.store === "edge_addons") && item.enabled && !item.installed && !item.by_program;
 
 /** Reads which extensions the profile has (the host reads, on a thread of its own). */
+let extensionRequest = 0;
 async function loadImportExtensions(source) {
+  const request = ++extensionRequest;
   const id = source.id;
   let list = null;
   let failure = null;
   try {
     const answer = await call("migration.extensions", { id });
-    list = { id, items: (answer && answer.extensions) || [], truncated: !!(answer && answer.truncated) };
+    const items = answer?.extensions || [];
+    const choice = answer?.choice;
+    const ids = positions => positions.map(i => items[i].id);
+    const offered = choice ? null : items.filter(item => !item.blocked);
+    list = {
+      id, items, truncated: !!answer?.truncated,
+      offered: choice?.offered ?? offered.length,
+      first: choice ? ids(choice.first) : offered.slice(0, MAX_EXTENSIONS_AT_ONCE).map(item => item.id),
+      defaults: choice ? ids(choice.defaults) : items.filter(chosenAtFirst).slice(0, MAX_EXTENSIONS_AT_ONCE).map(item => item.id),
+    };
   } catch (error) {
     failure = error;
   }
   // Another profile was picked meanwhile: this answer is not about it.
-  if (migration.selected !== id) return;
+  if (request !== extensionRequest || migration.selected !== id) return;
   migration.extensionList = list;
   migration.extensionsFailure = failure;
-  migration.chosen = new Set(list ? list.items.filter(chosenAtFirst).slice(0, MAX_EXTENSIONS_AT_ONCE).map((item) => item.id) : []);
+  migration.chosen = new Set(list?.defaults || []);
   render();
 }
 
@@ -544,7 +555,7 @@ function importWanted(source) {
     (source.history && migration.history) ||
     (!!source.tabs && migration.tabs) ||
     (!!source.cookies && migration.cookies && !info.private) ||
-    extensionsToTake(source).length > 0
+    (extensionsAvailable(source) && migration.extensions && migration.extensionList?.id === source.id && migration.chosen.size > 0)
   );
 }
 
@@ -769,13 +780,13 @@ function extensionNote(item) {
 }
 
 /** Brings the counter, the boxes and the button in line with what is chosen. */
-function syncExtensionChoice(source) {
+function syncExtensionChoice(source, syncBoxes = true) {
   const list = migration.extensionList;
-  const offered = list ? list.items.filter((item) => !item.blocked) : [];
+  const offered = list?.offered ?? 0;
   const full = migration.chosen.size >= MAX_EXTENSIONS_AT_ONCE;
-  if (importNodes.count) importNodes.count.textContent = t("set.import.ext.chosen", { n: migration.chosen.size, total: offered.length });
+  if (importNodes.count) importNodes.count.textContent = t("set.import.ext.chosen", { n: migration.chosen.size, total: offered });
   if (importNodes.limit) importNodes.limit.classList.toggle("hidden", !full);
-  for (const { item, input } of importNodes.boxes) {
+  if (syncBoxes) for (const { item, input } of importNodes.boxes) {
     input.checked = migration.chosen.has(item.id);
     // At most so many at once: the rest wait for the next import.
     input.disabled = !!item.blocked || migration.running || (full && !input.checked);
@@ -795,13 +806,13 @@ function extensionChoice(source) {
     return state(h("div.probe.pending", h("span.spinner"), h("span", { text: t("set.import.ext.loading") })));
   }
   if (!list.items.length) return state(h("span.muted", { text: t("set.import.ext.empty") }));
-  const offered = list.items.filter((item) => !item.blocked);
   const rows = list.items.map((item) => {
     const input = h("input.check", { type: "checkbox", attrs: { "data-extension": item.id } });
     input.addEventListener("change", () => {
+      const wasFull = migration.chosen.size >= MAX_EXTENSIONS_AT_ONCE;
       if (input.checked) migration.chosen.add(item.id);
       else migration.chosen.delete(item.id);
-      syncExtensionChoice(source);
+      syncExtensionChoice(source, wasFull !== (migration.chosen.size >= MAX_EXTENSIONS_AT_ONCE));
     });
     importNodes.boxes.push({ item, input });
     return h(
@@ -826,9 +837,9 @@ function extensionChoice(source) {
       importNodes.count,
       h("button.linkish", {
         attrs: { "data-action": "extensions-all" },
-        disabled: !offered.length || migration.running,
+        disabled: !list.offered || migration.running,
         text: t("set.import.ext.select_all"),
-        onclick: () => pick(offered.map((item) => item.id)),
+        onclick: () => pick(list.first),
       }),
       h("button.linkish", {
         attrs: { "data-action": "extensions-none" },

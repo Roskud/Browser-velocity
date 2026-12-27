@@ -837,8 +837,8 @@ async function takeImport() {
 /** Fetches the extensions of the stores one at a time, then asks once. */
 async function importBatch(batch) {
   const browser = batch.browser || "";
-  const fromStores = batch.items.filter((item) => STORES.includes(item.store));
-  const folders = batch.items.filter((item) => item.store === "unpacked");
+  const fromStores = batch.stores?.map(i => batch.items[i]) ?? batch.items.filter((item) => STORES.includes(item.store));
+  const folders = batch.folders?.map(i => batch.items[i]) ?? batch.items.filter((item) => item.store === "unpacked");
   const fetched = [];
   const failed = [];
   let stopped = false;
@@ -1029,10 +1029,11 @@ async function importReview(batch, fetched, folders, outcome) {
   });
   const chosen = install ? entries.filter((entry) => entry.offer && entry.box.checked && !(entry.offer.assessment.blockers || []).length) : [];
   // What was not chosen is dropped at once: the host keeps nothing for it.
+  const selected = new Set(chosen);
   for (const entry of entries) {
-    if (entry.offer && !chosen.includes(entry)) send("extensions.discard", { ticket: entry.offer.ticket });
+    if (entry.offer && !selected.has(entry)) send("extensions.discard", { ticket: entry.offer.ticket });
   }
-  outcome.skipped = entries.filter((entry) => !chosen.includes(entry)).map((entry) => (entry.offer ? entry.offer.name : entry.item.name));
+  outcome.skipped = entries.filter((entry) => !selected.has(entry)).map((entry) => (entry.offer ? entry.offer.name : entry.item.name));
   if (!chosen.length) {
     outcome.cancelled = true;
     importOutcome = outcome;

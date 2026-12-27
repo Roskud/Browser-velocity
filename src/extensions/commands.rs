@@ -64,9 +64,7 @@ fn upload_piece_fits(received: usize, piece_len: usize, expected: usize) -> bool
             .checked_add(piece_len)
             .is_some_and(|total| total <= expected)
 }
-/// Offers that may wait for the user at once: enough for the extensions of
-/// another browser to be reviewed together.
-pub const MAX_OFFERS: usize = 32;
+pub use super::MAX_OFFERS;
 /// What waiting offers may hold in memory together (the newest is kept
 /// whatever its size).
 const MAX_OFFER_BYTES: u64 = 512 * 1024 * 1024;

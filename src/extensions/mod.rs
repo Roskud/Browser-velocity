@@ -16,6 +16,9 @@
 
 #[cfg(any(shell, test))]
 pub(crate) mod action;
+/// Maximum number of extension offers in one review, including imports.
+pub const MAX_OFFERS: usize = 32;
+
 pub mod chromium;
 #[cfg(shell)]
 pub mod commands;
