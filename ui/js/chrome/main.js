@@ -934,7 +934,8 @@ function renderToolbar() {
   els.back.disabled = !nav.can_back;
   els.forward.disabled = !nav.can_forward;
   setIcon(els.reload, nav.loading ? "close" : "reload");
-  els.reload.title = t(nav.loading ? "chrome.stop" : "chrome.reload");
+  const reloadTitle = t(nav.loading ? "chrome.stop" : "chrome.reload");
+  if (els.reload.title !== reloadTitle) els.reload.title = reloadTitle;
   els.home.classList.toggle("hidden", !state.settings.show_home_button);
   els.progress.classList.toggle("loading", !!nav.loading);
 
@@ -943,7 +944,8 @@ function renderToolbar() {
 
   const zoomPercent = Math.round((nav.zoom || 1) * 100);
   els.zoom.classList.toggle("hidden", zoomPercent === 100);
-  els.zoom.textContent = zoomPercent + "%";
+  const zoomText = zoomPercent + "%";
+  if (els.zoom.textContent !== zoomText) els.zoom.textContent = zoomText;
 
   // Bookmarked just now: the star pops.
   const starred = !!nav.bookmarked;
@@ -958,7 +960,8 @@ function renderToolbar() {
     els.star.classList.add("pop");
   }
   els.star.classList.toggle("on", starred);
-  els.star.title = t(nav.bookmarked ? "chrome.bookmark_edit" : "chrome.bookmark");
+  const starTitle = t(nav.bookmarked ? "chrome.bookmark_edit" : "chrome.bookmark");
+  if (els.star.title !== starTitle) els.star.title = starTitle;
   const starIcon = nav.bookmarked ? "star-on" : "star";
   if (els.star.dataset.icon !== starIcon) {
     els.star.dataset.icon = starIcon;
@@ -995,17 +998,32 @@ function renderToolbar() {
   const known = busy && typeof downloads.progress === "number";
   els.downloads.classList.toggle("busy", busy);
   els.downloads.classList.toggle("unknown", busy && !known);
-  if (known) els.downloads.style.setProperty("--dl", String(Math.min(1, Math.max(0, downloads.progress))));
-  else els.downloads.style.removeProperty("--dl");
+  if (known) {
+    const dlValue = String(Math.min(1, Math.max(0, downloads.progress)));
+    if (els.downloads.dataset.dl !== dlValue) {
+      els.downloads.dataset.dl = dlValue;
+      els.downloads.style.setProperty("--dl", dlValue);
+    }
+  } else if (els.downloads.dataset.dl !== "") {
+    els.downloads.dataset.dl = "";
+    els.downloads.style.removeProperty("--dl");
+  }
 
   const profile = state.profile || {};
-  els.profile.textContent = profileInitial(profile);
-  els.profile.title = `${t("chrome.profile")}: ${profileName(profile)}`;
-  if (profile.color) {
-    els.profile.style.background = profile.color;
-    els.profile.style.color = profileContrastColor(profile.color);
-  } else {
-    els.profile.style.removeProperty("color");
+  const initial = profileInitial(profile);
+  if (els.profile.textContent !== initial) els.profile.textContent = initial;
+  const profileTitle = `${t("chrome.profile")}: ${profileName(profile)}`;
+  if (els.profile.title !== profileTitle) els.profile.title = profileTitle;
+  const nextBg = profile.color || "";
+  if (els.profile.dataset.bg !== nextBg) {
+    els.profile.dataset.bg = nextBg;
+    if (nextBg) {
+      els.profile.style.background = nextBg;
+      els.profile.style.color = profileContrastColor(nextBg);
+    } else {
+      els.profile.style.removeProperty("background");
+      els.profile.style.removeProperty("color");
+    }
   }
 
   renderExtensions();

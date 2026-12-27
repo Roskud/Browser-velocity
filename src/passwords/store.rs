@@ -981,4 +981,49 @@ mod tests {
             .iter()
             .all(|p| p.site == "https://bank-000.example"));
     }
+
+    #[test]
+    fn search_and_update_handle_boundaries_corrupt_columns_and_self_update() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = save(
+            &conn,
+            &vault,
+            "https://Straße.example",
+            "User_İ",
+            &Secret::new("pw1"),
+        )
+        .unwrap();
+        // Self-update with same site & username must succeed (not Duplicate).
+        update(
+            &conn,
+            &vault,
+            id,
+            "https://Straße.example",
+            "User_İ",
+            Some(&Secret::new("pw2")),
+        )
+        .unwrap();
+        assert_eq!(reveal(&conn, &vault, id).unwrap().expose(), "pw2");
+        assert!(matches!(
+            reveal(&conn, &vault, i64::MIN),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            reveal(&conn, &vault, i64::MAX),
+            Err(Error::NotFound)
+        ));
+
+        // limit = 0 still reports exact total and matched counts.
+        let zero = search(&conn, "straße", 0).unwrap();
+        assert_eq!((zero.total, zero.matched, zero.passwords.len()), (1, 1, 0));
+
+        // Corrupt non-TEXT site column returns a clean SQLite conversion error instead of panicking.
+        conn.execute(
+            "UPDATE saved_passwords SET site = X'DEADBEEF' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert!(search(&conn, "user", 10).is_err());
+    }
 }

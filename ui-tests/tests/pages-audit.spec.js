@@ -1118,3 +1118,108 @@ test("manual shortcuts share a grouped host icon", async ({ page }) => {
   expect(await last(page, "newtab.sites")).toEqual({ grouped_icons: true });
   expect(errors).toEqual([]);
 });
+
+test("privacy: clearing button disables when no data kinds are selected", async ({ page }) => {
+  const errors = await open(page, "privacy", { query: {}, overrides: { "page.init": { ...defaults["page.init"], section: "data" } } });
+  const clearBtn = page.getByRole("button", { name: "Clear selected data" });
+  await expect(clearBtn).toBeEnabled();
+  await page.locator(".check-row", { hasText: /^Cookies/ }).locator("input.check").uncheck();
+  await page.locator(".check-row", { hasText: "Cached files" }).locator("input.check").uncheck();
+  await page.locator(".check-row", { hasText: "removed entirely" }).locator("input.check").uncheck();
+  await expect(clearBtn).toBeDisabled();
+  await page.locator(".check-row", { hasText: /^Cookies/ }).locator("input.check").check();
+  await expect(clearBtn).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("privacy: saving custom rules updates the domain count tile and keeps caret on background refresh", async ({ page }) => {
+  const errors = await open(page, "privacy", {
+    overrides: { "privacy.set_rules": { blocked: 2, allowed: 1, ignored: 0, total: 128 } },
+  });
+  const rules = page.locator("textarea");
+  await expect(rules).toHaveAttribute("aria-label", "Your rules");
+  await rules.focus();
+  await rules.evaluate((el) => el.setSelectionRange(4, 10));
+  await page.evaluate(() => window.__mock.emit("settings.changed", {}));
+  await expect.poll(() => count(page, "privacy.state")).toBeGreaterThan(1);
+  expect(await rules.evaluate((el) => [el.selectionStart, el.selectionEnd])).toEqual([4, 10]);
+  await expect(rules).toBeFocused();
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator(".tile", { hasText: "Domains on the list" }).locator(".tile-value")).toHaveText("128");
+  expect(errors).toEqual([]);
+});
+
+test("privacy: filter list background refresh ignores failures without losing custom rules", async ({ page }) => {
+  await page.clock.install();
+  const errors = await open(page, "privacy");
+  const rules = page.locator("textarea");
+  await rules.fill("custom.example");
+  await page.evaluate(() => {
+    window.__mock.fixtures["privacy.lists"] = { __error: { code: "network" } };
+  });
+  await page.locator('[data-action="update-lists"]').click();
+  await page.clock.runFor(4200);
+  await expect(rules).toHaveValue("custom.example");
+  expect(errors).toEqual([]);
+});
+
+test("privacy: concurrent browser address checks do not fire duplicate probes", async ({ page }) => {
+  let hits = 0;
+  await page.route(/^https:\/\/api(64)?\.ipify\.org\//, async (route) => {
+    hits += 1;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      headers: { "Access-Control-Allow-Origin": "*" },
+      body: JSON.stringify({ ip: "203.0.113.10" }),
+    });
+  });
+  const errors = await open(page, "privacy", { overrides: { "page.init": { ...defaults["page.init"], section: "diagnostics" } } });
+  const btn = page.getByRole("button", { name: "Check through the browser" });
+  await btn.click();
+  await btn.click();
+  await expect(page.locator(".diag-box").first()).toContainText("203.0.113.10");
+  expect(hits).toBe(2);
+  expect(errors).toEqual([]);
+});
+
+test("new tab: ArrowDown and ArrowUp keep exactly one active suggestion and clear on Escape", async ({ page }) => {
+  const errors = await open(page, "newtab");
+  const input = page.locator(".nt-input");
+  await input.fill("rust");
+  await expect(page.locator(".nt-suggestion")).toHaveCount(4);
+  await input.press("ArrowDown");
+  await expect(input).toHaveAttribute("aria-activedescendant", "nt-result-0");
+  await expect(page.locator(".nt-suggestion.selected")).toHaveCount(1);
+  await input.press("ArrowDown");
+  await expect(input).toHaveAttribute("aria-activedescendant", "nt-result-1");
+  await expect(page.locator(".nt-suggestion.selected")).toHaveCount(1);
+  await input.press("ArrowUp");
+  await expect(input).toHaveAttribute("aria-activedescendant", "nt-result-0");
+  await expect(page.locator(".nt-suggestion.selected")).toHaveCount(1);
+  await input.press("Escape");
+  await expect(input).not.toHaveAttribute("aria-activedescendant");
+  await expect(page.locator(".nt-suggestion.selected")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("new tab: system widget skips redundant DOM rebuilds when stats are unchanged", async ({ page }) => {
+  await page.clock.install();
+  const errors = await open(page, "newtab", {
+    overrides: {
+      "newtab.widgets": { widgets: ["system"], city: "" },
+      "newtab.system": { cpu_percent: 24, memory_used_mb: 4096, memory_total_mb: 16384 },
+    },
+  });
+  const body = page.locator('[data-widget="system"] .nt-widget-body');
+  await expect(body).toContainText("24%");
+  await body.evaluate((el) => {
+    window.__sysMutations = 0;
+    new MutationObserver(() => { window.__sysMutations += 1; }).observe(el, { childList: true, subtree: true, characterData: true });
+  });
+  await page.clock.runFor(4500);
+  expect(await page.evaluate(() => window.__mock.count("newtab.system"))).toBeGreaterThanOrEqual(2);
+  expect(await page.evaluate(() => window.__sysMutations)).toBe(0);
+  expect(errors).toEqual([]);
+});

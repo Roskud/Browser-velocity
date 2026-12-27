@@ -318,7 +318,10 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     // Security checks the link asks for that are not implemented: carrying on
     // without them would give the user less protection than the link promises.
     for (option, name) in [("pqv", "pqv"), ("pcs", "pcs"), ("ech", "ech")] {
-        if params.get(option).is_some_and(|value| !value.is_empty()) {
+        if params
+            .get_ignore_ascii_case(option)
+            .is_some_and(|value| !value.is_empty())
+        {
             return Err(LinkError::UnsupportedOption(name));
         }
     }
@@ -366,9 +369,10 @@ pub fn parse(link: &str, allow_insecure: bool) -> Result<VlessConfig, LinkError>
     let security = match params.get("security").unwrap_or("none") {
         "" | "none" => Security::None,
         "tls" => {
-            let insecure = ["allowInsecure", "insecure", "allowinsecure"]
-                .iter()
-                .any(|key| matches!(params.get(key), Some("1" | "true")));
+            let insecure = params.0.iter().any(|(key, value)| {
+                (key.eq_ignore_ascii_case("allowinsecure") || key.eq_ignore_ascii_case("insecure"))
+                    && matches!(value.as_str(), "1" | "true")
+            });
             if insecure && !allow_insecure {
                 return Err(LinkError::InsecureNeedsConsent);
             }
@@ -735,27 +739,28 @@ fn parse_id(text: &str) -> Result<[u8; 16], LinkError> {
         id[8] = (id[8] & 0x3f) | 0x80;
         return Ok(id);
     }
-    let digits: Vec<u8> = bytes.iter().copied().filter(|&byte| byte != b'-').collect();
-    if digits.len() != 32 {
+    let mut id = zeroize::Zeroizing::new([0u8; 16]);
+    let mut digit_count = 0usize;
+    let mut high = 0u8;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if bytes.len() == 36 && matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return Err(LinkError::BadId);
+            }
+            continue;
+        }
+        let nibble = hex_value(byte).ok_or(LinkError::BadId)?;
+        if digit_count % 2 == 0 {
+            high = nibble;
+        } else {
+            id[digit_count / 2] = (high << 4) | nibble;
+        }
+        digit_count += 1;
+    }
+    if digit_count != 32 {
         return Err(LinkError::BadId);
     }
-    // Dashes only where a UUID has them.
-    let dashes: Vec<usize> = bytes
-        .iter()
-        .enumerate()
-        .filter(|(_, &byte)| byte == b'-')
-        .map(|(index, _)| index)
-        .collect();
-    if !dashes.is_empty() && dashes != [8, 13, 18, 23] {
-        return Err(LinkError::BadId);
-    }
-    let mut id = [0u8; 16];
-    for (index, pair) in digits.chunks(2).enumerate() {
-        let high = hex_value(pair[0]).ok_or(LinkError::BadId)?;
-        let low = hex_value(pair[1]).ok_or(LinkError::BadId)?;
-        id[index] = high << 4 | low;
-    }
-    Ok(id)
+    Ok(*id)
 }
 
 fn hex_value(digit: u8) -> Option<u8> {
@@ -862,6 +867,13 @@ impl Params {
         self.0
             .iter()
             .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn get_ignore_ascii_case(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
             .map(|(_, value)| value.as_str())
     }
 }
@@ -1464,6 +1476,42 @@ mod tests {
                 false
             ),
             Err(LinkError::MissingServerName)
+        );
+    }
+
+    #[test]
+    fn security_flags_match_case_insensitively_and_uuid_rejects_bad_dashes() {
+        let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let compact = "b831381d63244d53ad4f8cda48b30811";
+        assert_eq!(parse_id(id), parse_id(compact));
+        assert_eq!(
+            parse_id("b831381d-63244d53-ad4f-8cda48b30811"),
+            Err(LinkError::BadId)
+        );
+        assert_eq!(
+            parse_id("b831381d-6324-4d53-ad4f-8cda48b3081-"),
+            Err(LinkError::BadId)
+        );
+        assert_eq!(
+            parse(
+                &format!("vless://{id}@a.example:443?security=tls&INSECURE=1"),
+                false
+            ),
+            Err(LinkError::InsecureNeedsConsent)
+        );
+        assert_eq!(
+            parse(
+                &format!("vless://{id}@a.example:443?security=tls&allowInsecure=0&ALLOWINSECURE=1"),
+                false
+            ),
+            Err(LinkError::InsecureNeedsConsent)
+        );
+        assert_eq!(
+            parse(
+                &format!("vless://{id}@a.example:443?security=tls&ECH=abc"),
+                false
+            ),
+            Err(LinkError::UnsupportedOption("ech"))
         );
     }
 }

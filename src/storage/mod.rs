@@ -146,7 +146,7 @@ pub fn is_corruption_error(err: &Error) -> bool {
     }
 }
 
-const SQLITE_SIDE_EXTS: [&str; 3] = ["-shm", "-wal", ""];
+const SQLITE_SIDE_EXTS: [&str; 4] = ["-shm", "-wal", "-journal", ""];
 
 fn path_with_suffix(path: &Path, ext: &str) -> PathBuf {
     if ext.is_empty() {
@@ -383,11 +383,12 @@ impl Db {
     /// Non-corruption errors (e.g. `SchemaTooNew`, `WrongDatabase`) are never
     /// quarantined.
     pub fn open_with_recovery(path: &Path, schema: &Schema) -> Result<(Db, Option<PathBuf>)> {
-        // Guard against orphan `-wal`/`-shm` sidecars left by a hard crash
-        // during a previous quarantine: never open a fresh DB on top of them.
+        // Guard against orphan `-wal`/`-shm`/`-journal` sidecars left by a hard
+        // crash during a previous quarantine: never open a fresh DB on top of them.
         if !path_present(path)?
             && (path_present(&path_with_suffix(path, "-wal"))?
-                || path_present(&path_with_suffix(path, "-shm"))?)
+                || path_present(&path_with_suffix(path, "-shm"))?
+                || path_present(&path_with_suffix(path, "-journal"))?)
         {
             let backup = quarantine_corrupt_database(path)?;
             tracing::error!(
@@ -1171,5 +1172,89 @@ mod tests {
         assert_eq!(snap.slow_jobs, 1);
         assert_eq!(snap.max_micros, u64::MAX);
         assert_eq!(snap.busy_micros, u64::MAX);
+    }
+
+    #[test]
+    fn open_with_recovery_quarantines_orphan_journal_before_creating_fresh_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let journal = path_with_suffix(&path, "-journal");
+        std::fs::write(&journal, b"stale-hot-journal").unwrap();
+
+        let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
+        let backup = backup.expect("orphan journal should be quarantined");
+        assert!(!journal.exists());
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-journal")).unwrap(),
+            b"stale-hot-journal"
+        );
+        assert_eq!(
+            db.call(|conn| migrations::schema_version(conn)).unwrap(),
+            PROFILE_SCHEMA.migrations.last().unwrap().version
+        );
+        assert!(db.close(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn quarantine_moves_all_sidecars_including_journal_and_avoids_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let mut backups = Vec::new();
+        for round in 0..3 {
+            std::fs::write(&path, format!("main-{round}")).unwrap();
+            std::fs::write(path_with_suffix(&path, "-wal"), format!("wal-{round}")).unwrap();
+            std::fs::write(path_with_suffix(&path, "-shm"), format!("shm-{round}")).unwrap();
+            std::fs::write(
+                path_with_suffix(&path, "-journal"),
+                format!("journal-{round}"),
+            )
+            .unwrap();
+            let bak = quarantine_corrupt_database(&path).unwrap().unwrap();
+            assert!(!any_db_file_present(&path).unwrap());
+            assert_eq!(
+                std::fs::read(&bak).unwrap(),
+                format!("main-{round}").as_bytes()
+            );
+            assert_eq!(
+                std::fs::read(path_with_suffix(&bak, "-journal")).unwrap(),
+                format!("journal-{round}").as_bytes()
+            );
+            backups.push(bak);
+        }
+        let unique: std::collections::HashSet<_> = backups.iter().collect();
+        assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn db_close_times_out_while_worker_blocked_then_succeeds_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked.db");
+        let db = Db::open(&path, &PROFILE_SCHEMA).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        db.spawn(
+            move |conn| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('after', '1')",
+                    [],
+                )?;
+                Ok(())
+            },
+            |_| {},
+        );
+        entered_rx.recv().unwrap();
+        // Close with a tiny timeout while the worker is blocked must return false.
+        assert!(!db.close(Duration::from_millis(15)));
+        release_tx.send(()).unwrap();
+        assert!(db.close(Duration::from_secs(5)));
+        let conn = Connection::open(&path).unwrap();
+        let val: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'after'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(val, "1");
     }
 }

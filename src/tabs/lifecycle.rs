@@ -1481,4 +1481,41 @@ mod tests {
         assert!(!finish_input_check(&mut tab, i64::MIN, i64::MAX, false));
         assert_eq!(tab.input_check, InputCheck::Unsaved);
     }
+
+    #[test]
+    fn internal_and_non_suspend_pressure_respect_pending_input_timeout() {
+        let now = 600 * MIN;
+        let non_suspend = LifecyclePolicy {
+            can_suspend: false,
+            ..POLICY
+        };
+        let mut tab = live_tab();
+        tab.last_active_ms = now - PRESSURE_IDLE_MS;
+        tab.input_check = InputCheck::Pending { since_ms: now - 10 };
+        assert_eq!(
+            under_pressure(non_suspend, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+        tab.input_check = InputCheck::Pending {
+            since_ms: now - INPUT_CHECK_TIMEOUT_MS,
+        };
+        // Timed out -> treated as holding input -> never discarded.
+        assert_eq!(
+            under_pressure(non_suspend, &tab, idle(), now),
+            LifecycleAction::Keep
+        );
+
+        let mut internal = live_tab();
+        internal.url = "velocity://bookmarks".into();
+        internal.last_active_ms = now - PRESSURE_IDLE_MS;
+        internal.input_check = InputCheck::Pending {
+            since_ms: now - INPUT_CHECK_TIMEOUT_MS,
+        };
+        assert_eq!(
+            under_pressure(POLICY, &internal, idle(), now),
+            LifecycleAction::Keep
+        );
+        assert!(answer_holds_input("\u{2003}true"));
+        assert!(!answer_holds_input("\tfalse\r\n"));
+    }
 }

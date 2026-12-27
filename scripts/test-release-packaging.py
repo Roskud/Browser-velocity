@@ -387,6 +387,32 @@ class ReleaseGates(unittest.TestCase):
         self.assertFalse(mod.is_safe_delta_path("locales/nul.pak"))
         self.assertTrue(mod.is_safe_delta_path("locales/ru.pak"))
 
+    def test_symlink_entry_in_portable_zip_is_refused(self):
+        zip_path = self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name in RUNTIME:
+                archive.writestr(name, b"runtime fixture")
+            archive.writestr("velocity.exe", b"the tested executable")
+            info = zipfile.ZipInfo("link.dll")
+            info.external_attr = (0o120777) << 16
+            archive.writestr(info, b"../../outside.dll")
+        self.assert_refused("symbolic link")
+
+    def test_release_notes_omit_update_manifest_row_when_manifest_skipped(self):
+        zip_path = self.dist / f"VelocityBrowser-{VERSION}-windows-x64.zip"
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name in RUNTIME:
+                archive.writestr(name, b"runtime fixture")
+            archive.writestr("velocity.exe", b"the tested executable")
+            archive.writestr("CON.dll", b"unsafe for delta")
+        result = self.run_prepare()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.out / "update-manifest.json").exists())
+        sums = (self.out / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        notes = pathlib.Path(str(self.out) + ".notes.md").read_text(encoding="utf-8")
+        self.assertNotIn("update-manifest.json", sums)
+        self.assertNotIn("update-manifest.json", notes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -236,18 +236,6 @@ impl ProxyService {
             .find(|pool| pool.subscription == subscription && pool.key == key)
     }
 
-    fn belongs_to_auto_group(&self, key: &CountryKey, p: &ProxyProfile) -> bool {
-        if p.subscription_id != Some(key.0) {
-            return false;
-        }
-        if key.1.starts_with("pool:") {
-            self.find_pool(key.0, &key.1)
-                .is_some_and(|pool| pool.members.binary_search(&p.id).is_ok())
-        } else {
-            region(&p.name).as_ref() == Some(&key.1)
-        }
-    }
-
     pub(super) fn rule_pool_ids(&self, pool: &crate::proxy::rules::RulePool) -> Vec<i64> {
         if pool.subscription_id <= 0 || !pool.code.starts_with("pool:") {
             return Vec::new();

@@ -798,7 +798,7 @@ impl Job {
         if let Some(err) = sync_failure.borrow_mut().take() {
             removal.clean_up();
             close_later(removal.view.clone());
-            self.fail_removal(removal.id, removal.was_enabled, err);
+            self.fail_removal(removal.id.clone(), removal.was_enabled, err);
             return;
         }
         *self.removal.borrow_mut() = Some(removal);
@@ -894,10 +894,10 @@ impl Job {
         match result {
             // Counted as gone once the engine no longer lists it.
             Ok(()) => {
-                self.report.borrow_mut().removed.push(removal.id);
+                self.report.borrow_mut().removed.push(removal.id.clone());
                 self.next();
             }
-            Err(err) => self.fail_removal(removal.id, removal.was_enabled, err),
+            Err(err) => self.fail_removal(removal.id.clone(), removal.was_enabled, err),
         }
     }
 

@@ -526,3 +526,21 @@ python scripts/perf-bench.py --binary target/release/velocity.exe --output dist/
 | `bookmarks::search` частый (`10k`) | `3,93 мс` | `0,08 мс` | `49×`, без `TEMP B-TREE` (редкий `0`-match: `1,07 → 2,46 мс`) |
 | `downloads::recent()` (missing live IDs, `10k`) | `0,69 мс` | `0,00 мс` | `INTEGER PRIMARY KEY (rowid=?)` через `json_each CROSS JOIN` |
 | `notes::add()` очистка (`1 000×`) | `510,74 мс` | `222,93 мс` | `2,3×`, `IN (... OFFSET 1000)` по PK вместо `SCAN notes` |
+
+## Точечные сокращения аллокаций (`[wave-v051-5]`, подготовка v0.5.1)
+
+Не заменяет профилирование на реальном Windows CEF (относительный вклад невелик,
+убраны лишние временные буферы на вспомогательных путях):
+
+- `src/update/delta.rs`: `safe_path()` и `safe_relative_in_dir()` проверяют глубину
+  итератором без `Vec<&str>` на каждый путь; `stage()` и `apply_files()` вычисляют
+  `staging.join("files")` один раз на операцию.
+- `src/update/mod.rs`: `digest_to_hex()` пишет через `std::fmt::Write` в заранее
+  выделенный `String::with_capacity(64)` без 32 временных `String` от `format!`.
+- `src/browser/context_menu.rs`: `single_line_capped()` резервирует не более
+  `text.len().min(max_chars.saturating_mul(4))` байт.
+- `src/app/shell/platform.rs`: `close_file_holders()` строит `HashMap<u32, (u32, &str)>`
+  вместо повторного линейного поиска по таблице процессов.
+
+Сборки по-прежнему **не подписаны** (`RELEASE_SIGNING_PUBLIC_KEY = None`, нет Authenticode);
+`v0.5.1` ещё не опубликован.

@@ -60,7 +60,7 @@ pub struct BookmarkNode {
 /// URLs that may be stored as bookmarks. Script URLs (bookmarklets) are
 /// refused: opening one would run arbitrary script in the current page.
 pub fn is_allowed_url(url: &str) -> bool {
-    if url.len() > 4096 {
+    if url.len() > 4096 || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     let bytes = url.trim_start().as_bytes();
@@ -224,10 +224,13 @@ pub fn append(conn: &Connection, parent_id: i64, entries: &[NewBookmark<'_>]) ->
         )?;
         let mut ids = Vec::with_capacity(entries.len());
         for (offset, entry) in entries.iter().enumerate() {
+            let pos = first
+                .checked_add(offset as i64)
+                .ok_or_else(|| storage::Error::Invalid("bookmark position overflow".into()))?;
             let title: String = entry.title.chars().take(512).collect();
             insert.execute(params![
                 parent_id,
-                first + offset as i64,
+                pos,
                 entry.url.is_none() as i64,
                 title,
                 entry.url,
@@ -1187,5 +1190,42 @@ mod tests {
             move_to(&conn, c, b, None),
             Err(BookmarkError::Cycle)
         ));
+    }
+
+    #[test]
+    fn is_allowed_url_rejects_control_chars_and_append_guards_title_and_errors() {
+        for bad in [
+            "https://a.example/\0x",
+            "https://a.example/\r\nX: 1",
+            "https://a.example/\tpath",
+            "https://a.example/\x7f",
+        ] {
+            assert!(!is_allowed_url(bad), "{bad:?}");
+        }
+        let conn = conn();
+        let multibyte_title = "Ж".repeat(600);
+        let id = add(
+            &conn,
+            BAR_ID,
+            &multibyte_title,
+            Some("https://safe.example/"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(get(&conn, id).unwrap().title.chars().count(), 512);
+        assert!(matches!(
+            update(
+                &conn,
+                id,
+                Some("Renamed"),
+                Some("https://bad.example/\nbad")
+            ),
+            Err(BookmarkError::UrlNotAllowed)
+        ));
+        assert_eq!(get(&conn, id).unwrap().title.chars().count(), 512);
+        assert_eq!(
+            get(&conn, id).unwrap().url.as_deref(),
+            Some("https://safe.example/")
+        );
     }
 }

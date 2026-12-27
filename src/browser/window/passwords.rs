@@ -26,6 +26,9 @@ use crate::{
 
 /// The most accounts a bar offers by name.
 const ACCOUNTS_SHOWN: usize = 5;
+const USER_KEYS: [&str; ACCOUNTS_SHOWN] = ["user_0", "user_1", "user_2", "user_3", "user_4"];
+const USER_LABEL_KEYS: [&str; ACCOUNTS_SHOWN] =
+    ["@user_0", "@user_1", "@user_2", "@user_3", "@user_4"];
 /// A page that reports sign-ins faster than this is not listened to.
 const SUBMIT_INTERVAL: Duration = Duration::from_millis(800);
 
@@ -138,8 +141,8 @@ impl BrowserWindow {
             json!({ "site": display_site(&offer.site), "count": offer.accounts.len() });
         let mut actions = Vec::new();
         for (index, (id, username)) in offer.accounts.iter().take(ACCOUNTS_SHOWN).enumerate() {
-            let key = format!("user_{index}");
-            params[&key] = Value::String(if username.is_empty() {
+            let key = USER_KEYS[index];
+            params[key] = Value::String(if username.is_empty() {
                 String::new()
             } else {
                 username.clone()
@@ -149,7 +152,7 @@ impl BrowserWindow {
                 label_key: if username.is_empty() {
                     "infobar.password_no_user".into()
                 } else {
-                    format!("@{key}")
+                    USER_LABEL_KEYS[index].into()
                 },
                 primary: index == 0,
             });
@@ -362,9 +365,9 @@ impl BrowserWindow {
             };
             let Some(username) = offer
                 .accounts
-                .iter()
+                .into_iter()
                 .find(|(known, _)| *known == id)
-                .map(|(_, username)| username.clone())
+                .map(|(_, username)| username)
             else {
                 return true;
             };
@@ -528,5 +531,13 @@ mod tests {
         let submit_interval = std::hint::black_box(SUBMIT_INTERVAL);
         assert!((1..=10).contains(&accounts_shown));
         assert!(submit_interval >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn user_param_and_label_keys_match_accounts_shown() {
+        for (i, (key, label)) in USER_KEYS.iter().zip(USER_LABEL_KEYS.iter()).enumerate() {
+            assert_eq!(*key, format!("user_{i}"));
+            assert_eq!(*label, format!("@user_{i}"));
+        }
     }
 }

@@ -1452,12 +1452,23 @@ async function loadSavedPasswords(searchOnly = false) {
 }
 
 /** Draws the entries that match the search, the first few of them. */
+const savedPasswordTextCache = new WeakMap();
+
+function savedPasswordSearchText(entry) {
+  const raw = `${entry.site} ${entry.username}`;
+  const cached = savedPasswordTextCache.get(entry);
+  if (cached && cached.raw === raw) return cached.lower;
+  const lower = raw.toLocaleLowerCase();
+  savedPasswordTextCache.set(entry, { raw, lower });
+  return lower;
+}
+
 function drawSavedPasswords() {
   const all = savedPasswords.list || [];
   const words = savedPasswords.matched != null ? [] : savedPasswords.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const matches = words.length
     ? all.filter((entry) => {
-        const text = `${entry.site} ${entry.username}`.toLocaleLowerCase();
+        const text = savedPasswordSearchText(entry);
         return words.every((word) => text.includes(word));
       })
     : all;
@@ -3023,6 +3034,17 @@ function marked(word, term) {
   return length;
 }
 
+const elsewhereWordCache = new WeakMap();
+
+function elsewhereWords(item) {
+  const raw = `${t(item.label)} ${item.desc ? t(item.desc) : ""} ${t(item.words)}`;
+  const cached = elsewhereWordCache.get(item);
+  if (cached && cached.raw === raw) return cached.words;
+  const words = wordsOf(raw);
+  elsewhereWordCache.set(item, { raw, words });
+  return words;
+}
+
 /** Marks the beginnings of words in the text of `node` that the typed words match. */
 function highlight(node, terms) {
   const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
@@ -3037,7 +3059,11 @@ function highlight(node, terms) {
     const parts = [];
     let from = 0;
     for (const match of folded.matchAll(WORD)) {
-      const length = Math.max(...terms.map((term) => marked(match[0], term)));
+      let length = 0;
+      for (const term of terms) {
+        const next = marked(match[0], term);
+        if (next > length) length = next;
+      }
       if (length <= 0) continue;
       if (match.index > from) parts.push(document.createTextNode(source.slice(from, match.index)));
       parts.push(h("mark.found", { text: source.slice(match.index, match.index + length) }));
@@ -3093,7 +3119,7 @@ function searchView() {
     }
     results.sort((a, b) => Number(b.named) - Number(a.named));
     for (const result of results) found.push(result.nodes);
-    const elsewhere = ELSEWHERE.filter((item) => covers(wordsOf(`${t(item.label)} ${item.desc ? t(item.desc) : ""} ${t(item.words)}`), terms));
+    const elsewhere = ELSEWHERE.filter((item) => covers(elsewhereWords(item), terms));
     if (elsewhere.length) {
       const rows = elsewhere.map((item) => {
         const node = linkRow(t(item.label), item.desc ? t(item.desc) : "", item.url || (() => showSection(item.section)));

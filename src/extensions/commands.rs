@@ -442,26 +442,45 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
     })
 }
 
+/// Reads a JSON manifest from `path` only when it fits within `max_bytes`,
+/// preventing a corrupt or oversized file from allocating unbounded memory.
+fn read_manifest_bounded(path: &std::path::Path, max_bytes: u64) -> Option<Value> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > max_bytes {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+}
+
 /// Adds to each extension of `list` the pages about it a person can open
 /// (`webstore::pages_of`), read from its manifest.
 fn with_pages(list: &mut Value, installed: &[Installed], root: &std::path::Path) {
     let Some(entries) = list["extensions"].as_array_mut() else {
         return;
     };
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     for (entry, extension) in entries.iter_mut().zip(installed) {
-        let manifest = is_valid_id(&extension.id)
-            .then(|| {
-                std::fs::read_to_string(
-                    root.join(&extension.id)
-                        .join(&extension.directory)
-                        .join("manifest.json"),
-                )
-                .ok()
-                .and_then(|text| {
-                    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
-                })
-            })
-            .flatten();
+        let manifest = (is_valid_id(&extension.id)
+            && super::store::is_directory_name(&extension.directory))
+        .then(|| {
+            read_manifest_bounded(
+                &root
+                    .join(&extension.id)
+                    .join(&extension.directory)
+                    .join("manifest.json"),
+                MAX_MANIFEST_BYTES,
+            )
+        })
+        .flatten();
         let (homepage, store) = super::webstore::pages_of(
             &extension.id,
             &extension.source,
@@ -736,9 +755,15 @@ pub fn handle(
                     "the file is empty or larger than a package may be",
                 )));
             }
+            let Ok(expected) = usize::try_from(begin.size) else {
+                return Some(Err(error(
+                    "extension_too_large",
+                    "the file is empty or larger than a package may be",
+                )));
+            };
             let upload = Upload {
                 id: token(),
-                expected: begin.size as usize,
+                expected,
                 bytes: Vec::new(),
             };
             let id = upload.id.clone();
@@ -1077,6 +1102,12 @@ pub fn handle(
                 page: String,
             }
             let open = parse!(Open);
+            if !is_valid_id(&open.id) {
+                return Some(Err(error(
+                    "extension_page_unavailable",
+                    "this extension has no such page, or does not run",
+                )));
+            }
             if win.private {
                 return Some(Err(error(
                     "extension_private",
@@ -1124,6 +1155,9 @@ pub fn handle(
                 anchor: Option<Rect>,
             }
             let popup = parse!(Popup);
+            if !is_valid_id(&popup.id) {
+                return Some(Err(CmdError::invalid("invalid extension id")));
+            }
             // From the extensions menu the window hangs from the menu's
             // button; the menu's own coordinates mean nothing to the window.
             let anchor = match caller.role {
@@ -1336,5 +1370,71 @@ mod tests {
         assert!(!upload_piece_fits(0, PIECE_BYTES + 1, PIECE_BYTES * 2));
         assert!(!upload_piece_fits(usize::MAX - 4, 8, usize::MAX));
         assert!(!upload_piece_fits(100, 10, 105));
+    }
+
+    #[test]
+    fn read_manifest_bounded_strips_bom_and_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("manifest.json");
+        std::fs::write(
+            &valid,
+            "\u{feff}{\"homepage_url\":\"https://example.com/\"}",
+        )
+        .unwrap();
+        let parsed = read_manifest_bounded(&valid, 128).expect("valid BOM manifest");
+        assert_eq!(parsed["homepage_url"], "https://example.com/");
+        assert!(read_manifest_bounded(&valid, 8).is_none());
+
+        let invalid_utf8 = dir.path().join("bad.json");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_manifest_bounded(&invalid_utf8, 64).is_none());
+    }
+
+    #[test]
+    fn with_pages_ignores_invalid_dir_and_reads_valid_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "nngceckbapebfimnlniiiahkandclblb";
+        let ext_dir = dir.path().join(id).join("1.0");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"homepage_url":"https://bitwarden.com/","update_url":"https://clients2.google.com/service/update2/crx"}"#,
+        )
+        .unwrap();
+
+        let mut good = installed(id, true);
+        good.directory = "1.0".into();
+        good.verified = true;
+        let mut bad_dir = installed(id, true);
+        bad_dir.directory = "../escape".into();
+        bad_dir.verified = true;
+        let bad_id = installed("not-an-id", true);
+
+        let list = [good, bad_dir, bad_id];
+        let mut value = list_of(&list, &state(true, false, &[]));
+        with_pages(&mut value, &list, dir.path());
+        let rows = value["extensions"].as_array().unwrap();
+        assert_eq!(rows[0]["homepage_url"], "https://bitwarden.com/");
+        assert_eq!(
+            rows[0]["store_url"],
+            format!("https://chromewebstore.google.com/detail/{id}")
+        );
+        assert_eq!(rows[1]["homepage_url"], Value::Null);
+        assert_eq!(rows[1]["store_url"], Value::Null);
+        assert_eq!(rows[2]["homepage_url"], Value::Null);
+        assert_eq!(rows[2]["store_url"], Value::Null);
+    }
+
+    #[test]
+    fn list_of_reflects_held_state_and_allowed_flag() {
+        let list = [installed("a", true)];
+        let held = list_of(&list, &state(true, true, &[]));
+        assert_eq!(held["held"], true);
+        assert_eq!(held["allowed"], true);
+        assert_eq!(held["restart_needed"], false);
+
+        let disallowed = list_of(&list, &state(false, false, &[]));
+        assert_eq!(disallowed["allowed"], false);
+        assert_eq!(disallowed["held"], false);
     }
 }

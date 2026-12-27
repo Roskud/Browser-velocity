@@ -344,4 +344,18 @@ mod tests {
         ));
         assert_eq!(history.len(), MAX_CALM_RESTARTS + 1);
     }
+
+    #[test]
+    fn restart_is_calm_at_exact_span_boundary() {
+        let start = Instant::now();
+        let mut history = vec![start];
+        let still_inside = start + RESTART_SPAN - Duration::from_millis(1);
+        assert!(restart_is_calm(&mut history, still_inside));
+        assert_eq!(history.len(), 2);
+
+        let exact = start + RESTART_SPAN;
+        assert!(restart_is_calm(&mut history, exact));
+        // Entry from `start` expired at exact RESTART_SPAN; only `still_inside` and `exact` remain.
+        assert_eq!(history.len(), 2);
+    }
 }

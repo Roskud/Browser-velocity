@@ -152,22 +152,28 @@ fn page_reference(text: &str) -> Result<Reference, ReferenceError> {
 /// Whether `path` on `microsoftedge.microsoft.com` is an extension detail page,
 /// with or without a leading locale segment such as `/ru-ru/addons/detail/...`.
 fn is_edge_detail_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("/addons/detail/") {
-        return true;
-    }
-    let Some(rest) = lower.strip_prefix('/') else {
+    const DETAIL_PREFIX: &str = "addons/detail/";
+    let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
+    if rest
+        .get(..DETAIL_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(DETAIL_PREFIX))
+    {
+        return true;
+    }
     let Some((locale, tail)) = rest.split_once('/') else {
         return false;
     };
     let valid_locale = (2..=12).contains(&locale.len())
-        && locale.bytes().take(2).all(|b| b.is_ascii_lowercase())
+        && locale.bytes().take(2).all(|b| b.is_ascii_alphabetic())
         && locale
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    valid_locale && tail.starts_with("addons/detail/")
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    valid_locale
+        && tail
+            .get(..DETAIL_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(DETAIL_PREFIX))
 }
 
 /// The engine's version as a store is told it ("157.0.4341.60"), or
@@ -302,29 +308,37 @@ pub enum ChromeUpdate {
     Available(ChromePackage),
 }
 
+fn parse_extension_version(version: &str) -> Option<[u64; 4]> {
+    if version.is_empty() {
+        return None;
+    }
+    let mut out = [0u64; 4];
+    let mut count = 0usize;
+    for part in version.split('.') {
+        if count == 4
+            || part.is_empty()
+            || part.len() > 10
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        out[count] = part.parse::<u64>().ok()?;
+        count += 1;
+    }
+    Some(out)
+}
+
 fn is_valid_extension_version(version: &str) -> bool {
-    let parts: Vec<&str> = version.split('.').collect();
-    !parts.is_empty()
-        && parts.len() <= 4
-        && parts.iter().all(|part| {
-            !part.is_empty() && part.len() <= 10 && part.chars().all(|c| c.is_ascii_digit())
-        })
+    parse_extension_version(version).is_some()
 }
 
 /// True when `candidate` is strictly newer than `current` (comparing up to
 /// 4 numeric dot-separated components, trailing zeros padded).
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Option<[u64; 4]> {
-        if !is_valid_extension_version(v) {
-            return None;
-        }
-        let mut out = [0u64; 4];
-        for (i, part) in v.split('.').enumerate() {
-            out[i] = part.parse::<u64>().ok()?;
-        }
-        Some(out)
-    };
-    match (parse(candidate), parse(current)) {
+    match (
+        parse_extension_version(candidate),
+        parse_extension_version(current),
+    ) {
         (Some(cand), Some(cur)) => cand > cur,
         _ => false,
     }
@@ -443,7 +457,7 @@ pub fn parse_update_check(answer: &[u8], id: &str) -> Result<EdgePackage, Update
 
 /// A SHA-256 written as 64 hexadecimal digits, of either case.
 fn hex_sha256(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.is_ascii() {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut hash = [0u8; 32];
@@ -583,9 +597,13 @@ fn unescape(raw: &str) -> Result<String, &'static str> {
             "apos" => '\'',
             _ => {
                 let code = if let Some(hex) = name.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
+                    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
                 } else if let Some(decimal) = name.strip_prefix('#') {
-                    decimal.parse::<u32>().ok()
+                    (!decimal.is_empty() && decimal.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| decimal.parse::<u32>().ok())
+                        .flatten()
                 } else {
                     None
                 };
@@ -804,6 +822,10 @@ pub struct StorePackage {
 /// one too. Microsoft's download network serves all sorts of files, so a
 /// file from it counts only when a page of Edge Add-ons started it.
 /// Anything else is an ordinary file.
+fn has_crx_extension(name: &str) -> bool {
+    name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".crx")
+}
+
 pub fn store_package(url: &str, file_name: &str, page_url: &str) -> Option<StorePackage> {
     let address = url::Url::parse(url).ok()?;
     let host = address.host_str().unwrap_or("").to_ascii_lowercase();
@@ -811,7 +833,7 @@ pub fn store_package(url: &str, file_name: &str, page_url: &str) -> Option<Store
     let path = address.path();
     let page = page_reference(page_url).ok();
     let page_store = page.as_ref().and_then(|page| page.store);
-    let crx_name = file_name.to_ascii_lowercase().ends_with(".crx");
+    let crx_name = has_crx_extension(file_name);
     let store = if https
         && ((host == "clients2.google.com" && path.starts_with("/service/update2/crx"))
             || (host == "clients2.googleusercontent.com" && path.starts_with("/crx/")))
@@ -846,7 +868,7 @@ pub fn store_package(url: &str, file_name: &str, page_url: &str) -> Option<Store
         let name = address
             .path_segments()
             .and_then(|mut segments| segments.next_back())
-            .filter(|segment| segment.to_ascii_lowercase().ends_with(".crx"))
+            .filter(|segment| has_crx_extension(segment))
             .unwrap_or(file_name);
         let id = name
             .split(['_', '.'])
@@ -892,6 +914,7 @@ pub fn pages_of(
             .and_then(|manifest| manifest.get("update_url"))
             .and_then(serde_json::Value::as_str)
             .and_then(|url| url::Url::parse(url.trim()).ok())
+            .filter(|url| url.scheme() == "https")
             .and_then(|url| match url.host_str() {
                 Some("clients2.google.com") => Some(Store::ChromeWebStore),
                 Some("edge.microsoft.com") => Some(Store::EdgeAddons),
@@ -1652,5 +1675,80 @@ mod tests {
             Err(FetchError::NotInStore(Store::ChromeWebStore))
         );
         assert_eq!(stores.check.requests().len(), asked);
+    }
+
+    #[test]
+    fn unescape_rejects_signed_numeric_entities_and_bad_hex_sha256() {
+        assert_eq!(unescape("&#65;&#x42;").as_deref(), Ok("AB"));
+        assert!(unescape("&#+65;").is_err());
+        assert!(unescape("&#x+41;").is_err());
+        assert!(unescape("&#;").is_err());
+        assert!(unescape("&#x;").is_err());
+
+        let valid = "aB".repeat(32);
+        assert!(hex_sha256(&valid).is_some());
+        assert!(hex_sha256(&"+a".repeat(32)).is_none());
+        assert!(hex_sha256(&"-1".repeat(32)).is_none());
+        assert!(hex_sha256("ab").is_none());
+    }
+
+    #[test]
+    fn parse_extension_version_and_is_newer_version_boundaries() {
+        assert_eq!(parse_extension_version("1.2.3.4"), Some([1, 2, 3, 4]));
+        assert_eq!(parse_extension_version("2"), Some([2, 0, 0, 0]));
+        assert_eq!(
+            parse_extension_version("1234567890"),
+            Some([1_234_567_890, 0, 0, 0])
+        );
+        for bad in ["", ".1", "1.", "1..2", "1.2.3.4.5", "1.+2", "12345678901"] {
+            assert_eq!(parse_extension_version(bad), None, "{bad:?}");
+        }
+        assert!(is_newer_version("1.2.0.1", "1.2"));
+        assert!(!is_newer_version("1.2.0.0", "1.2"));
+        assert!(!is_newer_version("1.2", "1.3"));
+        assert!(!is_newer_version("1.+2", "1.1"));
+    }
+
+    #[test]
+    fn is_edge_detail_path_handles_mixed_case_and_rejects_invalid_locales() {
+        assert!(is_edge_detail_path("/ADDONS/DETAIL/foo/id"));
+        assert!(is_edge_detail_path("/ru-RU/Addons/Detail/foo/id"));
+        assert!(is_edge_detail_path("/en/addons/detail/id"));
+        assert!(!is_edge_detail_path("/12/addons/detail/id"));
+        assert!(!is_edge_detail_path("/a/addons/detail/id"));
+        assert!(!is_edge_detail_path(
+            "/too-long-locale-name/addons/detail/id"
+        ));
+        assert!(!is_edge_detail_path("/ru-ru/addons/search/id"));
+    }
+
+    #[test]
+    fn pages_of_requires_https_update_url() {
+        let id = "nngceckbapebfimnlniiiahkandclblb";
+        let insecure = serde_json::json!({
+            "update_url": "http://clients2.google.com/service/update2/crx"
+        });
+        assert_eq!(pages_of(id, "", true, Some(&insecure)).1, None);
+        let secure_edge = serde_json::json!({
+            "update_url": "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+        });
+        assert_eq!(
+            pages_of(id, "", true, Some(&secure_edge)).1,
+            Some(format!(
+                "https://microsoftedge.microsoft.com/addons/detail/{id}"
+            ))
+        );
+    }
+
+    #[test]
+    fn store_package_handles_unicode_filename_ending_in_crx_case_insensitively() {
+        let page = format!("https://chromewebstore.google.com/detail/test/{ID}");
+        let pkg = store_package("https://example.org/download/пакет.CRX", "пакет.CRX", &page)
+            .expect("unicode .CRX download from store page");
+        assert_eq!(pkg.store, Store::ChromeWebStore);
+        assert_eq!(pkg.id.as_deref(), Some(ID));
+        assert!(
+            store_package("https://example.org/download/пакет.zip", "пакет.zip", &page).is_none()
+        );
     }
 }

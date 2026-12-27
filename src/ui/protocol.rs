@@ -75,20 +75,21 @@ fn response(
     status: u16,
     content_type: &'static str,
     cache_control: &'static str,
+    extra_headers: usize,
     body: Cow<'static, [u8]>,
 ) -> AssetResponse {
+    let mut headers = Vec::with_capacity(3 + extra_headers);
+    headers.push(("X-Content-Type-Options", "nosniff".into()));
+    headers.push(("Cache-Control", cache_control.into()));
+    // Nothing of the browser's interface is a resource for other
+    // origins: a web page that pulls in one of these files (as a
+    // script, an image, a style sheet) to see whether it is running
+    // in this browser, or to probe its version, gets nothing.
+    headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
     AssetResponse {
         status,
         content_type,
-        headers: vec![
-            ("X-Content-Type-Options", "nosniff".into()),
-            ("Cache-Control", cache_control.into()),
-            // Nothing of the browser's interface is a resource for other
-            // origins: a web page that pulls in one of these files (as a
-            // script, an image, a style sheet) to see whether it is running
-            // in this browser, or to probe its version, gets nothing.
-            ("Cross-Origin-Resource-Policy", "same-origin".into()),
-        ],
+        headers,
         body,
     }
 }
@@ -103,6 +104,7 @@ fn error(status: u16) -> AssetResponse {
         status,
         "text/plain; charset=utf-8",
         "no-store",
+        0,
         Cow::Borrowed(text),
     )
 }
@@ -148,7 +150,13 @@ pub fn serve(
     } else {
         "private, max-age=3600"
     };
-    let mut out = response(200, assets::content_type(&path), cache_control, body);
+    let mut out = response(
+        200,
+        assets::content_type(&path),
+        cache_control,
+        if is_document { 4 } else { 0 },
+        body,
+    );
     if is_document {
         out.headers.push((
             "Content-Security-Policy",
@@ -371,5 +379,20 @@ mod tests {
         assert_eq!(header(&r, "Cache-Control"), Some("private, max-age=3600"));
         let doc = get(Bundle::Ui, "velocity-ui://localhost/chrome.html");
         assert_eq!(header(&doc, "Cache-Control"), Some("no-store"));
+        assert_eq!(doc.headers.len(), 7);
+        assert_eq!(r.headers.len(), 3);
+        for method in ["HEAD", "PUT", "DELETE"] {
+            assert_eq!(
+                serve(
+                    Bundle::Ui,
+                    "velocity-ui://localhost/chrome.html",
+                    method,
+                    None
+                )
+                .status,
+                405,
+                "{method}"
+            );
+        }
     }
 }

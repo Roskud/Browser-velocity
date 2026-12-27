@@ -39,7 +39,13 @@ pub fn paths() -> impl Iterator<Item = &'static str> {
 
 /// MIME type by file extension.
 pub fn content_type(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+    match ext {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -93,6 +99,11 @@ mod tests {
             "text/javascript; charset=utf-8"
         );
         assert_eq!(content_type("css/tokens.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("js/mod.mjs"), "text/javascript; charset=utf-8");
+        assert_eq!(content_type("fonts/ui.woff2"), "font/woff2");
+        assert_eq!(content_type("icons/app.svg"), "image/svg+xml");
+        assert_eq!(content_type("pages/html"), "application/octet-stream");
+        assert_eq!(content_type("html"), "application/octet-stream");
         assert_eq!(content_type("unknown.bin"), "application/octet-stream");
     }
 }

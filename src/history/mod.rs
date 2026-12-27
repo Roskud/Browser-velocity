@@ -71,6 +71,7 @@ pub fn should_record(url: &str) -> bool {
     use crate::navigation::internal::{classify_origin, OriginKind, UrlFlavor};
     (url.starts_with("http://") || url.starts_with("https://"))
         && url.len() <= 2048
+        && !url.bytes().any(|b| b < 0x20 || b == 0x7f)
         // The browser's own pages used to be https://<protocol>.localhost
         // on Windows. Nothing is served there any more, and nothing that
         // claims to be is a page worth remembering.
@@ -3176,5 +3177,43 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found["s0049.example"], "icon-49");
         assert_eq!(found["www.s0099.example"], "icon-99");
+    }
+
+    #[test]
+    fn should_record_rejects_control_characters_and_record_visit_is_atomic() {
+        for bad in [
+            "https://example.com/\0nul",
+            "https://example.com/\r\nheader",
+            "https://example.com/\ttab",
+            "https://example.com/\x7fdel",
+        ] {
+            assert!(!should_record(bad), "{bad:?}");
+        }
+        let mut conn = conn();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_visit_insert BEFORE INSERT ON history_visits
+             BEGIN SELECT RAISE(ABORT, 'simulated visit insert failure'); END;",
+        )
+        .unwrap();
+        assert!(record_visit(
+            &conn,
+            "https://atomic.example/",
+            "Atomic",
+            10,
+            Transition::Typed
+        )
+        .is_err());
+        assert_eq!(counts(&conn).unwrap(), (0, 0));
+        assert!(conn.is_autocommit());
+        conn.execute_batch("DROP TRIGGER fail_visit_insert")
+            .unwrap();
+
+        // Inverted range and extreme query boundaries stay safe and inert.
+        assert_eq!(delete_range(&mut conn, i64::MAX, i64::MIN).unwrap(), 0);
+        assert!(
+            query_visits(&conn, "%_\\'\"", Some((i64::MIN, i64::MIN)), u32::MAX)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

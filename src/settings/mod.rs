@@ -787,6 +787,11 @@ impl Settings {
             return Err("homepage must be an http(s) or velocity:// URL".into());
         }
         if !self.custom_search_url.is_empty() {
+            if self.custom_search_url.len() > 2048
+                || self.custom_search_url.chars().any(char::is_control)
+            {
+                return Err("search URL must be an http(s) URL".into());
+            }
             if !self.custom_search_url.contains("%s") {
                 return Err("search URL must contain %s where the query goes".into());
             }
@@ -1399,5 +1404,101 @@ mod tests {
         let keys = Settings::keys();
         let unique: std::collections::HashSet<&String> = keys.iter().collect();
         assert_eq!(keys.len(), unique.len());
+    }
+
+    #[test]
+    fn custom_search_url_rejects_oversized_and_control_char_values_before_substitution() {
+        let s = Settings::default();
+        // 2049 bytes with %s would shrink to 2048 after replacing "%s" with "q".
+        let boundary = format!("https://example.org/{}?q=%s", "a".repeat(2024));
+        assert_eq!(boundary.len(), 2049);
+        assert!(s.with("custom_search_url", json!(boundary)).is_err());
+
+        let exact = format!("https://example.org/{}?q=%s", "a".repeat(2023));
+        assert_eq!(exact.len(), 2048);
+        assert!(s.with("custom_search_url", json!(exact)).is_ok());
+
+        for bad in [
+            "https://example.org/?q=%s\n",
+            "https://example.org/?q=%s\t",
+            "https://example.org/search",
+            "velocity://settings?q=%s",
+        ] {
+            assert!(s.with("custom_search_url", json!(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn load_tier3_recovers_valid_settings_around_cross_field_conflict() {
+        let conn = conn();
+        let saved = Settings {
+            theme: Theme::Dark,
+            proxy_mode: ProxyMode::Pac,
+            proxy_pac_url: String::new(),
+            newtab_weather_city: "Kyiv".into(),
+            ..Settings::default()
+        };
+        saved.save_all(&conn).unwrap();
+        let loaded = Settings::load(&conn).unwrap();
+        assert_eq!(loaded.theme, Theme::Dark);
+        assert_eq!(loaded.newtab_weather_city, "Kyiv");
+        // Semantically invalid PAC mode without URL falls back to default.
+        assert_eq!(loaded.proxy_mode, ProxyMode::Direct);
+    }
+
+    #[test]
+    fn save_note_detects_conflicts_and_validates_bounds() {
+        let mut conn = conn();
+        assert_eq!(Settings::save_note(&mut conn, "", "first").unwrap(), None);
+        // Stale base returns the current note without overwriting.
+        assert_eq!(
+            Settings::save_note(&mut conn, "wrong", "second").unwrap(),
+            Some("first".to_string())
+        );
+        // Exact boundary succeeds; one char over fails.
+        let max_note = "я".repeat(NEWTAB_NOTE_MAX_CHARS);
+        assert_eq!(
+            Settings::save_note(&mut conn, "first", &max_note).unwrap(),
+            None
+        );
+        let too_long = format!("{max_note}!");
+        assert!(Settings::save_note(&mut conn, &max_note, &too_long).is_err());
+        assert_eq!(Settings::load(&conn).unwrap().newtab_note, max_note);
+    }
+
+    #[test]
+    fn allowed_page_url_and_drive_path_boundaries() {
+        assert!(is_allowed_page_url("velocity://newtab"));
+        assert!(is_allowed_page_url("velocity://settings/privacy"));
+        assert!(!is_allowed_page_url("velocity://"));
+        assert!(!is_allowed_page_url("velocity://bad?x=1"));
+        assert!(!is_allowed_page_url("file:///C:/Windows/win.ini"));
+        assert!(is_allowed_page_url("https://example.org/"));
+
+        assert!(is_drive_path(r"C:\Downloads"));
+        assert!(is_drive_path("D:/Downloads"));
+        assert!(!is_drive_path(r"\\server\share"));
+        assert!(!is_drive_path(r"//server/share"));
+        assert!(!is_drive_path(r"\\?\C:\Downloads"));
+        assert!(!is_drive_path(r"C:relative"));
+    }
+
+    #[test]
+    fn effective_kill_switch_enables_for_auto_country_fixed_proxy_only() {
+        let base = Settings {
+            proxy_kill_switch: false,
+            proxy_mode: ProxyMode::Fixed,
+            proxy_auto_country: Some((1, "DE".to_string(), 0)),
+            ..Settings::default()
+        };
+        assert!(base.effective_kill_switch());
+        assert!(base.proxy_is_mandatory());
+
+        let direct = Settings {
+            proxy_mode: ProxyMode::Direct,
+            ..base
+        };
+        assert!(!direct.effective_kill_switch());
+        assert!(!direct.proxy_is_mandatory());
     }
 }

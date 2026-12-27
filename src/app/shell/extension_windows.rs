@@ -493,6 +493,7 @@ impl App {
         if !to_probe.is_empty() {
             let events = self.core.events.clone();
             let context_owned = context.to_owned();
+            let keys_on_err = to_probe.clone();
             super::platform::on_shell_thread(
                 move || {
                     let results: Vec<((String, std::path::PathBuf), bool)> = to_probe
@@ -506,6 +507,12 @@ impl App {
                 },
                 move |outcome| {
                     let Ok(results) = outcome else {
+                        let _ =
+                            events.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
+                                for key in keys_on_err {
+                                    app.extension_windows.bridge_probes.remove(&key);
+                                }
+                            })));
                         return;
                     };
                     let _ = events.send_event(UserEvent::Task(Box::new(move |app: &mut App| {
@@ -959,16 +966,20 @@ impl App {
         }
         // Another of its windows still open keeps the focus where it is.
         if !self.extension_windows.windows.is_empty() {
-            self.page_focus_trace
-                .push("not given: another window of an extension is open".into());
+            if self.page_focus_trace.len() < 32 {
+                self.page_focus_trace
+                    .push("not given: another window of an extension is open".into());
+            }
             return;
         }
         let Some(id) = self
             .browser_window_for_extensions()
             .map(|win| win.window.id())
         else {
-            self.page_focus_trace
-                .push("not given: no browser window".into());
+            if self.page_focus_trace.len() < 32 {
+                self.page_focus_trace
+                    .push("not given: no browser window".into());
+            }
             return;
         };
         if let Some(win) = self.windows.get(&id) {
@@ -1650,5 +1661,17 @@ mod tests {
         assert!(ew.take_closed_focus().is_empty());
         ew.forget_context("default");
         ew.expire_clicks(Instant::now());
+    }
+
+    #[test]
+    fn forget_context_clears_last_present_only_for_that_context() {
+        let mut ew = ExtensionWindows::default();
+        ew.last_present
+            .insert("default".into(), vec![("a".into(), true)]);
+        ew.last_present
+            .insert("proxy:1".into(), vec![("b".into(), true)]);
+        ew.forget_context("proxy:1");
+        assert!(ew.last_present.contains_key("default"));
+        assert!(!ew.last_present.contains_key("proxy:1"));
     }
 }

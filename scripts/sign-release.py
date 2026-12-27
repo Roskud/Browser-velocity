@@ -30,6 +30,7 @@ def main(argv=None):
     sig = args.directory / "SHA256SUMS.txt.sig"
     seed = os.environ.get("VELOCITY_ED25519_SEED", "")
     public = os.environ.get("VELOCITY_ED25519_PUBLIC", "")
+    wrote_sig = False
     try:
         if args.mode == "sign":
             if os.path.lexists(sig):
@@ -37,6 +38,8 @@ def main(argv=None):
             if not seed and not public:
                 print("Release signing not configured. No signature generated.")
                 return 0
+            if sums.is_symlink() or not sums.is_file():
+                raise ValueError("checksum list must be a regular file")
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
             payload = sums.read_bytes()
@@ -45,9 +48,17 @@ def main(argv=None):
             signature = Ed25519PrivateKey.from_private_bytes(key_bytes(seed)).sign(payload)
             verify(payload, signature, public)
             with sig.open("xb") as out:
+                wrote_sig = True
                 out.write(signature)
+        if sums.is_symlink() or not sums.is_file() or sig.is_symlink() or not sig.is_file():
+            raise ValueError("checksum list and signature must be regular files")
         verify(sums.read_bytes(), sig.read_bytes(), public)
     except Exception:
+        if wrote_sig:
+            try:
+                sig.unlink(missing_ok=True)
+            except OSError:
+                pass
         # Never echo key material, decoded buffers or exception context into CI.
         print("Ed25519 operation failed. Check keys, dependency and release files.", file=sys.stderr)
         return 1

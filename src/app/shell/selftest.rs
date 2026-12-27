@@ -9048,7 +9048,23 @@ struct UsersPopups {
     open: Option<(String, String, Instant)>,
     answer: Arc<std::sync::Mutex<Option<String>>>,
     asked: Option<Instant>,
+    reopened: Vec<&'static str>,
+    reopen_after: Option<Instant>,
     shown: Vec<String>,
+}
+
+/// Whether an extension popup closed because of a transient focus/tab shift
+/// rather than a load failure or extension error (matches `step_extension`).
+fn is_transient_popup_close(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            "another tab was activated"
+                | "the page got the focus"
+                | "it opened a tab"
+                | "something else got the focus"
+        )
+    )
 }
 
 /// Dark Reader, of the Chrome Web Store, by its name.
@@ -9329,6 +9345,8 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
             open: None,
             answer: Arc::new(std::sync::Mutex::new(None)),
             asked: None,
+            reopened: Vec::new(),
+            reopen_after: None,
             shown: Vec::new(),
         });
         match popups.open.clone() {
@@ -9347,10 +9365,34 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                         "the window of {name} could not be opened: {err:?}"
                     ));
                 }
+                popups.answer = Arc::new(std::sync::Mutex::new(None));
+                popups.asked = None;
+                popups.reopened.clear();
+                popups.reopen_after = None;
                 popups.open = Some((id, name, Instant::now()));
                 return Poll::Pending;
             }
             Some((id, name, since)) => {
+                if let Some(after) = popups.reopen_after {
+                    if Instant::now() < after {
+                        return Poll::Pending;
+                    }
+                    popups.reopen_after = None;
+                    if let Some(tab) = test.first_tab.filter(|t| win.strip.get(*t).is_some()) {
+                        win.activate_tab(core, tab);
+                    }
+                    let anchor = crate::browser::layout::Rect::new(0.0, 0.0, 32.0, 32.0);
+                    if let Err(err) = win.open_extension_popup(core, &id, anchor) {
+                        return Poll::Fail(format!(
+                            "the window of {name} ({id}) could not be reopened: {err:?} (reopened: {:?})",
+                            popups.reopened
+                        ));
+                    }
+                    popups.answer = Arc::new(std::sync::Mutex::new(None));
+                    popups.asked = None;
+                    popups.open = Some((id, name, Instant::now()));
+                    return Poll::Pending;
+                }
                 let found = popups.answer.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(found) = found {
                     let text: String = serde_json::from_str(&found).unwrap_or(found);
@@ -9366,7 +9408,30 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                         ));
                     }
                     popups.shown.push(format!("{name} ({drawn} elements)"));
+                    popups.answer = Arc::new(std::sync::Mutex::new(None));
+                    popups.asked = None;
+                    popups.reopened.clear();
+                    popups.reopen_after = None;
                     popups.open = None;
+                    return Poll::Pending;
+                }
+                if win.extension_popup_view().is_none() {
+                    let closed_by = win.extension_popup_last_close();
+                    if popups.reopened.len() < 3 && is_transient_popup_close(closed_by) {
+                        if let Some(reason) = closed_by {
+                            popups.reopened.push(reason);
+                        }
+                        // Wait past SAME_CLICK (400 ms) so reopening is not ignored.
+                        popups.reopen_after = Some(Instant::now() + Duration::from_millis(450));
+                        popups.asked = None;
+                        return Poll::Pending;
+                    }
+                    if since.elapsed() > Duration::from_secs(10) {
+                        return Poll::Fail(format!(
+                            "the window of {name} ({id}) did not open (last close: {closed_by:?}; reopened: {:?})",
+                            popups.reopened
+                        ));
+                    }
                     return Poll::Pending;
                 }
                 if since.elapsed() < Duration::from_millis(1500)
@@ -9376,9 +9441,16 @@ fn step_users_extensions(test: &mut SelfTest, app: &mut App, first: bool) -> Pol
                 {
                     return Poll::Pending;
                 }
-                let Some(view) = win.extension_popup_view() else {
+                let Some(view) = win
+                    .extension_popup_view()
+                    .filter(|_| win.extension_popup_of() == Some(id.as_str()))
+                else {
                     if since.elapsed() > Duration::from_secs(10) {
-                        return Poll::Fail(format!("the window of {name} ({id}) did not open"));
+                        return Poll::Fail(format!(
+                            "the window of {name} ({id}) did not open (last close: {:?}; reopened: {:?})",
+                            win.extension_popup_last_close(),
+                            popups.reopened
+                        ));
                     }
                     return Poll::Pending;
                 };
@@ -13855,5 +13927,29 @@ mod tests {
         assert!(first.contains(r#"<img src="/velocity-ad/pixel.png">"#));
         assert!(first.contains("addEventListener(\"message\", event => {"));
         assert!(!first.contains("{{") && !first.contains("}}"));
+    }
+
+    #[test]
+    fn transient_popup_close_matches_only_focus_and_tab_interruptions() {
+        for transient in [
+            "another tab was activated",
+            "the page got the focus",
+            "it opened a tab",
+            "something else got the focus",
+        ] {
+            assert!(
+                super::is_transient_popup_close(Some(transient)),
+                "{transient}"
+            );
+        }
+        for terminal in [
+            None,
+            Some("its page did not load"),
+            Some("its engine process failed"),
+            Some("the extension may not run any more"),
+            Some("it did not finish loading"),
+        ] {
+            assert!(!super::is_transient_popup_close(terminal), "{terminal:?}");
+        }
     }
 }

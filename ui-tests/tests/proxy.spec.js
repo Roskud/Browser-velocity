@@ -1983,3 +1983,78 @@ test("compact manager state keeps editable fields and shows only active traffic"
   await expect(table).not.toContainText("Amsterdam SOCKS");
   expect(errors).toEqual([]);
 });
+
+test("chunked proxy list renders 120 rows, expands deterministically, keeps bulk select exact, and resets on filter change", async ({ page }) => {
+  const base = defaults["proxy.state"].proxies[1];
+  const proxies = Array.from({ length: 265 }, (_, i) => ({
+    ...base,
+    id: 100 + i,
+    name: `Node ${i}`,
+    host: `198.51.100.${(i % 250) + 1}`,
+    group: i < 150 ? "EU" : "APAC",
+    favorite: false,
+    position: i + 1,
+  }));
+  const snapshot = {
+    ...structuredClone(defaults["proxy.state"]),
+    groups: ["EU", "APAC"],
+    active_id: 100,
+    current_id: 100,
+    pool: [],
+    rules: [],
+    proxies,
+    filter_rev: 1,
+    display_ids: proxies.map((proxy) => proxy.id),
+    traffic_ids: [],
+  };
+  const euIds = proxies.slice(0, 150).map((proxy) => proxy.id);
+  const errors = await open(page, {
+    "proxy.state": snapshot,
+    "proxy.filter": { ids: euIds },
+  });
+  const rows = page.locator(".proxy-table tbody tr");
+  const headerCheck = page.locator(".proxy-table thead input.check");
+  const more = page.locator(".proxy-table-more button");
+  const counter = page.locator(".proxy-more-count");
+
+  await expect(rows).toHaveCount(120);
+  await expect(counter).toHaveText("120 / 265");
+  await expect(page.locator(".tools .muted")).toHaveText("265 proxies");
+  await expect(headerCheck).toHaveJSProperty("indeterminate", false);
+  await expect(headerCheck).not.toBeChecked();
+
+  // Selecting one rendered row puts header checkbox into indeterminate state.
+  await rows.first().locator("input.check").check();
+  await expect(page.locator(".bulk-bar")).toContainText("1 selected");
+  await expect(headerCheck).toHaveJSProperty("indeterminate", true);
+
+  // Header select-all selects all 265 filtered proxies, not just the 120 rendered rows.
+  await headerCheck.check();
+  await expect(page.locator(".bulk-bar")).toContainText("265 selected");
+  await expect(headerCheck).toHaveJSProperty("indeterminate", false);
+  await expect(headerCheck).toBeChecked();
+  await expect(page.locator(".proxy-table tbody input.check:checked")).toHaveCount(120);
+
+  // Unchecking one rendered row flips header back to indeterminate (not checked).
+  await rows.first().locator("input.check").uncheck();
+  await expect(page.locator(".bulk-bar")).toContainText("264 selected");
+  await expect(headerCheck).toHaveJSProperty("indeterminate", true);
+
+  // Trigger Show earlier without scrolling so IntersectionObserver does not double-step.
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(240);
+  await expect(counter).toHaveText("240 / 265");
+  await expect(rows.nth(120).locator("input.check")).toBeChecked();
+
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(265);
+  await expect(page.locator(".proxy-table-more")).toHaveCount(0);
+
+  // Changing filter resets the visible limit back to 120 rows.
+  await page.locator(".tools select").selectOption("EU");
+  await expect.poll(() => count(page, "proxy.filter")).toBe(1);
+  await expect(rows).toHaveCount(120);
+  await expect(counter).toHaveText("120 / 150");
+  await expect(page.locator(".tools .muted")).toHaveText("150 proxies");
+  expect(errors).toEqual([]);
+});

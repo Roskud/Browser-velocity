@@ -136,7 +136,7 @@ pub fn close_file_holders(files: &[std::path::PathBuf]) -> io::Result<Vec<String
     let fail = |what: &str, code: u32| io::Error::other(format!("{what} failed ({code})"));
     let wide: Vec<Vec<u16>> = files
         .iter()
-        .filter(|path| path.exists())
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .map(|path| {
             use std::os::windows::ffi::OsStrExt;
             path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -212,18 +212,20 @@ pub fn close_file_holders(files: &[std::path::PathBuf]) -> io::Result<Vec<String
         // browser starts it again - so the browser itself, the topmost
         // process of the same program above it, is closed as well.
         let table = crate::performance::engine::process_table();
-        let exe_of = |pid: u32| table.iter().find(|(p, _, _)| *p == pid);
+        let table_by_pid: std::collections::HashMap<u32, (u32, &str)> = table
+            .iter()
+            .map(|(pid, parent, exe)| (*pid, (*parent, exe.as_str())))
+            .collect();
+        let exe_of = |pid: u32| table_by_pid.get(&pid).copied();
         let mut roots: Vec<u32> = Vec::new();
         for info in &list {
             let mut pid = info.Process.dwProcessId;
             for _ in 0..16 {
-                let Some((_, parent, exe)) = exe_of(pid) else {
+                let Some((parent, exe)) = exe_of(pid) else {
                     break;
                 };
-                match exe_of(*parent) {
-                    Some((_, _, parent_exe)) if parent_exe.eq_ignore_ascii_case(exe) => {
-                        pid = *parent
-                    }
+                match exe_of(parent) {
+                    Some((_, parent_exe)) if parent_exe.eq_ignore_ascii_case(exe) => pid = parent,
                     _ => break,
                 }
             }
@@ -1216,6 +1218,37 @@ mod tests {
         #[cfg(not(windows))]
         for key in ["display", "wayland_display"] {
             assert!(facts.get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn on_shell_thread_runs_work_on_named_thread_and_delivers_ok() {
+        let (send, recv) = mpsc::channel();
+        on_shell_thread(
+            || Ok(std::thread::current().name().unwrap_or("").to_string()),
+            move |res| send.send(res).unwrap(),
+        );
+        let name = recv.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(name, "velocity-shell-open");
+    }
+
+    #[test]
+    fn wait_for_process_exit_returns_promptly_for_missing_pid() {
+        let started = Instant::now();
+        wait_for_process_exit(u32::MAX, Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn open_external_url_rejects_ftp_and_whitespace_schemes() {
+        for bad in [
+            "ftp://example.com/file",
+            "https://user:pass@github.com/",
+            "https://example.com/a\rb",
+            "  ",
+        ] {
+            let err = open_external_url(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
     }
 }

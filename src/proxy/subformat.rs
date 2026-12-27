@@ -874,11 +874,8 @@ fn yaml_items(text: &str) -> Vec<Vec<(String, String)>> {
                 in_proxies = true;
                 let rest = trimmed["proxies:".len()..].trim();
                 // `proxies: [{..}, {..}]` on one line.
-                if rest.starts_with('[') {
-                    let inner = rest
-                        .strip_prefix('[')
-                        .and_then(|s| s.strip_suffix(']'))
-                        .unwrap_or(&rest[1..]);
+                if let Some(after_open) = rest.strip_prefix('[') {
+                    let inner = after_open.strip_suffix(']').unwrap_or(after_open);
                     for chunk in inner.split("},") {
                         if items.len() >= max_items {
                             break;

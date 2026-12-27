@@ -106,7 +106,7 @@ fn collect_bookmark_tree_hosts(nodes: &[bookmarks::BookmarkNode], out: &mut Vec<
         for node in nodes {
             if let Some(url) = node.bookmark.url.as_deref() {
                 let host = crate::navigation::host_of(url);
-                if !host.is_empty() && !seen.contains(&host) {
+                if !host.is_empty() {
                     seen.insert(host);
                 }
             }
@@ -221,6 +221,145 @@ where
         },
     );
     None
+}
+
+fn save_keys_atomic(
+    conn: &rusqlite::Connection,
+    settings: &Settings,
+    keys: &[String],
+    savepoint: &str,
+) -> crate::storage::Result<()> {
+    let begin = format!("SAVEPOINT {savepoint}");
+    let release = format!("RELEASE {savepoint}");
+    let rollback = format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}");
+    conn.execute_batch(&begin)?;
+    let outcome = (|| -> crate::storage::Result<()> {
+        for key in keys {
+            settings
+                .save_key(conn, key)
+                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+        }
+        Ok(())
+    })();
+    if outcome.is_ok() {
+        if let Err(err) = conn.execute_batch(&release) {
+            let _ = conn.execute_batch(&rollback);
+            return Err(err.into());
+        }
+    } else {
+        let _ = conn.execute_batch(&rollback);
+    }
+    outcome
+}
+
+struct SettingsBatch {
+    updated: Settings,
+    changed_keys: Vec<String>,
+    noted_restart: bool,
+}
+
+fn apply_settings_patch(
+    current: &Settings,
+    pairs: impl IntoIterator<Item = (&'static str, Value)>,
+) -> Result<Option<SettingsBatch>, CmdError> {
+    let mut updated = current.clone();
+    let mut changed_keys = Vec::new();
+    let mut noted_restart = false;
+    for (key, value) in pairs {
+        let next = updated.with(key, value).map_err(|err| match err {
+            crate::settings::SettingsError::InvalidValue { .. } => {
+                CmdError::new("setting_invalid", err.to_string())
+            }
+            other => CmdError::invalid(other.to_string()),
+        })?;
+        if next != updated {
+            updated = next;
+            noted_restart |= RESTART_KEYS.contains(&key);
+            if !changed_keys.iter().any(|existing| existing == key) {
+                changed_keys.push(key.to_string());
+            }
+        }
+    }
+    if changed_keys.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(SettingsBatch {
+            updated,
+            changed_keys,
+            noted_restart,
+        }))
+    }
+}
+
+fn compute_settings_reset(current: &Settings) -> Option<SettingsBatch> {
+    let reset_map = current.reset_values();
+    let mut updated = current.clone();
+    let mut changed_keys = Vec::with_capacity(reset_map.len());
+    let mut noted_restart = false;
+    for (key, value) in reset_map {
+        match updated.with(&key, value) {
+            Ok(next) => {
+                if next != updated {
+                    updated = next;
+                    noted_restart |= RESTART_KEYS.contains(&key.as_str());
+                    changed_keys.push(key);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    key = %key,
+                    %err,
+                    "failed to apply default value during settings reset"
+                );
+            }
+        }
+    }
+    (!changed_keys.is_empty()).then_some(SettingsBatch {
+        updated,
+        changed_keys,
+        noted_restart,
+    })
+}
+
+fn commit_settings_batch(
+    win: &mut BrowserWindow,
+    core: &mut Core,
+    batch: SettingsBatch,
+    label: &'static str,
+    savepoint: &'static str,
+) -> bool {
+    core.settings = batch.updated.clone();
+    let saved_keys = batch.changed_keys.clone();
+    let updated = batch.updated;
+    core.db.execute(label, move |conn| {
+        save_keys_atomic(conn, &updated, &saved_keys, savepoint)
+    });
+    if batch.noted_restart {
+        core.restart_pending = true;
+    }
+    let restart = batch.noted_restart
+        || (batch.changed_keys.iter().any(|k| k.starts_with("proxy_"))
+            && core.proxy.restart_wanted(&core.settings));
+    win.mark_dirty();
+    core.queue(AppAction::SettingsChanged {
+        keys: batch.changed_keys,
+    });
+    restart
+}
+
+fn merge_live_favicons(
+    hosts: Vec<String>,
+    icons: &mut std::collections::HashMap<String, String>,
+    lookup: impl Fn(&str) -> Option<&str>,
+) {
+    for host in hosts {
+        if let Some(icon) = lookup(&host) {
+            if icons.get(&host).map(String::as_str) != Some(icon) {
+                let icon = icon.to_string();
+                icons.insert(host, icon);
+            }
+        }
+    }
 }
 
 pub fn set_setting(
@@ -434,60 +573,9 @@ pub fn handle(
             // shared new-tab note are excluded by reset_values(), so write
             // only changed keys atomically inside one savepoint rather than
             // calling save_all() (which could overwrite a concurrent note edit).
-            let reset_map = core.settings.reset_values();
-            let mut updated = core.settings.clone();
-            let mut changed_keys = Vec::with_capacity(reset_map.len());
-            let mut restart = false;
-            for (key, value) in reset_map {
-                match updated.with(&key, value) {
-                    Ok(next) => {
-                        if next != updated {
-                            updated = next;
-                            restart |= RESTART_KEYS.contains(&key.as_str());
-                            changed_keys.push(key);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            key = %key,
-                            %err,
-                            "failed to apply default value during settings reset"
-                        );
-                    }
-                }
-            }
-            if !changed_keys.is_empty() {
-                core.settings = updated.clone();
-                let saved_keys = changed_keys.clone();
-                core.db.execute("reset settings", move |conn| {
-                    conn.execute_batch("SAVEPOINT settings_reset")?;
-                    let outcome = (|| -> crate::storage::Result<()> {
-                        for key in &saved_keys {
-                            updated
-                                .save_key(conn, key)
-                                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
-                        }
-                        Ok(())
-                    })();
-                    if outcome.is_ok() {
-                        if let Err(err) = conn.execute_batch("RELEASE settings_reset") {
-                            let _ = conn.execute_batch(
-                                "ROLLBACK TO settings_reset; RELEASE settings_reset",
-                            );
-                            return Err(err.into());
-                        }
-                    } else {
-                        let _ = conn
-                            .execute_batch("ROLLBACK TO settings_reset; RELEASE settings_reset");
-                    }
-                    outcome
-                });
-                if restart {
-                    core.restart_pending = true;
-                }
-                win.mark_dirty();
-                core.queue(AppAction::SettingsChanged { keys: changed_keys });
-            }
+            let restart = compute_settings_reset(&core.settings).is_some_and(|batch| {
+                commit_settings_batch(win, core, batch, "reset settings", "settings_reset")
+            });
             Some(Ok(json!({ "restart_required": restart })))
         }
         "settings.choose_download_dir" => choose_download_dir(win, core, responder),
@@ -606,14 +694,17 @@ pub fn handle(
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            if let Err(err) = set_setting(win, core, "newtab_widgets", json!(asked.widgets)) {
-                return Some(Err(err));
-            }
+            let mut pairs = Vec::with_capacity(2);
+            pairs.push(("newtab_widgets", json!(asked.widgets)));
             if let Some(city) = asked.city {
-                if let Err(err) = set_setting(win, core, "newtab_weather_city", json!(city.trim()))
-                {
-                    return Some(Err(err));
+                pairs.push(("newtab_weather_city", json!(city.trim())));
+            }
+            match apply_settings_patch(&core.settings, pairs) {
+                Ok(Some(batch)) => {
+                    commit_settings_batch(win, core, batch, "set newtab widgets", "newtab_widgets");
                 }
+                Ok(None) => {}
+                Err(err) => return Some(Err(err)),
             }
             done()
         }
@@ -899,13 +990,17 @@ pub fn handle(
             if let Some(done_flag) = body.completed {
                 pairs.push(("onboarding_completed", json!(done_flag)));
             }
-            let mut restart = false;
-            for (k, v) in pairs {
-                match set_setting(win, core, k, v) {
-                    Ok(needs) => restart |= needs,
-                    Err(err) => return Some(Err(err)),
-                }
-            }
+            let restart = match apply_settings_patch(&core.settings, pairs) {
+                Ok(Some(batch)) => commit_settings_batch(
+                    win,
+                    core,
+                    batch,
+                    "apply onboarding settings",
+                    "onboarding_apply",
+                ),
+                Ok(None) => false,
+                Err(err) => return Some(Err(err)),
+            };
             Some(Ok(json!({ "restart": restart })))
         }
         "history.query" => {
@@ -1103,11 +1198,9 @@ pub fn handle(
                 move |app, result| {
                     let reply = match result {
                         Ok(Ok((page, hosts, mut icons))) => {
-                            for host in hosts {
-                                if let Some(icon) = app.core.favicon_for_host(&host) {
-                                    icons.insert(host, icon.to_string());
-                                }
-                            }
+                            merge_live_favicons(hosts, &mut icons, |host| {
+                                app.core.favicon_for_host(host).map(AsRef::as_ref)
+                            });
                             if prefetch_icons {
                                 let mut missing = MissingFavicons::default();
                                 for item in &page.items {
@@ -1203,11 +1296,9 @@ pub fn handle(
                     move |app, result| {
                         let reply = match result {
                             Ok(Ok((menu, hosts, mut icons))) => {
-                                for host in hosts {
-                                    if let Some(icon) = app.core.favicon_for_host(&host) {
-                                        icons.insert(host, icon.to_string());
-                                    }
-                                }
+                                merge_live_favicons(hosts, &mut icons, |host| {
+                                    app.core.favicon_for_host(host).map(AsRef::as_ref)
+                                });
                                 if prefetch_icons {
                                     let mut missing = MissingFavicons::default();
                                     for row in &menu.items {
@@ -2021,6 +2112,81 @@ mod settings_tests {
             }
         }
     }
+
+    #[test]
+    fn settings_batch_validates_all_deduplicates_and_rolls_back_atomically() {
+        use super::{apply_settings_patch, compute_settings_reset, save_keys_atomic};
+        use crate::{
+            proxy::config::ProxyMode,
+            settings::{Settings, Theme},
+            storage::{open_memory_connection, PROFILE_SCHEMA},
+        };
+        use serde_json::json;
+
+        let base = Settings::default();
+        // Unchanged values produce no batch (zero DB write / event).
+        assert!(apply_settings_patch(&base, [("theme", json!("system"))])
+            .unwrap()
+            .is_none());
+
+        // An invalid key later in the batch rejects the whole patch.
+        assert!(apply_settings_patch(
+            &base,
+            [("theme", json!("dark")), ("homepage", json!("ftp://bad"))]
+        )
+        .is_err());
+
+        // Valid batch deduplicates repeated keys and tracks RESTART_KEYS.
+        let batch = apply_settings_patch(
+            &base,
+            [
+                ("theme", json!("dark")),
+                ("theme", json!("light")),
+                ("hardware_acceleration", json!(false)),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch.noted_restart);
+        assert_eq!(batch.changed_keys, vec!["theme", "hardware_acceleration"]);
+        assert_eq!(batch.updated.theme, Theme::Light);
+
+        // Savepoint rollback leaves existing rows untouched on trigger failure.
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        base.save_key(&conn, "theme").unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_hw_accel BEFORE INSERT ON settings
+             WHEN NEW.key = 'hardware_acceleration'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(
+            save_keys_atomic(&conn, &batch.updated, &batch.changed_keys, "test_batch").is_err()
+        );
+        let reloaded = Settings::load(&conn).unwrap();
+        assert_eq!(reloaded.theme, Theme::System);
+        assert!(reloaded.hardware_acceleration);
+
+        // Reset preserves newtab_note and proxy_* while reverting other keys.
+        let customized = Settings {
+            theme: Theme::Dark,
+            newtab_note: "keep me".into(),
+            proxy_mode: ProxyMode::Fixed,
+            proxy_active_id: Some(42),
+            hardware_acceleration: false,
+            ..Settings::default()
+        };
+        let reset = compute_settings_reset(&customized).unwrap();
+        assert!(reset.noted_restart);
+        assert_eq!(reset.updated.theme, Theme::System);
+        assert_eq!(reset.updated.newtab_note, "keep me");
+        assert_eq!(reset.updated.proxy_mode, ProxyMode::Fixed);
+        assert_eq!(reset.updated.proxy_active_id, Some(42));
+        assert!(reset.updated.hardware_acceleration);
+        assert!(!reset.changed_keys.iter().any(|k| k == "newtab_note"));
+        assert!(!reset.changed_keys.iter().any(|k| k.starts_with("proxy_")));
+        assert!(compute_settings_reset(&reset.updated).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2069,6 +2235,42 @@ mod bookmark_tests {
             hosts,
             vec!["docs.rs".to_string(), "example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn merge_live_favicons_overrides_stale_icons_without_replacing_identical_entries() {
+        let mut icons = std::collections::HashMap::new();
+        icons.insert("same.example".to_string(), "data:same".to_string());
+        icons.insert("stale.example".to_string(), "data:old".to_string());
+
+        super::merge_live_favicons(
+            vec![
+                "same.example".into(),
+                "stale.example".into(),
+                "fresh.example".into(),
+                "missing.example".into(),
+            ],
+            &mut icons,
+            |host| match host {
+                "same.example" => Some("data:same"),
+                "stale.example" => Some("data:new"),
+                "fresh.example" => Some("data:fresh"),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            icons.get("same.example").map(String::as_str),
+            Some("data:same")
+        );
+        assert_eq!(
+            icons.get("stale.example").map(String::as_str),
+            Some("data:new")
+        );
+        assert_eq!(
+            icons.get("fresh.example").map(String::as_str),
+            Some("data:fresh")
+        );
+        assert!(!icons.contains_key("missing.example"));
     }
 
     #[test]

@@ -154,7 +154,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// immediately once `max_chars + 1` characters are seen.
 /// Returns `(collapsed, was_truncated)`.
 fn single_line_capped(text: &str, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)));
     let mut count = 0usize;
     let mut first_word = true;
     for word in text.split_whitespace() {
@@ -534,7 +534,7 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
     let engine_copies_links = !copy_texts.is_empty()
         && engine.iter().any(|item| {
             item.name == COPY_LINK_ENGINE_ITEM
-                && item.kind == "command"
+                && matches!(item.kind.as_str(), "command" | "check" | "radio")
                 && keep_engine_item(&item.name)
         });
     if !engine_copies_links {
@@ -1273,5 +1273,85 @@ mod tests {
         assert_eq!(engine_item_icon("pasteAndMatchStyle"), "copy");
         assert_eq!(engine_item_icon("copyMediaLocation"), "link");
         assert_eq!(engine_item_icon("inspectElement"), "code");
+    }
+
+    #[test]
+    fn copy_link_text_follows_kept_copy_link_item_and_serializes_copy_text() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/page".into()),
+            link_text: Some("Read more".into()),
+            ..ContextTarget::default()
+        };
+        let engine = vec![
+            engine_item("back", "Back", 1, "command"),
+            engine_item(COPY_LINK_ENGINE_ITEM, "Copy link address", 2, "command"),
+            engine_item("inspectElement", "Inspect", 3, "command"),
+        ];
+        let built = build(&target, &config(), &engine);
+        let copy_link_pos = built
+            .rows
+            .iter()
+            .position(|row| row.id == Some(2))
+            .expect("copy link row");
+        let copy_text_row = &built.rows[copy_link_pos + 1];
+        assert_eq!(copy_text_row.label, label_key::COPY_LINK_TEXT);
+        assert_eq!(copy_text_row.copy_text.as_deref(), Some("Read more"));
+
+        let json = serde_json::to_value(copy_text_row).unwrap();
+        assert_eq!(json["copy_text"], "Read more");
+        let plain_json = serde_json::to_value(&built.rows[copy_link_pos]).unwrap();
+        assert!(plain_json.get("copy_text").is_none());
+
+        // When engine has copyLinkLocation as a submenu (dropped), copy_text still appears.
+        let submenu_engine = vec![engine_item(COPY_LINK_ENGINE_ITEM, "Copy", 2, "submenu")];
+        let fallback = build(&target, &config(), &submenu_engine);
+        assert!(fallback
+            .rows
+            .iter()
+            .any(|row| row.label == label_key::COPY_LINK_TEXT));
+
+        // When engine reports copyLinkLocation as a check item, copy_text stays right after it.
+        let check_engine = vec![engine_item(COPY_LINK_ENGINE_ITEM, "Copy", 2, "check")];
+        let checked = build(&target, &config(), &check_engine);
+        let pos = checked
+            .rows
+            .iter()
+            .position(|row| row.id == Some(2))
+            .expect("check copy link row");
+        assert_eq!(checked.rows[pos + 1].label, label_key::COPY_LINK_TEXT);
+    }
+
+    #[test]
+    fn proxy_tab_config_and_peek_order_entries_without_route_leaks() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            ..ContextTarget::default()
+        };
+        let cfg = MenuConfig {
+            new_window: false,
+            private_window: false,
+            peek: true,
+            ..config()
+        };
+        let menu = entries(&target, &cfg);
+        assert_eq!(
+            labels_of(&menu),
+            [label_key::OPEN_LINK, label_key::NEW_TAB, label_key::PEEK,]
+        );
+    }
+
+    #[test]
+    fn url_len_boundary_control_chars_and_zero_cap_are_enforced() {
+        let prefix = "https://example.com/";
+        let exact = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len()));
+        assert!(is_web_url(&exact));
+        let over = format!("{exact}a");
+        assert!(!is_web_url(&over));
+        assert!(!is_web_url("https://example.com/\npath"));
+        assert!(!is_web_url("https://example.com/\tpath"));
+        assert!(!is_web_url("https://example.com/\0path"));
+
+        assert_eq!(single_line_capped("abc", 0), (String::new(), true));
+        assert_eq!(single_line_capped("   \n\t ", 0), (String::new(), false));
     }
 }

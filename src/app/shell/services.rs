@@ -444,4 +444,41 @@ mod tests {
         assert_eq!(volume.get("good.example"), Some(&125));
         assert!(!volume.contains_key("bad.example"));
     }
+
+    #[test]
+    fn load_startup_services_enforces_zoom_and_volume_boundaries() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        for (host, key, value) in [
+            ("v0.example", crate::browser::volume::SITE_VOLUME_KEY, "0"),
+            (
+                "v400.example",
+                crate::browser::volume::SITE_VOLUME_KEY,
+                "400",
+            ),
+            (
+                "v401.example",
+                crate::browser::volume::SITE_VOLUME_KEY,
+                "401",
+            ),
+            ("zmin.example", crate::browser::SITE_ZOOM_KEY, "0.25"),
+            ("zmax.example", crate::browser::SITE_ZOOM_KEY, "5.0"),
+            ("zover.example", crate::browser::SITE_ZOOM_KEY, "5.1"),
+            ("znan.example", crate::browser::SITE_ZOOM_KEY, "NaN"),
+        ] {
+            conn.execute(
+                "INSERT INTO site_settings (host, key, value) VALUES (?1, ?2, ?3)",
+                [host, key, value],
+            )
+            .unwrap();
+        }
+        let loaded = load_startup_services(&conn);
+        let (zoom, volume) = loaded.site_prefs.unwrap();
+        assert_eq!(volume.get("v0.example"), Some(&0));
+        assert_eq!(volume.get("v400.example"), Some(&400));
+        assert!(!volume.contains_key("v401.example"));
+        assert_eq!(zoom.get("zmin.example"), Some(&0.25));
+        assert_eq!(zoom.get("zmax.example"), Some(&5.0));
+        assert!(!zoom.contains_key("zover.example"));
+        assert!(!zoom.contains_key("znan.example"));
+    }
 }

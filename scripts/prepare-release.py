@@ -91,6 +91,14 @@ WINDOWS_RESERVED = {
 }
 
 
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def is_safe_delta_path(path: str) -> bool:
     if not path or len(path) > MAX_DELTA_PATH_LEN or path.startswith("/"):
         return False
@@ -267,6 +275,8 @@ def main() -> None:
             names_in_zip = archive.namelist()
             if len(names_in_zip) != len({name.lower() for name in names_in_zip}):
                 fail("the CEF portable ZIP contains duplicate entries")
+            if any(((entry.external_attr >> 16) & 0o170000) == 0o120000 for entry in archive.infolist()):
+                fail("the CEF portable ZIP contains a symbolic link")
             missing = required - set(names_in_zip)
             locales = [entry for entry in archive.infolist()
                        if entry.filename.startswith("locales/") and entry.filename.endswith(".pak")]
@@ -301,7 +311,7 @@ def main() -> None:
         names.append("update-manifest.json")
     sums = []
     for name in names:
-        digest = hashlib.sha256((out / name).read_bytes()).hexdigest()
+        digest = sha256_file(out / name)
         sums.append(f"{digest}  {name}")
     (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
@@ -333,6 +343,12 @@ def main() -> None:
     engine_name = "Chromium/CEF"
     portable_description = "Браузер вместе с Chromium/CEF: распакуйте весь архив и запустите velocity.exe."
     runtime_note = "Chromium/CEF включён в установщик и ZIP. WebView2 Runtime не требуется."
+    manifest_row = (
+        "\n| `update-manifest.json` | Список файлов версии для обновления по изменившимся файлам: "
+        "браузер скачивает только то, что изменилось (обычно несколько МБ вместо всего установщика). |"
+        if manifest is not None
+        else ""
+    )
     notes = f"""Velocity Browser {version} для Windows 10 и 11 (x64).
 
 ## Что скачать
@@ -342,8 +358,7 @@ def main() -> None:
 | `{setup}` ({setup_size}) | Установщик. Права администратора не нужны: ставит программу для текущего пользователя и создаёт ярлыки. |
 | `{portable}` ({exe_size}) | {portable_description} |
 | `LICENSES-THIRD-PARTY.txt` | Лицензии сторонних компонентов. |
-| `SHA256SUMS.txt` | Контрольные суммы файлов. |
-| `update-manifest.json` | Список файлов версии для обновления по изменившимся файлам: браузер скачивает только то, что изменилось (обычно несколько МБ вместо всего установщика). |
+| `SHA256SUMS.txt` | Контрольные суммы файлов. |{manifest_row}
 
 ## Перед запуском
 

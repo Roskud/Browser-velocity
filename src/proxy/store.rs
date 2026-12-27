@@ -29,6 +29,9 @@ pub const RELIABILITY_WINDOW: i64 = 20;
 /// rotation pool stay responsive well beyond this).
 pub const MAX_PROXIES: i64 = 20_000;
 pub const MAX_RULES: i64 = 2_000;
+/// Maximum ids interpolated per SQL `IN (...)` clause to stay safely within
+/// SQLite expression limits on bulk updates and deletes.
+const SQL_CHUNK: usize = 500;
 
 const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NULL, group_name, \
                        favorite, notes, position, created_at, updated_at, last_check, enabled, \
@@ -167,13 +170,14 @@ pub fn find_identity(
         .optional()?)
 }
 
-/// Stores a new proxy and returns its id.
-pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) -> Result<i64> {
-    if count(conn)? >= MAX_PROXIES {
-        return Err(Error::Invalid(format!(
-            "the proxy list is full ({MAX_PROXIES} entries)"
-        )));
-    }
+/// Stores a new proxy at `position` and returns its id. Caller checks
+/// [`MAX_PROXIES`] so bulk paths can count once.
+fn insert_at(
+    conn: &Connection,
+    vault: &dyn SecretVault,
+    draft: &ProxyDraft,
+    position: i64,
+) -> Result<i64> {
     let secret = protect(vault, &draft.password)?;
     let now = now_ms();
     // The id is explicit and higher than any id ever used: it names the
@@ -195,10 +199,20 @@ pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) ->
         draft.group,
         draft.favorite,
         draft.notes,
-        next_position(conn)?,
+        position,
         now,
     ])?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Stores a new proxy and returns its id.
+pub fn insert(conn: &Connection, vault: &dyn SecretVault, draft: &ProxyDraft) -> Result<i64> {
+    if count(conn)? >= MAX_PROXIES {
+        return Err(Error::Invalid(format!(
+            "the proxy list is full ({MAX_PROXIES} entries)"
+        )));
+    }
+    insert_at(conn, vault, draft, next_position(conn)?)
 }
 
 /// Updates a proxy. Returns false if it does not exist.
@@ -295,64 +309,65 @@ pub fn delete_with_resolution(
     if ids.is_empty() {
         return Ok(0);
     }
-    let id_csv = id_list(ids);
+    let deleted_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+    let resolution_by_rule: std::collections::HashMap<i64, &RuleResolution> =
+        resolutions.iter().map(|r| (r.rule_id, r)).collect();
     let tx = conn.unchecked_transaction()?;
-    let affected: Vec<i64> = {
+    let mut affected = Vec::new();
+    for chunk in ids.chunks(SQL_CHUNK) {
+        let id_csv = id_list(chunk);
         let mut stmt = tx.prepare(&format!(
             "SELECT id FROM proxy_rules WHERE proxy_id IN ({id_csv})"
         ))?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        rows
-    };
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            affected.push(row?);
+        }
+    }
 
-    for rule_id in affected {
-        let res = resolutions.iter().find(|r| r.rule_id == rule_id);
-        match res {
-            Some(r) if r.action == RuleResolutionAction::Proxy => {
-                let Some(next_id) = r.proxy_id.filter(|id| !ids.contains(id)) else {
-                    tx.execute(
-                        "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
-                        [rule_id],
-                    )?;
-                    continue;
-                };
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?1)",
-                    [next_id],
-                    |row| row.get(0),
-                )?;
-                if exists {
-                    tx.execute(
-                        "UPDATE proxy_rules SET proxy_id = ?2 WHERE id = ?1",
-                        params![rule_id, next_id],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
-                        [rule_id],
-                    )?;
+    {
+        let mut disable =
+            tx.prepare_cached("UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1")?;
+        let mut set_direct = tx.prepare_cached(
+            "UPDATE proxy_rules SET action = 'direct', proxy_id = NULL WHERE id = ?1",
+        )?;
+        let mut reassign =
+            tx.prepare_cached("UPDATE proxy_rules SET proxy_id = ?2 WHERE id = ?1")?;
+        let mut proxy_exists =
+            tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM proxies WHERE id = ?1)")?;
+        for rule_id in affected {
+            match resolution_by_rule.get(&rule_id).copied() {
+                Some(r) if r.action == RuleResolutionAction::Proxy => {
+                    let Some(next_id) = r.proxy_id.filter(|id| !deleted_set.contains(id)) else {
+                        disable.execute([rule_id])?;
+                        continue;
+                    };
+                    let exists: bool = proxy_exists.query_row([next_id], |row| row.get(0))?;
+                    if exists {
+                        reassign.execute(params![rule_id, next_id])?;
+                    } else {
+                        disable.execute([rule_id])?;
+                    }
                 }
-            }
-            Some(r) if r.action == RuleResolutionAction::Direct => {
-                tx.execute(
-                    "UPDATE proxy_rules SET action = 'direct', proxy_id = NULL WHERE id = ?1",
-                    [rule_id],
-                )?;
-            }
-            _ => {
-                tx.execute(
-                    "UPDATE proxy_rules SET enabled = 0, proxy_id = NULL WHERE id = ?1",
-                    [rule_id],
-                )?;
+                Some(r) if r.action == RuleResolutionAction::Direct => {
+                    set_direct.execute([rule_id])?;
+                }
+                _ => {
+                    disable.execute([rule_id])?;
+                }
             }
         }
     }
 
     // A key of a subscription is not brought back by its next update.
     super::subscriptions::remember_dropped(&tx, ids)?;
-    let deleted = tx.execute(&format!("DELETE FROM proxies WHERE id IN ({id_csv})"), [])?;
+    let mut deleted = 0usize;
+    for chunk in ids.chunks(SQL_CHUNK) {
+        deleted += tx.execute(
+            &format!("DELETE FROM proxies WHERE id IN ({})", id_list(chunk)),
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok(deleted)
 }
@@ -370,26 +385,35 @@ pub fn set_enabled(conn: &Connection, ids: &[i64], enabled: bool) -> Result<usiz
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(conn.execute(
-        &format!(
-            "UPDATE proxies SET enabled = ?1 WHERE id IN ({})",
-            id_list(ids)
-        ),
-        [enabled],
-    )?)
+    let mut changed = 0usize;
+    for chunk in ids.chunks(SQL_CHUNK) {
+        changed += conn.execute(
+            &format!(
+                "UPDATE proxies SET enabled = ?1 WHERE id IN ({})",
+                id_list(chunk)
+            ),
+            [enabled],
+        )?;
+    }
+    Ok(changed)
 }
 
 pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(conn.execute(
-        &format!(
-            "UPDATE proxies SET favorite = ?1, updated_at = ?2 WHERE id IN ({})",
-            id_list(ids)
-        ),
-        params![favorite, now_ms()],
-    )?)
+    let now = now_ms();
+    let mut changed = 0usize;
+    for chunk in ids.chunks(SQL_CHUNK) {
+        changed += conn.execute(
+            &format!(
+                "UPDATE proxies SET favorite = ?1, updated_at = ?2 WHERE id IN ({})",
+                id_list(chunk)
+            ),
+            params![favorite, now],
+        )?;
+    }
+    Ok(changed)
 }
 
 pub fn set_group(conn: &Connection, ids: &[i64], group: &str) -> Result<usize> {
@@ -397,13 +421,18 @@ pub fn set_group(conn: &Connection, ids: &[i64], group: &str) -> Result<usize> {
         return Ok(0);
     }
     let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
-    Ok(conn.execute(
-        &format!(
-            "UPDATE proxies SET group_name = ?1, updated_at = ?2 WHERE id IN ({})",
-            id_list(ids)
-        ),
-        params![group, now_ms()],
-    )?)
+    let now = now_ms();
+    let mut changed = 0usize;
+    for chunk in ids.chunks(SQL_CHUNK) {
+        changed += conn.execute(
+            &format!(
+                "UPDATE proxies SET group_name = ?1, updated_at = ?2 WHERE id IN ({})",
+                id_list(chunk)
+            ),
+            params![group, now],
+        )?;
+    }
+    Ok(changed)
 }
 
 /// Names of the groups in use, sorted.
@@ -420,27 +449,39 @@ pub fn groups(conn: &Connection) -> Result<Vec<String>> {
 /// Moves a proxy to `index` in the display order.
 pub fn move_to(conn: &mut Connection, id: i64, index: usize) -> Result<()> {
     let tx = conn.transaction()?;
-    let mut ids: Vec<i64> = tx
-        .prepare("SELECT id FROM proxies ORDER BY position, id")?
-        .query_map([], |row| row.get(0))?
+    let mut rows: Vec<(i64, i64)> = tx
+        .prepare("SELECT id, position FROM proxies ORDER BY position, id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let Some(from) = ids.iter().position(|candidate| *candidate == id) else {
+    let Some(from) = rows.iter().position(|(candidate, _)| *candidate == id) else {
         return Ok(());
     };
-    let to = index.min(ids.len() - 1);
+    let to = index.min(rows.len() - 1);
     if to == from {
         return Ok(());
     }
-    ids.remove(from);
-    ids.insert(to, id);
+    let dense = rows
+        .iter()
+        .enumerate()
+        .all(|(i, (_, position))| *position == i as i64 + 1);
+    let moved = rows.remove(from);
+    rows.insert(to, moved);
     // Splicing one id into a new slot only changes the position of the
-    // rows strictly between where it was and where it landed, not the
-    // whole table - which matters once there are many thousands of rows.
-    let (lo, hi) = (from.min(to), from.max(to));
+    // rows strictly between where it was and where it landed when positions
+    // are contiguous. Gaps from deletions require renumbering once so
+    // moving one row never collides with or reorders its neighbors.
+    let (lo, hi) = if dense {
+        (from.min(to), from.max(to))
+    } else {
+        (0, rows.len() - 1)
+    };
     {
         let mut stmt = tx.prepare("UPDATE proxies SET position = ?2 WHERE id = ?1")?;
-        for (offset, moved_id) in ids[lo..=hi].iter().enumerate() {
-            stmt.execute(params![moved_id, (lo + offset) as i64 + 1])?;
+        for (offset, (moved_id, position)) in rows[lo..=hi].iter().enumerate() {
+            let target = (lo + offset) as i64 + 1;
+            if *position != target {
+                stmt.execute(params![moved_id, target])?;
+            }
         }
     }
     tx.commit()?;
@@ -463,14 +504,48 @@ pub fn import(
     vault: &dyn SecretVault,
     drafts: &[ProxyDraft],
 ) -> Result<ImportOutcome> {
+    if drafts.is_empty() {
+        return Ok(ImportOutcome::default());
+    }
     let tx = conn.transaction()?;
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt =
+            tx.prepare_cached("SELECT scheme, host, port, COALESCE(username, '') FROM proxies")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?.clamp(0, 65535) as u16,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    let mut total = existing.len() as i64;
+    let mut next_pos = next_position(&tx)?;
     let mut outcome = ImportOutcome::default();
     for draft in drafts {
-        if find_identity(&tx, draft.kind, &draft.host, draft.port, &draft.username)?.is_some() {
+        let key = (
+            draft.kind.as_str().to_string(),
+            draft.host.clone(),
+            draft.port,
+            draft.username.clone(),
+        );
+        if !existing.insert(key) {
             outcome.existing += 1;
             continue;
         }
-        outcome.ids.push(insert(&tx, vault, draft)?);
+        if total >= MAX_PROXIES {
+            return Err(Error::Invalid(format!(
+                "the proxy list is full ({MAX_PROXIES} entries)"
+            )));
+        }
+        outcome.ids.push(insert_at(&tx, vault, draft, next_pos)?);
+        next_pos += 1;
+        total += 1;
         outcome.added += 1;
     }
     tx.commit()?;
@@ -546,10 +621,12 @@ pub(super) fn save_keys_in(
         let link = Secret::new(key.link());
         // Only a transient digest is needed to collapse exact duplicate lines.
         let digest = ring::digest::digest(&ring::digest::SHA256, link.expose().as_bytes());
+        let mut fingerprint = [0u8; 32];
+        fingerprint.copy_from_slice(digest.as_ref());
         // VLESS stores the label in the profile, outside its canonical URL.
         // One subscription can intentionally label the same route twice.
         let name = key_name(key);
-        if !seen.insert((digest.as_ref().to_vec(), name.clone())) {
+        if !seen.insert((fingerprint, name.clone())) {
             outcome.existing += 1;
             continue;
         }
@@ -625,6 +702,8 @@ pub(super) fn save_keys_in(
             }
         }
     }
+    let mut total = count(tx)?;
+    let mut next_pos = next_position(tx)?;
     for ((key, secret, name), matched) in links.into_iter().zip(matches) {
         let unchanged = matches!(matched, Some((_, true)));
         let route = pool_routes
@@ -637,15 +716,25 @@ pub(super) fn save_keys_in(
             }
             Some((id, false)) => {
                 let blob = vault.protect(&secret).map_err(vault_error)?;
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE proxies SET secret=?2, updated_at=?3, last_check=NULL,
-                    name=COALESCE(?4,name) WHERE id=?1",
-                    params![id, blob, now_ms(), (!key.name().is_empty()).then_some(name)],
-                )?;
+                     name=COALESCE(?4,name) WHERE id=?1",
+                )?
+                .execute(params![
+                    id,
+                    blob,
+                    now_ms(),
+                    (!key.name().is_empty()).then_some(name)
+                ])?;
                 outcome.updated += 1;
                 id
             }
             None => {
+                if total >= MAX_PROXIES {
+                    return Err(Error::Invalid(format!(
+                        "the proxy list is full ({MAX_PROXIES} entries)"
+                    )));
+                }
                 let draft = ProxyDraft {
                     name,
                     kind: key.kind(),
@@ -658,7 +747,10 @@ pub(super) fn save_keys_in(
                     notes: String::new(),
                 };
                 outcome.added += 1;
-                insert(tx, vault, &draft)?
+                let id = insert_at(tx, vault, &draft, next_pos)?;
+                next_pos += 1;
+                total += 1;
+                id
             }
         };
         if !unchanged {
@@ -846,9 +938,9 @@ pub fn record_check(conn: &Connection, id: i64, result: &CheckResult) -> Result<
     )?
     .execute(params![id, result.checked_at, data])?;
     conn.prepare_cached(
-        "DELETE FROM proxy_checks WHERE proxy_id = ?1 AND id NOT IN (
+        "DELETE FROM proxy_checks WHERE proxy_id = ?1 AND id IN (
              SELECT id FROM proxy_checks WHERE proxy_id = ?1
-             ORDER BY checked_at DESC, id DESC LIMIT ?2)",
+             ORDER BY checked_at DESC, id DESC LIMIT -1 OFFSET ?2)",
     )?
     .execute(params![id, CHECK_HISTORY])?;
     Ok(())
@@ -1247,6 +1339,7 @@ pub fn route_site(
 ) -> Result<std::result::Result<usize, RuleError>> {
     let existing = list_rules(conn)?;
     let Some(proxy_id) = proxy_id else {
+        let tx = conn.transaction()?;
         let mut changed = 0;
         for rule in &existing {
             let patterns: Vec<&str> = super::rules::rule_patterns(&rule.pattern).collect();
@@ -1255,7 +1348,7 @@ pub fn route_site(
             }
             let rest: Vec<&str> = patterns.into_iter().filter(|p| *p != site).collect();
             if rest.is_empty() {
-                delete_rule(conn, rule.id)?;
+                delete_rule(&tx, rule.id)?;
             } else {
                 let input = RuleInput {
                     pattern: rest.join("\n"),
@@ -1265,12 +1358,13 @@ pub fn route_site(
                     enabled: rule.enabled,
                     note: rule.note.clone(),
                 };
-                if let Err(err) = update_rule(conn, rule.id, &input)? {
+                if let Err(err) = update_rule(&tx, rule.id, &input)? {
                     return Ok(Err(err));
                 }
             }
             changed += 1;
         }
+        tx.commit()?;
         return Ok(Ok(changed));
     };
     let input = RuleInput {
@@ -2320,5 +2414,185 @@ mod tests {
         );
         assert!(profile.has_password, "the key was dropped");
         assert!(upstream(&conn, &vault, id).unwrap().unwrap().is_ok());
+    }
+
+    #[test]
+    fn move_to_handles_sparse_positions_without_reordering_neighbors() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let ids: Vec<i64> = (0..5)
+            .map(|i| {
+                insert(
+                    &conn,
+                    &vault,
+                    &draft(&format!("s{i}.example"), 1080, "", None),
+                )
+                .unwrap()
+            })
+            .collect();
+        // Introduce gaps like deleted rows leave behind.
+        for (i, id) in ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE proxies SET position = ?2 WHERE id = ?1",
+                params![id, (i as i64 + 1) * 10],
+            )
+            .unwrap();
+        }
+        move_to(&mut conn, ids[3], 1).unwrap();
+        let ordered: Vec<i64> = list(&conn).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ordered, vec![ids[0], ids[3], ids[1], ids[2], ids[4]]);
+    }
+
+    #[test]
+    fn bulk_import_set_flags_and_delete_scale_past_sql_chunk() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let total = SQL_CHUNK + 200;
+        let mut drafts: Vec<ProxyDraft> = (0..total)
+            .map(|i| draft(&format!("p{i}.example"), 1080, "", None))
+            .collect();
+        // Include an in-batch duplicate to verify import deduplicates without extra SQL.
+        drafts.push(draft("p0.example", 1080, "", None));
+        let imported = import(&mut conn, &vault, &drafts).unwrap();
+        assert_eq!(imported.added, total);
+        assert_eq!(imported.existing, 1);
+        assert_eq!(imported.ids.len(), total);
+
+        assert_eq!(set_enabled(&conn, &imported.ids, false).unwrap(), total);
+        assert_eq!(set_favorite(&conn, &imported.ids, true).unwrap(), total);
+        assert_eq!(set_group(&conn, &imported.ids, " Bulk ").unwrap(), total);
+
+        // Rules resolved during bulk delete: reassign, direct, disable, and self-target.
+        let survivor = imported.ids[total - 1];
+        let r_reassign = insert_rule(
+            &conn,
+            &RuleInput {
+                pattern: "r1.example".into(),
+                action: RuleAction::Proxy,
+                proxy_id: Some(imported.ids[0]),
+                proxy_pool: None,
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let r_direct = insert_rule(
+            &conn,
+            &RuleInput {
+                pattern: "r2.example".into(),
+                action: RuleAction::Proxy,
+                proxy_id: Some(imported.ids[1]),
+                proxy_pool: None,
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let r_self = insert_rule(
+            &conn,
+            &RuleInput {
+                pattern: "r3.example".into(),
+                action: RuleAction::Proxy,
+                proxy_id: Some(imported.ids[2]),
+                proxy_pool: None,
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let deleting = &imported.ids[..total - 1];
+        let resolutions = vec![
+            RuleResolution {
+                rule_id: r_reassign,
+                action: RuleResolutionAction::Proxy,
+                proxy_id: Some(survivor),
+            },
+            RuleResolution {
+                rule_id: r_direct,
+                action: RuleResolutionAction::Direct,
+                proxy_id: None,
+            },
+            RuleResolution {
+                rule_id: r_self,
+                action: RuleResolutionAction::Proxy,
+                proxy_id: Some(imported.ids[0]),
+            },
+        ];
+        assert_eq!(
+            delete_with_resolution(&conn, deleting, &resolutions).unwrap(),
+            total - 1
+        );
+        assert_eq!(count(&conn).unwrap(), 1);
+        let rules = list_rules(&conn).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].proxy_id, Some(survivor));
+        assert!(rules[0].enabled);
+        assert_eq!(rules[1].action, RuleAction::Direct);
+        assert_eq!(rules[1].proxy_id, None);
+        assert!(!rules[2].enabled);
+        assert_eq!(rules[2].proxy_id, None);
+    }
+
+    #[test]
+    fn record_check_prunes_to_check_history_keeping_newest_ties() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = insert(&conn, &vault, &draft("h.example", 1080, "", None)).unwrap();
+        for i in 0..(CHECK_HISTORY + 15) {
+            record_check(&conn, id, &check(i % 2 == 0, 1000)).unwrap();
+        }
+        let stored: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM proxy_checks WHERE proxy_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, CHECK_HISTORY);
+        let newest = checks(&conn, id, CHECK_HISTORY).unwrap();
+        assert_eq!(newest.len() as i64, CHECK_HISTORY);
+    }
+
+    #[test]
+    fn route_site_removal_is_atomic_on_trigger_failure() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let p = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        insert_rule(
+            &conn,
+            &RuleInput {
+                pattern: "target.example".into(),
+                action: RuleAction::Proxy,
+                proxy_id: Some(p),
+                proxy_pool: None,
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        insert_rule(
+            &conn,
+            &RuleInput {
+                pattern: "target.example\nkeep.example".into(),
+                action: RuleAction::Proxy,
+                proxy_id: Some(p),
+                proxy_pool: None,
+                enabled: true,
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_rule_update BEFORE UPDATE ON proxy_rules
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(route_site(&mut conn, "target.example", None).is_err());
+        assert_eq!(list_rules(&conn).unwrap().len(), 2);
     }
 }

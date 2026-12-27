@@ -1349,4 +1349,101 @@ mod tests {
             .unwrap();
         assert_eq!(counts, (1, 1, 1));
     }
+
+    #[test]
+    fn migrate_from_every_profile_version_reaches_latest_with_valid_integrity() {
+        let latest = PROFILE_MIGRATIONS.len();
+        for start in 0..=latest {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+            if start > 0 {
+                let partial = Schema {
+                    migrations: &PROFILE_MIGRATIONS[..start],
+                    ..PROFILE_SCHEMA
+                };
+                migrate(&mut conn, &partial).unwrap();
+            }
+            let applied = migrate(&mut conn, &PROFILE_SCHEMA).unwrap();
+            assert_eq!(applied as usize, latest - start, "start={start}");
+            assert_eq!(
+                migrate(&mut conn, &PROFILE_SCHEMA).unwrap(),
+                0,
+                "idempotent start={start}"
+            );
+            assert_eq!(schema_version(&conn).unwrap(), latest as u32);
+            let check: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(check, "ok", "start={start}");
+            let fk_errors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(fk_errors, 0, "start={start}");
+        }
+    }
+
+    #[test]
+    fn concurrent_upgrade_from_v1_applies_each_migration_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let v1 = Schema {
+            migrations: &PROFILE_MIGRATIONS[..1],
+            ..PROFILE_SCHEMA
+        };
+        {
+            let conn = crate::storage::open_connection(&path, &v1).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('keep', '\"ok\"')",
+                [],
+            )
+            .unwrap();
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    crate::storage::open_connection(&path, &PROFILE_SCHEMA)
+                })
+            })
+            .collect();
+        for w in workers {
+            let conn = w.join().unwrap().unwrap();
+            assert_eq!(
+                schema_version(&conn).unwrap(),
+                PROFILE_MIGRATIONS.last().unwrap().version
+            );
+        }
+        let conn = Connection::open(&path).unwrap();
+        let kept: String = conn
+            .query_row("SELECT value FROM settings WHERE key = 'keep'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, "\"ok\"");
+        assert!(dir.path().join("velocity.db.bak-v1").is_file());
+    }
+
+    #[test]
+    fn migrate_with_backup_skips_backup_for_fresh_and_current_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let applied = migrate_with_backup(&mut conn, &PROFILE_SCHEMA, Some(&path)).unwrap();
+        assert_eq!(applied as usize, PROFILE_MIGRATIONS.len());
+        assert_eq!(
+            migrate_with_backup(&mut conn, &PROFILE_SCHEMA, Some(&path)).unwrap(),
+            0
+        );
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-v"))
+            .collect();
+        assert!(backups.is_empty());
+    }
 }

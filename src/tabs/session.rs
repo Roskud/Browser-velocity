@@ -379,16 +379,38 @@ pub fn begin_supervised_run(
 
 /// Merges per-window closed-tab lists (each newest-first) into a single
 /// newest-first list capped at [`CLOSED_TABS_LIMIT`]. Pass windows most
-/// recently focused first: sorting references first avoids cloning entries
-/// that fall past the limit, and stable sorting by `closed_at_ms` descending
-/// keeps both intra-window recency order and focus order intact on ties.
+/// recently focused first: keeping only the top `CLOSED_TABS_LIMIT` references
+/// avoids sorting or cloning entries past the limit, and preserves both
+/// intra-window recency order and focus order on timestamp ties.
 pub fn merge_closed_tabs<'a>(
     windows: impl IntoIterator<Item = impl IntoIterator<Item = &'a ClosedTab>>,
 ) -> Vec<ClosedTab> {
-    let mut refs: Vec<&'a ClosedTab> = windows.into_iter().flatten().collect();
-    refs.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
-    refs.truncate(CLOSED_TABS_LIMIT);
-    refs.into_iter().cloned().collect()
+    let mut top: Vec<&'a ClosedTab> = Vec::with_capacity(CLOSED_TABS_LIMIT);
+    let mut sorted = false;
+    for tab in windows.into_iter().flatten() {
+        if top.len() < CLOSED_TABS_LIMIT {
+            top.push(tab);
+            continue;
+        }
+        if !sorted {
+            top.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
+            sorted = true;
+        }
+        if let Some(last) = top.last() {
+            if tab.closed_at_ms <= last.closed_at_ms {
+                continue;
+            }
+        }
+        let index = top.partition_point(|existing| existing.closed_at_ms >= tab.closed_at_ms);
+        if index < CLOSED_TABS_LIMIT {
+            top.pop();
+            top.insert(index, tab);
+        }
+    }
+    if !sorted {
+        top.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
+    }
+    top.into_iter().cloned().collect()
 }
 
 /// Saves the current window snapshot and recently closed tabs as one
@@ -1442,6 +1464,66 @@ mod tests {
         }
         .is_sane());
         assert!(!WindowPlacement { y: 32768, ..max_ok }.is_sane());
+    }
+
+    #[test]
+    fn merge_closed_tabs_bounded_top_k_matches_full_stable_sort_across_many_windows() {
+        let mk = |w: usize, i: usize, ms: i64| ClosedTab {
+            url: format!("https://w{w}-t{i}.example/"),
+            title: format!("W{w} T{i}"),
+            pinned: false,
+            context: DEFAULT_CONTEXT.into(),
+            index: i,
+            closed_at_ms: ms,
+        };
+        for win_count in [0usize, 1, 2, 5, 12] {
+            let windows: Vec<Vec<ClosedTab>> = (0..win_count)
+                .map(|w| {
+                    (0..15)
+                        .map(|i| mk(w, i, ((w * 13 + i * 7) % 11) as i64 - 3))
+                        .collect()
+                })
+                .collect();
+            let got = merge_closed_tabs(windows.iter().map(|w| w.iter()));
+            let mut expected: Vec<ClosedTab> = windows.iter().flatten().cloned().collect();
+            expected.sort_by_key(|t| std::cmp::Reverse(t.closed_at_ms));
+            expected.truncate(CLOSED_TABS_LIMIT);
+            assert_eq!(got, expected, "win_count={win_count}");
+        }
+    }
+
+    #[test]
+    fn replace_closed_tabs_rolls_back_on_error_and_handles_shrink_and_grow() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let make = |n: usize| -> Vec<ClosedTab> {
+            (0..n)
+                .map(|i| ClosedTab {
+                    url: format!("https://c{i}.example/"),
+                    title: format!("C{i}"),
+                    pinned: false,
+                    context: DEFAULT_CONTEXT.into(),
+                    index: i,
+                    closed_at_ms: 100 + i as i64,
+                })
+                .collect()
+        };
+        let initial = make(5);
+        save_closed_tabs(&mut conn, &initial).unwrap();
+        let longer = make(10);
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_closed_insert BEFORE INSERT ON closed_tabs
+             WHEN NEW.closed_at = 108 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        assert!(save_closed_tabs(&mut conn, &longer).is_err());
+        assert_eq!(
+            load_closed_tabs(&conn).unwrap(),
+            initial.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        conn.execute_batch("DROP TRIGGER fail_closed_insert")
+            .unwrap();
+        save_closed_tabs(&mut conn, &make(2)).unwrap();
+        assert_eq!(load_closed_tabs(&conn).unwrap().len(), 2);
     }
 }
 

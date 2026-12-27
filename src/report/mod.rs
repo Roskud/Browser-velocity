@@ -593,9 +593,7 @@ fn split_auth_scheme(src: &str, allow_non_bearer: bool) -> Option<(&'static str,
 }
 
 fn take_digest_value(src: &str) -> (&str, &str) {
-    let end = src
-        .find(|c: char| matches!(c, ';' | ')' | ']' | '}'))
-        .unwrap_or(src.len());
+    let end = src.find([';', ')', ']', '}']).unwrap_or(src.len());
     (&src[..end], &src[end..])
 }
 

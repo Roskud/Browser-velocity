@@ -259,7 +259,7 @@ fn views_of_open_stores(windows: &HashMap<WindowId, BrowserWindow>) -> Vec<&Cont
             let Some(tab) = win.strip.get(*tab_id) else {
                 continue;
             };
-            if tab.context != DEFAULT_CONTEXT && seen.insert(tab.context.clone()) {
+            if tab.context != DEFAULT_CONTEXT && seen.insert(tab.context.as_str()) {
                 views.push(view);
             }
         }
@@ -467,6 +467,8 @@ mod tests {
         // Cookies are cleared on exit: no separate store survives a restart.
         assert_eq!(stores_to_sweep(stores(), &existing, true).len(), 3);
         assert!(stores_to_sweep(Vec::new(), &existing, true).is_empty());
+        assert_eq!(stores_to_sweep(stores(), &HashSet::new(), false).len(), 3);
+        assert_eq!(remove_folders(&[]), (0, 0));
     }
 
     #[test]

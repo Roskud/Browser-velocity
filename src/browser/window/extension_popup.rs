@@ -732,7 +732,7 @@ impl BrowserWindow {
         self.extension_popup_last_close = Some(why);
         open.view.set_visible(false);
         if !refocus {
-            self.extension_popup_closed = Some((open.extension.clone(), Instant::now()));
+            self.extension_popup_closed = Some((open.extension, Instant::now()));
         }
         let refocus = refocus && open.sizing.shown.is_some();
         // A download its page started (an extension's "Export", say) keeps
@@ -743,7 +743,7 @@ impl BrowserWindow {
             self.detached_extension_popups
                 .insert(open.view.id, open.view);
         } else {
-            drop(open);
+            drop(open.view);
         }
         if refocus {
             if let Some(view) = self.active_view() {
@@ -947,52 +947,52 @@ impl BrowserWindow {
             }
             // "See All Options" in the window's own menu: the options page, as
             // a tab. Not for a script that asks on its own.
-            ViewEvent::NewWindow {
-                url, user_gesture, ..
-            } if crate::extensions::id::options_request_of(&url).is_some() => {
-                if let (true, Some(extension)) = (
-                    user_gesture,
-                    crate::extensions::id::options_request_of(&url),
-                ) {
-                    let context = open.context.clone();
-                    self.close_extension_popup("it opened an options page", false);
-                    crate::extensions::commands::open_options_tab(self, core, extension, &context);
-                } else {
-                    tracing::info!(
-                        user_gesture,
-                        "an options page was asked for in a popup without a user gesture; not opened"
-                    );
-                }
-            }
             // A link to a site: a tab, next to the one it was opened over.
             ViewEvent::NewWindow {
                 url, user_gesture, ..
-            } => match site_request(&url, user_gesture) {
-                SiteRequest::Nothing => {}
-                SiteRequest::Refused => {
-                    open.refused = open.refused.saturating_add(1);
-                    // Said once a window in the log: a script on a timer
-                    // would fill it. The address is not written down.
-                    if open.refused == 1 {
-                        tracing::info!(
-                            extension = %open.extension,
-                            "the script of an extension's window asked for a site on its own: not opened"
+            } => {
+                if let Some(extension) = crate::extensions::id::options_request_of(&url) {
+                    if user_gesture {
+                        let context = open.context.clone();
+                        self.close_extension_popup("it opened an options page", false);
+                        crate::extensions::commands::open_options_tab(
+                            self, core, extension, &context,
                         );
                     } else {
-                        tracing::debug!(extension = %open.extension, refused = open.refused, "a site was not opened");
+                        tracing::info!(
+                            user_gesture,
+                            "an options page was asked for in a popup without a user gesture; not opened"
+                        );
+                    }
+                    return;
+                }
+                match site_request(&url, user_gesture) {
+                    SiteRequest::Nothing => {}
+                    SiteRequest::Refused => {
+                        open.refused = open.refused.saturating_add(1);
+                        // Said once a window in the log: a script on a timer
+                        // would fill it. The address is not written down.
+                        if open.refused == 1 {
+                            tracing::info!(
+                                extension = %open.extension,
+                                "the script of an extension's window asked for a site on its own: not opened"
+                            );
+                        } else {
+                            tracing::debug!(extension = %open.extension, refused = open.refused, "a site was not opened");
+                        }
+                    }
+                    SiteRequest::Tab => {
+                        let (tab, context) = (open.tab, open.context.clone());
+                        let tab = tab.filter(|tab| self.strip.get(*tab).is_some());
+                        if tab.is_some_and(|tab| !self.popup_allowance(tab)) {
+                            return;
+                        }
+                        self.close_extension_popup("it opened a tab", false);
+                        let at = tab.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
+                        self.open_tab(core, &url, at, true, tab, &context);
                     }
                 }
-                SiteRequest::Tab => {
-                    let (tab, context) = (open.tab, open.context.clone());
-                    let tab = tab.filter(|tab| self.strip.get(*tab).is_some());
-                    if tab.is_some_and(|tab| !self.popup_allowance(tab)) {
-                        return;
-                    }
-                    self.close_extension_popup("it opened a tab", false);
-                    let at = tab.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);
-                    self.open_tab(core, &url, at, true, tab, &context);
-                }
-            },
+            }
             // A file its own page saved (its "Export", say): a real
             // download, tracked and shown exactly like a tab's.
             ViewEvent::Download(download_event) => {

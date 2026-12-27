@@ -716,4 +716,31 @@ mod tests {
         let huge_origin = format!("https://{}.example", "a".repeat(600));
         assert!(!limiter.allow_at(&huge_origin, true, start + Duration::from_secs(6)));
     }
+
+    #[test]
+    fn external_policy_blocks_script_hosts_and_zero_budget_limiter() {
+        use std::time::{Duration, Instant};
+
+        for scheme in [
+            "powershell:Get-Date",
+            "cmd:/c calc",
+            "wscript:evil.vbs",
+            "cscript:evil.js",
+            "ldap://evil.example/dc=a",
+            "ms-help://topic",
+            "windowsdefender://scan",
+        ] {
+            assert_eq!(
+                decide_external(scheme, true),
+                ExternalDecision::Block,
+                "{scheme}"
+            );
+        }
+        let mut zero = ExternalPromptLimiter::new(0, Duration::from_secs(10));
+        let now = Instant::now();
+        assert!(!zero.allow_at("https://a.example", true, now));
+        let mut empty_origin = ExternalPromptLimiter::new(2, Duration::from_secs(10));
+        assert!(empty_origin.allow_at("", false, now));
+        assert!(!empty_origin.allow_at("", false, now));
+    }
 }

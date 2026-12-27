@@ -4,7 +4,11 @@
 //! of a tab, the kinds of data, cookies and downloads as the browser sees
 //! them, the network contexts - is `webview::common`'s.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 pub use super::common::{
     parse_audio_message, physical_radius_px, Appearance, ContentSettings, ContentShared,
@@ -726,7 +730,9 @@ fn parse_indexeddb_origin(name: &str) -> Option<String> {
     if host.is_empty() || host.contains('_') {
         return None;
     }
-    let port_num: u16 = port.parse().ok()?;
+    let port_num: u16 = (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| port.parse().ok())
+        .flatten()?;
     let origin = if port_num == 0 {
         format!("{scheme}://{host}")
     } else {
@@ -778,48 +784,134 @@ fn cookie_origins(answer: &str) -> Vec<String> {
     hosts.dedup();
     hosts
         .into_iter()
-        .flat_map(|host| [format!("https://{host}"), format!("http://{host}")])
+        .flat_map(|host| {
+            let formatted = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]")
+            } else {
+                host
+            };
+            [
+                format!("https://{formatted}"),
+                format!("http://{formatted}"),
+            ]
+        })
         .collect()
 }
 
-/// What is done when data has been cleared (or could not be).
-type Cleared = Box<dyn FnOnce(std::result::Result<(), String>)>;
+/// Callback invoked when one batched DevTools call finishes.
+type CallFinish = Box<dyn FnOnce(std::result::Result<(), String>)>;
 
-/// Makes the calls together; `done` once all have answered, with the
-/// first error if any failed.
-fn run_calls(view: &cef_view::ContentView, calls: Vec<(&'static str, String)>, done: Cleared) {
-    if calls.is_empty() {
+/// What is done when data has been cleared (or could not be).
+type Cleared = CallFinish;
+
+const MAX_PENDING_MENUS: usize = 16;
+
+fn insert_menu_target(
+    menus: &mut HashMap<u64, cef_view::MenuTarget>,
+    request: u64,
+    target: cef_view::MenuTarget,
+) {
+    while menus.len() >= MAX_PENDING_MENUS {
+        let Some(&oldest) = menus.keys().min() else {
+            break;
+        };
+        menus.remove(&oldest);
+    }
+    menus.insert(request, target);
+}
+
+/// Maximum concurrent DevTools calls issued by `run_calls` so clearing data
+/// for hundreds of cookie origins never overflows `cef_view`'s pending cap.
+const MAX_CONCURRENT_CLEAR_CALLS: usize = 32;
+
+/// Dispatches `items` through `start` with at most `max_in_flight` running at
+/// once, invoking `done` once all complete with the first error if any failed.
+fn dispatch_bounded<T: 'static>(
+    items: Vec<T>,
+    max_in_flight: usize,
+    start: impl Fn(T, CallFinish) + 'static,
+    done: Cleared,
+) {
+    if items.is_empty() {
         done(Ok(()));
         return;
     }
-    struct Pending {
-        left: usize,
+    let limit = max_in_flight.max(1);
+    type StartCall<T> = Rc<dyn Fn(T, CallFinish)>;
+    struct Batch<T> {
+        queue: VecDeque<T>,
+        in_flight: usize,
         error: Option<String>,
         done: Option<Cleared>,
+        start: StartCall<T>,
     }
-    let pending = Rc::new(RefCell::new(Pending {
-        left: calls.len(),
+    fn pump<T: 'static>(batch_rc: &Rc<RefCell<Batch<T>>>, limit: usize) {
+        loop {
+            let next = {
+                let mut batch = batch_rc.borrow_mut();
+                if batch.in_flight >= limit {
+                    return;
+                }
+                match batch.queue.pop_front() {
+                    Some(item) => {
+                        batch.in_flight += 1;
+                        Some((batch.start.clone(), item))
+                    }
+                    None => return,
+                }
+            };
+            let Some((start, item)) = next else {
+                return;
+            };
+            let batch_for_cb = batch_rc.clone();
+            start(
+                item,
+                Box::new(move |result| {
+                    let finished = {
+                        let mut batch = batch_for_cb.borrow_mut();
+                        batch.in_flight -= 1;
+                        if let Err(err) = result {
+                            batch.error.get_or_insert(err);
+                        }
+                        if batch.in_flight == 0 && batch.queue.is_empty() {
+                            batch.done.take().map(|done| (done, batch.error.take()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((done, error)) = finished {
+                        done(error.map_or(Ok(()), Err));
+                    } else {
+                        pump(&batch_for_cb, limit);
+                    }
+                }),
+            );
+        }
+    }
+    let batch = Rc::new(RefCell::new(Batch {
+        queue: items.into(),
+        in_flight: 0,
         error: None,
         done: Some(done),
+        start: Rc::new(start),
     }));
-    for (method, params) in calls {
-        let pending = pending.clone();
-        view.devtools_call(method, &params, move |result| {
-            let finished = {
-                let mut pending = pending.borrow_mut();
-                pending.left -= 1;
-                if let Err(err) = result {
-                    pending.error.get_or_insert(format!("{method}: {err}"));
-                }
-                (pending.left == 0)
-                    .then(|| pending.done.take().map(|done| (done, pending.error.take())))
-                    .flatten()
-            };
-            if let Some((done, error)) = finished {
-                done(error.map_or(Ok(()), Err));
-            }
-        });
-    }
+    pump(&batch, limit);
+}
+
+/// Makes the calls in bounded batches; `done` once all have answered, with
+/// the first error if any failed.
+fn run_calls(view: &cef_view::ContentView, calls: Vec<(&'static str, String)>, done: Cleared) {
+    let view = view.clone();
+    dispatch_bounded(
+        calls,
+        MAX_CONCURRENT_CLEAR_CALLS,
+        move |(method, params), finish| {
+            view.devtools_call(method, &params, move |result| {
+                finish(result.map(|_| ()).map_err(|err| format!("{method}: {err}")));
+            });
+        },
+        done,
+    );
 }
 
 /// Outer rectangle of a view's window and the parent's client size.
@@ -1740,7 +1832,7 @@ fn tab_event(
             IpcOutcome::Rejected => {
                 shared
                     .rejected_messages
-                    .set(shared.rejected_messages.get() + 1);
+                    .set(shared.rejected_messages.get().saturating_add(1));
             }
         },
         // The address is the browser's once a document is there (CEF tells
@@ -1899,7 +1991,7 @@ fn tab_event(
             if state.downloads.borrow_mut().insert(download.id) {
                 shared
                     .active_downloads
-                    .set(shared.active_downloads.get() + 1);
+                    .set(shared.active_downloads.get().saturating_add(1));
                 sink.send(ViewEvent::Download(DownloadEvent::Started {
                     key,
                     url: download.url.clone(),
@@ -1924,7 +2016,7 @@ fn tab_event(
             user_initiated: false,
         }),
         Cef::ContextMenu(target) => {
-            let request = state.next_menu.get() + 1;
+            let request = state.next_menu.get().wrapping_add(1).max(1);
             state.next_menu.set(request);
             let scale = scale_of(parent_hwnd);
             let items = menu_items(&target, state);
@@ -1937,7 +2029,7 @@ fn tab_event(
                 editable: target.editable,
             };
             let (x, y) = (f64::from(target.x) / scale, f64::from(target.y) / scale);
-            state.menus.borrow_mut().insert(request, target);
+            insert_menu_target(&mut state.menus.borrow_mut(), request, target);
             sink.send(ViewEvent::ContextMenu {
                 request,
                 x,
@@ -1955,6 +2047,8 @@ fn tab_event(
         Cef::CertificateError { url, .. } => sink.send(ViewEvent::CertificateError { url }),
         Cef::RendererGone { status, code, text } => {
             tracing::warn!(status, code, %text, "a tab's renderer ended");
+            state.menus.borrow_mut().clear();
+            state.icon_requests.borrow_mut().reset();
             if state.clear_audible() {
                 sink.send(ViewEvent::Audio { audible: false });
             }
@@ -2649,11 +2743,20 @@ impl ContentView {
 
     /// Gives the view to another window of the browser.
     pub fn reparent(&self, parent: &Parent<'_>) -> bool {
-        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetParent};
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GetParent, SetParent},
+        };
         let Some(hwnd) = self.view.hwnd() else {
             return false;
         };
         let new_parent = hwnd_of(parent.window);
+        // SAFETY: both are live windows of this process.
+        if self.state.parent_hwnd.get() == new_parent
+            && unsafe { GetParent(HWND(hwnd as *mut _)) }.is_ok_and(|p| p.0 as isize == new_parent)
+        {
+            return true;
+        }
         // SAFETY: both are live windows of this process.
         let moved =
             unsafe { SetParent(HWND(hwnd as *mut _), Some(HWND(new_parent as *mut _))).is_ok() };
@@ -2682,15 +2785,7 @@ impl ContentView {
             "Page.captureScreenshot",
             r#"{"format":"png"}"#,
             move |answer| {
-                done(answer.and_then(|text| {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|err| err.to_string())?;
-                    let data = value["data"].as_str().ok_or("no picture")?;
-                    use base64::Engine;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(data)
-                        .map_err(|err| err.to_string())
-                }))
+                done(answer.and_then(|text| decode_devtools_base64_data(&text, "no picture")))
             },
         );
     }
@@ -2702,15 +2797,7 @@ impl ContentView {
             "Page.printToPDF",
             r#"{"printBackground":true,"preferCSSPageSize":true}"#,
             move |answer| {
-                done(answer.and_then(|text| {
-                    let value: serde_json::Value =
-                        serde_json::from_str(&text).map_err(|err| err.to_string())?;
-                    let data = value["data"].as_str().ok_or("no document")?;
-                    use base64::Engine;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(data)
-                        .map_err(|err| err.to_string())
-                }))
+                done(answer.and_then(|text| decode_devtools_base64_data(&text, "no document")))
             },
         );
     }
@@ -2742,6 +2829,20 @@ impl Drop for UiView {
     }
 }
 
+fn decode_devtools_base64_data(
+    answer: &str,
+    missing_msg: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let value: serde_json::Value = serde_json::from_str(answer).map_err(|err| err.to_string())?;
+    let data = value["data"]
+        .as_str()
+        .ok_or_else(|| missing_msg.to_string())?;
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|err| err.to_string())
+}
+
 /// Cookies as DevTools gives them, as the browser keeps them.
 fn stored_cookies(answer: &str) -> Vec<StoredCookie> {
     let value: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
@@ -2765,6 +2866,7 @@ fn stored_cookies(answer: &str) -> Vec<StoredCookie> {
                 expires_unix_s: (!session)
                     .then(|| cookie["expires"].as_f64())
                     .flatten()
+                    .filter(|expires| expires.is_finite() && *expires >= 0.0)
                     .map(|expires| expires as i64),
                 is_session: session,
                 secure: cookie["secure"].as_bool().unwrap_or(false),
@@ -2784,7 +2886,7 @@ thread_local! {
 /// Keeps a page until its dialog is answered; the key to find it by.
 fn keep_asking(page: cef_view::ContentView) -> u64 {
     let key = NEXT_ASK.get();
-    NEXT_ASK.set(key + 1);
+    NEXT_ASK.set(key.wrapping_add(1).max(1));
     ASKING.with_borrow_mut(|asking| asking.insert(key, page));
     key
 }
@@ -3314,5 +3416,196 @@ mod policy_tests {
             .borrow()
             .iter()
             .any(|event| matches!(event, super::ViewEvent::Audio { audible: false })));
+    }
+
+    #[test]
+    fn dispatch_bounded_limits_in_flight_and_reports_first_error() {
+        let in_flight = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let max_seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let waiting = std::rc::Rc::new(std::cell::RefCell::new(
+            Vec::<(usize, super::CallFinish)>::new(),
+        ));
+        let done_result = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+        let in_flight_s = in_flight.clone();
+        let max_seen_s = max_seen.clone();
+        let waiting_s = waiting.clone();
+        let done_r = done_result.clone();
+        super::dispatch_bounded(
+            (0..10).collect(),
+            3,
+            move |item, cb| {
+                let now = in_flight_s.get() + 1;
+                in_flight_s.set(now);
+                max_seen_s.set(max_seen_s.get().max(now));
+                waiting_s.borrow_mut().push((item, cb));
+            },
+            Box::new(move |res| *done_r.borrow_mut() = Some(res)),
+        );
+
+        assert_eq!(max_seen.get(), 3);
+        let mut completed = 0;
+        while let Some((item, cb)) = {
+            let mut list = waiting.borrow_mut();
+            (!list.is_empty()).then(|| list.remove(0))
+        } {
+            in_flight.set(in_flight.get() - 1);
+            completed += 1;
+            let res = match item {
+                2 => Err("first failure".into()),
+                7 => Err("second failure".into()),
+                _ => Ok(()),
+            };
+            cb(res);
+        }
+        assert_eq!(completed, 10);
+        assert_eq!(max_seen.get(), 3);
+        assert_eq!(
+            *done_result.borrow(),
+            Some(Err("first failure".to_string()))
+        );
+
+        let empty_done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let empty_flag = empty_done.clone();
+        super::dispatch_bounded(
+            Vec::<usize>::new(),
+            3,
+            |_, cb| cb(Ok(())),
+            Box::new(move |res| empty_flag.set(res.is_ok())),
+        );
+        assert!(empty_done.get());
+    }
+
+    #[test]
+    fn cookie_origins_wraps_bare_ipv6_and_dedups() {
+        let answer = r#"{"cookies":[
+            {"domain":".Example.COM"},
+            {"domain":"example.com"},
+            {"domain":"::1"},
+            {"domain":""}
+        ]}"#;
+        let origins = super::cookie_origins(answer);
+        assert_eq!(
+            origins,
+            vec![
+                "https://[::1]",
+                "http://[::1]",
+                "https://example.com",
+                "http://example.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_indexeddb_origin_rejects_signed_port_and_bad_scheme() {
+        assert_eq!(
+            super::parse_indexeddb_origin("https_example.com_0.indexeddb.leveldb").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            super::parse_indexeddb_origin("http_localhost_3000.indexeddb.leveldb").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            super::parse_indexeddb_origin("https_example.com_+443.indexeddb.leveldb"),
+            None
+        );
+        assert_eq!(
+            super::parse_indexeddb_origin("ftp_example.com_0.indexeddb.leveldb"),
+            None
+        );
+    }
+
+    #[test]
+    fn stored_cookies_filters_non_finite_expiry_and_maps_same_site() {
+        let answer = r#"{"cookies":[
+            {"name":"a","value":"1","domain":"example.com","session":false,"expires":1700000000.5,"sameSite":"Lax","secure":true,"httpOnly":true},
+            {"name":"b","value":"2","domain":"example.com","session":false,"expires":-1,"sameSite":"Strict"},
+            {"name":"c","value":"3","domain":"example.com","session":true,"expires":1700000000,"sameSite":"None"}
+        ]}"#;
+        let cookies = super::stored_cookies(answer);
+        assert_eq!(cookies.len(), 3);
+        assert_eq!(cookies[0].expires_unix_s, Some(1_700_000_000));
+        assert_eq!(cookies[0].same_site, crate::migration::SameSite::Lax);
+        assert_eq!(cookies[1].expires_unix_s, None);
+        assert_eq!(cookies[1].same_site, crate::migration::SameSite::Strict);
+        assert_eq!(cookies[2].expires_unix_s, None);
+        assert!(cookies[2].is_session);
+        assert_eq!(cookies[2].same_site, crate::migration::SameSite::None);
+    }
+
+    #[test]
+    fn decode_devtools_base64_data_validates_json_and_base64() {
+        assert_eq!(
+            super::decode_devtools_base64_data(r#"{"data":"aGVsbG8="}"#, "missing"),
+            Ok(b"hello".to_vec())
+        );
+        assert_eq!(
+            super::decode_devtools_base64_data(r#"{}"#, "no picture"),
+            Err("no picture".into())
+        );
+        assert!(super::decode_devtools_base64_data("not json", "missing").is_err());
+        assert!(super::decode_devtools_base64_data(r#"{"data":"***"}"#, "missing").is_err());
+    }
+
+    #[test]
+    fn insert_menu_target_caps_pending_menus() {
+        let mut menus = std::collections::HashMap::new();
+        for id in 1..=(super::MAX_PENDING_MENUS as u64 + 5) {
+            super::insert_menu_target(
+                &mut menus,
+                id,
+                super::cef_view::MenuTarget {
+                    x: id as i32,
+                    y: 0,
+                    page_url: String::new(),
+                    link_url: String::new(),
+                    source_url: String::new(),
+                    selection: String::new(),
+                    editable: false,
+                },
+            );
+        }
+        assert_eq!(menus.len(), super::MAX_PENDING_MENUS);
+        assert!(!menus.contains_key(&1));
+        assert!(!menus.contains_key(&5));
+        assert!(menus.contains_key(&6));
+        assert!(menus.contains_key(&(super::MAX_PENDING_MENUS as u64 + 5)));
+    }
+
+    #[test]
+    fn classify_ipc_message_enforces_size_and_origin_rules() {
+        let internal = "velocity-internal://localhost/pages/settings.html";
+        let attribution = Attribution::new(UrlFlavor::CustomScheme, None);
+        attribution.expect(internal);
+        assert!(matches!(
+            classify_ipc_message(UrlFlavor::CustomScheme, &attribution, internal, true, "{}"),
+            IpcOutcome::Trusted
+        ));
+        let oversized = "x".repeat(super::MAX_MESSAGE_BYTES + 1);
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                internal,
+                true,
+                &oversized,
+            ),
+            IpcOutcome::Rejected
+        ));
+        assert!(matches!(
+            classify_ipc_message(UrlFlavor::CustomScheme, &attribution, internal, false, "{}"),
+            IpcOutcome::Rejected
+        ));
+        assert!(matches!(
+            classify_ipc_message(
+                UrlFlavor::CustomScheme,
+                &attribution,
+                "https://example.com/",
+                true,
+                "{}",
+            ),
+            IpcOutcome::Rejected
+        ));
     }
 }

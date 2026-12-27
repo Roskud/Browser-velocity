@@ -2193,4 +2193,55 @@ mod tests {
         // i % 3 == 0 and i % 4 != 0 (300 rows) minus i % 30 == 0 and i % 4 != 0 (20 rows) = 280 rows.
         assert_eq!(ascii.len(), 280);
     }
+
+    #[test]
+    fn adversarial_states_bytes_ads_and_corrupt_text_columns_fail_closed() {
+        assert_eq!(DownloadState::parse("completed"), DownloadState::Completed);
+        for corrupt in ["", "COMPLETED", "unknown", "finished", "in_progress "] {
+            assert_eq!(
+                DownloadState::parse(corrupt),
+                DownloadState::Interrupted,
+                "{corrupt:?}"
+            );
+        }
+        // NTFS ADS syntax fails closed as executable in classify_danger and strips ':' in sanitize_filename.
+        assert_eq!(classify_danger("setup.exe::$DATA"), Danger::Executable);
+        assert_eq!(sanitize_filename("setup.exe::$DATA"), "setup.exe__$DATA");
+
+        let conn = conn();
+        let id = insert(
+            &conn,
+            "https://example.org/file.pdf",
+            "/d/file.pdf",
+            "",
+            100,
+            false,
+        )
+        .unwrap();
+        update_progress(&conn, id, i64::MIN, i64::MIN, DownloadState::Paused, None).unwrap();
+        let row = get(&conn, id).unwrap().unwrap();
+        assert_eq!((row.received_bytes, row.total_bytes), (0, 100));
+        finish_with_bytes(
+            &conn,
+            id,
+            DownloadState::Completed,
+            Some("/d/renamed.exe"),
+            None,
+            i64::MIN,
+            i64::MIN,
+        )
+        .unwrap();
+        let finished = get(&conn, id).unwrap().unwrap();
+        assert_eq!(finished.danger, Danger::Executable);
+        assert_eq!(open_decision(&finished), OpenDecision::Confirm);
+        assert!(recent(&conn, false, &[i64::MIN, -1, 0, id, id, i64::MAX])
+            .unwrap()
+            .iter()
+            .all(|d| d.id == id));
+
+        // Corrupt non-TEXT value in url column returns an error rather than panicking during filtered search.
+        conn.execute("UPDATE downloads SET url = X'FF00' WHERE id = ?1", [id])
+            .unwrap();
+        assert!(list_before(&conn, "file", 10, 0, false, None).is_err());
+    }
 }

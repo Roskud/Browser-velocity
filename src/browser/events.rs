@@ -727,30 +727,28 @@ impl BrowserWindow {
             // "See All Options" of an extension's menu: its options page, as a
             // tab of this window, in the engine the tab belongs to.
             ViewEvent::NewWindow {
-                url, user_gesture, ..
-            } if crate::extensions::id::options_request_of(&url).is_some() => {
-                if let (true, Some(extension)) = (
-                    user_gesture,
-                    crate::extensions::id::options_request_of(&url),
-                ) {
-                    let context = self
-                        .strip
-                        .get(id)
-                        .map(|tab| tab.context.clone())
-                        .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string());
-                    crate::extensions::commands::open_options_tab(self, core, extension, &context);
-                } else {
-                    tracing::info!(
-                        user_gesture,
-                        "an options page was asked for in a tab without a user gesture; not opened"
-                    );
-                }
-            }
-            ViewEvent::NewWindow {
                 url,
                 user_gesture,
                 mode,
             } => {
+                if let Some(extension) = crate::extensions::id::options_request_of(&url) {
+                    if user_gesture {
+                        let context = self
+                            .strip
+                            .get(id)
+                            .map(|tab| tab.context.clone())
+                            .unwrap_or_else(|| crate::tabs::DEFAULT_CONTEXT.to_string());
+                        crate::extensions::commands::open_options_tab(
+                            self, core, extension, &context,
+                        );
+                    } else {
+                        tracing::info!(
+                            user_gesture,
+                            "an options page was asked for in a tab without a user gesture; not opened"
+                        );
+                    }
+                    return;
+                }
                 // Popups open as tabs next to their opener, in its context.
                 // Middle-click / Ctrl+click opens in the background; Shift+click
                 // opens a new window (when not bound to a tab proxy context).
@@ -1001,12 +999,7 @@ impl BrowserWindow {
                 user_initiated,
             } => self.on_permission_request(core, id, request, origin, kind, user_initiated),
             ViewEvent::ExternalStarting { url } => {
-                let scheme = url
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
+                let scheme = external_scheme_of(&url);
                 let meta = self.nav.entry(id).or_default();
                 meta.external_uri_at = Some(Instant::now());
                 meta.external_nav = Some((scheme, false));
@@ -1043,15 +1036,15 @@ impl BrowserWindow {
                 let mut config = core.menu_config();
                 // Another window starts on the default route: not offered
                 // from a tab bound to a proxy, whose links stay on it.
-                let unbound = self
-                    .strip
-                    .get(id)
-                    .is_some_and(|tab| tab.proxy_id().is_none());
+                let (unbound, web_page) = self.strip.get(id).map_or((false, false), |tab| {
+                    (
+                        tab.proxy_id().is_none(),
+                        tab.url.starts_with("http://") || tab.url.starts_with("https://"),
+                    )
+                });
                 config.private_window = unbound;
                 config.new_window = unbound;
-                config.web_page = self.strip.get(id).is_some_and(|tab| {
-                    tab.url.starts_with("http://") || tab.url.starts_with("https://")
-                });
+                config.web_page = web_page;
                 let menu = super::context_menu::build(&target, &config, &items);
                 tracing::debug!(
                     request,
@@ -1371,8 +1364,8 @@ impl BrowserWindow {
         let old_host = navigation::host_of(&tab.url);
         let new_host = navigation::host_of(&display);
         let host_changed = old_host != new_host;
-        tab.url = display.clone();
-        tab.security = navigation::display_url(&display).security;
+        tab.url = display;
+        tab.security = navigation::display_url(&tab.url).security;
         if host_changed {
             // A site opens at the zoom chosen for it (100% if none was).
             let zoom = core.site_zoom.get(&new_host).copied().unwrap_or(1.0);
@@ -1385,9 +1378,6 @@ impl BrowserWindow {
             // And at the volume chosen for it (put in when its page has
             // loaded, see LoadFinished).
             tab.volume = super::volume::volume_for_site(core.site_volume.get(&new_host).copied());
-            let Some(tab) = self.strip.get_mut(id) else {
-                return;
-            };
             tab.favicon = core.favicon_for_host(&new_host).cloned();
             self.chrome_event(
                 "favicon",
@@ -1445,8 +1435,6 @@ impl BrowserWindow {
         let Some(tab) = self.strip.get(id) else {
             return;
         };
-        let url = tab.url.clone();
-        let title = tab.title.clone();
         let is_error = tab.error.is_some();
         let meta = self.nav.entry(id).or_default();
         let typed = std::mem::take(&mut meta.typed);
@@ -1459,30 +1447,45 @@ impl BrowserWindow {
             // No navigation was in flight (e.g. a same-document change).
             return;
         };
-        if !history::should_record(&url) || is_error {
+        if self.private || is_error || !history::should_record(&tab.url) {
             return;
         }
-        if !self.private {
-            core.metrics.record_navigation(
-                &navigation::host_of(&url),
-                started.elapsed().as_secs_f64() * 1000.0,
-                success,
-            );
-            if success {
-                let transition = if typed {
-                    Transition::Typed
-                } else {
-                    Transition::Link
-                };
-                tracing::debug!(tab = id, len = url.len(), "a visit goes into the history");
-                core.db.execute("record history visit", move |conn| {
-                    history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
-                });
-            }
+        core.metrics.record_navigation(
+            &navigation::host_of(&tab.url),
+            started.elapsed().as_secs_f64() * 1000.0,
+            success,
+        );
+        if success {
+            let url = tab.url.clone();
+            let title = tab.title.clone();
+            let transition = if typed {
+                Transition::Typed
+            } else {
+                Transition::Link
+            };
+            tracing::debug!(tab = id, len = url.len(), "a visit goes into the history");
+            core.db.execute("record history visit", move |conn| {
+                history::record_visit(conn, &url, &title, now_ms(), transition).map(|_| ())
+            });
         }
     }
 
     // ------------------------------------------------------------- downloads --
+
+    fn mark_nav_became_download(&mut self, core: &mut Core, view: ViewId) -> Option<(TabId, bool)> {
+        let tab = self.view_tabs.get(&view).copied()?;
+        let meta = self.nav.entry(tab).or_default();
+        let settled_or_started = if meta.aborted.is_some() {
+            self.settle_download_navigation(core, tab);
+            true
+        } else if meta.started.is_some() {
+            meta.became_download = true;
+            true
+        } else {
+            false
+        };
+        Some((tab, settled_or_started))
+    }
 
     pub(crate) fn on_download_event(
         &mut self,
@@ -1501,23 +1504,19 @@ impl BrowserWindow {
                 // A navigation of this view became this download. Depending
                 // on the engine's timing it has either just been reported as
                 // aborted, or is still in flight.
-                if let Some(tab) = self.view_tabs.get(&view).copied() {
+                let view_tab = self.mark_nav_became_download(core, view);
+                if let Some((tab, settled_or_started)) = view_tab {
                     self.wake_for_work(tab);
-                    let meta = self.nav.entry(tab).or_default();
-                    if meta.aborted.is_some() {
-                        self.settle_download_navigation(core, tab);
-                    } else if meta.started.is_some() {
-                        meta.became_download = true;
-                    } else if self
-                        .strip
-                        .get(tab)
-                        .is_some_and(|t| stale_error_page_for(t.error.is_some(), &t.url, &url))
+                    if !settled_or_started
+                        && self
+                            .strip
+                            .get(tab)
+                            .is_some_and(|t| stale_error_page_for(t.error.is_some(), &t.url, &url))
                     {
                         self.recover_stale_error_page(tab);
                     }
                 }
                 let name = file_name(&path);
-                let (insert_url, insert_path) = (url.clone(), path.clone());
                 // Numbered here and written down in the background: the
                 // progress that follows at once is routed by this number,
                 // and its writes queue up behind this one. (Waiting for the
@@ -1527,24 +1526,14 @@ impl BrowserWindow {
                 // (an extension's window has the default one).
                 let origin = downloads::Origin {
                     private: self.private,
-                    context: self
-                        .view_tabs
-                        .get(&view)
-                        .and_then(|tab| self.strip.get(*tab))
+                    context: view_tab
+                        .and_then(|(tab, _)| self.strip.get(tab))
                         .map_or_else(|| DEFAULT_CONTEXT.to_string(), |tab| tab.context.clone()),
                 };
                 core.last_download_id += 1;
                 let row = core.last_download_id;
                 core.db.execute("record a download", move |conn| {
-                    downloads::insert_with_id(
-                        conn,
-                        row,
-                        &insert_url,
-                        &insert_path,
-                        &mime,
-                        total_bytes,
-                        &origin,
-                    )
+                    downloads::insert_with_id(conn, row, &url, &path, &mime, total_bytes, &origin)
                 });
                 core.downloads_live.insert(
                     row,
@@ -1568,14 +1557,7 @@ impl BrowserWindow {
                 // The navigation that became this download ends here, as
                 // it does once a download starts: the dialog may stay open
                 // long after the engine reported it aborted.
-                if let Some(tab) = self.view_tabs.get(&view).copied() {
-                    let meta = self.nav.entry(tab).or_default();
-                    if meta.aborted.is_some() {
-                        self.settle_download_navigation(core, tab);
-                    } else if meta.started.is_some() {
-                        meta.became_download = true;
-                    }
-                }
+                let _ = self.mark_nav_became_download(core, view);
                 // One dialog at a time: a second download asks once the
                 // first is answered.
                 self.save_queue.push_back((view, request, suggested));
@@ -1584,14 +1566,7 @@ impl BrowserWindow {
             DownloadEvent::StorePackage { id, store } => {
                 // Like any download, the navigation that started it ends
                 // here and the tab keeps its page.
-                if let Some(tab) = self.view_tabs.get(&view).copied() {
-                    let meta = self.nav.entry(tab).or_default();
-                    if meta.aborted.is_some() {
-                        self.settle_download_navigation(core, tab);
-                    } else if meta.started.is_some() {
-                        meta.became_download = true;
-                    }
-                }
+                let _ = self.mark_nav_became_download(core, view);
                 let offer = id.map(|id| crate::extensions::webstore::Reference {
                     id,
                     store: Some(store),
@@ -1617,40 +1592,53 @@ impl BrowserWindow {
                     DownloadState::InProgress
                 };
                 let now = Instant::now();
-                let prev = core.downloads_live.get(&row).copied();
-                // CEF can temporarily omit a previously reported total.
-                // Keep it just as the persisted row does.
-                let total_bytes = if total_bytes > 0 {
-                    total_bytes
-                } else {
-                    prev.filter(|p| p.total > 0)
-                        .map_or(total_bytes, |p| p.total)
+                let (prev, total_bytes, persist) = match core.downloads_live.get_mut(&row) {
+                    Some(live) => {
+                        let prev = *live;
+                        let total_bytes = if total_bytes > 0 {
+                            total_bytes
+                        } else if prev.total > 0 {
+                            prev.total
+                        } else {
+                            total_bytes
+                        };
+                        let persist = should_persist_download_progress(
+                            Some(&prev),
+                            total_bytes,
+                            state,
+                            interrupted.is_some(),
+                            now,
+                        );
+                        live.received = received_bytes;
+                        live.total = total_bytes;
+                        live.private = self.private;
+                        if persist {
+                            live.last_persisted = Some(now);
+                            live.last_state = Some(state);
+                        }
+                        (Some(prev), total_bytes, persist)
+                    }
+                    None => {
+                        let persist = should_persist_download_progress(
+                            None,
+                            total_bytes,
+                            state,
+                            interrupted.is_some(),
+                            now,
+                        );
+                        core.downloads_live.insert(
+                            row,
+                            LiveDownload {
+                                received: received_bytes,
+                                total: total_bytes,
+                                private: self.private,
+                                last_persisted: persist.then_some(now),
+                                last_state: persist.then_some(state),
+                            },
+                        );
+                        (None, total_bytes, persist)
+                    }
                 };
-                let persist = should_persist_download_progress(
-                    prev.as_ref(),
-                    total_bytes,
-                    state,
-                    interrupted.is_some(),
-                    now,
-                );
-                let (last_persisted, last_state) = if persist {
-                    (Some(now), Some(state))
-                } else {
-                    (
-                        prev.and_then(|p| p.last_persisted),
-                        prev.and_then(|p| p.last_state),
-                    )
-                };
-                core.downloads_live.insert(
-                    row,
-                    LiveDownload {
-                        received: received_bytes,
-                        total: total_bytes,
-                        private: self.private,
-                        last_persisted,
-                        last_state,
-                    },
-                );
                 if persist {
                     core.db.execute("download progress", move |conn| {
                         downloads::update_progress(
@@ -2143,12 +2131,8 @@ impl BrowserWindow {
             }
             Command::Home => {
                 if let Some(id) = active {
-                    let home = if core.settings.homepage.is_empty() {
-                        crate::settings::DEFAULT_HOMEPAGE.to_string()
-                    } else {
-                        core.settings.homepage.clone()
-                    };
-                    self.navigate_input(core, id, &home, false);
+                    let home = home_url_or_default(&core.settings.homepage);
+                    self.navigate_input(core, id, home, false);
                 }
                 self.focus_content();
             }
@@ -3427,6 +3411,22 @@ impl BrowserWindow {
     }
 }
 
+fn external_scheme_of(url: &str) -> String {
+    url.split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn home_url_or_default(homepage: &str) -> &str {
+    if homepage.is_empty() {
+        crate::settings::DEFAULT_HOMEPAGE
+    } else {
+        homepage
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3742,5 +3742,45 @@ mod tests {
         assert_eq!(file_name(r"C:\Users\me\a.zip"), "a.zip");
         assert_eq!(file_name("/tmp/b.pdf"), "b.pdf");
         assert_eq!(file_name("plain.txt"), "plain.txt");
+    }
+
+    #[test]
+    fn external_scheme_and_home_url_helpers_normalize_without_extra_work() {
+        assert_eq!(external_scheme_of("  MailTo:user@example.org"), "mailto");
+        assert_eq!(external_scheme_of("tg://resolve?domain=test"), "tg");
+        assert_eq!(external_scheme_of("no_colon"), "no_colon");
+        assert_eq!(external_scheme_of(""), "");
+
+        assert_eq!(home_url_or_default(""), crate::settings::DEFAULT_HOMEPAGE);
+        assert_eq!(
+            home_url_or_default("https://example.org/"),
+            "https://example.org/"
+        );
+    }
+
+    #[test]
+    fn stale_error_page_and_permission_helpers_cover_edge_cases() {
+        assert!(stale_error_page_for(
+            true,
+            "https://a.example/file.zip",
+            "https://a.example/file.zip?dl=1"
+        ));
+        assert!(!stale_error_page_for(
+            true,
+            "https://a.example/page",
+            "https://b.example/file.zip"
+        ));
+        assert_eq!(effective_stored_permission(Some(true), false), Some(true));
+        assert_eq!(effective_stored_permission(Some(true), true), None);
+        assert_eq!(effective_stored_permission(Some(false), true), Some(false));
+        assert_eq!(
+            combined_capture_permission(Some(true), Some(false)),
+            Some(false)
+        );
+        assert_eq!(combined_capture_permission(Some(true), None), None);
+        assert_eq!(
+            combined_capture_permission(Some(true), Some(true)),
+            Some(true)
+        );
     }
 }

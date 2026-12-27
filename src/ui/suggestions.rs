@@ -38,7 +38,7 @@ pub fn reply_with_icons<'a>(
     let mut result = reply(caller, items, autocomplete);
     let mut keys: std::collections::HashMap<&'a str, std::borrow::Cow<'static, str>> =
         std::collections::HashMap::new();
-    let mut icons = serde_json::Map::new();
+    let mut icons = serde_json::Map::with_capacity(result["items"].as_array().map_or(0, Vec::len));
     for row in result["items"].as_array_mut().into_iter().flatten() {
         if let Some(data) = lookup(row).filter(|data| !data.is_empty()) {
             let key = keys.entry(data).or_insert_with(|| {
@@ -146,5 +146,37 @@ mod tests {
         assert!(result["items"][0].get("icon_key").is_none());
         assert_eq!(result["icons"].as_object().unwrap().len(), 1);
         assert_eq!(result["icons"]["i0"], "data:ok");
+    }
+
+    #[test]
+    fn overlay_assigns_all_static_icon_keys_for_nine_distinct_icons() {
+        let rows: Vec<Value> = (0..12).map(|id| json!({"id": id})).collect();
+        let data_urls: Vec<String> = (0..12).map(|id| format!("data:icon-{id}")).collect();
+        let result = reply_with_icons(Principal::Overlay, rows, None, |row| {
+            let id = row["id"].as_u64().unwrap() as usize;
+            Some(data_urls[id].as_str())
+        });
+        let items = result["items"].as_array().unwrap();
+        let icons = result["icons"].as_object().unwrap();
+        assert_eq!(items.len(), 9);
+        assert_eq!(icons.len(), 9);
+        for (idx, expected) in ICON_KEYS.iter().enumerate() {
+            assert_eq!(items[idx]["icon_key"], *expected);
+            assert_eq!(icons[*expected], data_urls[idx]);
+        }
+    }
+
+    #[test]
+    fn reply_handles_empty_rows_and_history_already_at_front() {
+        let empty = reply_with_icons(Principal::Overlay, Vec::new(), None, |_| Some("data:x"));
+        assert_eq!(empty["items"], json!([]));
+        assert_eq!(empty["icons"], json!({}));
+
+        let rows = vec![
+            json!({"type": "history", "title": "First"}),
+            json!({"type": "search", "title": "Query"}),
+        ];
+        let unchanged = reply(Principal::Overlay, rows.clone(), Some("first".into()));
+        assert_eq!(unchanged["items"], Value::Array(rows));
     }
 }

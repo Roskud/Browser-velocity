@@ -461,4 +461,16 @@ mod tests {
         s.0.zeroize();
         assert!(s.is_empty());
     }
+
+    #[test]
+    fn memory_vault_roundtrips_and_forgets_empty_secret_without_leaking() {
+        let vault = MemoryVault::new();
+        let empty = Secret::new("");
+        assert_eq!(format!("{empty:?}"), "Secret(***)");
+        assert_eq!(format!("{empty}"), "***");
+        let blob = vault.protect(&empty).unwrap();
+        assert_eq!(vault.unprotect(&blob).unwrap().expose(), "");
+        vault.forget(&blob);
+        assert_eq!(vault.unprotect(&blob), Err(VaultError::Unavailable));
+    }
 }

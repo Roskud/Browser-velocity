@@ -199,18 +199,29 @@
     [CEF-SANDBOX.md](CEF-SANDBOX.md) и [UPDATE-SIGNING.md](UPDATE-SIGNING.md).
     Шаг `Sign checksums when provisioned` прошёл как no-op; сборки остаются
     **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
-  - В работе (`[wave-v051-1..3]`, `main` @ `2ca719d`, подготовка **`v0.5.1`**;
-    выпуск ещё **не опубликован**): волны 1–2 проверены локально (`#223`, `#231`,
-    0 не-CEF ошибок и 0 новых предупреждений) — `Migration 22` (`7,6×`/`49×` на
-    синтетике), `downloads::recent` PK seek, `notes::add` `2,3×`, поэтапная
-    отрисовка `proxy.js`/`bookmarks.js`, потоковый поиск по `5 000` паролям,
-    zero-alloc `router`/`gateway`/`front`/`subformat`/`ext/package`,
+  - В работе (`[wave-v051-1..5]`, `main` @ `8da3eb9`, подготовка **`v0.5.1`**;
+    выпуск ещё **не опубликован**): волны 1–4 проверены локально (`#223`, `#231`,
+    `#241`, `#251`, 0 не-CEF ошибок и 0 новых предупреждений) — `Migration 22`
+    (`7,6×`/`49×` на синтетике), `downloads::recent` PK seek, `notes::add` `2,3×`,
+    поэтапная отрисовка `proxy.js`/`bookmarks.js`, потоковый поиск по `5 000`
+    паролям, zero-alloc `router`/`gateway`/`front`/`subformat`/`ext/package`,
     редактирование `Basic`/`Token`/`Digest` в отчётах, отказ при конфликтующих
     дубликатах в `SHA256SUMS.txt`, `symlink_metadata` в `delta::plan()` и
     `supervisor/windows.rs`, валидация `instance.rs`, `Shared::drain_evals()`,
-    фикс `ChromeHeight` `NaN`/`stale_error_page_for()`, тесты `firefox.rs` и
-    `perf-bench.py` partial-diagnostic teardown safety. Черновик `## 0.5.1`
-    добавлен в `CHANGELOG.md`. Сборки остаются **неподписанными**
+    фикс `ChromeHeight` `NaN`/`stale_error_page_for()`, тесты `firefox.rs`,
+    `perf-bench.py` partial-diagnostic teardown safety, потоковый SHA-256 и
+    отказ на ZIP-симлинки в `prepare-release.py`, `sign-release.py` и
+    `check-ipc-args.py` (`test-release-packaging.py` `29` тестов OK).
+    Волна 5 (`update/{delta,mod}.rs`, `browser/context_menu.rs`,
+    `app/shell/platform.rs`, `extensions/windows.rs`): EOCD `comment_len`,
+    symlink-safe `is_real_dir()`/staging/journal и валидация `pending().version`
+    в `delta.rs`, zero-alloc `safe_path()`/`digest_to_hex()`, ограничение
+    выделения `single_line_capped()` и согласование `copyLinkLocation`,
+    `symlink_metadata` + `HashMap` PID в `close_file_holders()`, пропуск
+    симлинков/нерегулярных файлов в `wants_windows()`/`is_equipped()`/
+    `wrapper_path()`, отказ на управляющие символы в `target_of()` и расширенные
+    fault-injection/граничные модульные тесты. Черновик `## 0.5.1` добавлен в
+    `CHANGELOG.md`. Сборки остаются **неподписанными**
     (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См.
     `docs/SWARM-STATUS.md`.
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —

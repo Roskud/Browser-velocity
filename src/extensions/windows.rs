@@ -105,6 +105,9 @@ pub fn wants_windows(dir: &Path) -> bool {
                 pending.push(path);
                 continue;
             }
+            if !kind.is_file() {
+                continue;
+            }
             if !path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -235,7 +238,8 @@ pub fn is_equipped(dir: &Path) -> bool {
     let Ok(manifest) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
         return false;
     };
-    dir.join(BRIDGE_PAGE).is_file() && is_wrapped(dir, &manifest)
+    fs::symlink_metadata(dir.join(BRIDGE_PAGE)).is_ok_and(|meta| meta.file_type().is_file())
+        && is_wrapped(dir, &manifest)
 }
 
 /// Does the extension's background start through the shim already?
@@ -284,7 +288,7 @@ fn wrapper_path(dir: &Path, original: &str) -> String {
             0 => format!("{folder}{WRAPPER_NAME}.js"),
             n => format!("{folder}{WRAPPER_NAME}-{n}.js"),
         })
-        .find(|name| !dir.join(name).exists())
+        .find(|name| dir.join(name).symlink_metadata().is_err())
         .unwrap_or_else(|| format!("{folder}{WRAPPER_NAME}-velocity.js"))
 }
 
@@ -340,6 +344,9 @@ pub enum Target {
 /// Where `url`, which the extension `extension` asked a window for, may go.
 /// A relative address is a page of the extension, as in Chrome.
 pub fn target_of(url: &str, extension: &str) -> Target {
+    if url.chars().any(char::is_control) {
+        return Target::Refused;
+    }
     let base = format!("chrome-extension://{extension}/");
     let Ok(base_url) = url::Url::parse(&base) else {
         return Target::Refused;
@@ -1409,5 +1416,218 @@ mod tests {
             target_of("https://example.com/ok?a=1", ID),
             Target::Site("https://example.com/ok?a=1".into())
         );
+    }
+
+    #[test]
+    fn wants_windows_ignores_velocity_dir_and_detects_browser_and_tabs_query() {
+        let own_only = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"x","version":"1","background":{"service_worker":"bg.js"}}"#,
+            ),
+            ("bg.js", "console.log('quiet');"),
+            ("velocity/windows.js", "chrome.windows.create({});"),
+        ]);
+        assert!(!wants_windows(own_only.path()));
+
+        let browser_api = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"x","version":"1","background":{"service_worker":"bg.js"}}"#,
+            ),
+            ("bg.js", "browser.windows.getLastFocused();"),
+        ]);
+        assert!(wants_windows(browser_api.path()));
+
+        let query_only = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"x","version":"1","background":{"service_worker":"bg.js"}}"#,
+            ),
+            ("bg.js", "chrome.tabs.query({ currentWindow: true });"),
+        ]);
+        assert!(wants_windows(query_only.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wants_windows_skips_symlinked_scripts() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("leak.js");
+        fs::write(&secret, "chrome.windows.create({});").unwrap();
+        let dir = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"x","version":"1","background":{"service_worker":"bg.js"}}"#,
+            ),
+            ("bg.js", "console.log('ok');"),
+        ]);
+        std::os::unix::fs::symlink(&secret, dir.path().join("linked.js")).unwrap();
+        assert!(!wants_windows(dir.path()));
+    }
+
+    #[test]
+    fn equip_handles_bad_manifest_missing_background_and_empty_mv2_scripts() {
+        let bad_json = extension(&[("manifest.json", "{not json")]);
+        assert_eq!(
+            equip(bad_json.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let no_bg = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":3,"name":"x","version":"1"}"#,
+            ),
+            ("popup.js", "chrome.windows.create({});"),
+        ]);
+        assert_eq!(equip(no_bg.path()).unwrap(), Equipped::NoBackground);
+
+        let empty_scripts = extension(&[
+            (
+                "manifest.json",
+                r#"{"manifest_version":2,"name":"x","version":"1","background":{"scripts":[]}}"#,
+            ),
+            ("popup.js", "chrome.windows.create({});"),
+        ]);
+        assert_eq!(equip(empty_scripts.path()).unwrap(), Equipped::NoBackground);
+    }
+
+    #[test]
+    fn target_of_refuses_control_chars_and_other_extensions() {
+        assert_eq!(target_of("https://example.com/\nok", ID), Target::Refused);
+        assert_eq!(target_of("https://example.com/\tok", ID), Target::Refused);
+        assert_eq!(target_of("https://example.com/\0ok", ID), Target::Refused);
+        assert_eq!(
+            target_of(
+                "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/p.html",
+                ID
+            ),
+            Target::Refused
+        );
+        assert_eq!(
+            target_of("popup.html", ID),
+            Target::OwnPage(format!("chrome-extension://{ID}/popup.html"))
+        );
+    }
+
+    #[test]
+    fn request_parse_covers_create_variants_errors_and_tab_updates() {
+        let non_obj = Request::parse("create", &[json!("ignored")], "").unwrap();
+        assert!(matches!(
+            non_obj,
+            Request::Create {
+                url: None,
+                kind: Kind::Normal,
+                focused: true,
+                ..
+            }
+        ));
+
+        let panel = Request::parse(
+            "create",
+            &[json!({
+                "url": ["popup.html", "second.html"],
+                "type": "detached_panel",
+                "focused": false,
+                "width": f64::NAN,
+                "height": 99_999.0
+            })],
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            panel,
+            Request::Create {
+                url: Some("popup.html".into()),
+                kind: Kind::Popup,
+                focused: false,
+                placement: Placement {
+                    left: None,
+                    top: None,
+                    width: None,
+                    height: Some(MAX_SIZE),
+                },
+                state: None,
+            }
+        );
+
+        assert!(Request::parse("create", &[json!({"type": "devtools"})], "").is_err());
+        assert!(Request::parse("get", &[json!("not-a-num")], "").is_err());
+        assert!(Request::parse("update", &[json!("bad"), json!({})], "").is_err());
+        assert!(Request::parse("remove", &[json!(null)], "").is_err());
+        assert!(Request::parse("tabs.get", &[json!(1)], "").is_err());
+        assert!(Request::parse("unknown", &[], "").is_err());
+
+        assert_eq!(
+            Request::parse(
+                "tabs.update",
+                &[json!(FIRST_TAB_ID), json!({"highlighted": true})],
+                ""
+            )
+            .unwrap(),
+            Request::UpdateTab {
+                id: FIRST_TAB_ID,
+                active: true,
+            }
+        );
+        assert_eq!(
+            Request::parse("tabs.update", &[json!(FIRST_TAB_ID), json!({})], "").unwrap(),
+            Request::UpdateTab {
+                id: FIRST_TAB_ID,
+                active: false,
+            }
+        );
+    }
+
+    #[test]
+    fn tab_matches_and_placement_cover_remaining_fields_and_tiny_screens() {
+        let tab = TabFacts {
+            id: FIRST_TAB_ID,
+            window_id: FIRST_WINDOW_ID,
+            url: "https://example.com/a#frag".into(),
+            title: "Popup".into(),
+            loading: true,
+            width: 400.0,
+            height: 600.0,
+        };
+        assert!(tab_matches(
+            &json!({
+                "url": ["https://other.test/*", "https://example.com/*"],
+                "status": "loading",
+                "index": 0,
+                "autoDiscardable": true,
+                "muted": false,
+                "discarded": false,
+                "audible": false,
+                "currentWindow": false,
+            }),
+            &tab,
+            Kind::Popup
+        ));
+        assert!(!tab_matches(
+            &json!({"status": "complete"}),
+            &tab,
+            Kind::Popup
+        ));
+        assert!(!tab_matches(&json!({"index": 1}), &tab, Kind::Popup));
+        assert!(!tab_matches(&json!({"muted": true}), &tab, Kind::Popup));
+        assert!(!tab_matches(
+            &json!({"unknownKey": true}),
+            &tab,
+            Kind::Popup
+        ));
+
+        let tiny = Bounds {
+            left: 10.0,
+            top: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let placed = place(Placement::default(), None, &[tiny]);
+        assert_eq!(placed.left, 10.0);
+        assert_eq!(placed.top, 20.0);
+        assert_eq!(placed.width, 300.0);
+        assert_eq!(placed.height, 200.0);
     }
 }

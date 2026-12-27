@@ -87,13 +87,16 @@ impl Upstream {
     /// credentials.
     pub fn proxy_authorization(&self) -> Option<Secret> {
         self.credentials.as_ref().map(|c| {
-            let mut raw = format!("{}:{}", c.username, c.password.expose());
-            let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-            zeroize::Zeroize::zeroize(&mut raw);
-            let secret = Secret::new(format!("Basic {encoded}"));
-            let mut encoded = encoded;
-            zeroize::Zeroize::zeroize(&mut encoded);
-            secret
+            let raw = zeroize::Zeroizing::new(format!("{}:{}", c.username, c.password.expose()));
+            let encoded = zeroize::Zeroizing::new(
+                base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()),
+            );
+            drop(raw);
+            let mut header = String::with_capacity(6 + encoded.len());
+            header.push_str("Basic ");
+            header.push_str(&encoded);
+            drop(encoded);
+            Secret::new(header)
         })
     }
 }
@@ -479,9 +482,10 @@ pub(super) async fn connect_tcp(
         Stage::Proxy => "the proxy",
         Stage::Target => "the site",
     };
+    let bare = unbracket_host(host);
     // RFC 6761 section 6.4 reserves this entire suffix as nonexistent.
     // Avoid waiting on a system resolver that retries these names.
-    if host
+    if bare
         .trim_end_matches('.')
         .rsplit('.')
         .next()
@@ -494,7 +498,6 @@ pub(super) async fn connect_tcp(
         ));
     }
     let work = async {
-        let bare = unbracket_host(host);
         let addrs: Vec<SocketAddr> = match bare.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
             Err(_) => match tokio::net::lookup_host((bare, port)).await {
@@ -622,7 +625,7 @@ pub async fn read_head<S: AsyncRead + Unpin>(
             let rest = buffer.split_off(scan_from + end);
             return Ok((buffer, rest));
         }
-        if buffer.len() > limit {
+        if buffer.len() >= limit {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
         }
     }
@@ -630,15 +633,19 @@ pub async fn read_head<S: AsyncRead + Unpin>(
 
 /// Status code of an HTTP/1.x status line.
 pub fn parse_status_line(head: &[u8]) -> Option<u16> {
-    let line = head.split(|b| *b == b'\r').next()?;
+    let line = head.split(|b| *b == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.splitn(3, ' ');
     let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return None;
     }
     let code = parts.next()?;
-    (code.len() == 3).then(|| code.parse().ok()).flatten()
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
 }
 
 /// `CONNECT` through an HTTP proxy over `stream`.
@@ -651,10 +658,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let authority = target.authority();
-    let mut request = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
-    )
-    .into_bytes();
+    let mut request = zeroize::Zeroizing::new(Vec::with_capacity(128 + authority.len() * 2));
+    request.extend_from_slice(b"CONNECT ");
+    request.extend_from_slice(authority.as_bytes());
+    request.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    request.extend_from_slice(authority.as_bytes());
+    request.extend_from_slice(b"\r\nProxy-Connection: keep-alive\r\n");
     let authorization = upstream.proxy_authorization();
     if let Some(value) = &authorization {
         request.extend_from_slice(b"Proxy-Authorization: ");
@@ -672,8 +681,7 @@ where
         )
     };
     let written = stream.write_all(&request).await;
-    // The request holds the encoded credentials; do not leave it in memory.
-    zeroize::Zeroize::zeroize(&mut request);
+    drop(request);
     written.map_err(io_error)?;
     let (head, rest) = read_head(&mut stream, MAX_HEAD_BYTES)
         .await
@@ -777,14 +785,15 @@ where
                     "the user name or password is too long for SOCKS5",
                 ));
             }
-            let mut message = Vec::with_capacity(3 + user.len() + pass.len());
+            let mut message =
+                zeroize::Zeroizing::new(Vec::with_capacity(3 + user.len() + pass.len()));
             message.push(0x01);
             message.push(user.len() as u8);
             message.extend_from_slice(user);
             message.push(pass.len() as u8);
             message.extend_from_slice(pass);
             let written = stream.write_all(&message).await;
-            zeroize::Zeroize::zeroize(&mut message);
+            drop(message);
             written.map_err(io_error)?;
             let mut status = [0u8; 2];
             stream.read_exact(&mut status).await.map_err(io_error)?;
@@ -1669,6 +1678,71 @@ mod tests {
             .await
             .unwrap();
         assert!(target_phase.load(std::sync::atomic::Ordering::Acquire));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_line_read_head_and_bracketed_invalid_are_strict() {
+        assert_eq!(parse_status_line(b"HTTP/1.1 200 OK\n"), Some(200));
+        assert_eq!(parse_status_line(b"HTTP/1.9 200 OK\r\n"), None);
+        assert_eq!(parse_status_line(b"HTTP/1.1 +20 OK\r\n"), None);
+        assert_eq!(parse_status_line(b"HTTP/1.1 -20 OK\r\n"), None);
+        assert_eq!(parse_status_line(b"HTTP/1.1 2a0 OK\r\n"), None);
+
+        let err = connect_tcp("[bad.invalid]", 443, Duration::ZERO, Stage::Target)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.stage), (FailureKind::Dns, Stage::Target));
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\ntail")
+            .await
+            .unwrap();
+        let (head, rest) = read_head(&mut client, 19).await.unwrap();
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(rest, b"tail");
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nX-Pad: ")
+            .await
+            .unwrap();
+        let err = read_head(&mut client, 20).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_oversized_credentials_and_bad_server_version() {
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let peer = tokio::spawn(async move {
+            let mut greeting = [0u8; 4];
+            server.read_exact(&mut greeting).await.unwrap();
+            server.write_all(&[0x05, 0x02]).await.unwrap();
+        });
+        let up = upstream(ProxyKind::Socks5, 1080, Some((&"u".repeat(256), "pw")));
+        let phase = std::sync::atomic::AtomicBool::new(false);
+        let err = socks5_connect(&mut client, &up, &Target::new("a.example", 80), &phase)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.kind, err.stage),
+            (FailureKind::AuthFailed, Stage::Proxy)
+        );
+        assert!(!phase.load(std::sync::atomic::Ordering::Acquire));
+        peer.await.unwrap();
+
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let peer = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            server.write_all(&[0x04, 0x00]).await.unwrap();
+        });
+        let up = upstream(ProxyKind::Socks5, 1080, None);
+        let err = socks5_connect(&mut client, &up, &Target::new("a.example", 80), &phase)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.stage), (FailureKind::Protocol, Stage::Proxy));
         peer.await.unwrap();
     }
 }

@@ -17,7 +17,7 @@ pub fn menu<'a>(
     };
     let tab = &strip.tabs()[index];
     let selected = tab.proxy_id();
-    let mut windows_list = Vec::with_capacity(MAX_MENU_WINDOWS);
+    let mut windows_list = Vec::with_capacity(windows.size_hint().0.min(MAX_MENU_WINDOWS));
     let mut windows_more = 0usize;
     for (win_id, title) in windows {
         if windows_list.len() < MAX_MENU_WINDOWS {
@@ -26,7 +26,7 @@ pub fn menu<'a>(
             windows_more += 1;
         }
     }
-    let mut proxies_list = Vec::with_capacity(MAX_MENU_PROXIES);
+    let mut proxies_list = Vec::with_capacity(proxies.size_hint().0.min(MAX_MENU_PROXIES));
     let mut proxies_more = 0usize;
     for (proxy_id, name) in proxies {
         if proxies_list.len() < MAX_MENU_PROXIES {
@@ -322,6 +322,26 @@ mod tests {
         assert_eq!(data["windows"].as_array().unwrap().len(), MAX_MENU_WINDOWS);
         assert!(data.get("windows_more").is_none());
         assert_eq!(data["proxies"].as_array().unwrap().len(), MAX_MENU_PROXIES);
+        assert!(data.get("proxies_more").is_none());
+    }
+
+    #[test]
+    fn menu_treats_invalid_proxy_context_as_non_default_and_unchecked() {
+        let mut strip = sample(1);
+        strip.get_mut(1).unwrap().context = "proxy:0".into();
+        let data = menu(
+            &strip,
+            1,
+            std::iter::empty(),
+            [(0, "Invalid"), (1, "One")].into_iter(),
+        );
+        assert_eq!(data["default_proxy"], false);
+        assert!(data["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["checked"] == false));
+        assert!(data.get("windows_more").is_none());
         assert!(data.get("proxies_more").is_none());
     }
 }

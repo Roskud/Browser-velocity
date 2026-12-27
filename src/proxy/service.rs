@@ -839,8 +839,8 @@ impl ProxyService {
             .unwrap_or_default();
         super::hysteria2::client::evict_unused(&active_hy2);
         if !self.checking.is_empty() {
-            let all_ids: HashSet<i64> = self.profiles.iter().map(|p| p.id).collect();
-            self.checking.retain(|id| all_ids.contains(id));
+            self.checking
+                .retain(|id| self.profile_index.contains_key(id));
         }
         self.apply_settings(settings);
     }
@@ -859,24 +859,35 @@ impl ProxyService {
         // unusable as one whose password cannot be read, so a rule or a
         // tab that names it is refused rather than sent directly, and
         // rotation and failover pass it by.
-        let enabled_ids: HashSet<i64> = self
-            .profiles
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id)
-            .collect();
-        let upstreams = self
-            .shared
-            .upstreams
-            .read()
-            .map(|upstreams| {
-                upstreams
-                    .iter()
-                    .filter(|(id, _)| enabled_ids.contains(*id))
-                    .map(|(id, upstream)| (*id, upstream.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let count = self.profiles.len();
+        let mut order = Vec::with_capacity(count);
+        let mut groups = HashMap::with_capacity(count);
+        let mut favorites = HashSet::new();
+        let mut latency = HashMap::with_capacity(count);
+        let mut upstreams = HashMap::with_capacity(count);
+        {
+            let all_upstreams = self.shared.upstreams.read().ok();
+            for p in &self.profiles {
+                order.push(p.id);
+                groups.insert(p.id, p.group.clone());
+                if p.favorite {
+                    favorites.insert(p.id);
+                }
+                if let Some(ms) = p
+                    .last_check
+                    .as_ref()
+                    .filter(|c| c.ok)
+                    .and_then(|c| c.latency_ms)
+                {
+                    latency.insert(p.id, ms);
+                }
+                if p.enabled {
+                    if let Some(upstream) = all_upstreams.as_ref().and_then(|map| map.get(&p.id)) {
+                        upstreams.insert(p.id, upstream.clone());
+                    }
+                }
+            }
+        }
         let mut cached_pools = HashMap::<_, Arc<[i64]>>::new();
         let rule_pools = self
             .rules
@@ -898,26 +909,10 @@ impl ProxyService {
             bypass_local: settings.proxy_bypass_lan,
             rules: rules::compile(&self.rules),
             rule_pools,
-            order: self.profiles.iter().map(|p| p.id).collect(),
-            groups: self
-                .profiles
-                .iter()
-                .map(|p| (p.id, p.group.clone()))
-                .collect(),
-            favorites: self
-                .profiles
-                .iter()
-                .filter(|p| p.favorite)
-                .map(|p| p.id)
-                .collect(),
-            latency: self
-                .profiles
-                .iter()
-                .filter_map(|p| {
-                    let check = p.last_check.as_ref().filter(|c| c.ok)?;
-                    Some((p.id, check.latency_ms?))
-                })
-                .collect(),
+            order,
+            groups,
+            favorites,
+            latency,
             proxies: upstreams,
             rotation: settings.proxy_rotation.clone(),
             failover: settings.proxy_failover.clone(),
@@ -4680,5 +4675,55 @@ mod tests {
         fx.service.checking.remove(&301);
         fx.service.finish_country_check(&fx.settings, 355);
         assert_eq!(fx.service.shared.router.status().current, Some(355));
+    }
+
+    #[test]
+    fn set_data_prunes_stale_checking_ids_and_apply_settings_filters_enabled() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8080, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        let mut profiles = Vec::with_capacity(2000);
+        let mut upstreams = HashMap::with_capacity(2000);
+        let base_up = fx.service.upstream(template.id).unwrap();
+        for id in 1..=2000i64 {
+            profiles.push(ProxyProfile {
+                id,
+                enabled: id % 2 == 0,
+                favorite: id % 10 == 0,
+                group: format!("G{}", id % 4),
+                last_check: (id % 4 == 0).then(|| CheckResult {
+                    ok: true,
+                    status: CheckStatus::Ok,
+                    latency_ms: Some((id % 100) as u32),
+                    ..CheckResult::failed(CheckStatus::Ok, "", 0)
+                }),
+                ..template.clone()
+            });
+            let mut up = (*base_up).clone();
+            up.id = id;
+            upstreams.insert(id, Arc::new(up));
+        }
+        fx.service.checking.insert(2);
+        fx.service.checking.insert(9999);
+        fx.service.set_data(
+            ProxyData {
+                profiles,
+                upstreams,
+                unusable: HashSet::new(),
+                rules: Vec::new(),
+                subscriptions: Vec::new(),
+                subscription_pools: Vec::new(),
+            },
+            &fx.settings,
+        );
+        assert!(fx.service.checking.contains(&2));
+        assert!(!fx.service.checking.contains(&9999));
+
+        fx.settings.proxy_mode = ProxyMode::Rotation;
+        fx.settings.proxy_rotation.pool = crate::proxy::config::RotationPool::Favorites;
+        fx.service.apply_settings(&fx.settings);
+        let status = fx.service.shared.router.status();
+        assert_eq!(status.pool.len(), 200);
+        assert!(status.pool.iter().all(|id| id % 10 == 0));
     }
 }

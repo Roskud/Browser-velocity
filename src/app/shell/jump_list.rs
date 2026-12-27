@@ -30,15 +30,14 @@ pub const NEW_PRIVATE_WINDOW: &str = "--private";
 /// The arguments that start the browser in the profile of this run: a task
 /// opens its window there, not in the default profile.
 pub fn profile_arguments(profile: Option<&str>, user_data_dir: Option<&std::path::Path>) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     if let Some(dir) = user_data_dir {
-        out.push_str(&format!(
-            "--user-data-dir={} ",
-            quote(&dir.to_string_lossy())
-        ));
+        let _ = write!(out, "--user-data-dir={} ", quote(&dir.to_string_lossy()));
     }
     if let Some(profile) = profile {
-        out.push_str(&format!("--profile={} ", quote(profile)));
+        let _ = write!(out, "--profile={} ", quote(profile));
     }
     out
 }
@@ -50,24 +49,31 @@ fn quote(value: &str) -> String {
     if !value.is_empty() && !value.contains([' ', '\t', '"']) {
         return value.to_string();
     }
-    let mut out = String::from("\"");
-    let mut backslashes = 0;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
     for c in value.chars() {
         match c {
             '\\' => backslashes += 1,
             '"' => {
-                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
                 out.push('"');
                 backslashes = 0;
             }
             _ => {
-                out.push_str(&"\\".repeat(backslashes));
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
                 out.push(c);
                 backslashes = 0;
             }
         }
     }
-    out.push_str(&"\\".repeat(backslashes * 2));
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
     out.push('"');
     out
 }
@@ -264,6 +270,12 @@ mod tests {
         assert_eq!(quote(""), "\"\"");
         assert_eq!(quote(r"C:\Data\"), r"C:\Data\");
         assert_eq!(quote(r"a b\\"), r#""a b\\\\""#);
+        assert_eq!(quote("a\tb"), "\"a\tb\"");
+        assert_eq!(quote(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(
+            profile_arguments(None, Some(std::path::Path::new(r"C:\Dir"))),
+            r"--user-data-dir=C:\Dir "
+        );
         assert_eq!(labels("uk"), ("Нове вікно", "Нове приватне вікно"));
     }
 }

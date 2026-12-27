@@ -130,20 +130,23 @@ impl CookieSet {
     /// (keeping the first seen entry, e.g. most recently used in SQLite).
     fn offer_first(
         &mut self,
-        cookie: Cookie,
+        mut cookie: Cookie,
         now_unix_s: i64,
         seen: &mut HashSet<(String, String, String)>,
     ) -> bool {
         if let Err(reason) = usable_reason(&cookie, now_unix_s) {
+            cookie.value.zeroize();
             self.skip(reason);
             return true;
         }
         let key = Self::dedup_key(&cookie);
         if !seen.insert(key) {
+            cookie.value.zeroize();
             self.duplicates += 1;
             return true;
         }
         if self.cookies.len() >= MAX_COOKIES {
+            cookie.value.zeroize();
             self.truncated = true;
             return false;
         }
@@ -156,11 +159,12 @@ impl CookieSet {
     #[cfg(any(shell, test))]
     fn offer_replacing(
         &mut self,
-        cookie: Cookie,
+        mut cookie: Cookie,
         now_unix_s: i64,
         seen: &mut HashMap<(String, String, String), usize>,
     ) -> bool {
         if let Err(reason) = usable_reason(&cookie, now_unix_s) {
+            cookie.value.zeroize();
             self.skip(reason);
             return true;
         }
@@ -172,6 +176,7 @@ impl CookieSet {
             return true;
         }
         if self.cookies.len() >= MAX_COOKIES {
+            cookie.value.zeroize();
             self.truncated = true;
             return false;
         }
@@ -316,15 +321,14 @@ fn parse_cookie_json(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFil
             }
         };
 
-        let same_site = match obj
-            .get("sameSite")
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("none" | "no_restriction") => SameSite::None,
-            Some("lax") => SameSite::Lax,
-            Some("strict") => SameSite::Strict,
+        let same_site = match obj.get("sameSite").and_then(Value::as_str) {
+            Some(s)
+                if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("no_restriction") =>
+            {
+                SameSite::None
+            }
+            Some(s) if s.eq_ignore_ascii_case("lax") => SameSite::Lax,
+            Some(s) if s.eq_ignore_ascii_case("strict") => SameSite::Strict,
             _ => SameSite::Unspecified,
         };
 
@@ -451,6 +455,13 @@ fn parse_iso_unix_s(s: &str) -> Option<i64> {
 }
 
 #[cfg(any(shell, test))]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    n.is_empty() || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+}
+
+#[cfg(any(shell, test))]
 fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, CookieFileError> {
     fn parse_bool(s: &str) -> Option<bool> {
         let trimmed = s.trim();
@@ -477,8 +488,7 @@ fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, Cooki
         let (http_only, row) = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
             (true, rest)
         } else if line.starts_with('#') {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("netscape") || lower.contains("http cookie file") {
+            if contains_ascii_ci(line, "netscape") || contains_ascii_ci(line, "http cookie file") {
                 saw_header = true;
             }
             continue;
@@ -517,6 +527,10 @@ fn parse_cookie_netscape(text: &str, now_unix_s: i64) -> Result<CookieSet, Cooki
             continue;
         };
         parsed_rows += 1;
+        if exp < 0 {
+            set.skip(SkipReason::Expired);
+            continue;
+        }
         let raw_host = raw_host.trim();
         let host = if name.starts_with("__Host-") || !include_subdomains {
             raw_host.trim_start_matches('.').to_string()
@@ -1533,5 +1547,98 @@ mod tests {
         assert_eq!(parse_iso_unix_s("2026-01-01T00:00:00++05:00"), None);
         assert_eq!(parse_iso_unix_s("2026-01-01T00:00:00+05:+30"), None);
         assert!(parse_iso_unix_s("2026-01-01T00:00:00+05:30").is_some());
+    }
+
+    #[test]
+    fn parse_import_file_handles_invalid_utf8_negative_expiry_and_samesite_case() {
+        assert_eq!(
+            parse_import_file(&[0xFF, 0xFE], NOW),
+            Err(CookieFileError::Malformed)
+        );
+        assert_eq!(
+            parse_import_file(b"\xEF\xBB\xBF   \r\n", NOW),
+            Err(CookieFileError::Malformed)
+        );
+
+        let future = NOW + 3600;
+        let netscape = format!(
+            "# Netscape HTTP Cookie File\n\
+             .neg.example\tTRUE\t/\tTRUE\t-1\tOLD\tv\n\
+             .sess.example\tTRUE\t/\tTRUE\t0\tSESS\tv\n\
+             .ok.example\tTRUE\t/\tTRUE\t{future}\tOK\tv\n"
+        );
+        let ns = parse_import_file(netscape.as_bytes(), NOW).unwrap();
+        assert_eq!(ns.cookies.len(), 2);
+        assert_eq!(ns.expired, 1);
+        assert_eq!(ns.total, 3);
+        assert_eq!(ns.cookies[0].expires_unix_s, None);
+        assert_eq!(ns.cookies[1].expires_unix_s, Some(future));
+
+        let json = format!(
+            r#"[
+                {{"domain":".a.example","name":"s","value":"v","sameSite":"NO_RESTRICTION","expirationDate":"{future}"}},
+                {{"domain":".b.example","name":"l","value":"v","sameSite":"LaX","expirationDate":"{future}"}},
+                {{"domain":".c.example","name":"x","value":"v","sameSite":"StRiCt","expirationDate":"NaN"}},
+                {{"domain":".d.example","name":"y","value":"v","expirationDate":"Infinity"}}
+            ]"#
+        );
+        let parsed = parse_import_file(json.as_bytes(), NOW).unwrap();
+        assert_eq!(parsed.cookies.len(), 2);
+        assert_eq!(parsed.cookies[0].same_site, SameSite::None);
+        assert_eq!(parsed.cookies[1].same_site, SameSite::Lax);
+        assert_eq!(parsed.malformed, 2);
+        assert_eq!(parsed.total, 4);
+    }
+
+    #[test]
+    fn read_cookies_rejects_views_and_handles_legacy_firefox_schema() {
+        let view_db = Connection::open_in_memory().unwrap();
+        view_db
+            .execute_batch("CREATE VIEW moz_cookies AS SELECT 1 AS host;")
+            .unwrap();
+        assert!(read_firefox(&view_db, NOW).is_err());
+
+        let legacy_ff = Connection::open_in_memory().unwrap();
+        legacy_ff
+            .execute_batch(
+                "CREATE TABLE moz_cookies (
+                    host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER,
+                    isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER
+                 );
+                 INSERT INTO moz_cookies VALUES
+                    ('.legacy.example', 'id', 'ok', 'no-slash', 9223372036854775807, 1, 1, 2),
+                    ('.neg.example', 'bad', 'v', '/', -9223372036854775808, 0, 0, 0);",
+            )
+            .unwrap();
+        let set = read_firefox(&legacy_ff, NOW).unwrap();
+        assert_eq!(set.cookies.len(), 1);
+        assert_eq!(set.cookies[0].path, "/");
+        assert_eq!(set.cookies[0].same_site, SameSite::Strict);
+        assert_eq!(set.expired, 1);
+        assert_eq!(set.total, 2);
+    }
+
+    #[test]
+    fn parse_import_file_truncates_at_max_cookies_with_exact_accounting() {
+        use std::fmt::Write as _;
+        let future = NOW + 3600;
+        let mut buf = String::from("[");
+        for i in 0..(MAX_COOKIES + 5) {
+            if i > 0 {
+                buf.push(',');
+            }
+            let _ = write!(
+                buf,
+                r#"{{"domain":".s{i}.example","name":"n","value":"v","expirationDate":{future}}}"#
+            );
+        }
+        buf.push(']');
+        let set = parse_import_file(buf.as_bytes(), NOW).unwrap();
+        assert_eq!(set.cookies.len(), MAX_COOKIES);
+        assert!(set.truncated);
+        assert_eq!(
+            set.cookies.len() + set.duplicates + set.app_bound + set.unreadable + set.skipped,
+            set.total
+        );
     }
 }

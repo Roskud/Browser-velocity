@@ -24,7 +24,7 @@ root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__
 
 # ---------------------------------------------------------------- UI side --
 ui = {}
-call_re = re.compile(r'\b(?:send|call)\(\s*"([a-z_.]+)"\s*(?:,\s*)?')
+call_re = re.compile(r'\b(?:send|call)\(\s*"([a-z0-9_.]+)"\s*(?:,\s*)?')
 for path in sorted((root / 'ui/js').rglob('*.js')):
     text = path.read_text(encoding="utf-8")
     for m in call_re.finditer(text):
@@ -100,10 +100,10 @@ for path in sorted((root / 'src').rglob('*.rs')):
         return found
     structs = read_structs(text)
     # match arms: "cmd" | "cmd2" => ... up to the next arm
-    arm_re = re.compile(r'\n\s*((?:"[a-z_.]+"\s*\|?\s*)+)=>')
+    arm_re = re.compile(r'\n\s*((?:"[a-z0-9_.]+"\s*\|?\s*)+)=>')
     arms = list(arm_re.finditer(text))
     for idx, m in enumerate(arms):
-        cmds = re.findall(r'"([a-z_.]+)"', m.group(1))
+        cmds = re.findall(r'"([a-z0-9_.]+)"', m.group(1))
         body = text[m.end(): arms[idx + 1].start() if idx + 1 < len(arms) else len(text)]
         types = re.findall(r'parse!\((\w+)\)|args::<(\w+)>|parse_args::<(\w+)>|from_value::<(\w+)>|let\s+\w+\s*:\s*(\w+)\s*=\s*(?:match\s+)?args\(', body)
         names = [n for group in types for n in group if n]

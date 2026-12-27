@@ -1779,3 +1779,39 @@ for (const lang of ["en","ru","uk"]) {
     expect(new Set(labels).size).toBe(2);
   });
 }
+
+test("bookmarks: large folders render in 200-item chunks and expand with Show earlier", async ({ page }) => {
+  const children = Array.from({ length: 450 }, (_, i) => ({
+    id: 100 + i,
+    parent_id: 1,
+    position: i,
+    is_folder: false,
+    title: `Site ${i}`,
+    url: `https://site-${i}.example/`,
+    created_at: 1,
+    children: [],
+  }));
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.tree": [
+      { id: 1, parent_id: null, position: 0, is_folder: true, title: "Bookmarks bar", url: null, created_at: 1, children },
+      { id: 2, parent_id: null, position: 1, is_folder: true, title: "Other bookmarks", url: null, created_at: 1, children: [] },
+    ],
+  });
+  const rows = page.locator(".list-item");
+  const more = page.getByRole("button", { name: "Show earlier" });
+
+  await expect(rows).toHaveCount(200);
+  await expect(rows.first()).toContainText("Site 0");
+  await expect(more).toBeAttached();
+
+  // Click without scrolling so IntersectionObserver does not race and double-expand.
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(400);
+  await expect(rows.nth(200)).toContainText("Site 200");
+
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(450);
+  await expect(rows.last()).toContainText("Site 449");
+  await expect(more).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

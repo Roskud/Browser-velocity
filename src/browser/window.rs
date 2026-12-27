@@ -1528,7 +1528,9 @@ impl BrowserWindow {
                 view.set_visible(false);
             }
         }
-        self.hide_later.retain(|tab| *tab != id);
+        if !self.hide_later.is_empty() {
+            self.hide_later.retain(|tab| *tab != id);
+        }
         self.update_title();
         self.tab_changed();
         if plain_switch {
@@ -2007,8 +2009,8 @@ impl BrowserWindow {
         code: &str,
         detail: &str,
     ) {
-        let url = internal::error_page_url(core.flavor, failed_url, code, detail);
-        let url = format!("{url}&{}", core.ui_query(self.private));
+        let mut url = internal::error_page_url(core.flavor, failed_url, code, detail);
+        append_ui_query(&mut url, &core.ui_query(self.private));
         if let Some(tab) = self.strip.get_mut(id) {
             tab.error = Some(code.to_string());
             tab.url = failed_url.to_string();
@@ -2027,8 +2029,9 @@ impl BrowserWindow {
     }
 
     fn paused_page_url(&self, core: &Core, display_url: &str) -> String {
-        let url = internal::error_page_url(core.flavor, display_url, PAUSED_CODE, "");
-        format!("{url}&{}", core.ui_query(self.private))
+        let mut url = internal::error_page_url(core.flavor, display_url, PAUSED_CODE, "");
+        append_ui_query(&mut url, &core.ui_query(self.private));
+        url
     }
 
     /// Puts the "not until the restart" page into a tab in place of
@@ -2075,12 +2078,8 @@ impl BrowserWindow {
     // ------------------------------------------------------------- UI state --
 
     fn update_title(&mut self) {
-        let title = match self.strip.active() {
-            Some(tab) if !tab.title.is_empty() => {
-                format!("{} - {}", tab.title, crate::PRODUCT_NAME)
-            }
-            _ => crate::PRODUCT_NAME.to_string(),
-        };
+        let active_title = self.strip.active().map_or("", |tab| tab.title.as_str());
+        let title = window_title(active_title);
         self.window.set_title(&title);
     }
 
@@ -2176,36 +2175,28 @@ impl BrowserWindow {
         }
     }
 
+    fn send_to_internal_page(&self, page: navigation::InternalPage, event: &str, data: &Value) {
+        for &tab in self.page_tokens.keys() {
+            if self.strip.get(tab).is_some_and(
+                |t| matches!(internal::parse_display(&t.url), Some((kind, _)) if kind == page),
+            ) {
+                self.page_event(tab, event, data);
+            }
+        }
+    }
+
     /// Download updates only concern the toolbar and the two download lists.
     pub fn download_event(&mut self, event: &str, data: &Value) {
         self.mark_dirty();
         if self.overlay_kind() == Some("downloads") {
             self.overlay_event(event, data);
         }
-        for &tab in self.page_tokens.keys() {
-            if self.strip.get(tab).is_some_and(|t| {
-                matches!(
-                    internal::parse_display(&t.url),
-                    Some((navigation::InternalPage::Downloads, _))
-                )
-            }) {
-                self.page_event(tab, event, data);
-            }
-        }
+        self.send_to_internal_page(navigation::InternalPage::Downloads, event, data);
     }
 
     /// Only proxy manager pages consume check results and route changes.
     pub fn proxy_page_event(&self, event: &str, data: &Value) {
-        for &tab in self.page_tokens.keys() {
-            if self.strip.get(tab).is_some_and(|t| {
-                matches!(
-                    internal::parse_display(&t.url),
-                    Some((navigation::InternalPage::Proxy, _))
-                )
-            }) {
-                self.page_event(tab, event, data);
-            }
-        }
+        self.send_to_internal_page(navigation::InternalPage::Proxy, event, data);
     }
 
     /// Sends an event to every internal page of this window.
@@ -3064,6 +3055,22 @@ fn finish_document_input_check(
         && lifecycle::finish_input_check(tab, since_ms, now_ms, holds_input)
 }
 
+fn append_ui_query(url: &mut String, query: &str) {
+    if query.is_empty() {
+        return;
+    }
+    url.push('&');
+    url.push_str(query);
+}
+
+fn window_title(tab_title: &str) -> std::borrow::Cow<'static, str> {
+    if tab_title.is_empty() {
+        std::borrow::Cow::Borrowed(crate::PRODUCT_NAME)
+    } else {
+        std::borrow::Cow::Owned(format!("{tab_title} - {}", crate::PRODUCT_NAME))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3248,5 +3255,27 @@ mod tests {
         assert!(!super::can_prepare_spare_view(true, true, false, false));
         assert!(!super::can_prepare_spare_view(false, false, false, false));
         assert!(!super::can_prepare_spare_view(false, true, false, true));
+    }
+
+    #[test]
+    fn window_title_borrows_product_name_when_tab_title_is_empty() {
+        let empty = super::window_title("");
+        assert!(matches!(empty, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(empty.as_ref(), crate::PRODUCT_NAME);
+
+        let named = super::window_title("Docs");
+        assert_eq!(named.as_ref(), format!("Docs - {}", crate::PRODUCT_NAME));
+    }
+
+    #[test]
+    fn append_ui_query_skips_empty_query_and_appends_non_empty() {
+        let mut url = "https://velocity.invalid/error?code=offline".to_string();
+        super::append_ui_query(&mut url, "");
+        assert_eq!(url, "https://velocity.invalid/error?code=offline");
+        super::append_ui_query(&mut url, "theme=dark&lang=en");
+        assert_eq!(
+            url,
+            "https://velocity.invalid/error?code=offline&theme=dark&lang=en"
+        );
     }
 }

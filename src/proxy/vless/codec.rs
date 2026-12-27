@@ -182,4 +182,20 @@ mod tests {
             Err(CodecError::BadVersion(b'H'))
         );
     }
+
+    #[test]
+    fn response_len_accepts_max_addons_and_vision_supports_ipv6() {
+        let mut max_head = vec![0u8, 255];
+        max_head.extend(std::iter::repeat_n(0u8, 254));
+        assert_eq!(response_len(&max_head), Ok(None));
+        max_head.push(0);
+        max_head.extend_from_slice(b"data");
+        assert_eq!(response_len(&max_head), Ok(Some(MAX_RESPONSE_HEADER)));
+
+        let v6 = request(&ID, Flow::Vision, "[2001:db8::1]", 443).unwrap();
+        assert_eq!(v6[17], 18);
+        assert_eq!(v6[36], COMMAND_TCP);
+        assert_eq!(v6[39], ADDRESS_IPV6);
+        assert_eq!(v6.len(), 40 + 16);
+    }
 }

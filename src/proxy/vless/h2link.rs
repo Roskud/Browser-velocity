@@ -482,4 +482,27 @@ mod tests {
         drop(stream);
         server_task.abort();
     }
+
+    #[test]
+    fn response_header_handles_byte_by_byte_addons_and_bad_version() {
+        let mut header = ResponseHeader::default();
+        assert_eq!(header.consume_header(&[0]).unwrap(), Vec::<u8>::new());
+        assert!(!header.done);
+        assert_eq!(header.consume_header(&[2]).unwrap(), Vec::<u8>::new());
+        assert!(!header.done);
+        assert_eq!(header.consume_header(&[9]).unwrap(), Vec::<u8>::new());
+        assert!(!header.done);
+        assert_eq!(
+            header.consume_header(&[10, b'o', b'k']).unwrap(),
+            b"ok".to_vec()
+        );
+        assert!(header.done);
+        assert!(header.buffer.is_empty());
+
+        let mut bad = ResponseHeader::default();
+        assert_eq!(
+            bad.consume_header(&[1, 0]),
+            Err(codec::CodecError::BadVersion(1))
+        );
+    }
 }

@@ -562,22 +562,59 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 /// of a folder title: on one line, without control characters, not too long.
 /// (It is still only ever shown as text.)
 pub(crate) fn clean_label(text: &str) -> String {
-    let spaced: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    clip(&joined, MAX_LABEL_CHARS).trim_end().to_string()
+    let mut out = String::with_capacity(text.len().min(MAX_LABEL_CHARS * 4));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= MAX_LABEL_CHARS {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= MAX_LABEL_CHARS {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// The name of a folder as it is kept: on one line, not too long, never
 /// empty.
 pub(crate) fn folder_name(name: &str) -> String {
-    let spaced: String = name
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let title = clip(spaced.trim(), MAX_TITLE_CHARS);
+    let mut title = String::with_capacity(name.len().min(MAX_TITLE_CHARS * 4));
+    let mut count = 0usize;
+    let mut started = false;
+    for ch in name.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if !started {
+            if ch.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+        if count >= MAX_TITLE_CHARS {
+            break;
+        }
+        title.push(ch);
+        count += 1;
+    }
+    while title.ends_with(char::is_whitespace) {
+        title.pop();
+    }
     if title.is_empty() {
         "—".to_string()
     } else {
@@ -626,6 +663,7 @@ impl SourceRegistry {
     /// Replaces the list with what a search found and returns it with ids.
     pub fn replace(&mut self, found: Vec<Source>) -> &[(String, Source)] {
         let mut listed: Vec<(String, Source)> = Vec::with_capacity(found.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(found.len());
         for source in found {
             let key = (source.family, source.dir.clone());
             let id = match self.ids.get(&key) {
@@ -637,7 +675,7 @@ impl SourceRegistry {
                 }
             };
             // The same directory twice in one search is one source.
-            if !listed.iter().any(|(listed_id, _)| *listed_id == id) {
+            if seen.insert(id.clone()) {
                 listed.push((id, source));
             }
         }

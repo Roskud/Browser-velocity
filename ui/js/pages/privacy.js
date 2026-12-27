@@ -61,6 +61,61 @@ async function setSetting(key, value) {
 // ------------------------------------------------------------ filter lists --
 
 /** What is known of one list, in words. */
+let listsPollTimer = 0;
+let listsLoading = false;
+let reloadPromise = null;
+let reloadDirty = false;
+let webrtcSeq = 0;
+let activeRtc = null;
+let activeRtcTimer = 0;
+
+function listsSignature(lists) {
+  if (!lists || !Array.isArray(lists.lists)) return "";
+  return `${lists.fetching ? 1 : 0}|${lists.lists.map((item) => `${item.id}:${item.enabled ? 1 : 0}:${item.rules}:${item.updated_ms}:${item.error || ""}`).join(";")}`;
+}
+
+function stopListsPoll() {
+  if (listsPollTimer) {
+    clearTimeout(listsPollTimer);
+    listsPollTimer = 0;
+  }
+}
+
+function scheduleListsPoll() {
+  stopListsPoll();
+  listsPollTimer = setTimeout(async () => {
+    listsPollTimer = 0;
+    if (document.hidden || listsLoading || !state) return;
+    listsLoading = true;
+    try {
+      const next = await call("privacy.lists");
+      if (next && Array.isArray(next.lists) && listsSignature(next) !== listsSignature(state.lists)) {
+        state.lists = next;
+        render();
+      }
+    } catch {
+      // Background refresh failure keeps the current list state visible.
+    } finally {
+      listsLoading = false;
+    }
+  }, 4000);
+}
+
+function stopWebRtcProbe() {
+  if (activeRtcTimer) {
+    clearTimeout(activeRtcTimer);
+    activeRtcTimer = 0;
+  }
+  if (activeRtc) {
+    try {
+      activeRtc.close();
+    } catch {
+      // Already closed.
+    }
+    activeRtc = null;
+  }
+}
+
 function listNote(list) {
   if (!list.enabled) return t("pv.lists.off");
   if (list.error) return t("pv.lists.failed");
@@ -106,7 +161,7 @@ function listsSection() {
           try {
             apply(await call("privacy.update_lists"));
             // The fetch goes on in the host: its outcome is read again.
-            setTimeout(async () => apply(await call("privacy.lists")), 4000);
+            scheduleListsPoll();
           } catch (error) {
             showError(error);
           }
@@ -124,9 +179,12 @@ function protectionView() {
     spellcheck: false,
     placeholder: t("pv.rules.placeholder"),
     dataset: { keep: "rules" },
+    attrs: { "aria-label": t("pv.rules") },
     value: state.filter.custom_rules,
   });
+  const totalTile = h("div.tile-value", { text: formatNumber(state.filter.total) });
   const result = h("div.hint");
+  let savingRules = false;
   return [
     h("div.page-header", h("h1", { text: t("pv.nav.protection") })),
     state.filter.active ? null : notice("", t("pv.filter.inactive")),
@@ -136,7 +194,7 @@ function protectionView() {
       h(
         "div.tile",
         h("div.tile-label", { text: t("pv.filter.size") }),
-        h("div.tile-value", { text: formatNumber(state.filter.total) }),
+        totalTile,
         h("div.tile-note", { text: t("pv.filter.builtin", { n: state.filter.builtin }) })
       )
     ),
@@ -180,14 +238,22 @@ function protectionView() {
         "div.tools",
         h("button.btn.primary", {
           text: t("common.save"),
-          onclick: async () => {
+          onclick: async (event) => {
+            if (savingRules) return;
+            const button = event.currentTarget;
+            savingRules = true;
+            button.disabled = true;
             try {
               const stats = await call("privacy.set_rules", { text: rules.value });
               result.textContent = t("pv.rules.saved", stats);
               state.filter.custom_rules = rules.value;
               state.filter.total = stats.total;
+              totalTile.textContent = formatNumber(stats.total);
             } catch (error) {
               showError(error);
+            } finally {
+              savingRules = false;
+              button.disabled = false;
             }
           },
         }),
@@ -235,7 +301,7 @@ const UNUSED_STORES = "proxy_stores";
 const chosen = new Set(["cookies", "cache", UNUSED_STORES]);
 
 /** A checkbox with a short name and, under it, a line of explanation. */
-function checkRow(key, label, hint) {
+function checkRow(key, label, hint, onToggle) {
   return h(
     "label.check-row",
     h("input.check", {
@@ -244,6 +310,7 @@ function checkRow(key, label, hint) {
       onchange: (event) => {
         if (event.target.checked) chosen.add(key);
         else chosen.delete(key);
+        if (onToggle) onToggle();
       },
     }),
     h("span.check-text", h("span.check-label", { text: label }), hint ? h("span.check-hint", { text: hint }) : null)
@@ -260,6 +327,43 @@ function dataView() {
     .map((key) => t(EXIT_KINDS[key]));
   const available = state.private ? DATA_KINDS.filter(kind => kind !== "history") : DATA_KINDS;
   const unused = state.private ? 0 : state.stores.unused;
+  const hasChoice = () => available.some((kind) => chosen.has(kind)) || (unused > 0 && chosen.has(UNUSED_STORES));
+  const clearBtn = h("button.btn.danger", {
+    text: t("pv.data.clear_now"),
+    disabled: !hasChoice(),
+    onclick: async () => {
+      const kinds = available.filter((kind) => chosen.has(kind));
+      const stores = unused > 0 && chosen.has(UNUSED_STORES);
+      if (kinds.length === 0 && !stores) return;
+      const names = kinds.map((kind) => t(`pv.data.kind.${kind}`));
+      if (stores) names.push(t("pv.data.kind.proxy_stores", { n: unused }));
+      const ok = await confirmDialog({
+        title: t("pv.data.confirm.title"),
+        text: t("pv.data.confirm.text", { list: names.join(", ") }),
+        confirmLabel: t("pv.data.clear_now"),
+        danger: true,
+      });
+      if (!ok) return;
+      clearBtn.disabled = true;
+      try {
+        const request = Object.fromEntries(kinds.map((kind) => [kind, true]));
+        if (stores) request[UNUSED_STORES] = true;
+        const result = await call("privacy.clear_data", request);
+        // A store the engine still holds open cannot be removed; say so
+        // instead of reporting a clean sweep.
+        if (result && result.stores_failed > 0) toast(tn("pv.data.cleared_partly", result.stores_failed), "danger");
+        else toast(t("pv.data.cleared"), "ok");
+      } catch (error) {
+        showError(error);
+      } finally {
+        clearBtn.disabled = !hasChoice();
+      }
+      await reload();
+    },
+  });
+  const syncClearBtn = () => {
+    clearBtn.disabled = !hasChoice();
+  };
   return [
     h("div.page-header", h("h1", { text: t("pv.nav.data") })),
     h("p.page-sub", { text: t("pv.data.intro") }),
@@ -272,44 +376,13 @@ function dataView() {
           "div.row.stack",
           h(
             "div.checklist",
-            available.map((kind) => checkRow(kind, t(`pv.data.${kind}`), DATA_HINTS.has(kind) ? t(`pv.data.${kind}.hint`) : "")),
-            unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused), t("pv.data.unused_stores.hint")) : null
+            available.map((kind) => checkRow(kind, t(`pv.data.${kind}`), DATA_HINTS.has(kind) ? t(`pv.data.${kind}.hint`) : "", syncClearBtn)),
+            unused > 0 ? checkRow(UNUSED_STORES, tn("pv.data.unused_stores", unused), t("pv.data.unused_stores.hint"), syncClearBtn) : null
           )
         )
       ),
       state.stores.open > 0 && !state.private ? h("p.section-note", { text: tn("pv.data.open_stores", state.stores.open) }) : null,
-      h(
-        "div.tools",
-        h("button.btn.danger", {
-          text: t("pv.data.clear_now"),
-          onclick: async () => {
-            const kinds = available.filter((kind) => chosen.has(kind));
-            const stores = unused > 0 && chosen.has(UNUSED_STORES);
-            if (kinds.length === 0 && !stores) return;
-            const names = kinds.map((kind) => t(`pv.data.kind.${kind}`));
-            if (stores) names.push(t("pv.data.kind.proxy_stores", { n: unused }));
-            const ok = await confirmDialog({
-              title: t("pv.data.confirm.title"),
-              text: t("pv.data.confirm.text", { list: names.join(", ") }),
-              confirmLabel: t("pv.data.clear_now"),
-              danger: true,
-            });
-            if (!ok) return;
-            try {
-              const request = Object.fromEntries(kinds.map((kind) => [kind, true]));
-              if (stores) request[UNUSED_STORES] = true;
-              const result = await call("privacy.clear_data", request);
-              // A store the engine still holds open cannot be removed; say so
-              // instead of reporting a clean sweep.
-              if (result && result.stores_failed > 0) toast(tn("pv.data.cleared_partly", result.stores_failed), "danger");
-              else toast(t("pv.data.cleared"), "ok");
-            } catch (error) {
-              showError(error);
-            }
-            await reload();
-          },
-        })
-      )
+      h("div.tools", clearBtn)
     ),
     section(
       t("set.clear.label"),
@@ -386,6 +459,7 @@ async function echo(url) {
 }
 
 async function checkBrowserAddress() {
+  if (checks.browser && checks.browser.running) return;
   checks.browser = { running: true };
   render();
   // Two endpoints of the same public service: one reachable over IPv4 only,
@@ -397,6 +471,7 @@ async function checkBrowserAddress() {
 }
 
 async function checkDirectAddress() {
+  if (checks.direct && checks.direct.running) return;
   if (state.diagnostics.kill_switch) {
     const ok = await confirmDialog({
       title: t("pm.tools.direct.confirm_title"),
@@ -418,15 +493,18 @@ async function checkDirectAddress() {
 
 /** Collects the addresses WebRTC would expose to a page. */
 async function checkWebRtc() {
+  stopWebRtcProbe();
+  const mine = ++webrtcSeq;
   checks.webrtc = { running: true };
   render();
   const found = new Map();
   let connection = null;
   try {
     connection = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
+    activeRtc = connection;
     connection.createDataChannel("probe");
     connection.onicecandidate = (event) => {
-      if (!event.candidate || !event.candidate.candidate) return;
+      if (mine !== webrtcSeq || !event.candidate || !event.candidate.candidate) return;
       // candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
       const parts = event.candidate.candidate.split(" ");
       const address = parts[4];
@@ -434,14 +512,30 @@ async function checkWebRtc() {
       if (address && type) found.set(`${type} ${address}`, { type, address });
     };
     await connection.setLocalDescription(await connection.createOffer());
-    await new Promise((resolve) => setTimeout(resolve, 3500));
+    if (mine !== webrtcSeq) return;
+    await new Promise((resolve) => {
+      activeRtcTimer = setTimeout(() => {
+        activeRtcTimer = 0;
+        resolve();
+      }, 3500);
+    });
+    if (mine !== webrtcSeq) return;
     checks.webrtc = { candidates: [...found.values()] };
   } catch (error) {
+    if (mine !== webrtcSeq) return;
     // The engine's own words for it are English and technical.
     console.warn("WebRTC check:", error);
     checks.webrtc = { error: t("pv.diag.webrtc.failed") };
   } finally {
-    if (connection) connection.close();
+    if (mine === webrtcSeq) {
+      stopWebRtcProbe();
+    } else if (connection) {
+      try {
+        connection.close();
+      } catch {
+        // Already closed.
+      }
+    }
   }
   render();
 }
@@ -543,29 +637,66 @@ const views = { protection: protectionView, data: dataView, permissions: permiss
 
 function render() {
   if (!state) return;
+  const scroll = document.querySelector(".main");
+  const top = scroll ? scroll.scrollTop : 0;
   const kept = new Map();
   for (const node of main.querySelectorAll("[data-keep]")) {
-    kept.set(node.dataset.keep, { value: node.value, focused: node === document.activeElement });
+    let selection = null;
+    try {
+      if (typeof node.selectionStart === "number") selection = [node.selectionStart, node.selectionEnd];
+    } catch {
+      selection = null;
+    }
+    kept.set(node.dataset.keep, { value: node.value, focused: node === document.activeElement, selection });
   }
   mount(main, views[current]());
   for (const node of main.querySelectorAll("[data-keep]")) {
     const before = kept.get(node.dataset.keep);
     if (!before) continue;
     node.value = before.value;
-    if (before.focused) node.focus();
+    if (before.focused) {
+      node.focus({ preventScroll: true });
+      if (before.selection) {
+        try {
+          node.setSelectionRange(before.selection[0], before.selection[1]);
+        } catch {
+          // Not a text field with a caret.
+        }
+      }
+    }
   }
+  if (scroll) scroll.scrollTop = top;
 }
 
-async function reload() {
-  try {
-    const [privacy, lists] = await Promise.all([call("privacy.state"), call("privacy.lists").catch(() => null)]);
-    state = privacy;
-    state.lists = lists;
-    render();
-  } catch (error) {
-    showError(error);
+function reload() {
+  if (reloadPromise) {
+    reloadDirty = true;
+    return reloadPromise;
   }
+  reloadPromise = (async () => {
+    do {
+      reloadDirty = false;
+      try {
+        const [privacy, lists] = await Promise.all([call("privacy.state"), call("privacy.lists").catch(() => null)]);
+        if (!reloadDirty) {
+          state = privacy;
+          state.lists = lists;
+          render();
+        }
+      } catch (error) {
+        if (!reloadDirty) showError(error);
+      }
+    } while (reloadDirty);
+  })().finally(() => {
+    reloadPromise = null;
+  });
+  return reloadPromise;
 }
+
+window.addEventListener("pagehide", () => {
+  stopListsPoll();
+  stopWebRtcProbe();
+});
 
 on("settings.changed", () => reload());
 await reload();

@@ -3128,3 +3128,26 @@ test("Enter while a tab ranking is pending uses the new query", async ({ page })
   await expect.poll(() => page.evaluate(() => window.__mock.last("tabs.activate"))).toEqual({ id: rust.id });
   expect(errors).toEqual([]);
 });
+
+test("zoom controls expose localized aria-labels for zoom out, reset, zoom in and fullscreen", async ({ page }) => {
+  const errors = await openPopup(page, "main_menu", { zoom: 1.25 });
+  const zoom = page.locator(".menu-zoom");
+  await expect(zoom.getByRole("button", { name: "Zoom out" })).toBeVisible();
+  await expect(zoom.getByRole("button", { name: "Zoom in" })).toBeVisible();
+  await expect(zoom.getByRole("button", { name: "Full screen" })).toBeVisible();
+  await expect(zoom.locator("button.value")).toHaveAttribute("aria-label", /Reset zoom · 125%/);
+  expect(errors).toEqual([]);
+});
+
+test("omnibox clears aria-activedescendant when suggestions disappear", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "" });
+  const input = page.locator(".palette-input");
+  await input.pressSequentially("rust");
+  await expect(page.locator(".suggestion")).toHaveCount(4);
+  await input.press("ArrowDown");
+  await expect(input).toHaveAttribute("aria-activedescendant", /.+/);
+  await input.fill("");
+  await expect(page.locator(".suggestion")).toHaveCount(0);
+  await expect(input).not.toHaveAttribute("aria-activedescendant");
+  expect(errors).toEqual([]);
+});

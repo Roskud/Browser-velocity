@@ -2942,3 +2942,101 @@ fn the_cookies_of_the_browsers_own_webview2_profile_are_read() {
     // No profile there: nothing to move.
     assert!(super::read_webview2_cookies(&dir.path().join("none"), &own).is_err());
 }
+
+#[test]
+fn write_rolls_back_all_parts_when_history_fails_after_bookmarks() {
+    let computer = Computer::new();
+    let (bar, other, mobile) = chrome_marks();
+    write_chromium_bookmarks(&computer.chrome("Default"), &bar, &other, &mobile).unwrap();
+    write_chromium_history(
+        &computer.chrome("Default"),
+        &[Page::new(
+            "https://hist.example/",
+            "Hist",
+            2,
+            1_700_000_000_000,
+        )],
+    )
+    .unwrap();
+    let source = computer.source("Chrome");
+    let gathered = gather(&source, ALL, &computer.own, Language::English).unwrap();
+
+    let mut conn = conn();
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_import_history BEFORE INSERT ON history_urls
+         BEGIN SELECT RAISE(ABORT, 'simulated history write failure'); END;",
+    )
+    .unwrap();
+    assert!(write(&mut conn, gathered, Language::English).is_err());
+    assert_eq!(bookmarks::count(&conn).unwrap(), 0);
+    assert_eq!(history::counts(&conn).unwrap(), (0, 0));
+    assert!(conn.is_autocommit());
+}
+
+#[test]
+fn clean_label_and_folder_name_strip_controls_and_bound_length() {
+    assert_eq!(clean_label("  Work\t\n\u{0007}  profile  "), "Work profile");
+    assert_eq!(clean_label("   \n\t  "), "");
+    let long = format!("{} end", "я".repeat(MAX_LABEL_CHARS + 20));
+    assert_eq!(clean_label(&long).chars().count(), MAX_LABEL_CHARS);
+
+    assert_eq!(folder_name("  \n\t\u{0007}  "), "—");
+    assert_eq!(folder_name("  My\nFolder  "), "My Folder");
+    let long_folder = "Ж".repeat(MAX_TITLE_CHARS + 50);
+    assert_eq!(folder_name(&long_folder).chars().count(), MAX_TITLE_CHARS);
+}
+
+#[test]
+fn source_registry_keeps_ids_stable_and_deduplicates_directories() {
+    let computer = Computer::new();
+    write_chromium_history(&computer.chrome("Default"), &[]).unwrap();
+    let source = computer.source("Chrome");
+    let mut registry = SourceRegistry::default();
+    let first = registry.replace(vec![source.clone(), source.clone()]);
+    assert_eq!(first.len(), 1);
+    let first_id = first[0].0.clone();
+    assert!(registry.get(&first_id).is_some());
+    assert!(registry.get("nonexistent").is_none());
+
+    let second = registry.replace(vec![source]);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].0, first_id);
+}
+
+#[test]
+fn gather_with_progress_isolates_corrupt_cookies_from_bookmarks_and_history() {
+    let computer = Computer::new();
+    let (bar, _, _) = chrome_marks();
+    let profile = computer.chrome("Default");
+    write_chromium_bookmarks(&profile, &bar, &[], &[]).unwrap();
+    write_chromium_history(&profile, &[Page::new("https://ok.example/", "OK", 1, 1000)]).unwrap();
+    fs::create_dir_all(profile.join("Network")).unwrap();
+    fs::write(profile.join("Network").join("Cookies"), b"not sqlite!").unwrap();
+
+    let source = computer.source("Chrome");
+    let seen = std::cell::RefCell::new(Vec::new());
+    let progress = |part: &'static str| seen.borrow_mut().push(part);
+    let options = Options {
+        bookmarks: true,
+        history: true,
+        cookies: true,
+        tabs: false,
+    };
+    let mut gathered = gather_with_progress(
+        &source,
+        options,
+        &computer.own,
+        Language::English,
+        &progress,
+    )
+    .unwrap();
+    assert!(seen.borrow().contains(&"bookmarks"));
+    assert!(seen.borrow().contains(&"cookies"));
+    assert!(gathered.take_cookies().unwrap().is_err());
+
+    let mut conn = conn();
+    let report = write(&mut conn, gathered, Language::English).unwrap();
+    assert!(report.bookmarks.unwrap().imported > 0);
+    assert_eq!(report.history.unwrap().imported, 1);
+    assert!(!scratch_dir(&computer.own).exists() || files_under(&computer.own).is_empty());
+}

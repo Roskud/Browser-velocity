@@ -221,7 +221,7 @@ pub fn files_missing_problems<'a>(
 }
 
 /// Names this module gives the directory of an installed version.
-fn is_directory_name(name: &str) -> bool {
+pub(super) fn is_directory_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -434,16 +434,29 @@ pub fn equip_installed(conn: &Connection, root: &Path) -> storage::Result<Vec<St
     Ok(moved)
 }
 
+/// Maximum directory recursion depth when cloning an installed extension tree.
+const MAX_COPY_DEPTH: usize = 32;
+
 /// Copies the directory `from` - files and folders, nothing else - to a
 /// new one, `to`.
 fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    copy_dir_depth(from, to, 0)
+}
+
+fn copy_dir_depth(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "extension directory tree is too deep",
+        ));
+    }
     fs::create_dir(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+            copy_dir_depth(&entry.path(), &target, depth + 1)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), &target)?;
         }
@@ -724,15 +737,36 @@ pub fn remove(conn: &Connection, root: &Path, id: &str) -> storage::Result<bool>
 /// The file in the data directory of a web engine that says which version
 /// of each extension that engine was last given.
 const SYNCED_FILE: &str = "velocity-extensions.json";
+const MAX_SYNCED_BYTES: u64 = 1024 * 1024;
 
 /// Which directory of each extension the engine with the data directory
 /// `engine_dir` was last given, by identifier. Empty if nothing is known.
 pub fn read_synced(engine_dir: &Path) -> std::collections::HashMap<String, String> {
-    fs::read(engine_dir.join(SYNCED_FILE))
-        .ok()
-        .filter(|bytes| bytes.len() <= 1024 * 1024)
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    use io::Read;
+    let Ok(file) = fs::File::open(engine_dir.join(SYNCED_FILE)) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return std::collections::HashMap::new();
+    };
+    if meta.len() > MAX_SYNCED_BYTES {
+        return std::collections::HashMap::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SYNCED_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return std::collections::HashMap::new();
+    }
+    let Ok(len) = u64::try_from(bytes.len()) else {
+        return std::collections::HashMap::new();
+    };
+    if len > MAX_SYNCED_BYTES {
+        return std::collections::HashMap::new();
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 /// Records what an engine has been given. The engine's data directory is
@@ -1794,5 +1828,54 @@ mod site_tests {
         ] {
             assert_eq!(site_host(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn read_synced_rejects_oversized_file_and_write_synced_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::SYNCED_FILE);
+        let tmp = dir.path().join(format!("{}.tmp", super::SYNCED_FILE));
+        let mut first = std::collections::HashMap::new();
+        first.insert("a".repeat(32), "1.0".to_string());
+        super::write_synced(dir.path(), &first);
+        assert_eq!(super::read_synced(dir.path()), first);
+        assert!(!tmp.exists());
+
+        let mut second = std::collections::HashMap::new();
+        second.insert("b".repeat(32), "2.0".to_string());
+        super::write_synced(dir.path(), &second);
+        assert_eq!(super::read_synced(dir.path()), second);
+        assert!(!tmp.exists());
+
+        // An oversized file is discarded without allocating its full contents.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::MAX_SYNCED_BYTES + 1).unwrap();
+        drop(file);
+        assert!(super::read_synced(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn copy_dir_copies_nested_files_and_refuses_excessive_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let nested = src.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("bg.js"), b"console.log(1)").unwrap();
+
+        super::copy_dir(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read(dst.join("sub").join("bg.js")).unwrap(),
+            b"console.log(1)"
+        );
+
+        let mut deep = dir.path().join("deep");
+        for i in 0..=(super::MAX_COPY_DEPTH + 1) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let err =
+            super::copy_dir(&dir.path().join("deep"), &dir.path().join("deep-out")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

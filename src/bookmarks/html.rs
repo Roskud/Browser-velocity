@@ -66,8 +66,14 @@ fn unescape(text: &str) -> String {
             _ => entity
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
+                .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .filter(|dec| !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|dec| dec.parse().ok())
+                })
                 .and_then(char::from_u32),
         };
         match decoded {
@@ -398,7 +404,10 @@ fn text_end(after_tag: &str, closing: &str) -> usize {
     find_ci(after_tag, closing).unwrap_or_else(|| after_tag.find('<').unwrap_or(after_tag.len()))
 }
 
-fn strip_tags(text: &str) -> String {
+fn strip_tags(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('<') && !text.contains('>') {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for c in text.chars() {
@@ -409,7 +418,7 @@ fn strip_tags(text: &str) -> String {
             _ => {}
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -846,5 +855,45 @@ mod tests {
             Some("https://large.example/0?a=1&b=2")
         );
         assert_eq!(imported[1_999].title, "Title \"1999\" & <tag>");
+    }
+
+    #[test]
+    fn unescape_rejects_signed_and_out_of_range_numeric_entities() {
+        for bad in [
+            "&#+65;",
+            "&#-65;",
+            "&#x+41;",
+            "&#xD800;",
+            "&#x110000;",
+            "&#;",
+            "&#x;",
+        ] {
+            assert_eq!(unescape(bad), bad, "{bad}");
+        }
+        assert_eq!(unescape("&#65;&#x42;&#X43;"), "ABC");
+        assert!(matches!(
+            strip_tags("Plain title"),
+            std::borrow::Cow::Borrowed("Plain title")
+        ));
+        assert_eq!(strip_tags("A <b>B</b> C").as_ref(), "A B C");
+    }
+
+    #[test]
+    fn import_html_skips_control_char_urls_and_handles_duplicate_attributes() {
+        let conn = conn();
+        let html = "<DL><p>\
+            <DT><A HREF=\"https://first.example/\" HREF=\"https://second.example/\">Dup</A>\n\
+            <DT><A HREF=\"https://bad.example/&#x00;nul\">Nul</A>\n\
+            <DT><A HREF=\"https://bad.example/&#10;lf\">Lf</A>\n\
+            <DT><A HREF=\"https://ok.example/\">OK</A>\n\
+            </DL><p>";
+        let stats = import_html(&conn, html, OTHER_ID).unwrap();
+        assert_eq!((stats.bookmarks, stats.skipped), (2, 2));
+        let urls: Vec<String> = children(&conn, OTHER_ID)
+            .unwrap()
+            .into_iter()
+            .filter_map(|b| b.url)
+            .collect();
+        assert_eq!(urls, vec!["https://first.example/", "https://ok.example/"]);
     }
 }

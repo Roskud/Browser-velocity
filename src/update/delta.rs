@@ -121,20 +121,21 @@ pub fn safe_path(path: &str) -> bool {
     if path.is_empty() || path.len() > 200 || path.starts_with('/') {
         return false;
     }
-    let parts: Vec<&str> = path.split('/').collect();
-    parts.len() <= 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && *part != "."
-                && *part != ".."
-                && !part.starts_with('.')
-                && !part.ends_with('.')
-                && !part.ends_with(OLD_SUFFIX)
-                && !is_windows_reserved_name(part)
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        })
+    let mut count = 0usize;
+    path.split('/').all(|part| {
+        count += 1;
+        count <= 3
+            && !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && !part.ends_with(OLD_SUFFIX)
+            && !is_windows_reserved_name(part)
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
 }
 
 fn is_hex_digest(text: &str) -> bool {
@@ -267,6 +268,14 @@ pub fn central_directory(tail: &[u8], total: u64) -> Result<(u64, u64), DeltaErr
         .ok_or_else(|| bad("its end record is missing"))?;
     let size = u64::from(u32_at(tail, at + 12).ok_or_else(|| bad("short end record"))?);
     let offset = u64::from(u32_at(tail, at + 16).ok_or_else(|| bad("short end record"))?);
+    let comment_len = usize::from(u16_at(tail, at + 20).ok_or_else(|| bad("short end record"))?);
+    if at
+        .checked_add(22)
+        .and_then(|n| n.checked_add(comment_len))
+        .is_none_or(|end| end > tail.len())
+    {
+        return Err(bad("its end record comment is cut short"));
+    }
     if size == 0xFFFF_FFFF || offset == 0xFFFF_FFFF {
         return Err(bad("ZIP64 archives are not read"));
     }
@@ -447,18 +456,19 @@ fn safe_relative_in_dir(path: &str) -> bool {
     if path.is_empty() || path.len() > 240 || path.starts_with('/') {
         return false;
     }
-    let parts: Vec<&str> = path.split('/').collect();
-    parts.len() <= 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && *part != "."
-                && *part != ".."
-                && !part.starts_with('.')
-                && !part.ends_with('.')
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        })
+    let mut count = 0usize;
+    path.split('/').all(|part| {
+        count += 1;
+        count <= 3
+            && !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.starts_with('.')
+            && !part.ends_with('.')
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
 }
 
 fn relative_slash(dir: &Path, path: &Path) -> Option<String> {
@@ -474,10 +484,17 @@ fn relative_slash(dir: &Path, path: &Path) -> Option<String> {
     Some(out)
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
 /// Rolls back an interrupted delta apply if a journal file was left behind.
 /// Safe to call repeatedly: missing targets or already-restored files are skipped.
 pub fn recover_interrupted(dir: &Path) -> bool {
     let journal_path = dir.join(JOURNAL_FILE);
+    if !fs::symlink_metadata(&journal_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return false;
+    }
     let Ok(bytes) = fs::read(&journal_path) else {
         return false;
     };
@@ -531,7 +548,7 @@ pub fn recover_interrupted(dir: &Path) -> bool {
 /// Removes the staging directory if present (best effort).
 pub fn discard_staging(dir: &Path) {
     let staging = dir.join(STAGING_DIR);
-    if staging.exists() {
+    if is_real_dir(&staging) {
         let _ = fs::remove_dir_all(&staging);
     }
 }
@@ -560,11 +577,19 @@ pub fn stage(
     version: &str,
     files: &[(FileEntry, Vec<u8>)],
 ) -> Result<PathBuf, DeltaError> {
-    let staging = dir.join(STAGING_DIR);
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+    if version.is_empty() || version.chars().any(char::is_control) {
+        return Err(DeltaError::Manifest("invalid version".into()));
     }
-    fs::create_dir_all(staging.join("files"))?;
+    let staging = dir.join(STAGING_DIR);
+    if let Ok(meta) = fs::symlink_metadata(&staging) {
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(&staging)?;
+        } else {
+            return Err(DeltaError::Io("staging path is not a directory".into()));
+        }
+    }
+    let staging_files = staging.join("files");
+    fs::create_dir_all(&staging_files)?;
     let written = (|| -> Result<(), DeltaError> {
         for (entry, bytes) in files {
             if !safe_path(&entry.path) {
@@ -573,7 +598,7 @@ pub fn stage(
                     entry.path
                 )));
             }
-            let path = local_path(&staging.join("files"), &entry.path);
+            let path = local_path(&staging_files, &entry.path);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -601,13 +626,19 @@ pub fn stage(
 
 /// The update waiting in `dir`'s staging folder, if there is a complete one.
 pub fn pending(dir: &Path) -> Option<Pending> {
-    let bytes = fs::read(dir.join(STAGING_DIR).join(PENDING_FILE)).ok()?;
+    let staging = dir.join(STAGING_DIR);
+    if !is_real_dir(&staging) {
+        return None;
+    }
+    let pending_path = staging.join(PENDING_FILE);
+    if !fs::symlink_metadata(&pending_path).is_ok_and(|meta| meta.file_type().is_file()) {
+        return None;
+    }
+    let bytes = fs::read(pending_path).ok()?;
     let pending: Pending = serde_json::from_slice(&bytes).ok()?;
-    pending
-        .files
-        .iter()
-        .all(|file| safe_path(&file.path))
-        .then_some(pending)
+    let valid_version =
+        !pending.version.is_empty() && !pending.version.chars().any(char::is_control);
+    (valid_version && pending.files.iter().all(|file| safe_path(&file.path))).then_some(pending)
 }
 
 /// Upper bound on numbered `.velocity-old` sidecar names before giving up.
@@ -686,7 +717,7 @@ pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
     let _ = recover_interrupted(dir);
     let staging = dir.join(STAGING_DIR);
     let Some(pending) = pending(dir) else {
-        if staging.exists() {
+        if is_real_dir(&staging) {
             let _ = fs::remove_dir_all(&staging);
         }
         return Ok(None);
@@ -704,10 +735,14 @@ fn persist_journal(journal_path: &Path, journal: &ApplyJournal) -> io::Result<()
 
 fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), DeltaError> {
     // Everything is checked before anything is touched.
+    let staging_files = staging.join("files");
     for file in &pending.files {
-        let staged = local_path(&staging.join("files"), &file.path);
-        let meta = fs::metadata(&staged)?;
-        if meta.len() != file.size || file_sha256(&staged)? != file.sha256 {
+        let staged = local_path(&staging_files, &file.path);
+        let meta = fs::symlink_metadata(&staged)?;
+        if !meta.file_type().is_file()
+            || meta.len() != file.size
+            || file_sha256(&staged)? != file.sha256
+        {
             return Err(DeltaError::Mismatch(file.path.clone()));
         }
     }
@@ -715,7 +750,7 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
     let mut journal = ApplyJournal::default();
     let mut done = Vec::new();
     for file in &pending.files {
-        let staged = local_path(&staging.join("files"), &file.path);
+        let staged = local_path(&staging_files, &file.path);
         let target = local_path(dir, &file.path);
         let step = (|| -> io::Result<()> {
             if let Some(parent) = target.parent() {
@@ -779,7 +814,7 @@ pub fn cleanup(dir: &Path) {
         return;
     }
     let staging = dir.join(STAGING_DIR);
-    if staging.exists() && pending(dir).is_none() {
+    if is_real_dir(&staging) && pending(dir).is_none() {
         let _ = fs::remove_dir_all(&staging);
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
@@ -1319,5 +1354,249 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let m = manifest(vec![entry(exe_name(), b"real bytes")]);
         assert_eq!(plan(&m, &dir.0).len(), 1);
+    }
+
+    #[test]
+    fn central_directory_rejects_truncated_comment_and_zip64() {
+        let mut end = vec![0x50, 0x4b, 0x05, 0x06];
+        end.extend_from_slice(&[0; 8]);
+        end.extend_from_slice(&16u32.to_le_bytes()); // size
+        end.extend_from_slice(&0u32.to_le_bytes()); // offset
+        end.extend_from_slice(&10u16.to_le_bytes()); // comment claims 10 bytes, 0 present
+        assert!(matches!(
+            central_directory(&end, 64),
+            Err(DeltaError::Archive(_))
+        ));
+        // Providing the full comment succeeds.
+        end.extend_from_slice(&[b'c'; 10]);
+        assert_eq!(central_directory(&end, 64).unwrap(), (0, 16));
+
+        // ZIP64 sentinel offset is rejected.
+        let mut zip64 = vec![0x50, 0x4b, 0x05, 0x06];
+        zip64.extend_from_slice(&[0; 8]);
+        zip64.extend_from_slice(&16u32.to_le_bytes());
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip64.extend_from_slice(&[0; 2]);
+        assert!(matches!(
+            central_directory(&zip64, u64::MAX),
+            Err(DeltaError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn central_items_rejects_encrypted_and_zip64_entries() {
+        let mut encrypted = vec![0u8; 46];
+        encrypted[..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        encrypted[8..10].copy_from_slice(&1u16.to_le_bytes()); // encrypted bit
+        encrypted[28..30].copy_from_slice(&1u16.to_le_bytes());
+        encrypted.push(b'a');
+        assert!(matches!(
+            central_items(&encrypted),
+            Err(DeltaError::Archive(_))
+        ));
+
+        let mut zip64 = vec![0u8; 46];
+        zip64[..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        zip64[20..24].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip64[28..30].copy_from_slice(&1u16.to_le_bytes());
+        zip64.push(b'a');
+        assert!(matches!(central_items(&zip64), Err(DeltaError::Archive(_))));
+    }
+
+    #[test]
+    fn local_data_start_and_unpack_reject_bad_headers_and_methods() {
+        assert!(matches!(
+            local_data_start(b"not a header"),
+            Err(DeltaError::Archive(_))
+        ));
+        let mut short_hdr = vec![0u8; 29];
+        short_hdr[..4].copy_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        assert!(matches!(
+            local_data_start(&short_hdr),
+            Err(DeltaError::Archive(_))
+        ));
+
+        let mut hdr = vec![0u8; 30];
+        hdr[..4].copy_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        hdr.push(b'x');
+        let item = ZipItem {
+            name: "a.dll".into(),
+            method: 99,
+            compressed_size: 1,
+            size: 1,
+            local_offset: 0,
+        };
+        assert!(matches!(
+            unpack_entry(&item, &hdr, &entry("a.dll", b"x")),
+            Err(DeltaError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn stage_rejects_bad_version_unsafe_path_and_digest_mismatch_cleaning_up() {
+        let dir = TempDir::new("stage-errors");
+        let staging = dir.0.join(STAGING_DIR);
+
+        assert!(matches!(
+            stage(&dir.0, "", &[]),
+            Err(DeltaError::Manifest(_))
+        ));
+        assert!(matches!(
+            stage(&dir.0, "1.0\n", &[]),
+            Err(DeltaError::Manifest(_))
+        ));
+        assert!(!staging.exists());
+
+        let traversal = vec![(entry("../escape.dll", b"x"), b"x".to_vec())];
+        assert!(matches!(
+            stage(&dir.0, "1.0.0", &traversal),
+            Err(DeltaError::Manifest(_))
+        ));
+        assert!(!staging.exists());
+
+        let mismatch = vec![(entry("a.dll", b"expected"), b"actual".to_vec())];
+        assert!(matches!(
+            stage(&dir.0, "1.0.0", &mismatch),
+            Err(DeltaError::Mismatch(_))
+        ));
+        assert!(!staging.exists());
+
+        // Staging again replaces stale content cleanly.
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("stale.txt"), b"stale").unwrap();
+        let valid = vec![(entry("a.dll", b"ok"), b"ok".to_vec())];
+        stage(&dir.0, "2.0.0", &valid).unwrap();
+        assert!(!staging.join("stale.txt").exists());
+        assert_eq!(pending(&dir.0).unwrap().version, "2.0.0");
+    }
+
+    #[test]
+    fn pending_rejects_invalid_version_and_traversal_entries() {
+        let dir = TempDir::new("pending-invalid");
+        let staging = dir.0.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
+        let bad_version = Pending {
+            version: "1.0\r\n".into(),
+            files: vec![entry("a.dll", b"x")],
+        };
+        fs::write(
+            staging.join(PENDING_FILE),
+            serde_json::to_vec(&bad_version).unwrap(),
+        )
+        .unwrap();
+        assert!(pending(&dir.0).is_none());
+
+        let bad_path = Pending {
+            version: "1.0.0".into(),
+            files: vec![entry("../outside.dll", b"x")],
+        };
+        fs::write(
+            staging.join(PENDING_FILE),
+            serde_json::to_vec(&bad_path).unwrap(),
+        )
+        .unwrap();
+        assert!(pending(&dir.0).is_none());
+        assert_eq!(apply_pending(&dir.0).unwrap(), None);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn recover_interrupted_ignores_traversal_paths_in_tampered_journal() {
+        let outer = TempDir::new("journal-outer");
+        let dir = outer.0.join("app");
+        fs::create_dir_all(&dir).unwrap();
+        let victim = outer.0.join("keep.txt");
+        fs::write(&victim, b"precious").unwrap();
+
+        let journal = ApplyJournal {
+            steps: vec![
+                JournalStep::Placed {
+                    path: "../keep.txt".into(),
+                },
+                JournalStep::MovedAside {
+                    from: "../keep.txt".into(),
+                    to: "../moved.txt".into(),
+                },
+            ],
+        };
+        let journal_path = dir.join(JOURNAL_FILE);
+        write_synced_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        assert!(recover_interrupted(&dir));
+        assert_eq!(fs::read(&victim).unwrap(), b"precious");
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn cleanup_respects_depth_limit_and_skips_hidden_dirs() {
+        let dir = TempDir::new("cleanup-bounds");
+        // Depth 4 (> 3) old backup should be left alone.
+        let too_deep = dir.0.join("d1/d2/d3/d4");
+        fs::create_dir_all(&too_deep).unwrap();
+        let deep_old = too_deep.join(format!("deep.dll{OLD_SUFFIX}"));
+        fs::write(&deep_old, b"old").unwrap();
+
+        // Dot-directory old backup should be left alone.
+        let hidden = dir.0.join(".hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        let hidden_old = hidden.join(format!("h.dll{OLD_SUFFIX}"));
+        fs::write(&hidden_old, b"old").unwrap();
+
+        // Depth 3 old backup should be removed.
+        let at_limit = dir.0.join("d1/d2/d3");
+        let limit_old = at_limit.join(format!("ok.dll{OLD_SUFFIX}"));
+        fs::write(&limit_old, b"old").unwrap();
+
+        cleanup(&dir.0);
+        assert!(deep_old.exists());
+        assert!(hidden_old.exists());
+        assert!(!limit_old.exists());
+    }
+
+    #[test]
+    fn mark_failed_overwrites_previous_version_and_discard_ignores_missing() {
+        let dir = TempDir::new("failed-overwrite");
+        discard_staging(&dir.0);
+        mark_failed(&dir.0, "1.0.0");
+        assert!(failed_before(&dir.0, "1.0.0"));
+        mark_failed(&dir.0, "1.1.0");
+        assert!(!failed_before(&dir.0, "1.0.0"));
+        assert!(failed_before(&dir.0, "1.1.0"));
+        assert!(!failed_before(&dir.0, "1.1.0 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_symlinks_are_refused_without_deleting_targets() {
+        let outer = TempDir::new("staging-symlink-outer");
+        let target_dir = outer.0.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let keep = target_dir.join("keep.txt");
+        fs::write(&keep, b"stay").unwrap();
+
+        let app = outer.0.join("app");
+        fs::create_dir_all(&app).unwrap();
+        std::os::unix::fs::symlink(&target_dir, app.join(STAGING_DIR)).unwrap();
+
+        assert!(pending(&app).is_none());
+        discard_staging(&app);
+        assert_eq!(fs::read(&keep).unwrap(), b"stay");
+        assert!(matches!(stage(&app, "1.0.0", &[]), Err(DeltaError::Io(_))));
+        assert_eq!(apply_pending(&app).unwrap(), None);
+        cleanup(&app);
+        assert_eq!(fs::read(&keep).unwrap(), b"stay");
+
+        // A symlink inside a real staging folder is rejected by apply_files.
+        let app2 = outer.0.join("app2");
+        fs::create_dir_all(&app2).unwrap();
+        let real = outer.0.join("real.dll");
+        fs::write(&real, b"hello").unwrap();
+        let files = vec![(entry("a.dll", b"hello"), b"hello".to_vec())];
+        let staging = stage(&app2, "2.0.0", &files).unwrap();
+        let staged = staging.join("files/a.dll");
+        fs::remove_file(&staged).unwrap();
+        std::os::unix::fs::symlink(&real, &staged).unwrap();
+        assert!(matches!(apply_pending(&app2), Err(DeltaError::Mismatch(_))));
+        assert_eq!(fs::read(&real).unwrap(), b"hello");
     }
 }

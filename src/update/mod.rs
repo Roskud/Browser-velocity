@@ -678,9 +678,10 @@ pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String
 }
 
 fn digest_to_hex(digest: ring::digest::Digest) -> String {
+    use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for byte in digest.as_ref() {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
 }
@@ -1246,5 +1247,159 @@ mod tests {
         );
         let conflict = format!("{hex}  velocity.exe\n{}  velocity.exe\n", "b".repeat(64));
         assert_eq!(published_checksum(&conflict, "velocity.exe"), None);
+    }
+
+    #[test]
+    fn sha256_reader_handles_chunked_and_failing_readers() {
+        struct ChunkedReader {
+            data: Vec<u8>,
+            pos: usize,
+            step: usize,
+            fail_at: Option<usize>,
+        }
+        impl std::io::Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.fail_at.is_some_and(|at| self.pos >= at) {
+                    return Err(std::io::Error::other("read failure"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let end = (self.pos + self.step.min(buf.len())).min(self.data.len());
+                let n = end - self.pos;
+                buf[..n].copy_from_slice(&self.data[self.pos..end]);
+                self.pos = end;
+                Ok(n)
+            }
+        }
+
+        let payload = b"velocity-stream-check".repeat(7_000);
+        let expected = sha256_hex(&payload);
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut reader = ChunkedReader {
+            data: payload.clone(),
+            pos: 0,
+            step: 137,
+            fail_at: None,
+        };
+        assert_eq!(sha256_reader(&mut reader).unwrap(), expected);
+
+        let sums = format!("{expected}  VelocityBrowser-99.0.0-setup.exe\n");
+        let mut missing = ChunkedReader {
+            data: payload.clone(),
+            pos: 0,
+            step: 137,
+            fail_at: Some(0),
+        };
+        // Unlisted filename returns Ok(false) without reading.
+        assert!(!checksum_matches_reader(&sums, "other.exe", &mut missing).unwrap());
+
+        let mut failing = ChunkedReader {
+            data: payload,
+            pos: 0,
+            step: 1024,
+            fail_at: Some(2048),
+        };
+        assert!(
+            checksum_matches_reader(&sums, "VelocityBrowser-99.0.0-setup.exe", &mut failing)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verify_installer_digest_handles_case_missing_and_zero_declared_size() {
+        let hex = sha256_hex(b"installer");
+        let upper = hex.to_ascii_uppercase();
+        let sums = format!("{hex}  VelocityBrowser-99.0.0-setup.exe\n");
+        let asset = Asset {
+            name: "VelocityBrowser-99.0.0-setup.exe".into(),
+            url: "https://github.com/x/VelocityBrowser-99.0.0-setup.exe".into(),
+            size: 0,
+        };
+        assert!(verify_installer_digest(&sums, &asset, 9, &upper).is_ok());
+        assert_eq!(
+            verify_installer_digest(&sums, &asset, 9, &"0".repeat(64)),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        assert_eq!(
+            verify_installer_digest("", &asset, 9, &hex),
+            Err(UpdateError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn validate_release_for_install_rejects_current_missing_installer_and_missing_sums() {
+        let installer = Asset {
+            name: "VelocityBrowser-99.0.0-setup.exe".into(),
+            url: "https://github.com/x/VelocityBrowser-99.0.0-setup.exe".into(),
+            size: 100,
+        };
+        let sums = Asset {
+            name: SUMS_FILE.into(),
+            url: "https://github.com/x/SHA256SUMS.txt".into(),
+            size: 64,
+        };
+        let base = Release {
+            tag: "v99.0.0".into(),
+            prerelease: false,
+            version: "99.0.0".into(),
+            name: "Velocity 99.0.0".into(),
+            notes: "notes".into(),
+            html_url: "https://github.com/x/v99.0.0".into(),
+            installer: Some(installer),
+            sums: Some(sums),
+            files: Vec::new(),
+        };
+        let current = Release {
+            version: crate::VERSION.into(),
+            ..base.clone()
+        };
+        assert_eq!(
+            validate_release_for_install(&current),
+            Err(UpdateError::NotNewer)
+        );
+        assert!(!UpdateStatus::from_release(&current).newer);
+        assert!(UpdateStatus::from_release(&current).notes.is_empty());
+
+        let no_installer = Release {
+            installer: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            validate_release_for_install(&no_installer),
+            Err(UpdateError::NoInstaller)
+        );
+        let no_sums = Release { sums: None, ..base };
+        assert_eq!(
+            validate_release_for_install(&no_sums),
+            Err(UpdateError::NoInstaller)
+        );
+    }
+
+    #[test]
+    fn parse_latest_rejects_control_char_tags_and_duplicate_installers() {
+        let ctrl_tag = br#"{"tag_name":"v99.0.0\n","assets":[]}"#;
+        assert_eq!(parse_latest(ctrl_tag), Err(UpdateError::BadAnswer));
+
+        let long_tag = serde_json::to_vec(&serde_json::json!({
+            "tag_name": format!("v{}", "1".repeat(128)),
+            "assets": []
+        }))
+        .unwrap();
+        assert_eq!(parse_latest(&long_tag), Err(UpdateError::BadAnswer));
+
+        let dup_installer = br#"{
+            "tag_name": "v99.0.0",
+            "assets": [
+                { "name": "VelocityBrowser-99.0.0-setup.exe", "size": 10,
+                  "browser_download_url": "https://github.com/a/VelocityBrowser-99.0.0-setup.exe" },
+                { "name": "VelocityBrowser-99.0.1-setup.exe", "size": 10,
+                  "browser_download_url": "https://github.com/b/VelocityBrowser-99.0.1-setup.exe" }
+            ]
+        }"#;
+        assert_eq!(parse_latest(dup_installer), Err(UpdateError::BadAnswer));
     }
 }

@@ -110,17 +110,17 @@ impl StatusBubble {
         // user data is the `Painted` put there when it was made.
         unsafe {
             let painted = &mut *(GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut Painted);
-            let encoded: Vec<u16> = text.encode_utf16().collect();
             let dpi = GetDpiForWindow(self.hwnd).max(96);
             if self.shown
-                && painted.text == encoded
+                && utf16_matches(&painted.text, text)
                 && painted.last_area == area
                 && painted.dark == dark
                 && painted.last_dpi == dpi
             {
                 return;
             }
-            painted.text = encoded;
+            painted.text.clear();
+            painted.text.extend(text.encode_utf16());
             painted.dark = dark;
             painted.last_area = area;
             painted.last_dpi = dpi;
@@ -132,7 +132,7 @@ impl StatusBubble {
             let mut measured = RECT::default();
             DrawTextW(
                 dc,
-                &mut painted.text.clone(),
+                &mut painted.text,
                 &mut measured,
                 DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -231,6 +231,11 @@ unsafe fn ensure_font(painted: &mut Painted, dpi: u32) {
     painted.font_dpi = dpi;
 }
 
+/// Compares a cached UTF-16 buffer with a UTF-8 string without allocating.
+fn utf16_matches(cached: &[u16], text: &str) -> bool {
+    cached.iter().copied().eq(text.encode_utf16())
+}
+
 /// The theme's colors (`ui/css/tokens.css`: `--bg-2`, `--text-2`, and subtle border).
 fn colors(dark: bool) -> (COLORREF, COLORREF, COLORREF) {
     let rgb = |r: u32, g: u32, b: u32| COLORREF(r | (g << 8) | (b << 16));
@@ -297,7 +302,7 @@ unsafe extern "system" fn procedure(
                 SetTextColor(dc, fore);
                 DrawTextW(
                     dc,
-                    &mut painted.text.clone(),
+                    &mut painted.text,
                     &mut text_rect,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
@@ -325,5 +330,14 @@ mod tests {
         assert_eq!(light_bg, COLORREF(0xff | (0xff << 8) | (0xff << 16)));
         assert_eq!(light_fg, COLORREF(0x48 | (0x48 << 8) | (0x48 << 16)));
         assert_eq!(light_border, COLORREF(0xda | (0xda << 8) | (0xd8 << 16)));
+    }
+
+    #[test]
+    fn utf16_matches_handles_ascii_cyrillic_and_surrogate_pairs() {
+        for sample in ["", "https://example.com/", "https://пример.рф/", "ok 🚀"] {
+            let encoded: Vec<u16> = sample.encode_utf16().collect();
+            assert!(utf16_matches(&encoded, sample), "{sample}");
+            assert!(!utf16_matches(&encoded, &format!("{sample}!")), "{sample}");
+        }
     }
 }

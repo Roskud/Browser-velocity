@@ -1104,10 +1104,9 @@ wrap_life_span_handler! {
             for done in calls {
                 done(Err("the page closed".into()));
             }
-            // Scripts still waiting get nothing.
+            // Scripts and any queued commands still waiting are dropped on close.
             self.shared.drain_evals();
-            self.shared.pending.borrow_mut().scripts.clear();
-            self.shared.pending.borrow_mut().frame_scripts.clear();
+            *self.shared.pending.borrow_mut() = Pending::default();
             self.shared.send(ViewEvent::Closed);
         }
     }
@@ -3257,6 +3256,14 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(map.contains_key(&3) && map.contains_key(&4));
 
+        // Exact timeout boundary: 1ns before timeout stays, at timeout expires.
+        let mut boundary: HashMap<i32, (&'static str, Instant)> = HashMap::new();
+        boundary.insert(1, ("at_limit", base));
+        boundary.insert(2, ("just_before", base + Duration::from_nanos(1)));
+        let exact = drain_stale_callbacks(&mut boundary, base + timeout, timeout, 10);
+        assert_eq!(exact, vec!["at_limit"]);
+        assert!(boundary.contains_key(&2));
+
         // Zero cap drains everything so the caller can decide safely.
         let rest = drain_stale_callbacks(&mut map, base + Duration::from_secs(35), timeout, 0);
         assert_eq!(rest.len(), 2);
@@ -3334,7 +3341,31 @@ mod tests {
         view.shared.closed.set(true);
         view.eval("window.x = 1");
         view.eval_in_frames("window.y = 2");
+        view.load_url("https://example.com/");
+        assert!(view.shared.pending.borrow().url.is_none());
         assert!(view.shared.pending.borrow().scripts.is_empty());
         assert!(view.shared.pending.borrow().frame_scripts.is_empty());
+        assert!(view.shared.pending.borrow().bounds.is_none());
+        assert!(view.shared.pending.borrow().visible.is_none());
+        assert!(!view.shared.pending.borrow().focus);
+        assert!(!view.shared.pending.borrow().close);
+    }
+
+    #[test]
+    fn host_of_rejects_signed_port_and_normalizes_uppercase_and_trailing_dot() {
+        assert_eq!(
+            host_of("https://Example.COM.:443/path").as_deref(),
+            Some("example.com.")
+        );
+        assert_eq!(host_of("https://example.com:+443/path"), None);
+        assert_eq!(
+            host_of("https://example.com:0/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(host_of("https://[::1]:8443/x").as_deref(), Some("[::1]"));
+        assert!(matches!(
+            host_of("https://cdn.example.com/a.js"),
+            Some(std::borrow::Cow::Borrowed("cdn.example.com"))
+        ));
     }
 }
