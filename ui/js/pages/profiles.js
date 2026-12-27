@@ -2,7 +2,7 @@
 import { call } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { initPage, dialog, notice, showError, toast } from "../lib/page.js";
+import { initPage, dialog, notice, showError, toast, retryList, emptyState } from "../lib/page.js";
 import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 
 await initPage("page.profiles");
@@ -32,7 +32,7 @@ function swatches(colors, chosen, onPick) {
     h("button.swatch", {
       class: color === chosen ? "active" : "",
       style: { background: color },
-      attrs: { "aria-label": t("prof.color"), "aria-pressed": String(color === chosen) },
+      attrs: { "aria-label": t("prof.color") + " " + color, "aria-pressed": String(color === chosen) },
       onclick: (event) => {
         event.preventDefault();
         for (const [index, button] of buttons.entries()) {
@@ -52,7 +52,7 @@ function card(profile) {
   const name = profileName(profile);
   return h(
     "div.profile-card",
-    { class: isCurrent ? "current" : "" },
+    { class: isCurrent ? "current" : "", attrs: { role: "group", "aria-label": name, "data-profile-id": profile.id } },
     h("div.avatar", { style: { background: profile.color, color: profileContrastColor(profile.color) }, text: profileInitial(profile).toUpperCase() }),
     h(
       "div.grow",
@@ -85,16 +85,18 @@ function card(profile) {
   );
 }
 
-function render() {
-  mount(grid, data.profiles.map(card));
-}
-
-async function load() {
+async function load(focusId) {
+  const previous = document.activeElement;
   try {
     data = await call("profiles.list");
-    render();
+    mount(grid, data.profiles.length ? data.profiles.map(card) : emptyState("user", t("prof.empty"), t("prof.new.hint")));
   } catch (error) {
-    showError(error);
+    mount(grid, retryList(error, () => load(null)));
+  }
+  // Do not steal focus if the user moved elsewhere while the host replied.
+  if (focusId !== undefined && (document.activeElement === previous || document.activeElement === document.body)) {
+    const target = Array.from(grid.children).find(el => el.dataset.profileId === (focusId || data.current));
+    (target?.querySelector(".icon-btn") || grid.querySelector("button") || document.querySelector(".page-header .btn"))?.focus();
   }
 }
 
@@ -142,7 +144,7 @@ async function editProfile(profile) {
       },
     ],
   });
-  if (saved === true) await load();
+  if (saved === true) await load(profile?.id);
 }
 
 async function deleteProfile(profile) {
@@ -152,7 +154,11 @@ async function deleteProfile(profile) {
   // (none for a profile never named).
   const shown = profileName(profile);
   const typed = h("input.input", { type: "text", autocomplete: "off", spellcheck: false });
-  await dialog({
+  typed.addEventListener("input", () => {
+    typed.classList.remove("invalid");
+    typed.removeAttribute("aria-invalid");
+  });
+  const deleted = await dialog({
     title: t("prof.delete.title", { name: shown }),
     // The warning below carries the icon.
     iconName: null,
@@ -170,6 +176,8 @@ async function deleteProfile(profile) {
         onclick: async () => {
           if (typed.value !== shown) {
             typed.classList.add("invalid");
+            typed.setAttribute("aria-invalid", "true");
+            typed.focus();
             return false;
           }
           await call("profiles.delete", { id: profile.id, confirm_name: profile.name });
@@ -179,7 +187,7 @@ async function deleteProfile(profile) {
       },
     ],
   });
-  await load();
+  if (deleted === true) await load(null);
 }
 
 await load();

@@ -1025,6 +1025,7 @@ test("performance: shows measurements and can unload a tab", async ({ page }) =>
   await expect(prepared).toContainText("3 ms on average");
   // The column headers explain themselves on hover, not in a paragraph.
   await expect(page.locator("th", { hasText: "Private" })).toHaveAttribute("title", "Memory that belongs to this process alone");
+  await expect(page.locator(".perf-tabs button").first()).toHaveAccessibleName(/^Unload — .+/);
   await page.locator(".table").nth(1).getByRole("button", { name: "Unload" }).first().click();
   expect(await last(page, "tabs.discard")).toEqual({ id: 1 });
   await expect.poll(() => count(page, "perf.snapshot")).toBeGreaterThan(1);
@@ -1742,5 +1743,39 @@ for (const name of ["downloads", "history"]) {
     await page.locator('[data-action="retry-list"]').click();
     await expect(page.locator('[data-action="retry-list"]')).toHaveCount(0);
     expect(await last(page,cmd)).toMatchObject({text:"other"});
+  });
+}
+
+test("profiles: cancelling deletion keeps the focused action and does not reload", async ({page}) => {
+  await open(page, "profiles");
+  const button = page.locator(".profile-card").getByTitle("Delete");
+  await button.press("Enter");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(button).toBeFocused();
+  expect(await count(page, "profiles.list")).toBe(1);
+});
+
+test("profiles: failed list can be retried from the keyboard", async ({page}) => {
+  await open(page, "profiles", { "profiles.list": { __error: {code: "storage"} } });
+  const retry = page.locator('.profile-grid [data-action="retry-list"]');
+  await expect(retry).toBeVisible();
+  await page.evaluate(value => { window.__mock.fixtures["profiles.list"] = value; }, defaults["profiles.list"]);
+  await retry.press("Enter");
+  await expect(page.locator(".profile-card.current").getByTitle("Edit")).toBeFocused();
+});
+
+for (const lang of ["en","ru","uk"]) {
+  test(`profiles: narrow cards and distinct color labels in ${lang}`, async ({page}) => {
+    await page.setViewportSize({width:320,height:620});
+    await open(page, "profiles", {}, lang);
+    const name = page.locator(".profile-card:not(.current) .name");
+    await expect(name).toBeVisible();
+    expect(await name.evaluate(el => el.clientWidth)).toBeGreaterThan(55);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    await page.locator(".page-header .btn.primary").click();
+    const labels = await page.locator(".swatch").evaluateAll(els => els.map(el => el.getAttribute("aria-label")));
+    expect(new Set(labels).size).toBe(2);
   });
 }

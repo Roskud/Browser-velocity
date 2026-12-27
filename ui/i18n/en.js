@@ -1798,6 +1798,7 @@ export default {
   "bm.no_match": "No bookmark matches",
   "bm.empty.title": "This folder is empty",
   "bm.empty.text": "Press Ctrl+D on a page to bookmark it, or import bookmarks from another browser.",
+  "prof.empty": "No profiles",
   "prof.intro": "Each profile has its own history, cookies, bookmarks, settings and proxies.",
   "prof.new": "New profile",
   "prof.edit": "Edit profile",

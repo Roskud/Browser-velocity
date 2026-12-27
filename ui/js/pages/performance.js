@@ -346,6 +346,10 @@ function update(snapshot) {
         row.button.remove();
         row.button = null;
       }
+      if (row.button) {
+        const label = t("perf.unload") + " — " + name;
+        if (row.button.getAttribute("aria-label") !== label) row.button.setAttribute("aria-label", label);
+      }
     }
   );
 

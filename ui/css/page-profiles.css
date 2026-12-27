@@ -48,3 +48,18 @@
   align-items: center;
   gap: 4px;
 }
+
+@media (max-width: 460px) {
+  .profile-card {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .profile-card .grow {
+    flex-basis: calc(100% - 48px);
+    overflow-wrap: anywhere;
+  }
+  .profile-card .card-actions {
+    margin-inline-start: auto;
+    flex-wrap: wrap;
+  }
+}
