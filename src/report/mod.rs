@@ -1070,11 +1070,11 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
     fn redacts_bracketed_ipv6_with_port_while_keeping_loopback() {
         assert_eq!(
             sanitize("connect failed addr=[2001:db8::1]:8443", None),
-            "connect failed addr=<ip>:8443"
+            "connect failed addr=[<ip>]:8443"
         );
         assert_eq!(
             sanitize("connect failed addr=[fe80::1]:443.", None),
-            "connect failed addr=<ip>:443."
+            "connect failed addr=[<ip>]:443."
         );
         assert_eq!(
             sanitize("local addr=[::1]:8080", None),

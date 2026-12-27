@@ -1151,6 +1151,10 @@ mod tests {
         assert_eq!(single_line("   "), "");
         assert_eq!(
             single_line_capped("  one   two   three ", 7),
+            ("one two".to_string(), true)
+        );
+        assert_eq!(
+            single_line_capped("  one   two   ", 7),
             ("one two".to_string(), false)
         );
         assert_eq!(
