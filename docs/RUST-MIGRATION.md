@@ -1,7 +1,7 @@
 # Rust vs JS Architecture & Migration Inventory
 
-Snapshot: `main` @ `6dc1977` (preparing Velocity Browser `v0.4.9`; base inventory measured at `v0.4.7` `e79eb2c37e2d880517a347891bf78dc6850e7404`).
-All counts below are measured directly from the repository source tree.
+Historical inventory snapshot: `main` @ `6dc1977` (preparing Velocity Browser `v0.4.9`; base inventory measured at `v0.4.7` `e79eb2c37e2d880517a347891bf78dc6850e7404`).
+The file and line counts in section 1 describe that snapshot. Section 6 records the later Windows measurements.
 
 ## 1. Codebase Layer Inventory
 
@@ -47,7 +47,7 @@ Do **not** re-invest here without fresh measurements showing regressions:
 
 ## 3. IPC Payload Audit (Hot Endpoints)
 
-Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scripts/check-ipc-args.py`).
+`scripts/check-ipc-args.py` reports **171** commands used by the UI and zero suspicious calls.
 
 | Command | Payload Strategy | Favicon Handling | Risk / Notes |
 | --- | --- | --- | --- |
@@ -56,10 +56,12 @@ Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scri
 | `tabs.list` (non-search) | `ListTab<'a>` projection | Omitted (v0.4.7) | Low; no UI caller currently uses this path |
 | `omnibox.query` | Up to ~15 items per keystroke | Deduplicated host icons (`a729562`) | Low |
 | `perf.snapshot` | Revisioned `timeline` + borrowed `TabReport<'a>` | Omitted | Low |
-| `bookmarks.view` / `bookmarks.folders` | Paginated per folder | Visible hosts only | Low |
+| `bookmarks.view` | Folder page | Always grouped by host | Low |
+| `newtab.sites`, `bookmarks.tree`, `bookmarks.children` | Optional `grouped_icons: true` | One value per host | Children with an offset already use a dictionary |
+| `passwords.list` | Optional `query` returns up to 200 rows with counts | N/A | Linear metadata scan on DB worker |
 | `history.query` | Cursor-paginated (`before`, `before_id`) | Deduplicated host icons (`a729562`) | Low |
 | `downloads.list` + `downloads.progress` | Full list on state change; delta on progress | N/A | Low |
-| `proxy.state` | `quick: true` for menu; full state for manager | N/A | Low-Medium at hundreds of proxy keys |
+| `proxy.state` | `quick: true` for menu; manager snapshot plus `proxy.checked` patches | N/A | Aggregate changes still require snapshots |
 | `extensions.list` | Full list on change | Icon payload separated on toolbar | Low-Medium for many large extension icons |
 
 ## 4. What IS Worth Moving to Rust vs Keeping in JS
@@ -71,27 +73,23 @@ Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scri
 - **Injected page scripts (`src/**/*.js`)**: Must execute inside the target renderer/DOM world (`reader.js`, `volume.js`, `unsaved_input.js`, `webrtc_guard.js`, `youtube.js`, `rutube.js`, `find.js`). Keep them small, throttled, and observer-bounded.
 
 ### Worth Moving / Tightening in Rust
-- **Shared favicon ownership (`Arc<str>` + compact ID/cache protocol)**: Removing duplicated `String` copies across `Tab::favicon` / `Core::favicons` and avoiding raw base64 re-sending in `omnibox.query` / `history.query`.
+- **Cross-request icon caching**: Each grouped response still includes its own dictionary. A persistent cache would need invalidation and private-window isolation.
 - **Large dataset filtering/grouping**: Any remaining client-side sorting/filtering over unbounded proxy keys, history rows, or extension lists should stay in Rust (SQLite indexed queries / borrowed projections).
 - **Proxy/VPN config parsing & validation**: Keep all subscription/YAML/link parsing off the UI thread in Rust (`src/proxy/subformat.rs`, `src/app/shell/subscriptions.rs`).
 - **Debounced persistence & deadline queues**: Keep timers in Rust event loop queues (`AbortQueue`, `TitleWriteDebouncer`, `Maintenance`) instead of ad-hoc OS threads or JS polling timers.
 
-## 5. Top 5 Concrete Next Targets & Benchmarks
+## 5. Migration targets and follow-up benchmarks
 
-1. **Shared `Arc<str>` favicons across `Tab`, `Core::favicons`, and `omnibox.query` icon deduplication**
-   - *Files*: `src/tabs/mod.rs`, `src/app/shell/state.rs`, `src/browser/handlers/tabs.rs`, `src/ui/suggestions.rs`, `ui/js/overlay/main.js` (+ favicon callers in `browser/`).
-   - *Why*: Eliminates up to `N × icon_size` heap duplication at 50–100+ tabs and stops re-sending identical base64 strings on every keystroke in `omnibox.query`.
-   - *Benchmark*: Measure Rust heap bytes for 100 tabs sharing 10 × 32 KiB favicons, plus JSON payload bytes and p95 latency of 50 rapid `omnibox.query` calls before vs after.
+1. **Shared favicon storage (implemented, see section 6)**
+   Measure process memory and p95 latency across 50 rapid omnibox requests in a real browser session.
 
 2. **50–100+ real-tab soak benchmark & memory/CPU telemetry harness**
    - *Files*: `src/app/shell/selftest.rs` (new optional scenario) or standalone bench script.
    - *Why*: Current self-test covers 20 tiny local pages briefly (`docs/TECHNICAL_DEBT.md`). Real bottlenecks (renderer RSS, background `TitleChanged`/DOM observers, `list_windows()`, session snapshot cost) only show up at 50–100 tabs.
    - *Benchmark*: Track working set, private bytes, browser-process idle CPU over 60 s, `pump()` count/10 s, and max UI stall duration across 20 / 50 / 100 tabs (active, sleeping, discarded).
 
-3. **De-duplicate / virtualize `ui/js/pages/proxy.js` (3,443 LOC) and `proxy.state` delta updates**
-   - *Files*: `src/proxy/commands.rs`, `ui/js/pages/proxy.js`.
-   - *Why*: Subscription refreshes with hundreds of keys can rebuild large sections of the manager DOM and re-serialize full `proxy.state`.
-   - *Benchmark*: Measure JSON size and DOM update time for 500 proxy profiles when 1 key's latency/health changes.
+3. **Proxy manager (single-check patches implemented, see section 6)**
+   Measure bulk subscription refreshes, table rendering time and search latency with large key sets. The text/group filters and favorites-first display order still run in JS when the table is rebuilt.
 
 4. **Bound `capture_png` / `print_pdf` / `profiles.list` worker usage via shared thread pool**
    - *Files*: `src/browser/events.rs`, `src/app/shell/platform.rs`, `src/app/shell/data.rs`.
@@ -101,3 +99,40 @@ Total distinct `call("...")` commands from `ui/js/`: **131** (validated by `scri
 5. *(Partially done in `a729562` / `c2faad8` / `6dc1977`)* **Icon deduplication, single-pass `history::fold()`, `Settings::save_all()`, zero-clone `args<T>()`, and `engine::descendants()`**
    - `history.query` and `omnibox.query` deduplicate host icons, `history::fold()` runs in a single pass, `Settings::save_all()` prepares once per save, `ui::ipc::args<T>()` deserializes directly from `&Value`, and `performance::engine::descendants()` uses a single-pass parent index.
    - *Remaining*: benchmark `history.query(limit=150)` and `proxy.state` at 500+ profiles on real Windows CEF.
+
+## 6. Windows x64 verification on CEF 158.0.7
+
+### Favicon storage and IPC
+
+The host cache, tabs, restored sessions and previews now share `Arc<str>` values. Identical cache updates preserve allocation identity. A changed image can coexist with an older one while a tab references it. Private fetches do not write to the profile cache.
+
+- `two_hundred_tabs_share_ten_cached_images` checks pointer identity for all 200 tabs across ten hosts. Ten 32 KiB buffers contain 327,680 bytes of icon data. Independent tab strings alone would contain 6,553,600 bytes. This counts payload bytes and excludes allocator overhead, temporary serialization and renderer memory.
+- `shortcuts_group_icons_only_when_requested` checks 100 same-host rows. The legacy JSON contains 100 copies of the data URL and the grouped reply contains one. Nested bookmarks share one dictionary across folders. The tab search overlay now requests grouped history results. Older clients can still request inline icons.
+- Omnibox suggestions resolve icons after promotion and truncation. Grouping by borrowed image content also handles different hosts with identical images. `tabs.list` already omits icons and `bookmarks.view` already groups them.
+
+### Proxy check updates
+
+A Rust ID-to-index map is rebuilt when profiles are replaced. Starting and completing an individual check use this index. The host builds one `proxy.checked` event for all windows, retaining `id` and `result` and adding health and reliability in `patch`. The manager replaces the affected row and refreshes replacement rankings when needed. Old hosts, bulk checks, visible group summaries, automatic country selection and structural changes retain the snapshot path.
+
+`cargo test --lib one_check_has_constant_wire_size -- --nocapture` measures serialized JSON for the same failed check on profile 499 in two synthetic lists. The snapshot is the service state before command-specific fields. The event size excludes the IPC envelope.
+
+| Profiles | Full state (bytes) | One check event (bytes) |
+| ---: | ---: | ---: |
+| 500 | 296,926 | 317 |
+| 2,000 | 1,186,929 | 317 |
+
+The Playwright row test verifies that another row retains its DOM identity and that the manager does not request another snapshot. These measurements do not cover CEF transport latency or process RSS.
+
+### Settings
+
+With `query` present, the database worker streams saved site and username metadata in existing SQL order, matches all whitespace-separated lowercase terms and counts matches past the first 200. It never selects the secret column. The UI debounces input and rejects stale replies. Calls without `query` keep the legacy list. Settings section search still uses translated DOM labels. No comparable permission-list search was found in `settings.js`.
+
+### Checks
+
+Verified against main based on `aff6131` with the official Windows x64 CEF distribution.
+
+- `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` passed.
+- `cargo test --lib` passed 1,823 tests. The two ignored history timing tests also passed separately with `cargo test --lib -- --ignored`.
+- `python scripts/check-ipc-args.py` found zero suspicious calls across 171 commands.
+- `python scripts/test-release-packaging.py` passed 27 tests and `python scripts/test-perf-bench.py` passed 24.
+- `npx playwright test --workers=4` in `ui-tests/` passed 902 tests with the mock host.
