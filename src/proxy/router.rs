@@ -2890,8 +2890,9 @@ mod tests {
         fail(&router, 10, 1);
         fail(&router, 20, 1);
         fail(&router, 30, 1);
+        let prev = router.status().current;
         let picked = router.rotate(SwitchReason::Manual).unwrap();
         assert!([10, 20, 30].contains(&picked));
-        assert_ne!(picked, 10);
+        assert_ne!(Some(picked), prev);
     }
 }
