@@ -625,7 +625,10 @@ pub fn site_host(text: &str) -> Option<String> {
         && host.len() <= MAX_SITE_LEN
         && host.contains('.')
         && host.split('.').all(|label| {
-            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         });
     valid.then(|| {
         if wild {
@@ -1774,6 +1777,9 @@ mod site_tests {
             "a..b",
             "javascript:alert(1)",
             "*://x/*",
+            "-bad.example.com",
+            "bad-.example.com",
+            "a.-.b",
         ] {
             assert_eq!(site_host(bad), None, "{bad}");
         }

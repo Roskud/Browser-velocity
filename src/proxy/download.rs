@@ -160,6 +160,14 @@ pub async fn download_range(
     .map(|downloaded| downloaded.body)
 }
 
+fn parse_ascii_u64(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
 /// Does a `Content-Range` value (`bytes 100-199/1000`) name exactly the part
 /// asked for?
 fn content_range_is(value: &str, start: u64, len: usize) -> bool {
@@ -175,12 +183,12 @@ fn content_range_is(value: &str, start: u64, len: usize) -> bool {
     let Some((first, last)) = range.split_once('-') else {
         return false;
     };
-    let (Ok(first), Ok(last)) = (first.trim().parse::<u64>(), last.trim().parse::<u64>()) else {
+    let (Some(first), Some(last)) = (parse_ascii_u64(first), parse_ascii_u64(last)) else {
         return false;
     };
     let total = total.trim();
     if total != "*" {
-        let Ok(total_len) = total.parse::<u64>() else {
+        let Some(total_len) = parse_ascii_u64(total) else {
             return false;
         };
         if last >= total_len {
@@ -411,7 +419,10 @@ fn check_hop_route(
         }
         _ => return Err(DownloadError::NotSecure),
     };
-    let host = host.trim_matches(['[', ']']);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(&host);
     route_for(host).map_err(DownloadError::Blocked)
 }
 
@@ -421,6 +432,7 @@ fn next_redirect(
     status: u16,
 ) -> Result<url::Url, DownloadError> {
     location
+        .filter(|location| !location.chars().any(char::is_control))
         .and_then(|location| url.join(location).ok())
         .ok_or(DownloadError::Status(status))
 }
@@ -590,10 +602,11 @@ async fn stream_once<W: Write>(
     max_bytes: u64,
     writer: &mut W,
 ) -> Result<StreamOutcome, DownloadError> {
-    let host = url
-        .host_str()
-        .ok_or(DownloadError::NotSecure)?
-        .trim_matches(['[', ']'])
+    let host = url.host_str().ok_or(DownloadError::NotSecure)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
         .to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let target = Target::new(host.clone(), port);
@@ -653,8 +666,16 @@ async fn stream_once<W: Write>(
         other => return Err(DownloadError::Status(other)),
     }
 
-    let is_chunked = tester::header(&head, "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+    let mut is_chunked = false;
+    for raw in tester::header_values(&head, "transfer-encoding") {
+        if raw.trim().eq_ignore_ascii_case("chunked") && !is_chunked {
+            is_chunked = true;
+        } else {
+            return Err(DownloadError::Exchange(
+                "unsupported Transfer-Encoding header".into(),
+            ));
+        }
+    }
     let content_length = if is_chunked {
         None
     } else {
@@ -864,7 +885,11 @@ pub async fn post(
             ("https", Some(host)) => host.to_string(),
             _ => return Err(DownloadError::NotSecure),
         };
-        let route = route_for(host.trim_matches(['[', ']'])).map_err(DownloadError::Blocked)?;
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(&host);
+        let route = route_for(bare).map_err(DownloadError::Blocked)?;
         let options = ConnectOptions {
             connect_timeout: Duration::from_secs(15),
             handshake_timeout: Duration::from_secs(20),
@@ -937,6 +962,14 @@ mod tests {
         assert!(!content_range_is("bytes 100-199/150", 100, 100));
         assert!(!content_range_is("bytes 100-199/not-a-number", 100, 100));
         assert!(!content_range_is(&format!("bytes 0-{}/*", u64::MAX), 0, 1));
+        assert!(!content_range_is("bytes +100-199/1000", 100, 100));
+        assert!(!content_range_is("bytes 100-+199/1000", 100, 100));
+        assert!(!content_range_is("bytes 100-199/+1000", 100, 100));
+        let base = url::Url::parse("https://example.com/start").unwrap();
+        assert_eq!(
+            next_redirect(&base, Some("https://example.com/ok\r\nX:1"), 302),
+            Err(DownloadError::Status(302))
+        );
     }
 
     #[tokio::test]

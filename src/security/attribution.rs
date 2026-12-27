@@ -609,4 +609,29 @@ mod tests {
         // Unannounced navigation stays Page even with backwards clock.
         assert_eq!(view.begin_at(SETTINGS, earlier), PAGE);
     }
+
+    #[test]
+    fn history_step_ttl_boundary_is_inclusive_and_query_is_distinct() {
+        let view = Attribution::new(WIN, Some(SETTINGS));
+        assert_eq!(view.begin(SETTINGS), BROWSER);
+        let asked = Instant::now();
+        view.history_step.set(Some(asked));
+        // Exact boundary (asked + HISTORY_STEP_TTL) is still honored.
+        assert_eq!(view.begin_at(SETTINGS, asked + HISTORY_STEP_TTL), BROWSER);
+        // Different query string on same internal page is never treated as remembered.
+        view.history_step.set(Some(asked));
+        assert_eq!(
+            view.begin_at(&format!("{SETTINGS}&tampered=1"), asked),
+            PAGE
+        );
+        // Normalized uppercase host matches previously opened internal page on reload.
+        view.history_step.set(Some(asked));
+        assert_eq!(
+            view.begin_at(
+                "HTTPS://VELOCITY-INTERNAL.LOCALHOST/pages/settings.html?lang=en",
+                asked
+            ),
+            BROWSER
+        );
+    }
 }

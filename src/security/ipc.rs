@@ -1082,4 +1082,23 @@ mod tests {
             assert!(!is_valid_command_name(bad), "{bad:?}");
         }
     }
+
+    #[test]
+    fn capabilities_table_has_unique_valid_patterns_and_non_empty_grants() {
+        let mut seen = std::collections::HashSet::new();
+        for (pattern, who) in CAPABILITIES {
+            assert!(seen.insert(*pattern), "duplicate pattern: {pattern}");
+            assert!(!who.is_empty(), "empty grant list for {pattern}");
+            assert!(pattern.len() <= 64, "pattern too long: {pattern}");
+            let check_target = if pattern.ends_with('.') {
+                format!("{pattern}x")
+            } else {
+                (*pattern).to_string()
+            };
+            assert!(
+                is_valid_command_name(&check_target),
+                "invalid pattern syntax: {pattern}"
+            );
+        }
+    }
 }

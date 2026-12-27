@@ -165,13 +165,20 @@ impl Records<'_> {
 }
 
 /// The bytes of a field as text. They came from a `&str` and only ASCII
-/// bytes were taken out of it, so they are valid UTF-8 and nothing is lost.
-/// The byte buffer is wiped before it is dropped: it holds the same text.
+/// bytes were taken out of it, so they are valid UTF-8: reuse the buffer
+/// directly instead of allocating a second copy that would not be wiped with
+/// `Record`.
 fn text(field: &mut Vec<u8>) -> String {
-    let mut bytes = std::mem::take(field);
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    bytes.zeroize();
-    text
+    let bytes = std::mem::take(field);
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            raw.zeroize();
+            text
+        }
+    }
 }
 
 #[cfg(test)]
@@ -300,5 +307,24 @@ mod tests {
         let shown = format!("{record:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("line: 7"), "{shown}");
+    }
+
+    #[test]
+    fn mixed_line_endings_trailing_garbage_and_unclosed_first_line() {
+        let parsed: Vec<Record> =
+            records("\u{feff}\"a\rb\"x,c\r\n\"d\n\ne\",f\n\"unclosed").collect();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].line, 1);
+        assert_eq!(parsed[0].fields, vec!["a\rbx", "c"]);
+        assert!(!parsed[0].unclosed);
+        assert_eq!(parsed[1].line, 3);
+        assert_eq!(parsed[1].fields, vec!["d\n\ne", "f"]);
+        assert_eq!(parsed[2].line, 6);
+        assert!(parsed[2].unclosed);
+
+        let only_unclosed: Vec<Record> = records("\"never closes").collect();
+        assert_eq!(only_unclosed.len(), 1);
+        assert_eq!(only_unclosed[0].line, 1);
+        assert!(only_unclosed[0].unclosed);
     }
 }

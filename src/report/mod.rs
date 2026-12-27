@@ -473,10 +473,13 @@ const SECRET_KEYS: &[&str] = &[
     "access_token",
     "refresh_token",
     "client_secret",
+    "bearer_token",
     "private_key",
     "authorization",
     "set-cookie",
     "auth_token",
+    "passphrase",
+    "secret_key",
     "session_id",
     "sessionid",
     "x-api-key",
@@ -677,17 +680,23 @@ fn classify(token: &str, before: Option<char>) -> String {
             port.map(|p| format!(":{p}")).unwrap_or_default()
         );
     }
-    // An IPv6 address: three colons at least, so a time of day is not one.
+    // An IPv6 address (optionally bracketed with a port): three colons at
+    // least or `::`, so a time of day is not treated as one.
     if trimmed.matches(':').count() >= 3 || trimmed.contains("::") {
-        if let Ok(ip) = trimmed
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::Ipv6Addr>()
-        {
+        let (v6_str, v6_port) = match trimmed.strip_prefix('[').and_then(|s| s.split_once("]:")) {
+            Some((addr, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (addr, Some(p))
+            }
+            _ => (trimmed.trim_start_matches('[').trim_end_matches(']'), None),
+        };
+        if let Ok(ip) = v6_str.parse::<std::net::Ipv6Addr>() {
             if ip.is_loopback() || ip.is_unspecified() {
                 return token.to_string();
             }
-            return format!("<ip>{tail}");
+            return format!(
+                "<ip>{}{tail}",
+                v6_port.map(|p| format!(":{p}")).unwrap_or_default()
+            );
         }
     }
     // A name of a host on the Internet, perhaps with a port; not the last
@@ -696,16 +705,23 @@ fn classify(token: &str, before: Option<char>) -> String {
         return token.to_string();
     }
     let host = address;
-    let labels: Vec<&str> = host.split('.').collect();
-    let looks_like_host = labels.len() >= 2
-        && labels.iter().all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
-    let top = labels.last().copied().unwrap_or("");
+    let mut label_count = 0usize;
+    let mut top = "";
+    let mut labels_ok = true;
+    for label in host.split('.') {
+        label_count += 1;
+        top = label;
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            labels_ok = false;
+            break;
+        }
+    }
+    let looks_like_host = label_count >= 2 && labels_ok;
     let source_file = top.eq_ignore_ascii_case("rs") && port.is_some();
     if looks_like_host
         && !source_file
@@ -1048,5 +1064,32 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
         let url = r.issue_url();
         assert!(url.starts_with(&format!("https://github.com/{REPO}/issues/new?title=")));
         assert!(url.len() <= ISSUE_URL_LIMIT);
+    }
+
+    #[test]
+    fn redacts_bracketed_ipv6_with_port_while_keeping_loopback() {
+        assert_eq!(
+            sanitize("connect failed addr=[2001:db8::1]:8443", None),
+            "connect failed addr=<ip>:8443"
+        );
+        assert_eq!(
+            sanitize("connect failed addr=[fe80::1]:443.", None),
+            "connect failed addr=<ip>:443."
+        );
+        assert_eq!(
+            sanitize("local addr=[::1]:8080", None),
+            "local addr=[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn redacts_passphrase_secret_key_and_bearer_token() {
+        assert_eq!(
+            sanitize(
+                "passphrase=correcthorse secret_key=abc123 bearer_token=xyz789",
+                None
+            ),
+            "passphrase=<redacted> secret_key=<redacted> bearer_token=<redacted>"
+        );
     }
 }

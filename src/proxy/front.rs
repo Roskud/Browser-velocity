@@ -170,15 +170,17 @@ pub(crate) fn decide(head: &[u8], secret: &str, routes: &HashMap<String, u16>) -
     let mut credentials = None;
     let mut saw_auth = false;
     let mut kept = String::with_capacity(text.len());
-    for line in text.split_inclusive("\r\n") {
-        let (name, value) = line.split_once(':').unwrap_or((line, ""));
-        if name.trim().eq_ignore_ascii_case("proxy-authorization") {
-            if saw_auth {
-                return Door::Challenge;
+    for (line_idx, line) in text.split_inclusive("\r\n").enumerate() {
+        if line_idx > 0 {
+            let (name, value) = line.split_once(':').unwrap_or((line, ""));
+            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+                if saw_auth {
+                    return Door::Challenge;
+                }
+                saw_auth = true;
+                credentials = basic(value.trim());
+                continue;
             }
-            saw_auth = true;
-            credentials = basic(value.trim());
-            continue;
         }
         kept.push_str(line);
     }
@@ -279,7 +281,7 @@ async fn open_gateway(
             {
                 return Ok(search_from + pos + 4);
             }
-            if head.len() > MAX_HEAD {
+            if head.len() >= MAX_HEAD {
                 return Err(std::io::Error::other("request head too large"));
             }
             let n = client.read(&mut *buffer).await?;
@@ -476,5 +478,20 @@ mod tests {
         assert!(asks_for_primer(
             "GET HTTP://velocity-front.invalid/ HTTP/1.1"
         ));
+        assert!(!has_route("proxy:does-not-exist"));
+        assert!(secondary_login("proxy:does-not-exist").is_none());
+
+        // Line 0 is never stripped as a Proxy-Authorization header.
+        let weird = format!(
+            "Proxy-Authorization:x\r\n\
+             Proxy-Authorization: Basic {good_b64}\r\n\r\n"
+        );
+        match decide(weird.as_bytes(), "s3cret", &routes()) {
+            Door::Through { head, .. } => {
+                let text = String::from_utf8(head).unwrap();
+                assert!(text.starts_with("Proxy-Authorization:x\r\n"));
+            }
+            other => panic!("expected request line preserved, got {other:?}"),
+        }
     }
 }

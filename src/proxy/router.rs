@@ -668,8 +668,14 @@ impl Router {
         }
         match rotation.strategy {
             RotationStrategy::RoundRobin => {
-                // First candidate after the current one in pool order.
+                // First eligible candidate after the current one in pool order.
                 let position = after.and_then(|a| compiled.pool.iter().position(|id| *id == a));
+                let eligible = |id: &i64| {
+                    Some(*id) != after
+                        && (healthy.is_empty()
+                            || !rotation.skip_unhealthy
+                            || !Self::is_down(dynamic, *id))
+                };
                 match position {
                     Some(position) => compiled
                         .pool
@@ -677,7 +683,7 @@ impl Router {
                         .cycle()
                         .skip(position + 1)
                         .take(compiled.pool.len())
-                        .find(|id| others.contains(id))
+                        .find(|id| eligible(id))
                         .copied(),
                     None => others.first().copied(),
                 }
@@ -719,15 +725,16 @@ impl Router {
         excluded: &[i64],
     ) -> Decision {
         let config = &compiled.config;
-        if scope == Scope::Default {
+        let matched = (scope == Scope::Default)
+            .then(|| rules::first_match(&config.rules, host))
+            .flatten();
+        if let Some(rule) = matched {
             // An explicit Block rule takes precedence over the loopback bypass
             // so users can block specific local addresses if desired.
-            if let Some(rule) = rules::first_match(&config.rules, host) {
-                if rule.action == RuleAction::Block {
-                    return Decision::Block {
-                        why: BlockWhy::Rule(rule.id),
-                    };
-                }
+            if rule.action == RuleAction::Block {
+                return Decision::Block {
+                    why: BlockWhy::Rule(rule.id),
+                };
             }
         }
         if config.bypass_local && rules::is_loopback_destination(host) {
@@ -744,7 +751,7 @@ impl Router {
                 },
             };
         }
-        if let Some(rule) = rules::first_match(&config.rules, host) {
+        if let Some(rule) = matched {
             return match rule.action {
                 RuleAction::Direct => Decision::Direct {
                     why: Why::Rule(rule.id),
@@ -850,7 +857,7 @@ impl Router {
                         if Some(upstream.id) == dynamic.current
                 )
             {
-                dynamic.connections += 1;
+                dynamic.connections = dynamic.connections.saturating_add(1);
                 if dynamic.connections > rotation.every_connections {
                     let before = dynamic.current;
                     if let Some(next) = Self::pick_next(&compiled, &dynamic, before) {
@@ -1361,7 +1368,8 @@ impl Router {
             tunnels.insert(id, tunnel.clone());
         }
         if let Ok(mut traffic) = self.traffic.lock() {
-            traffic.entry(via).or_default().connections += 1;
+            let entry = traffic.entry(via).or_default();
+            entry.connections = entry.connections.saturating_add(1);
         }
         // The route was decided before the connection was established, and
         // that takes time: a rotation or a failover may have happened since,
@@ -1394,7 +1402,8 @@ impl Router {
     /// Counts a failed connection attempt on a route.
     pub fn count_failure(&self, via: Via) {
         if let Ok(mut traffic) = self.traffic.lock() {
-            traffic.entry(via).or_default().failures += 1;
+            let entry = traffic.entry(via).or_default();
+            entry.failures = entry.failures.saturating_add(1);
         }
     }
 
@@ -1490,8 +1499,12 @@ impl Drop for TunnelGuard {
         }
         if let Ok(mut traffic) = self.router.traffic.lock() {
             let entry = traffic.entry(self.tunnel.via).or_default();
-            entry.bytes_up += self.tunnel.bytes_up.load(Ordering::Relaxed);
-            entry.bytes_down += self.tunnel.bytes_down.load(Ordering::Relaxed);
+            entry.bytes_up = entry
+                .bytes_up
+                .saturating_add(self.tunnel.bytes_up.load(Ordering::Relaxed));
+            entry.bytes_down = entry
+                .bytes_down
+                .saturating_add(self.tunnel.bytes_down.load(Ordering::Relaxed));
         }
     }
 }
@@ -2802,5 +2815,33 @@ mod tests {
         assert_ne!(a, fnv1a(2, "example.com", 1));
         assert_ne!(a, fnv1a(1, "example.org", 1));
         assert_eq!(a, fnv1a(1, "example.com", 1));
+    }
+
+    #[test]
+    fn round_robin_wraps_skipping_down_and_block_still_beats_loopback() {
+        let router = Router::new();
+        let mut cfg = rotation(&[1, 2, 3, 4]);
+        cfg.failover.failure_threshold = 1;
+        cfg.rules = compile(&[
+            rule(10, "127.0.0.1", RuleAction::Block, None),
+            rule(11, "localhost", RuleAction::Proxy, Some(1)),
+        ]);
+        router.configure(cfg);
+        fail(&router, 2, 1);
+        fail(&router, 4, 1);
+        assert_eq!(router.rotate(SwitchReason::Manual), Some(3));
+        assert_eq!(router.rotate(SwitchReason::Manual), Some(1));
+
+        // Explicit Block beats loopback bypass; Proxy rule defers to loopback bypass.
+        assert!(matches!(
+            router.decide(Scope::Default, "127.0.0.1"),
+            Decision::Block {
+                why: BlockWhy::Rule(10)
+            }
+        ));
+        assert!(matches!(
+            router.decide(Scope::Default, "localhost"),
+            Decision::Direct { why: Why::Local }
+        ));
     }
 }

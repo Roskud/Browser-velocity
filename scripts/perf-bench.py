@@ -15,6 +15,7 @@ server, and the output JSON schema without launching `velocity.exe`.
 from __future__ import annotations
 
 import argparse
+import datetime
 import html
 import http.server
 import json
@@ -22,6 +23,7 @@ import math
 import os
 import pathlib
 import platform
+import re
 import shutil
 import socketserver
 import subprocess
@@ -275,6 +277,101 @@ def compare_against_baseline(
         "regressions": regressions,
         "ok": len(regressions) == 0,
     }
+
+
+_LOG_LINE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s+(?P<rest>.*)$"
+)
+_STAGE_RE = re.compile(r'stage="([^"]+)"')
+
+
+def parse_startup_phases_from_log(log_text: str) -> dict[str, Any]:
+    """Extract startup `stage="..."` offsets (ms from first timestamped line) from velocity.log."""
+    first_ts: datetime.datetime | None = None
+    phases: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in log_text.splitlines():
+        m = _LOG_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        raw_ts = m.group("ts").replace("Z", "+00:00")
+        try:
+            dt = datetime.datetime.fromisoformat(raw_ts)
+        except ValueError:
+            continue
+        if first_ts is None:
+            first_ts = dt
+        sm = _STAGE_RE.search(m.group("rest"))
+        if not sm:
+            continue
+        name = sm.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        elapsed_ms = round(max(0.0, (dt - first_ts).total_seconds() * 1000.0), 1)
+        phases.append({"name": name, "ms": elapsed_ms})
+    return {
+        "count": len(phases),
+        "phases": phases,
+        "last_stage_ms": phases[-1]["ms"] if phases else None,
+    }
+
+
+def format_summary_table(report: dict[str, Any]) -> str:
+    """Format a compact Markdown/text summary table for CLI output."""
+    lines: list[str] = [
+        f"Velocity Perf Report (schema v{report.get('schema_version')}, dry_run={report.get('dry_run')})"
+    ]
+    scaling = report.get("tab_scaling") or []
+    if scaling:
+        lines.append("")
+        lines.append("Tab Scaling:")
+        lines.append("  Tabs | Procs | Private MB |   WS MB | Handles | Threads")
+        lines.append("  ----:| -----:| ----------:| -------:| -------:| -------:")
+        for row in scaling:
+            s = row.get("sample") or {}
+            priv_mb = float(s.get("private_bytes") or 0) / (1024 * 1024)
+            ws_mb = float(s.get("working_set_bytes") or 0) / (1024 * 1024)
+            lines.append(
+                f"  {row.get('tabs', 0):4d} | {int(s.get('process_count') or 0):5d} | "
+                f"{priv_mb:10.1f} | {ws_mb:7.1f} | {int(s.get('handle_count') or 0):7d} | "
+                f"{int(s.get('thread_count') or 0):7d}"
+            )
+    soak = report.get("cycles_and_soak") or {}
+    leaks = soak.get("leak_analysis") or {}
+    metrics = soak.get("metrics_summary") or {}
+    if leaks:
+        lines.append("")
+        lines.append("Cycles/Soak Metrics & Leak Slopes:")
+        lines.append("  Metric            |      p50 |      p95 |      p99 | Slope/min | Status")
+        lines.append("  ----------------- | --------:| --------:| --------:| ---------:| ------")
+        for field in LEAK_METRICS:
+            m = metrics.get(field) or {}
+            l = leaks.get(field) or {}
+            p50 = f"{m['p50']:.1f}" if m.get("p50") is not None else "-"
+            p95 = f"{m['p95']:.1f}" if m.get("p95") is not None else "-"
+            p99 = f"{m['p99']:.1f}" if m.get("p99") is not None else "-"
+            slope = float(l.get("slope_per_minute") or 0.0)
+            status = "REGRESSED" if l.get("regressed") else "OK"
+            lines.append(f"  {field:17s} | {p50:>8s} | {p95:>8s} | {p99:>8s} | {slope:9.2f} | {status}")
+    startup = report.get("startup_summary") or {}
+    if startup and startup.get("milestones"):
+        lines.append("")
+        lines.append(
+            f"Startup Milestones (cef_init_ms={startup.get('cef_init_ms')}, "
+            f"total_ms={startup.get('total_startup_ms')}):"
+        )
+        for ms in startup["milestones"]:
+            lines.append(f"  - {ms['name']}: {ms['ms']} ms")
+    log_phases = report.get("log_startup_phases") or {}
+    if log_phases and log_phases.get("phases"):
+        lines.append("")
+        lines.append(
+            f"Log Startup Stages ({log_phases['count']} stages, last={log_phases.get('last_stage_ms')} ms):"
+        )
+        for p in log_phases["phases"][:15]:
+            lines.append(f"  - {p['name']}: {p['ms']} ms")
+    return "\n".join(lines)
 
 
 def parse_tab_counts(raw: str) -> list[int]:
@@ -662,6 +759,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Linear private-bytes leak threshold in MB/min (default: 1.0)",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a formatted summary table to stdout after writing the JSON report",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate arguments, fixture server, and report schema without starting the browser",
@@ -710,6 +812,12 @@ def main(argv: list[str] | None = None) -> int:
         raw_st = json.loads(args.selftest_report.read_text(encoding="utf-8"))
         startup_summary = summarize_startup_timings(raw_st)
 
+    log_startup_phases = None
+    if args.log_file is not None and args.log_file.is_file():
+        log_startup_phases = parse_startup_phases_from_log(
+            args.log_file.read_text(encoding="utf-8", errors="replace")
+        )
+
     report = {
         "schema_version": SCHEMA_VERSION,
         "dry_run": args.dry_run,
@@ -730,12 +838,15 @@ def main(argv: list[str] | None = None) -> int:
             "leak_slope_mb_per_min": args.leak_slope_mb_per_min,
         },
         "startup_summary": startup_summary,
+        "log_startup_phases": log_startup_phases,
         "tab_scaling": scaling,
         "cycles_and_soak": soak,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"wrote perf report to {args.output} (dry_run={args.dry_run}, tab_counts={tab_counts})")
+    if args.summary:
+        print(format_summary_table(report))
     return 0
 
 

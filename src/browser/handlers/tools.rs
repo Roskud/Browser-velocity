@@ -82,8 +82,12 @@ pub fn handle(
                 Ok(text) => text,
                 Err(err) => return Some(Err(err)),
             };
-            let query: String = text.chars().take(500).collect();
-            let url = core.search_engine().search_url(&query);
+            let end = text
+                .char_indices()
+                .nth(500)
+                .map_or(text.len(), |(idx, _)| idx);
+            let query = &text[..end];
+            let url = core.search_engine().search_url(query);
             let opener = win.strip.active_id();
             win.close_overlay(core, "the selection is searched for");
             win.open_url(core, &url, Disposition::Foreground, opener);
@@ -123,7 +127,7 @@ pub fn handle(
             else {
                 return Some(Err(CmdError::invalid("nothing to translate")));
             };
-            let mut context = tab.context.clone();
+            let mut context = std::borrow::Cow::Borrowed(tab.context.as_str());
             if tab.proxy_id().is_none() {
                 use crate::proxy::router::{Scope, Via};
                 let host = crate::proxy::rules::normalize_destination(&crate::navigation::host_of(
@@ -131,7 +135,9 @@ pub fn handle(
                 ));
                 if !host.is_empty() {
                     match core.proxy.router().peek(Scope::Default, &host).via() {
-                        Some(Via::Proxy(id)) => context = format!("proxy:{id}"),
+                        Some(Via::Proxy(id)) => {
+                            context = std::borrow::Cow::Owned(format!("proxy:{id}"));
+                        }
                         Some(Via::Direct) => {}
                         None => {
                             return Some(Err(CmdError::new(

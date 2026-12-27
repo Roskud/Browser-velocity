@@ -115,16 +115,66 @@ pub fn is_web_url(url: &str) -> bool {
 }
 
 fn excerpt(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_mul(4)));
+    let mut chars = text.chars();
+    for _ in 0..max_chars {
+        let Some(c) = chars.next() else {
+            return out;
+        };
+        out.push(c);
+    }
+    if chars.next().is_some() {
         out.push('…');
     }
     out
 }
 
-/// Collapses whitespace (a selection can span lines) and trims.
+/// Collapses whitespace (a selection can span lines) and trims in one pass.
 fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Collapses whitespace and collects at most `max_chars` characters, stopping
+/// immediately once `max_chars + 1` characters are seen.
+/// Returns `(collapsed, was_truncated)`.
+fn single_line_capped(text: &str, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut first_word = true;
+    for word in text.split_whitespace() {
+        if !first_word {
+            if count == max_chars {
+                return (out, true);
+            }
+            out.push(' ');
+            count += 1;
+        }
+        first_word = false;
+        for c in word.chars() {
+            if count == max_chars {
+                return (out, true);
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+    (out, false)
+}
+
+/// Single-line bounded excerpt (used for proxy names in the context submenu).
+fn excerpt_single_line(text: &str, max_chars: usize) -> String {
+    let (mut out, truncated) = single_line_capped(text, max_chars);
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 /// `ui/i18n/*.js` keys for the menu's own entries (as opposed to the
@@ -157,8 +207,17 @@ fn entry(label: impl Into<String>, action: ContextAction) -> MenuEntry {
 /// The entries to put at the top of the engine's menu for this target, in
 /// order. Empty when the browser has nothing to add.
 pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
+    let valid_link = target.link_url.as_deref().filter(|url| is_web_url(url));
+    entries_with_link(target, config, valid_link)
+}
+
+fn entries_with_link(
+    target: &ContextTarget,
+    config: &MenuConfig,
+    valid_link: Option<&str>,
+) -> Vec<MenuEntry> {
     let mut out = Vec::new();
-    if let Some(url) = target.link_url.as_deref().filter(|url| is_web_url(url)) {
+    if let Some(url) = valid_link {
         // In the order people know from other browsers' menus (and asked
         // for): here, in a new tab, in a new window, in a private one.
         out.push(entry(
@@ -190,7 +249,7 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
             .take(MAX_PROXIES)
             .map(|(id, name)| {
                 entry(
-                    excerpt(&single_line(name), PROXY_NAME_CHARS),
+                    excerpt_single_line(name, PROXY_NAME_CHARS),
                     ContextAction::OpenThroughProxy {
                         url: url.into(),
                         proxy: *id,
@@ -207,11 +266,11 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
             });
         }
         if let Some(link_text) = target.link_text.as_deref() {
-            let clean = single_line(link_text);
+            let (clean, _) = single_line_capped(link_text, MAX_QUERY_CHARS);
             if !clean.is_empty() {
                 out.push(entry(
                     label_key::COPY_LINK_TEXT,
-                    ContextAction::CopyText(clean.chars().take(MAX_QUERY_CHARS).collect()),
+                    ContextAction::CopyText(clean),
                 ));
             }
         }
@@ -226,9 +285,8 @@ pub fn entries(target: &ContextTarget, config: &MenuConfig) -> Vec<MenuEntry> {
         }
     }
     if let Some(selection) = target.selection.as_deref() {
-        let query = single_line(selection);
+        let (query, _) = single_line_capped(selection, MAX_QUERY_CHARS);
         if !query.is_empty() {
-            let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
             let mut search = entry(label_key::SEARCH, ContextAction::Search(query.clone()));
             search.label_params = Some(LabelParams {
                 engine: single_line(&config.search_engine),
@@ -374,6 +432,9 @@ pub fn engine_item_icon(name: &str) -> &'static str {
 /// Removes the keyboard-mnemonic marker from a native menu label
 /// ("&Back" -> "Back", "Save && close" -> "Save & close").
 pub fn strip_mnemonic(label: &str) -> String {
+    if !label.contains('&') {
+        return label.trim().to_string();
+    }
     let mut out = String::with_capacity(label.len());
     let mut chars = label.chars().peekable();
     while let Some(c) = chars.next() {
@@ -410,9 +471,9 @@ fn action_icon(action: &ContextAction) -> &'static str {
 /// Builds the page menu: the browser's entries for this target first, then
 /// what the engine offers (without the entries the browser replaces).
 pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuItem]) -> PageMenu {
-    let has_link = target.link_url.as_deref().is_some_and(is_web_url);
+    let valid_link = target.link_url.as_deref().filter(|url| is_web_url(url));
     let mut menu = PageMenu {
-        proxies_more: if has_link {
+        proxies_more: if valid_link.is_some() {
             config.proxies.len().saturating_sub(MAX_PROXIES)
         } else {
             0
@@ -444,14 +505,12 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
     // "Copy link text" goes right under the engine's own "Copy link
     // address", where it is looked for; without that entry, with the
     // browser's other entries.
-    let (copy_texts, own_entries): (Vec<MenuEntry>, Vec<MenuEntry>) = entries(target, config)
-        .into_iter()
-        .partition(|entry| matches!(entry.action, Some(ContextAction::CopyText(_))));
-    let mut copy_texts = Some(copy_texts);
-    let engine_copies_links = engine.iter().any(|item| {
-        item.name == COPY_LINK_ENGINE_ITEM && item.kind == "command" && keep_engine_item(&item.name)
-    });
-    for entry in own_entries {
+    let mut copy_texts = Vec::new();
+    for entry in entries_with_link(target, config, valid_link) {
+        if matches!(entry.action, Some(ContextAction::CopyText(_))) {
+            copy_texts.push(entry);
+            continue;
+        }
         match entry.action {
             Some(action) => add_action(&mut menu, entry.label, entry.label_params, action),
             None => {
@@ -465,8 +524,14 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
             }
         }
     }
+    let engine_copies_links = !copy_texts.is_empty()
+        && engine.iter().any(|item| {
+            item.name == COPY_LINK_ENGINE_ITEM
+                && item.kind == "command"
+                && keep_engine_item(&item.name)
+        });
     if !engine_copies_links {
-        for entry in copy_texts.take().unwrap_or_default() {
+        for entry in copy_texts.drain(..) {
             if let Some(action) = entry.action {
                 add_action(&mut menu, entry.label, entry.label_params, action);
             }
@@ -494,8 +559,8 @@ pub fn build(target: &ContextTarget, config: &MenuConfig, engine: &[ContextMenuI
                     custom: None,
                     copy_text: None,
                 });
-                if item.name == COPY_LINK_ENGINE_ITEM {
-                    for entry in copy_texts.take().unwrap_or_default() {
+                if item.name == COPY_LINK_ENGINE_ITEM && !copy_texts.is_empty() {
+                    for entry in copy_texts.drain(..) {
                         if let Some(action) = entry.action {
                             add_action(&mut menu, entry.label, entry.label_params, action);
                         }
@@ -1075,5 +1140,70 @@ mod tests {
         assert!(entries(&target, &config())
             .iter()
             .all(|e| e.label_params.is_none()));
+    }
+
+    #[test]
+    fn single_line_capped_and_excerpt_handle_multibyte_boundaries_and_whitespace() {
+        assert_eq!(
+            single_line("  alpha \t\n beta   gamma "),
+            "alpha beta gamma"
+        );
+        assert_eq!(single_line("   "), "");
+        assert_eq!(
+            single_line_capped("  one   two   three ", 7),
+            ("one two".to_string(), false)
+        );
+        assert_eq!(
+            single_line_capped("  one   two   three ", 6),
+            ("one tw".to_string(), true)
+        );
+        assert_eq!(
+            single_line_capped("  one   two ", 3),
+            ("one".to_string(), true)
+        );
+        assert_eq!(
+            excerpt_single_line("  привет\nмир  длинный ", 10),
+            "привет мир…".to_string()
+        );
+        assert_eq!(excerpt("exact", 5), "exact");
+        assert_eq!(excerpt("exact!", 5), "exact…");
+    }
+
+    #[test]
+    fn huge_selection_and_link_text_are_bounded_without_unbounded_copy() {
+        let huge = format!("{}  word", "я ".repeat(50_000));
+        let target = ContextTarget {
+            link_url: Some("https://example.com/".into()),
+            link_text: Some(huge.clone()),
+            selection: Some(huge),
+            ..ContextTarget::default()
+        };
+        let built = build(&target, &config(), &[]);
+        let copy = built
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                ContextAction::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .expect("copy link text");
+        assert_eq!(copy.chars().count(), MAX_QUERY_CHARS);
+        let search = built
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                ContextAction::Search(s) => Some(s),
+                _ => None,
+            })
+            .expect("search");
+        assert_eq!(search.chars().count(), MAX_QUERY_CHARS);
+    }
+
+    #[test]
+    fn strip_mnemonic_fast_path_trims_and_preserves_unicode() {
+        assert_eq!(strip_mnemonic("  Reload  "), "Reload");
+        assert_eq!(strip_mnemonic("  &&Save &Exit  "), "&Save Exit");
+        assert_eq!(strip_mnemonic("Копировать"), "Копировать");
+        assert_eq!(strip_mnemonic("&"), "");
     }
 }

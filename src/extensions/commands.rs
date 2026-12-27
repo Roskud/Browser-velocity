@@ -53,6 +53,17 @@ use crate::{
 
 /// Bytes of a package a page sends in one message (before base64).
 pub const PIECE_BYTES: usize = 1024 * 1024;
+/// Maximum base64-encoded size of a single uploaded package chunk.
+const MAX_PIECE_BASE64_BYTES: usize = PIECE_BYTES.div_ceil(3) * 4 + 4;
+
+/// Whether a decoded upload piece fits within both the chunk cap and expected
+/// total package size without integer overflow.
+fn upload_piece_fits(received: usize, piece_len: usize, expected: usize) -> bool {
+    piece_len <= PIECE_BYTES
+        && received
+            .checked_add(piece_len)
+            .is_some_and(|total| total <= expected)
+}
 /// Offers that may wait for the user at once: enough for the extensions of
 /// another browser to be reviewed together.
 pub const MAX_OFFERS: usize = 32;
@@ -440,13 +451,19 @@ fn with_pages(list: &mut Value, installed: &[Installed], root: &std::path::Path)
         return;
     };
     for (entry, extension) in entries.iter_mut().zip(installed) {
-        let manifest = std::fs::read_to_string(
-            root.join(&extension.id)
-                .join(&extension.directory)
-                .join("manifest.json"),
-        )
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok());
+        let manifest = is_valid_id(&extension.id)
+            .then(|| {
+                std::fs::read_to_string(
+                    root.join(&extension.id)
+                        .join(&extension.directory)
+                        .join("manifest.json"),
+                )
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+                })
+            })
+            .flatten();
         let (homepage, store) = super::webstore::pages_of(
             &extension.id,
             &extension.source,
@@ -745,9 +762,16 @@ pub fn handle(
             else {
                 return Some(Err(error("extension_upload_gone", "no such upload")));
             };
+            if piece.data.len() > MAX_PIECE_BASE64_BYTES {
+                core.extension_upload = None;
+                return Some(Err(error(
+                    "extension_upload_gone",
+                    "a piece that does not fit",
+                )));
+            }
             let decoded = base64::engine::general_purpose::STANDARD.decode(piece.data.as_bytes());
             let fits = decoded.as_ref().is_ok_and(|bytes| {
-                bytes.len() <= PIECE_BYTES && upload.bytes.len() + bytes.len() <= upload.expected
+                upload_piece_fits(upload.bytes.len(), bytes.len(), upload.expected)
             });
             match decoded {
                 Ok(bytes) if fits => {
@@ -932,6 +956,9 @@ pub fn handle(
                 enabled: bool,
             }
             let enable = parse!(Enable);
+            if !is_valid_id(&enable.id) {
+                return Some(Err(CmdError::not_found("no such extension")));
+            }
             core.db_then(
                 move |conn| store::set_enabled(conn, &enable.id, enable.enabled),
                 move |app, changed| match changed {
@@ -950,6 +977,9 @@ pub fn handle(
                 sites: Option<Vec<String>>,
             }
             let asked = parse!(Sites);
+            if !is_valid_id(&asked.id) {
+                return Some(Err(CmdError::not_found("no such extension")));
+            }
             if !is_valid_id(&asked.id) {
                 return Some(Err(CmdError::not_found("no such extension")));
             }
@@ -1299,5 +1329,13 @@ mod tests {
             ("proxy:1", true),
         ]));
         assert!(has_other_extension_context([("proxy:2", true)]));
+    }
+
+    #[test]
+    fn upload_piece_fits_checks_chunk_cap_and_overflow() {
+        assert!(upload_piece_fits(0, PIECE_BYTES, PIECE_BYTES));
+        assert!(!upload_piece_fits(0, PIECE_BYTES + 1, PIECE_BYTES * 2));
+        assert!(!upload_piece_fits(usize::MAX - 4, 8, usize::MAX));
+        assert!(!upload_piece_fits(100, 10, 105));
     }
 }

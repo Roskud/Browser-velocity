@@ -503,8 +503,8 @@ fn infobar_action(
     if tag.starts_with("external:") {
         if let Some(answer) = crate::browser::infobars::external_answer(&bar, action, checked) {
             if answer.allow {
-                let app = bar.params["app"].as_str().unwrap_or("").to_string();
-                win.launch_external(core, &answer.url, &app);
+                let app = bar.params["app"].as_str().unwrap_or("");
+                win.launch_external(core, &answer.url, app);
             }
             if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
                 core.remember_permission(&origin, &kind, true);
@@ -544,19 +544,15 @@ fn infobar_action(
         .strip_prefix("translate:")
         .and_then(|tab| tab.parse().ok())
     {
-        let from = bar
-            .params
-            .get("from_lang")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let from = bar.params.get("from_lang").and_then(Value::as_str);
         match action {
-            "translate" => win.translate_tab(core, tab, from.as_deref()),
+            "translate" => win.translate_tab(core, tab, from),
             "original" => win.show_original(core, tab),
             "never" => {
                 if let Some(from) = from {
                     let mut never = core.settings.translate_never.clone();
-                    if !never.contains(&from) {
-                        never.push(from);
+                    if !never.iter().any(|lang| lang == from) {
+                        never.push(from.to_string());
                     }
                     if let Err(err) = super::set_setting(win, core, "translate_never", json!(never))
                     {
@@ -566,10 +562,12 @@ fn infobar_action(
             }
             // Not now: not offered again for this site in this window.
             _ => {
-                if let Some(url) = win.strip.get(tab).map(|tab| tab.url.clone()) {
-                    let host = crate::navigation::host_of(&url);
-                    win.translate_declined
-                        .insert(crate::proxy::rules::site_key(&host).to_string());
+                let site = win.strip.get(tab).map(|tab| {
+                    let host = crate::navigation::host_of(&tab.url);
+                    crate::proxy::rules::site_key(&host).to_string()
+                });
+                if let Some(site) = site {
+                    win.translate_declined.insert(site);
                 }
             }
         }

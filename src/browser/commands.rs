@@ -130,11 +130,25 @@ const NAMED: &[(Command, &str)] = &[
     (Command::Escape, "escape"),
 ];
 
+const SELECT_TAB_NAMES: [&str; 9] = [
+    "select_tab_1",
+    "select_tab_2",
+    "select_tab_3",
+    "select_tab_4",
+    "select_tab_5",
+    "select_tab_6",
+    "select_tab_7",
+    "select_tab_8",
+    "select_tab_9",
+];
+
 impl Command {
     /// Stable name used by the UI (`command.run`).
     pub fn name(self) -> String {
         if let Command::SelectTab(n) = self {
-            return format!("select_tab_{n}");
+            return SELECT_TAB_NAMES
+                .get(usize::from(n).wrapping_sub(1))
+                .map_or_else(|| format!("select_tab_{n}"), |name| (*name).to_string());
         }
         NAMED
             .iter()
@@ -145,8 +159,8 @@ impl Command {
 
     pub fn from_name(name: &str) -> Option<Command> {
         if let Some(n) = name.strip_prefix("select_tab_") {
-            return match n.parse::<u8>() {
-                Ok(n @ 1..=9) => Some(Command::SelectTab(n)),
+            return match n.as_bytes() {
+                [b @ b'1'..=b'9'] => Some(Command::SelectTab(b - b'0')),
                 _ => None,
             };
         }
@@ -158,7 +172,8 @@ impl Command {
 
     /// Every command (with `SelectTab` expanded), for tests and the UI.
     pub fn all() -> Vec<Command> {
-        let mut all: Vec<Command> = NAMED.iter().map(|(command, _)| *command).collect();
+        let mut all = Vec::with_capacity(NAMED.len() + SELECT_TAB_NAMES.len());
+        all.extend(NAMED.iter().map(|(command, _)| *command));
         all.extend((1..=9).map(Command::SelectTab));
         all
     }
@@ -184,6 +199,9 @@ pub fn valid_site_zoom(zoom: f64) -> bool {
 }
 
 pub fn next_zoom(current: f64, zoom_in: bool) -> f64 {
+    if !current.is_finite() {
+        return 1.0;
+    }
     const EPSILON: f64 = 0.005;
     if zoom_in {
         ZOOM_STEPS
@@ -214,6 +232,12 @@ mod tests {
         assert!(valid_site_zoom(0.8));
         assert!(!valid_site_zoom(0.1));
         assert!(!valid_site_zoom(f64::NAN));
+        assert!(!valid_site_zoom(f64::INFINITY));
+        assert!(!valid_site_zoom(f64::NEG_INFINITY));
+        assert!(!valid_site_zoom(-1.0));
+        assert!(!valid_site_zoom(0.24));
+        assert!(!valid_site_zoom(5.01));
+        assert!(!valid_site_zoom(1.0005));
         assert!(!valid_site_zoom(100.0));
     }
     use std::collections::HashSet;
@@ -236,6 +260,9 @@ mod tests {
             "",
             "nope",
             "select_tab_0",
+            "select_tab_01",
+            "select_tab_+1",
+            "select_tab_-1",
             "select_tab_10",
             "select_tab_x",
             "NEW_TAB",
@@ -256,5 +283,9 @@ mod tests {
         // Floating point noise around a step does not get stuck.
         assert_eq!(next_zoom(1.1000001, true), 1.25);
         assert_eq!(next_zoom(0.8999999, false), 0.8);
+        // Non-finite zoom factors recover safely to 100% instead of clamping to an extreme.
+        assert_eq!(next_zoom(f64::NAN, true), 1.0);
+        assert_eq!(next_zoom(f64::INFINITY, false), 1.0);
+        assert_eq!(next_zoom(f64::NEG_INFINITY, true), 1.0);
     }
 }

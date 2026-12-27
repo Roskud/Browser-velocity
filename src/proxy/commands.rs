@@ -46,40 +46,55 @@ fn site_of_active_tab(win: &BrowserWindow, core: &Core) -> Value {
         return Value::Null;
     }
     let site = rules::quick_rule_site(&host).to_string();
-    let stored = core.proxy.rules();
-    let compiled = rules::compile(stored);
-    let rule = rules::first_match(&compiled, &host).map(|matched| {
-        let own = stored
-            .iter()
-            .find(|rule| rule.id == matched.id)
-            .is_some_and(|rule| rules::rule_patterns(&rule.pattern).any(|p| p == site));
-        json!({
-            "id": matched.id,
-            "action": matched.action.as_str(),
-            "proxy_id": matched.proxy_id,
-            "proxy_pool": matched.proxy_pool,
-            "pattern": matched.pattern.canonical(),
-            // The rule names this very site, so it can be taken out of it.
-            "own": own,
+    let rules_apply = matches!(
+        core.settings.proxy_mode,
+        crate::proxy::config::ProxyMode::Direct
+            | crate::proxy::config::ProxyMode::Fixed
+            | crate::proxy::config::ProxyMode::Rotation
+    );
+    let bound = tab.proxy_id().is_some();
+    let rule = if rules_apply && !bound {
+        let stored = core.proxy.rules();
+        let compiled = rules::compile(stored);
+        rules::first_match(&compiled, &host).map(|matched| {
+            let own = stored
+                .iter()
+                .find(|rule| rule.id == matched.id)
+                .is_some_and(|rule| rules::rule_patterns(&rule.pattern).any(|p| p == site));
+            json!({
+                "id": matched.id,
+                "action": matched.action.as_str(),
+                "proxy_id": matched.proxy_id,
+                "proxy_pool": matched.proxy_pool,
+                "pattern": matched.pattern.canonical(),
+                // The rule names this very site, so it can be taken out of it.
+                "own": own,
+            })
         })
-    });
+    } else {
+        None
+    };
     json!({
         "host": host,
         "site": site,
         "rule": rule,
         // A tab bound to a proxy, the system proxy and PAC ignore the rules.
-        "bound": tab.proxy_id().is_some(),
-        "rules_apply": matches!(
-            core.settings.proxy_mode,
-            crate::proxy::config::ProxyMode::Direct
-                | crate::proxy::config::ProxyMode::Fixed
-                | crate::proxy::config::ProxyMode::Rotation
-        ),
+        "bound": bound,
+        "rules_apply": rules_apply,
     })
 }
 
+fn bounded_error_text(message: impl std::fmt::Display) -> String {
+    const MAX_ERROR_CHARS: usize = 256;
+    let text = message.to_string();
+    match text.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((idx, _)) => text[..idx].to_string(),
+        None => text,
+    }
+}
+
 fn invalid(code: &str, message: impl std::fmt::Display) -> CmdError {
-    CmdError::new(code, message.to_string())
+    CmdError::new(code, bounded_error_text(message))
 }
 
 /// What `proxy.explain` is asked about, out of a pasted URL as well as a
@@ -223,11 +238,13 @@ fn export_text(
     include_passwords: bool,
 ) -> (String, usize, &'static str) {
     // A VPN key is not a line of any of these formats: it is left out.
+    let selected: Option<std::collections::HashSet<i64>> =
+        (!ids.is_empty()).then(|| ids.iter().copied().collect());
     let upstreams: Vec<_> = core
         .proxy
         .profiles()
         .iter()
-        .filter(|p| ids.is_empty() || ids.contains(&p.id))
+        .filter(|p| selected.as_ref().is_none_or(|set| set.contains(&p.id)))
         .filter(|p| p.kind.has_form())
         .map(|p| (p, core.proxy.upstream(p.id)))
         .collect();
@@ -634,10 +651,11 @@ pub fn handle(
             // The selected proxy going away must not leave the mode pointing
             // at nothing silently: clearing the selection makes the kill
             // switch (or the direct fallback) explicit in the UI.
+            let deleted_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
             if core
                 .settings
                 .proxy_active_id
-                .is_some_and(|id| ids.contains(&id))
+                .is_some_and(|id| deleted_set.contains(&id))
             {
                 if let Err(err) = set_setting(win, core, "proxy_active_id", Value::Null) {
                     return Some(Err(err));
@@ -646,11 +664,11 @@ pub fn handle(
             if let super::config::RotationPool::List { ids: pool_ids } =
                 &core.settings.proxy_rotation.pool
             {
-                if pool_ids.iter().any(|id| ids.contains(id)) {
+                if pool_ids.iter().any(|id| deleted_set.contains(id)) {
                     let mut rotation = core.settings.proxy_rotation.clone();
                     if let super::config::RotationPool::List { ids: next_ids } = &mut rotation.pool
                     {
-                        next_ids.retain(|id| !ids.contains(id));
+                        next_ids.retain(|id| !deleted_set.contains(id));
                     }
                     if let Ok(value) = serde_json::to_value(rotation) {
                         let _ = set_setting(win, core, "proxy_rotation", value);
@@ -662,10 +680,10 @@ pub fn handle(
                 .proxy_failover
                 .backups
                 .iter()
-                .any(|id| ids.contains(id))
+                .any(|id| deleted_set.contains(id))
             {
                 let mut failover = core.settings.proxy_failover.clone();
-                failover.backups.retain(|id| !ids.contains(id));
+                failover.backups.retain(|id| !deleted_set.contains(id));
                 if let Ok(value) = serde_json::to_value(failover) {
                     let _ = set_setting(win, core, "proxy_failover", value);
                 }
@@ -1596,5 +1614,14 @@ mod tests {
         assert_eq!(preview["total"], json!(keys::MAX_KEYS));
         assert_eq!(preview["truncated"], json!(true));
         assert_eq!(preview["limit"], json!(keys::MAX_KEYS));
+    }
+
+    #[test]
+    fn bounded_error_text_caps_oversized_messages_on_char_boundaries() {
+        let short = bounded_error_text("short error");
+        assert_eq!(short, "short error");
+        let long = "я".repeat(400);
+        let capped = bounded_error_text(&long);
+        assert_eq!(capped.chars().count(), 256);
     }
 }

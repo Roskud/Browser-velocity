@@ -249,7 +249,7 @@ fn append_supervisor_log(dir: &Path, message: &str, max_bytes: u64) {
     }
     let log_path = dir.join("supervisor.log");
     let current_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-    if current_len >= max_bytes {
+    if max_bytes > 0 && current_len >= max_bytes {
         let old_path = dir.join("supervisor.log.old");
         let _ = fs::remove_file(&old_path);
         let _ = fs::rename(&log_path, &old_path);
@@ -308,7 +308,14 @@ fn supervise(args: &Args) -> io::Result<i32> {
             paths.as_ref(),
             &format!("browser ended pid={pid} code={code} ready={ready} orderly={stopped}"),
         );
-        if !should_restart_after_exit(code, ready, stopped) || !budget.allow(Instant::now()) {
+        if !should_restart_after_exit(code, ready, stopped) {
+            return Ok(code);
+        }
+        if !budget.allow(Instant::now()) {
+            note(
+                paths.as_ref(),
+                "restart budget exhausted; stopping crash recovery",
+            );
             return Ok(code);
         }
         let identity = match fs::read(channel.launch.directory.join("profile.json")) {
@@ -641,5 +648,15 @@ mod tests {
         assert_eq!(saved.pid, 200);
         assert_eq!(saved.profile, "work");
         assert!(!dir.path().join("profile.tmp").exists());
+    }
+
+    #[test]
+    fn supervisor_log_with_zero_limit_does_not_rotate_every_line() {
+        let dir = tempfile::tempdir().unwrap();
+        append_supervisor_log(dir.path(), "first", 0);
+        append_supervisor_log(dir.path(), "second", 0);
+        assert!(!dir.path().join("supervisor.log.old").exists());
+        let text = std::fs::read_to_string(dir.path().join("supervisor.log")).unwrap();
+        assert!(text.contains("first") && text.contains("second"));
     }
 }

@@ -128,7 +128,7 @@ impl Menu {
 }
 
 fn unique_hosts<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(hosts.size_hint().0);
     hosts
         .filter(|host| !host.is_empty() && seen.insert(*host))
         .map(str::to_owned)
@@ -462,5 +462,16 @@ mod tests {
         let path = ancestors(&db, b).unwrap();
         let depths: Vec<(i64, usize)> = path.iter().map(|f| (f.id, f.depth)).collect();
         assert_eq!(depths, vec![(BAR_ID, 0), (a, 1), (b, 2)]);
+    }
+
+    #[test]
+    fn ancestors_and_page_recover_cleanly_from_corrupt_folder_cycle() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let a = add(&db, BAR_ID, "A", None, None).unwrap();
+        let b = add(&db, a, "B", None, None).unwrap();
+        db.execute("UPDATE bookmarks SET parent_id = ?2 WHERE id = ?1", [a, b])
+            .unwrap();
+        assert!(ancestors(&db, a).unwrap().is_empty());
+        assert_eq!(page(&db, a).unwrap().path[0].id, BAR_ID);
     }
 }

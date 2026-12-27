@@ -1676,13 +1676,15 @@ function reportTabBounds() {
     boundsFrame = 0;
     if (!state) return;
     const tabs = [];
+    let text = "";
     for (const tab of state.tabs) {
       const node = tabNodes.get(tab.id);
       if (!node || !node.isConnected) return;
       const box = node.getBoundingClientRect();
-      tabs.push([tab.id, Math.round(box.left + box.width / 2)]);
+      const mid = Math.round(box.left + box.width / 2);
+      tabs.push([tab.id, mid]);
+      text += `${tab.id}:${mid},`;
     }
-    const text = JSON.stringify(tabs);
     if (text === lastBounds) return;
     lastBounds = text;
     send("tabs.bounds", { tabs });

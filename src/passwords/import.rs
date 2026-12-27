@@ -706,4 +706,47 @@ mod tests {
         assert!(import_csv(&mut conn, &Refuses, text).is_err());
         assert!(store::list(&conn).unwrap().is_empty());
     }
+
+    #[test]
+    fn header_with_unclosed_quote_reports_skip_without_writing() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let report = import_csv(
+            &mut conn,
+            &vault,
+            "\"url,username,password\nhttps://a.example,u,p",
+        )
+        .unwrap();
+        assert_eq!(report.imported, 0);
+        assert_eq!(
+            report.skipped,
+            vec![Skip {
+                line: 1,
+                reason: SkipReason::UnclosedQuote
+            }]
+        );
+        assert!(store::list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cr_only_unicode_default_port_and_extra_columns_behave_consistently() {
+        let mut conn = db();
+        let vault = MemoryVault::new();
+        let text = "\u{feff}url,username,password,extra\r\
+            https://EXAMPLE.com:443/login,,\"пароль\r\nс\rпереносом\",ignored\r\
+            https://example.com/other,,duplicate-pw,extra2\r";
+        let report = import_csv(&mut conn, &vault, text).unwrap();
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.duplicates, 1);
+        assert!(report.skipped.is_empty());
+        let rows = stored(&conn, &vault);
+        assert_eq!(
+            rows,
+            vec![(
+                "https://example.com".into(),
+                "".into(),
+                "пароль\r\nс\rпереносом".into()
+            )]
+        );
+    }
 }

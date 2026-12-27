@@ -2051,7 +2051,7 @@ function archivePicker(links, scoped) {
         h("span.country-name", { text: place.name }),
         h("span.country-count", { text: String(count) })
       );
-      items.push({ code: place.code, name: place.name, row, count, box });
+      items.push({ code: place.code, name: place.name, haystack: (place.name + " " + place.code).toLowerCase(), row, count, box });
     }
     whole.onchange = () => {
       for (const item of items) item.box.checked = false;
@@ -2063,8 +2063,13 @@ function archivePicker(links, scoped) {
     const empty = h("div.hint", { hidden: true, text: t("pm.no_match") });
     search.oninput = () => {
       const q = search.value.trim().toLowerCase();
-      for (const item of items) item.row.hidden = !(item.name + " " + item.code).toLowerCase().includes(q);
-      empty.hidden = items.some((item) => !item.row.hidden);
+      let any = false;
+      for (const item of items) {
+        const show = !q || item.haystack.includes(q);
+        item.row.hidden = !show;
+        if (show) any = true;
+      }
+      empty.hidden = any;
     };
     summaries.push(() => {
       if (whole.checked) return { id: sub.id, countries: null };
@@ -2704,10 +2709,12 @@ function ruleChoice({ label, action, groups, value, onPick }) {
     const query = search.value.trim().toLowerCase();
     items.length = 0;
     const fragment = document.createDocumentFragment();
+    const hasText = (text) => !!text && text.toLowerCase().includes(query);
     for (const { heading, options } of groups) {
+      const headingMatch = query && hasText(heading);
       const group = h("div.rule-choice-group", heading ? { attrs: { role: "group", "aria-label": heading } } : {});
       for (const option of options) {
-        if (query && ![option.label, heading, option.keywords].some((text) => text?.toLowerCase().includes(query))) continue;
+        if (query && !headingMatch && !hasText(option.label) && !hasText(option.keywords)) continue;
         if (!group.childElementCount && heading) group.append(h("div.preset-group-title", { text: heading, attrs: { "aria-hidden": "true" } }));
         const row = h("button.rule-choice-option", {
           type: "button",

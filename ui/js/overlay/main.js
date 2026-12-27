@@ -2481,8 +2481,11 @@ const views = {
       if (next) {
         next.classList.add("selected");
         next.setAttribute("aria-selected", "true");
-        input.setAttribute("aria-activedescendant", next.id);
+        if (next.id) input.setAttribute("aria-activedescendant", next.id);
+        else input.removeAttribute("aria-activedescendant");
         next.scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
       }
     };
 

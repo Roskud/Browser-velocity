@@ -64,11 +64,25 @@ fn score(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
     Some((fuzzy, total))
 }
 
+/// Deduplicates and bounds query words to match `visit_search_patterns` (max 8).
+fn picker_words(query: &str) -> Vec<Word<'_>> {
+    let mut seen: Vec<&str> = Vec::new();
+    for word in query.split_whitespace() {
+        if !seen.contains(&word) {
+            seen.push(word);
+            if seen.len() >= 8 {
+                break;
+            }
+        }
+    }
+    seen.into_iter().map(Word::new).collect()
+}
+
 /// Literal candidates can come from the entire history. Only inspect the
 /// latest hundred visits for abbreviations. Keep input order for equal scores.
 pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
     let query = fold(text);
-    let words: Vec<_> = query.split_whitespace().map(Word::new).collect();
+    let words = picker_words(&query);
     let mut visits = addresses(conn, text, limit)?;
     if words.iter().any(|word| word.abbreviation.is_some()) {
         visits.extend(query_visits(conn, "", None, 100)?);
@@ -150,7 +164,7 @@ fn bookmarks(conn: &Connection, text: &str) -> Result<Vec<Match>> {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     let query = fold(text);
-    let words: Vec<_> = query.split_whitespace().map(Word::new).collect();
+    let words = picker_words(&query);
     let mut ranked = Vec::new();
     for row in rows {
         let (title, url) = row?;
@@ -247,5 +261,39 @@ mod tests {
         let long = "x".repeat(65);
         assert_eq!(Word::new(&long).cost(&long), Some(0));
         assert_eq!(Word::new(&long).cost(&format!("x-{}", &long[1..])), None);
+    }
+
+    #[test]
+    fn picker_words_deduplicates_and_caps_at_eight() {
+        let query = "alpha beta alpha gamma delta epsilon zeta eta theta iota";
+        let words = picker_words(query);
+        let texts: Vec<&str> = words.iter().map(|w| w.text).collect();
+        assert_eq!(
+            texts,
+            vec!["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+        );
+    }
+
+    #[test]
+    fn visible_matches_respects_caps_and_deduplicates_urls() {
+        let mk = |url: &str, bookmark: bool| Match {
+            title: url.into(),
+            url: url.into(),
+            host: "example.org".into(),
+            bookmark,
+        };
+        let items = vec![
+            mk("https://example.org/open", true),
+            mk("https://example.org/bm1", true),
+            mk("https://example.org/bm1", false),
+            mk("https://example.org/h1", false),
+            mk("https://example.org/h1", false),
+        ];
+        let out = visible_matches(items, Scope::All, ["https://example.org/open"].into_iter());
+        let urls: Vec<&str> = out.iter().map(|m| m.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://example.org/bm1", "https://example.org/h1"]
+        );
     }
 }

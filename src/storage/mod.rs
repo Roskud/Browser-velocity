@@ -304,7 +304,7 @@ const SLOW_JOB: Duration = Duration::from_millis(50);
 
 impl DbStats {
     fn record(&self, elapsed: Duration) {
-        let micros = elapsed.as_micros() as u64;
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         self.jobs.fetch_add(1, Ordering::Relaxed);
         self.busy_micros.fetch_add(micros, Ordering::Relaxed);
         self.max_micros.fetch_max(micros, Ordering::Relaxed);
@@ -1049,5 +1049,24 @@ mod tests {
             PROFILE_SCHEMA.migrations.last().unwrap().version
         );
         assert!(db.close(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn quarantine_corrupt_database_returns_none_when_no_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        assert_eq!(quarantine_corrupt_database(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn db_stats_tracks_jobs_and_saturates_micros() {
+        let stats = DbStats::default();
+        stats.record(Duration::from_micros(120));
+        stats.record(SLOW_JOB);
+        let snap = stats.snapshot();
+        assert_eq!(snap.jobs, 2);
+        assert_eq!(snap.slow_jobs, 1);
+        assert!(snap.max_micros >= 50_000);
+        assert!(snap.busy_micros >= 50_120);
     }
 }
