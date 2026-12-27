@@ -634,6 +634,7 @@ fn omnibox_query(
     }
 
     // 2. Open tabs (switch instead of opening a duplicate).
+    let mut tab_icons = std::collections::HashMap::new();
     let own_tab = caller.tab.or(win.strip.active_id());
     let folded = crate::history::fold(&text);
     for tab in win.strip.tabs() {
@@ -641,9 +642,12 @@ fn omnibox_query(
             continue;
         }
         if matches_folded(&tab.title, &folded) || matches_folded(&tab.url, &folded) {
+            if let Some(icon) = &tab.favicon {
+                tab_icons.insert(tab.id, icon.clone());
+            }
             items.push(json!({
                 "type": "tab", "title": tab.title, "detail": navigation::display_url(&tab.url).short,
-                "tab_id": tab.id, "favicon": tab.favicon,
+                "tab_id": tab.id,
             }));
             if items.len() >= 4 {
                 break;
@@ -725,7 +729,6 @@ fn omnibox_query(
                 items.push(json!({
                     "type": "bookmark", "title": mark.title, "url": url,
                     "detail": navigation::display_url(&url).short,
-                    "favicon": app.core.favicon_for_url(&url),
                 }));
             }
             for suggestion in suggestions {
@@ -739,13 +742,26 @@ fn omnibox_query(
                     "title": if suggestion.title.is_empty() { &detail } else { &suggestion.title },
                     "url": suggestion.url,
                     "detail": detail,
-                    "favicon": app.core.favicon_for_url(&suggestion.url),
                 }));
             }
+            let lookup = |row: &Value| match row["type"].as_str()? {
+                "tab" => tab_icons.get(&row["tab_id"].as_u64()?).map(AsRef::as_ref),
+                "history" | "bookmark" => app
+                    .core
+                    .favicon_for_url(row["url"].as_str()?)
+                    .map(AsRef::as_ref),
+                _ => None,
+            };
             let reply = if grouped_icons {
-                crate::ui::suggestions::reply_with_icons(principal, items, autocomplete)
+                crate::ui::suggestions::reply_with_icons(principal, items, autocomplete, lookup)
             } else {
-                crate::ui::suggestions::reply(principal, items, autocomplete)
+                let mut reply = crate::ui::suggestions::reply(principal, items, autocomplete);
+                for row in reply["items"].as_array_mut().into_iter().flatten() {
+                    if matches!(row["type"].as_str(), Some("tab" | "history" | "bookmark")) {
+                        row["favicon"] = json!(lookup(row));
+                    }
+                }
+                reply
             };
             responder.send(Ok(reply));
         },
@@ -812,7 +828,7 @@ mod tests {
             .map(|id| {
                 let mut tab = crate::tabs::Tab::new(id, format!("https://s{id}.example/"));
                 tab.title = format!("Tab {id}");
-                tab.favicon = Some("data:image/png;base64,LARGE".repeat(20));
+                tab.favicon = Some("data:image/png;base64,LARGE".repeat(20).into());
                 tab
             })
             .collect();

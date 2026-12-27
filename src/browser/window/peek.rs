@@ -48,7 +48,7 @@ pub struct Peek {
     title: String,
     loading: bool,
     /// The site's icon, as the browser keeps it (`data:`), if known.
-    favicon: Option<String>,
+    favicon: Option<std::sync::Arc<str>>,
     /// The header and the page, where they were last placed.
     header: Rect,
     /// Made larger from its header.
@@ -407,7 +407,7 @@ impl BrowserWindow {
                 request,
                 data_url: data,
             } if request.applies_to(&peek.url) => {
-                peek.favicon = Some(data);
+                peek.favicon = Some(data.into());
                 self.peek_changed();
             }
             ViewEvent::LoadFinished { url } => {

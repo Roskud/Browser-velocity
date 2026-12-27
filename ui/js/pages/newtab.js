@@ -394,10 +394,13 @@ async function loadSites() {
     return;
   }
   const request = ++sitesRequest;
-  const list = await call("newtab.sites");
+  const list = await call("newtab.sites", { grouped_icons: true });
   if (request !== sitesRequest) return;
   const focused = sites.contains(document.activeElement) ? document.activeElement : null;
-  siteList = Array.isArray(list) ? list : [];
+  siteList = Array.isArray(list) ? list : list?.items || [];
+  if (list?.icons) {
+    for (const site of siteList) site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
+  }
   // The "+" is always there, however many sites there are.
   mount(sites, ...siteList.map(siteTile), addSiteButton());
   if (focused) {

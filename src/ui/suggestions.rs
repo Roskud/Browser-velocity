@@ -22,37 +22,25 @@ pub fn reply(caller: Principal, mut items: Vec<Value>, autocomplete: Option<Stri
     result
 }
 
-/// Like [`reply`], but moves unique `favicon` strings into a top-level
-/// `icons` map (`"i0"`, `"i1"`, ...) and stores `icon_key` on each item so
-/// duplicate base64 icons are serialized once per keystroke.
-pub fn reply_with_icons(
+/// Resolve only visible rows after promotion. Borrow image bytes for
+/// deduplication and allocate one JSON string per distinct image.
+pub fn reply_with_icons<'a>(
     caller: Principal,
     items: Vec<Value>,
     autocomplete: Option<String>,
+    lookup: impl Fn(&Value) -> Option<&'a str>,
 ) -> Value {
     let mut result = reply(caller, items, autocomplete);
-    let mut by_data: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut keys = std::collections::HashMap::new();
     let mut icons = serde_json::Map::new();
-    if let Some(items) = result["items"].as_array_mut() {
-        for item in items.iter_mut() {
-            let Some(obj) = item.as_object_mut() else {
-                continue;
-            };
-            let Some(Value::String(data)) = obj.remove("favicon") else {
-                continue;
-            };
-            if data.is_empty() {
-                continue;
-            }
-            let key = if let Some(existing) = by_data.get(&data) {
-                existing.clone()
-            } else {
-                let next = format!("i{}", icons.len());
-                icons.insert(next.clone(), Value::String(data.clone()));
-                by_data.insert(data, next.clone());
-                next
-            };
-            obj.insert("icon_key".into(), Value::String(key));
+    for row in result["items"].as_array_mut().into_iter().flatten() {
+        if let Some(data) = lookup(row).filter(|data| !data.is_empty()) {
+            let key = keys.entry(data).or_insert_with(|| {
+                let key = format!("i{}", icons.len());
+                icons.insert(key.clone(), Value::from(data));
+                key
+            });
+            row["icon_key"] = Value::String(key.clone());
         }
     }
     result["icons"] = Value::Object(icons);
@@ -88,16 +76,32 @@ mod tests {
     }
 
     #[test]
+    fn discarded_rows_never_resolve_icons() {
+        let rows = (0..20).map(|id| json!({"tab_id":id})).collect();
+        let reply = reply_with_icons(Principal::Overlay, rows, None, |row| {
+            assert!(row["tab_id"].as_u64().unwrap() < 9);
+            Some("data:shared")
+        });
+        assert_eq!(reply.to_string().matches("data:shared").count(), 1);
+    }
+
+    #[test]
     fn reply_with_icons_deduplicates_repeated_favicons() {
         let icon_a = "data:image/png;base64,AAAA";
         let icon_b = "data:image/png;base64,BBBB";
         let rows = vec![
-            json!({"type": "tab", "title": "A1", "favicon": icon_a}),
-            json!({"type": "bookmark", "title": "A2", "favicon": icon_a}),
-            json!({"type": "history", "title": "B1", "favicon": icon_b}),
+            json!({"type": "tab", "title": "A1"}),
+            json!({"type": "bookmark", "title": "A2"}),
+            json!({"type": "history", "title": "B1"}),
             json!({"type": "search", "title": "plain"}),
         ];
-        let result = reply_with_icons(Principal::Overlay, rows, None);
+        let result = reply_with_icons(Principal::Overlay, rows, None, |row| {
+            match row["type"].as_str()? {
+                "tab" | "bookmark" => Some(icon_a),
+                "history" => Some(icon_b),
+                _ => None,
+            }
+        });
         let icons = result["icons"].as_object().unwrap();
         assert_eq!(icons.len(), 2);
         let items = result["items"].as_array().unwrap();

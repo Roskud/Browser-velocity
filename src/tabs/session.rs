@@ -228,7 +228,7 @@ pub(crate) fn append_saved_tabs(
     strip: &mut TabStrip,
     window: &SessionWindow,
     volumes: &std::collections::HashMap<String, u16>,
-    mut favicon_for_url: impl FnMut(&str) -> Option<String>,
+    mut favicon_for_url: impl FnMut(&str) -> Option<std::sync::Arc<str>>,
 ) -> Option<super::TabId> {
     let mut active_id = None;
     strip.tabs.reserve(window.tabs.len());
@@ -920,7 +920,7 @@ mod tests {
         .unwrap();
         let volumes = std::collections::HashMap::from([("restored.example".to_string(), 175)]);
         let selected = append_saved_tabs(&mut strip, &saved, &volumes, |url| {
-            (url == "https://restored.example/").then(|| "cached icon".to_string())
+            (url == "https://restored.example/").then(|| "cached icon".into())
         })
         .unwrap();
         assert_eq!(strip.active_id(), Some(original));

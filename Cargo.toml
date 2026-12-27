@@ -27,7 +27,7 @@ linux-dev-shell = ["dep:wry", "dep:tao", "dep:gtk"]
 cef-engine = ["dep:cef"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

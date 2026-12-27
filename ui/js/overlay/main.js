@@ -1228,7 +1228,11 @@ const views = {
       querying = true;
       let visits = [];
       try {
-        visits = (await call("history.query", { text: q, limit: 30, scope: source })) || [];
+        const reply = await call("history.query", { text: q, limit: 30, scope: source, grouped_icons: true });
+        visits = Array.isArray(reply) ? reply : reply?.items || [];
+        if (reply?.icons) {
+          for (const item of visits) item.favicon = Object.hasOwn(reply.icons, item.host) ? reply.icons[item.host] : null;
+        }
       } catch (error) {
         console.warn("History search failed", error?.code);
       } finally {

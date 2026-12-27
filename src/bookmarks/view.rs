@@ -75,10 +75,10 @@ impl SearchPage {
         })
     }
 
-    pub fn prefer_live_icons<'a>(&mut self, lookup: impl Fn(&str) -> Option<&'a String>) {
+    pub fn prefer_live_icons<'a>(&mut self, lookup: impl Fn(&str) -> Option<&'a str>) {
         for host in &self.hosts {
             if let Some(icon) = lookup(host) {
-                self.icons.insert(host.clone(), icon.clone());
+                self.icons.insert(host.clone(), icon.to_owned());
             }
         }
     }

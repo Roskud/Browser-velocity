@@ -204,7 +204,7 @@ pub struct Core {
     pub language: String,
     /// Favicons by host (data URLs), a bounded in-memory cache backed by the
     /// profile database.
-    pub favicons: HashMap<String, String>,
+    pub favicons: HashMap<String, Arc<str>>,
     /// Hosts in `favicons`, oldest-remembered first: what `remember_favicon`
     /// evicts from once the cache is full.
     favicon_order: VecDeque<String>,
@@ -359,7 +359,7 @@ const FAVICON_CACHE_LIMIT: usize = 512;
 /// instead of being evicted. Returns `true` when the entry is new or changed;
 /// identical updates refresh recency without reallocating `data_url`.
 fn remember_in_favicon_cache(
-    favicons: &mut HashMap<String, String>,
+    favicons: &mut HashMap<String, Arc<str>>,
     order: &mut VecDeque<String>,
     limit: usize,
     host: &str,
@@ -370,11 +370,10 @@ fn remember_in_favicon_cache(
     }
     let (exists, unchanged) = match favicons.get_mut(host) {
         Some(existing) => {
-            if existing.as_str() == data_url {
+            if existing.as_ref() == data_url {
                 (true, true)
             } else {
-                existing.clear();
-                existing.push_str(data_url);
+                *existing = data_url.into();
                 (true, false)
             }
         }
@@ -400,7 +399,7 @@ fn remember_in_favicon_cache(
         }
     }
     if !exists {
-        favicons.insert(host.to_string(), data_url.to_string());
+        favicons.insert(host.to_string(), data_url.into());
     }
     !unchanged
 }
@@ -409,7 +408,7 @@ fn remember_in_favicon_cache(
 /// present - for entries loaded from storage, which must not override one
 /// a page has already reported this run.
 fn remember_in_favicon_cache_if_absent(
-    favicons: &mut HashMap<String, String>,
+    favicons: &mut HashMap<String, Arc<str>>,
     order: &mut VecDeque<String>,
     limit: usize,
     host: String,
@@ -424,7 +423,7 @@ fn remember_in_favicon_cache_if_absent(
         }
     }
     order.push_back(host.clone());
-    favicons.insert(host, data_url);
+    favicons.insert(host, data_url.into());
 }
 
 impl Core {
@@ -927,12 +926,12 @@ impl Core {
             self.bookmarks_rev += 1;
         }
         if persist && changed {
-            let (host, data) = (host.to_string(), data_url.to_string());
+            let (host, data) = (host.to_string(), self.favicons[host].clone());
             self.db.execute("store favicon", move |conn| {
                 conn.execute(
                     "INSERT INTO favicons (host, data, updated_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(host) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-                    rusqlite::params![host, data, crate::storage::now_ms()],
+                    rusqlite::params![host, data.as_ref(), crate::storage::now_ms()],
                 )?;
                 Ok(())
             });
@@ -948,7 +947,7 @@ impl Core {
             .retain(|host| favicons.contains_key(host));
     }
 
-    pub fn favicon_for_host(&self, host: &str) -> Option<&String> {
+    pub fn favicon_for_host(&self, host: &str) -> Option<&Arc<str>> {
         if host.is_empty() {
             return None;
         }
@@ -957,7 +956,7 @@ impl Core {
         })
     }
 
-    pub fn favicon_for_url(&self, url: &str) -> Option<&String> {
+    pub fn favicon_for_url(&self, url: &str) -> Option<&Arc<str>> {
         self.favicon_for_host(&crate::navigation::host_of(url))
     }
 
@@ -967,7 +966,7 @@ impl Core {
         for item in &self.bookmarks_bar {
             if !icons.contains_key(&item.host) {
                 if let Some(icon) = self.favicon_for_host(&item.host) {
-                    icons.insert(item.host.clone(), Value::String(icon.clone()));
+                    icons.insert(item.host.clone(), Value::String(icon.to_string()));
                 }
             }
         }
@@ -1305,9 +1304,9 @@ mod tests {
             "a".into(),
             "stale from storage".into(),
         );
-        assert_eq!(favicons.get("a"), Some(&"fresh".to_string()));
+        assert_eq!(favicons.get("a").map(AsRef::as_ref), Some("fresh"));
         remember_in_favicon_cache_if_absent(&mut favicons, &mut order, 3, "b".into(), "2".into());
-        assert_eq!(favicons.get("b"), Some(&"2".to_string()));
+        assert_eq!(favicons.get("b").map(AsRef::as_ref), Some("2"));
         assert_eq!(favicons.len(), 2);
     }
 
@@ -1414,7 +1413,7 @@ mod tests {
         assert_eq!(favicons.len(), FAVICON_CACHE_LIMIT);
         assert_eq!(order.len(), FAVICON_CACHE_LIMIT);
         assert_eq!(
-            favicons.get("h0.example").map(String::as_str),
+            favicons.get("h0.example").map(AsRef::as_ref),
             Some("data:icon-updated")
         );
         assert!(favicons.contains_key("h1.example"));
@@ -1423,5 +1422,27 @@ mod tests {
         assert!(favicons.contains_key("h102.example"));
         let unique: HashSet<&String> = order.iter().collect();
         assert_eq!(unique.len(), order.len());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn two_hundred_tabs_share_ten_cached_images() {
+    let mut icons = HashMap::new();
+    let mut order = std::collections::VecDeque::new();
+    let tabs: Vec<_> = (0..200)
+        .map(|id| {
+            let host = format!("h{}.example", id % 10);
+            let data = format!("{:032768}", id % 10);
+            remember_in_favicon_cache(&mut icons, &mut order, 10, &host, &data);
+            let mut tab = crate::tabs::Tab::new(id, format!("https://{host}/"));
+            tab.favicon = Some(icons[&host].clone());
+            tab
+        })
+        .collect();
+    assert_eq!(icons.values().map(|icon| icon.len()).sum::<usize>(), 327680);
+    for tab in tabs {
+        let host = crate::navigation::host_of(&tab.url);
+        assert!(Arc::ptr_eq(tab.favicon.as_ref().unwrap(), &icons[&host]));
     }
 }

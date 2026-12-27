@@ -3145,25 +3145,30 @@ impl BrowserWindow {
         else {
             return;
         };
-        if tab.favicon.as_deref() != Some(data.as_str()) {
-            tab.favicon = Some(data.clone());
-        }
         let host = navigation::host_of(&tab.url);
-        if !self.private {
-            let (changed, bar_changed) = core.remember_favicon(&host, &data, true);
-            if changed {
-                let host_owned = host;
-                let data_owned = data.clone();
-                core.post(move |app| {
-                    let payload = json!({ "host": host_owned, "data": data_owned });
-                    for win in app.windows.values_mut() {
-                        if bar_changed {
-                            win.mark_dirty();
-                        }
-                        win.broadcast_page_event("favicons.changed", &payload);
+        let (changed, bar_changed) = if self.private {
+            (false, false)
+        } else {
+            core.remember_favicon(&host, &data, true)
+        };
+        let data = core
+            .favicon_for_host(&host)
+            .filter(|cached| cached.as_ref() == data)
+            .cloned()
+            .unwrap_or_else(|| data.into());
+        tab.favicon = Some(data.clone());
+        if changed {
+            let host_owned = host;
+            let data_owned = data.clone();
+            core.post(move |app| {
+                let payload = json!({ "host": host_owned, "data": data_owned });
+                for win in app.windows.values_mut() {
+                    if bar_changed {
+                        win.mark_dirty();
                     }
-                });
-            }
+                    win.broadcast_page_event("favicons.changed", &payload);
+                }
+            });
         }
         self.chrome_event("favicon", &json!({ "id": id, "data": data }));
     }
@@ -3238,7 +3243,7 @@ fn fetch_fallback_tab_icon(
     }
 }
 
-fn tab_favicon(window: &BrowserWindow, id: TabId) -> Option<String> {
+fn tab_favicon(window: &BrowserWindow, id: TabId) -> Option<std::sync::Arc<str>> {
     window.strip.get(id).and_then(|tab| tab.favicon.clone())
 }
 

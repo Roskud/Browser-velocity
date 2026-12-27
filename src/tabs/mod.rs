@@ -61,7 +61,7 @@ pub struct Tab {
     pub url: String,
     pub title: String,
     /// Favicon as a `data:` URL.
-    pub favicon: Option<String>,
+    pub favicon: Option<std::sync::Arc<str>>,
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -227,7 +227,7 @@ impl TabStrip {
     /// image that the live page has already supplied.
     pub fn fill_missing_favicons(
         &mut self,
-        mut lookup: impl FnMut(&str) -> Option<String>,
+        mut lookup: impl FnMut(&str) -> Option<std::sync::Arc<str>>,
     ) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs {

@@ -125,7 +125,7 @@ mod tests {
         tab.context = "proxy:7".into();
         tab.volume = 245;
         tab.muted = true;
-        tab.favicon = Some("large".repeat(4096));
+        tab.favicon = Some("large".repeat(4096).into());
         let data = menu(
             &strip,
             1,
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn search_keeps_closed_ids_and_omits_icons_and_private_history() {
         let mut strip = sample(14);
-        strip.get_mut(1).unwrap().favicon = Some("large".repeat(4096));
+        strip.get_mut(1).unwrap().favicon = Some("large".repeat(4096).into());
         for id in 3..=14 {
             strip.close(id, 500);
         }
@@ -197,7 +197,7 @@ mod tests {
             let (plain, menu_bytes, search_bytes) = measure(&strip);
             for id in strip.ids() {
                 strip.get_mut(id).unwrap().favicon =
-                    Some(format!("data:image/png;base64,{}", "A".repeat(2048)));
+                    Some(format!("data:image/png;base64,{}", "A".repeat(2048)).into());
             }
             let (icons, menu_icons, search_icons) = measure(&strip);
             assert_eq!((menu_icons, search_icons), (menu_bytes, search_bytes));

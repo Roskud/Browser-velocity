@@ -1109,3 +1109,12 @@ test("new tab: a long custom search engine name leaves room for the query", asyn
   expect((await row.locator(".title").boundingBox()).width).toBeGreaterThan(30);
   expect(errors).toEqual([]);
 });
+
+test("manual shortcuts share a grouped host icon", async ({ page }) => {
+  const items = [1, 2].map(id => ({ id, title: String(id), url: `https://example.org/${id}`, host: "example.org", position: id }));
+  const icons = { "example.org": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" };
+  const errors = await open(page, "newtab", { overrides: { "newtab.sites": { items, icons } } });
+  await expect(page.locator(".nt-site img.favicon")).toHaveCount(2);
+  expect(await last(page, "newtab.sites")).toEqual({ grouped_icons: true });
+  expect(errors).toEqual([]);
+});

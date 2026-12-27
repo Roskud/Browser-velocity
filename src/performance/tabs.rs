@@ -65,7 +65,7 @@ mod tests {
             tab.title = "Пример".into();
             tab.state = state;
             tab.context = "proxy:123".into();
-            tab.favicon = Some("large".repeat(4096));
+            tab.favicon = Some("large".repeat(4096).into());
             tabs.push(tab);
         }
         let report = json!(TabReport::collect(&tabs, |tab| tab.id != 2 && tab.id != 9));
@@ -105,7 +105,7 @@ mod tests {
             };
             let (plain, compact) = measure(&tabs);
             for tab in &mut tabs {
-                tab.favicon = Some(format!("data:image/png;base64,{}", "A".repeat(2048)));
+                tab.favicon = Some(format!("data:image/png;base64,{}", "A".repeat(2048)).into());
             }
             let (icons, with_icons) = measure(&tabs);
             assert_eq!(with_icons, compact);
@@ -127,7 +127,7 @@ mod tests {
                     _ => TabState::Crashed,
                 };
                 tab.pinned = i < 10;
-                tab.favicon = Some(format!("data:image/png;base64,{}", "B".repeat(1024)));
+                tab.favicon = Some(format!("data:image/png;base64,{}", "B".repeat(1024)).into());
                 tab
             })
             .collect();

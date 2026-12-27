@@ -3081,3 +3081,13 @@ test("downloads popup patches bytes during a pending load and never revives a fi
   await progress();
   await expect(page.locator(".dl-bar")).toHaveCount(0);
 });
+
+test("tab search reads shared host icons from the history picker", async ({ page }) => {
+  const items = [{ title: "Docs.rs", url: "https://docs.rs/", host: "docs.rs", bookmark: false }];
+  const icons = { "docs.rs": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" };
+  const errors = await openPopup(page, "tab_search", {}, { "history.query": { items, icons } });
+  await page.locator(".tab-search-input").fill("docs.rs");
+  await expect(page.locator(".tab-search-list .menu-item img.favicon")).toHaveCount(1);
+  expect(await page.evaluate(() => window.__mock.last("history.query").grouped_icons)).toBe(true);
+  expect(errors).toEqual([]);
+});
