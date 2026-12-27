@@ -324,3 +324,20 @@ test.describe("manage", () => {
     expect(errors).toEqual([]);
   });
 });
+
+test("search sends the query to the host and keeps focus for a bounded page", async ({ page }) => {
+  const data = { ...defaults["passwords.list"], total: 501, matched: 501 };
+  const errors = await open(page, { "passwords.list": data }, { section: "privacy" });
+  const input = page.locator('[data-action="passwords-search"]');
+  await expect(entries(page).first()).toBeVisible();
+  await page.evaluate(() => {
+    const data = window.__mock.fixtures["passwords.list"];
+    data.matched = 1;
+    data.passwords = data.passwords.slice(0, 1);
+  });
+  await input.fill("host query");
+  await expect(entries(page)).toHaveCount(1);
+  expect(await last(page, "passwords.list")).toEqual({ query: "host query" });
+  await expect(input).toBeFocused();
+  expect(errors).toEqual([]);
+});

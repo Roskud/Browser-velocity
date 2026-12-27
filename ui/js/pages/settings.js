@@ -1378,22 +1378,29 @@ const passwordFileInput = h("input", {
   },
 });
 
+let passwordRequest = 0;
+const searchPasswords = debounce(() => loadSavedPasswords(true), 120);
+function changePasswordQuery(value) {
+  savedPasswords.query = value;
+  if (savedPasswords.matched == null) return drawSavedPasswords(); // Legacy host.
+  ++passwordRequest;
+  searchPasswords();
+}
+
 const passwordSearch = h("input.input", {
   type: "search",
   spellcheck: false,
   placeholder: t("set.passwords.search"),
   attrs: { "aria-label": t("set.passwords.search"), "data-action": "passwords-search" },
   oninput: () => {
-    savedPasswords.query = passwordSearch.value;
-    drawSavedPasswords();
+    changePasswordQuery(passwordSearch.value);
   },
   onkeydown: (event) => {
     if (event.key === "Escape" && passwordSearch.value) {
       event.preventDefault();
       event.stopPropagation();
       passwordSearch.value = "";
-      savedPasswords.query = "";
-      drawSavedPasswords();
+      changePasswordQuery("");
     }
   },
 });
@@ -1414,14 +1421,20 @@ function forgetAllPasswords() {
 }
 
 /** Reads the list of saved passwords from the host. */
-async function loadSavedPasswords() {
+async function loadSavedPasswords(searchOnly = false) {
+  const request = ++passwordRequest;
   try {
-    const answer = await call("passwords.list");
+    const answer = await call("passwords.list", { query: savedPasswords.query });
+    if (request !== passwordRequest) return;
+    savedPasswords.total = answer?.total;
+    savedPasswords.matched = answer?.matched;
     savedPasswords.list = (answer && answer.passwords) || [];
     const persistent = answer && answer.persistent;
     savedPasswords.persistent = typeof persistent === "boolean" ? persistent : null;
+    if (searchOnly === true && !savedPasswords.failure) return drawSavedPasswords();
     savedPasswords.failure = null;
   } catch (error) {
+    if (request !== passwordRequest) return;
     savedPasswords.failure = error;
   }
   render();
@@ -1430,7 +1443,7 @@ async function loadSavedPasswords() {
 /** Draws the entries that match the search, the first few of them. */
 function drawSavedPasswords() {
   const all = savedPasswords.list || [];
-  const words = savedPasswords.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const words = savedPasswords.matched != null ? [] : savedPasswords.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const matches = words.length
     ? all.filter((entry) => {
         const text = `${entry.site} ${entry.username}`.toLocaleLowerCase();
@@ -1448,9 +1461,10 @@ function drawSavedPasswords() {
     if (again) again.focus({ preventScroll: true });
   }
   let note = "";
-  if (!all.length) note = t("set.passwords.empty");
+  const matched = savedPasswords.matched ?? matches.length;
+  if (!(savedPasswords.total ?? all.length)) note = t("set.passwords.empty");
   else if (!matches.length) note = t("set.passwords.not_found");
-  else if (matches.length > PASSWORD_LIST_LIMIT) note = t("set.passwords.shown", { n: PASSWORD_LIST_LIMIT, total: matches.length });
+  else if (matched > PASSWORD_LIST_LIMIT) note = t("set.passwords.shown", { n: PASSWORD_LIST_LIMIT, total: matched });
   savedPasswordNote.textContent = note;
   savedPasswordNote.classList.toggle("hidden", !note);
 }
@@ -1667,7 +1681,7 @@ function savedPasswordsSection() {
     savedPasswords.requested = true;
     setTimeout(loadSavedPasswords, 0);
   }
-  const count = savedPasswords.list ? savedPasswords.list.length : null;
+  const count = savedPasswords.total ?? savedPasswords.list?.length ?? null;
   const loaded = count !== null;
   if (loaded) drawSavedPasswords();
   const failure = savedPasswords.failure;

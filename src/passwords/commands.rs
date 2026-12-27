@@ -83,7 +83,14 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
     match command {
         "passwords.list" => {
             let vault = core.vault.clone();
+            let query = raw.get("query").and_then(Value::as_str).map(str::to_owned);
             core.db_reply(responder, move |conn| {
+                if let Some(query) = query {
+                    let mut page =
+                        serde_json::to_value(passwords::store::search(conn, &query, 200)?)?;
+                    page["persistent"] = vault.is_persistent().into();
+                    return Ok(page);
+                }
                 let saved = passwords::list(conn)?;
                 Ok(json!({ "passwords": saved, "persistent": vault.is_persistent() }))
             });

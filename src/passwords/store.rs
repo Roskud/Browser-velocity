@@ -22,6 +22,25 @@ pub struct SavedPassword {
 
 /// Every saved password, by site and user name.
 pub fn list(conn: &Connection) -> Result<Vec<SavedPassword>> {
+    Ok(search(conn, "", usize::MAX)?.passwords)
+}
+
+#[derive(Serialize)]
+pub struct SearchPage {
+    pub passwords: Vec<SavedPassword>,
+    pub total: usize,
+    pub matched: usize,
+}
+
+/// Stream metadata in display order. Never select the protected blob.
+pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<SearchPage> {
+    let folded = query.to_lowercase();
+    let words: Vec<_> = folded.split_whitespace().collect();
+    let mut page = SearchPage {
+        passwords: Vec::new(),
+        total: 0,
+        matched: 0,
+    };
     let mut stmt = conn.prepare_cached(
         "SELECT id, site, username, created_ms FROM saved_passwords
          ORDER BY site, username COLLATE NOCASE, id",
@@ -34,7 +53,21 @@ pub fn list(conn: &Connection) -> Result<Vec<SavedPassword>> {
             created_ms: row.get(3)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    for row in rows {
+        let entry = row?;
+        page.total += 1;
+        if !words.is_empty() {
+            let text = format!("{} {}", entry.site, entry.username).to_lowercase();
+            if !words.iter().all(|word| text.contains(word)) {
+                continue;
+            }
+        }
+        page.matched += 1;
+        if page.passwords.len() < limit {
+            page.passwords.push(entry);
+        }
+    }
+    Ok(page)
 }
 
 /// A saved password row `(site, username, protected_blob)` returned in
@@ -334,6 +367,22 @@ mod tests {
 
     fn db() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()
+    }
+
+    #[test]
+    fn search_counts_all_matches_and_limits_ordered_metadata() {
+        let conn = db();
+        for user in ["Анна2", "Анна1", "other"] {
+            conn.execute("INSERT INTO saved_passwords(site,username,secret,created_ms) VALUES('example.org', ?1, x'01', 1)", [user]).unwrap();
+        }
+        let page = search(&conn, " АННА   Examp ", 1).unwrap();
+        assert_eq!((page.total, page.matched, page.passwords.len()), (3, 2, 1));
+        assert_eq!(page.passwords[0].username, "Анна1");
+        assert_eq!(
+            search(&conn, " ", 200).unwrap().passwords,
+            list(&conn).unwrap()
+        );
+        assert_eq!(search(&conn, "absent", 200).unwrap().matched, 0);
     }
 
     #[test]
