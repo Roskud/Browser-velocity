@@ -1911,3 +1911,75 @@ test("one check patches only its row without requesting the manager snapshot", a
   expect(await rows.nth(1).evaluate(row => row === window.unchangedRow)).toBe(true);
   expect(errors).toEqual([]);
 });
+
+test("indexed manager consumes ordered IDs and ignores late filter results", async ({ page }) => {
+  const snapshot = { ...defaults["proxy.state"], filter_rev: 5, display_ids: [8, 7, 9] };
+  const errors = await open(page, { "proxy.state": snapshot, "proxy.filter": { __delay: 450, __data: { ids: [7] } } });
+  const rows = page.locator(".proxy-table tbody tr");
+  await expect(rows.first()).toContainText("Amsterdam SOCKS");
+  const input = page.getByPlaceholder("Search proxies");
+  await input.fill("old");
+  await expect.poll(() => count(page, "proxy.filter")).toBe(1);
+  await page.evaluate(() => { window.__mock.fixtures["proxy.filter"] = { ids: [8] }; });
+  await input.fill("new");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("Amsterdam SOCKS");
+  await page.waitForTimeout(500);
+  await expect(rows.first()).toContainText("Amsterdam SOCKS");
+  expect(await last(page, "proxy.filter")).toEqual({ revision: 5, text: "new", favorites: false, group: "" });
+  await input.fill("");
+  await expect(rows).toHaveCount(3);
+  expect(await count(page, "proxy.state")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("group summaries patch the measured winner without a full reload", async ({ page }) => {
+  const snapshot = { ...defaults["proxy.state"], filter_rev: 5, display_ids: [7, 8, 9],
+    countries: [{ country: [1, "DE", 3], count: 2, ids: [7, 8], id: 7, ms: 73 }] };
+  const errors = await open(page, { "proxy.state": snapshot,
+    "proxy.group_status": { updates: [{ at: 0, id: 8, ms: 17, checking: false }] } });
+  const row = page.locator(".country-row");
+  await expect(row).toContainText("73 ms");
+  await page.evaluate(() => {
+    for (const id of [8, 7, 8]) window.__mock.emit("proxy.checked", { id, result: { ok: true }, patch: { checking: false } });
+  });
+  await expect(row).toContainText("17 ms");
+  expect(await last(page, "proxy.group_status")).toEqual({ revision: 5, ids: [8, 7] });
+  expect(await count(page, "proxy.state")).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("bulk progress uses host counts and only retries failed IDs", async ({ page }) => {
+  const snapshot = { ...defaults["proxy.state"], filter_rev: 5, display_ids: [7, 8, 9] };
+  const errors = await open(page, { "proxy.state": snapshot, "proxy.test": { started: [7, 8], batch: 9 } });
+  await page.locator('[data-action="test-all"]').click();
+  await expect(page.locator(".pm-batch")).toBeVisible();
+  const reads = await count(page, "proxy.state");
+  expect(reads).toBe(1);
+  await page.evaluate(() => window.__mock.emit("proxy.checked", {
+    id: 8, result: { ok: true, checked_at: Date.now(), latency_ms: 10 }, patch: { checking: false },
+    progress: { token: 9, done: 2, total: 2, ok: 1, unreachable: 1, failed: 0, retry: [7], service_error: true },
+  }));
+  await expect(page.locator(".pm-batch.done")).toBeVisible();
+  expect(await count(page, "proxy.state")).toBe(reads);
+  await page.locator('[data-action="batch-retry"]').click();
+  expect(await last(page, "proxy.test")).toEqual({ ids: [7], batch: true });
+  expect(errors).toEqual([]);
+});
+
+test("compact manager state keeps editable fields and shows only active traffic", async ({ page }) => {
+  const snapshot = structuredClone(defaults["proxy.state"]);
+  Object.assign(snapshot, { filter_rev: 1, display_ids: [7, 8, 9], traffic_ids: [7, 9] });
+  for (const proxy of snapshot.proxies) {
+    for (const key of ["created_at", "updated_at", "position", "error", "is_key", "safety"]) delete proxy[key];
+    if (proxy.id === 8) delete proxy.traffic;
+  }
+  const errors = await open(page, { "proxy.state": snapshot });
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+  await page.locator(".nav-item", { hasText: "Diagnostics" }).click();
+  const table = page.locator(".content table");
+  await expect(table).toContainText("Frankfurt 1");
+  await expect(table).toContainText("Backup");
+  await expect(table).not.toContainText("Amsterdam SOCKS");
+  expect(errors).toEqual([]);
+});

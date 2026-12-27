@@ -41,6 +41,7 @@ const formKinds = () => Object.keys(editor).map(kind => [kind, kind.toUpperCase(
 
 let state = null;
 let profilesById = new Map();
+const profilePositions = new Map();
 const profileRows = new Map();
 let rankingsDirty = false;
 let subscriptionsById = new Map();
@@ -202,9 +203,8 @@ function sameKind(a, b) {
 
 /** The place in the whole list `proxy` takes when put before or after `target`. */
 function placeFor(proxy, target, after) {
-  const order = state.proxies.map((entry) => entry.id);
-  const from = order.indexOf(proxy.id);
-  let to = order.indexOf(target.id) + (after ? 1 : 0);
+  const from = profilePositions.get(proxy.id) ?? -1;
+  let to = (profilePositions.get(target.id) ?? -1) + (after ? 1 : 0);
   if (from < to) to -= 1;
   return { from, to };
 }
@@ -255,7 +255,7 @@ function reorderable(row, proxy) {
   row.addEventListener("keydown", (event) => {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.target !== row) return;
     event.preventDefault();
-    const shown = visibleProxies();
+    const shown = displayedProfiles;
     const index = shown.findIndex((entry) => entry.id === proxy.id);
     const neighbour = shown[event.key === "ArrowUp" ? index - 1 : index + 1];
     if (neighbour) moveProxy(proxy, neighbour, event.key === "ArrowDown");
@@ -442,9 +442,51 @@ function modeControl() {
 let showServers = false;
 let regionSearch = "";
 let groupedIds = new Set();
+const groupButtons = new Map();
+const changedGroups = new Set();
+let groupTimer = null;
+let readingGroups = false;
+
+function groupTime(group) {
+  return group.checking ? h("span.spinner") : h("span.country-time", { text: group.ms == null ? "—" : formatMs(group.ms) });
+}
+
+function queueGroupStatus(id) {
+  changedGroups.add(id);
+  if (!readingGroups && groupTimer === null) groupTimer = setTimeout(refreshGroups, 120);
+}
+
+async function refreshGroups() {
+  groupTimer = null;
+  const snapshot = state;
+  const ids = [...changedGroups];
+  changedGroups.clear();
+  readingGroups = true;
+  try {
+    const reply = await call("proxy.group_status", { revision: snapshot.filter_rev, ids });
+    if (snapshot !== state || loading) return;
+    if (reply.stale) return reload();
+    for (const { at, ...patch } of reply.updates) {
+      const group = state.countries[at];
+      if (!group) return reload();
+      Object.assign(group, patch);
+      const button = groupButtons.get(at);
+      if (button?.isConnected) {
+        button.disabled = group.id == null;
+        button.lastElementChild.replaceWith(groupTime(group));
+      }
+    }
+  } catch (error) {
+    if (snapshot === state && !loading) reload();
+  } finally {
+    readingGroups = false;
+    if (changedGroups.size && groupTimer === null) groupTimer = setTimeout(refreshGroups, 120);
+  }
+}
 
 function countryPicker() {
-  const regions = countryRows(state.countries);
+  groupButtons.clear();
+  const regions = countryRows((state.countries || []).map((group, at) => ({ ...group, at })));
   if (!regions.length) return null;
   const canSearch = !showServers && regions.length > 6;
   const search = h("input.input", { type: "search", placeholder: t("pm.countries.search"),
@@ -462,17 +504,18 @@ function countryPicker() {
       attrs: { "aria-pressed": String(region.selected), "data-country": region.code, "data-provider-pool": region.provider_pool ? "" : null },
       title: region.title || region.name,
       disabled: region.id == null,
-      onclick: () => activate(region),
+      onclick: () => activate({ ...region, id: state.countries[region.at].id }),
     },
       h("span.country-emblem", region.provider_pool ? icon("proxy") : { text: region.code, dataset: { code: region.code } }),
       h("span.country-name", { text: region.name }),
       h("span.country-count", { text: String(region.count), title: tn("proxy.pool", region.count) }),
       region.selected ? icon("check") : null,
-      region.checking ? h("span.spinner") : h("span.country-time", { text: region.ms == null ? "—" : formatMs(region.ms) })
+      groupTime(region)
     )))
   );
+  const rows = [...picker.querySelectorAll(".country-row")];
+  rows.forEach((row, i) => groupButtons.set(regions[i].at, row));
   if (canSearch) {
-    const rows = [...picker.querySelectorAll(".country-row")];
     const haystacks = regions.map((region) => [region.name, region.code, region.title].join(" ").toLowerCase());
     const empty = h("div.hint", { text: t("pm.no_match") });
     picker.append(empty);
@@ -492,7 +535,11 @@ function countryPicker() {
   return picker;
 }
 
-function visibleProxies() {
+let displayedProfiles = [];
+let filterRequest = 0;
+
+// Compatibility with hosts predating proxy.filter.
+function legacyVisibleProxies() {
   const needle = filter.text.trim().toLowerCase();
   const hasMatch = (value) => value != null && String(value).toLowerCase().includes(needle);
   return state.proxies
@@ -852,22 +899,48 @@ function patchRow(proxy) {
 
 function proxiesView() {
   groupedIds = new Set((state.countries || []).flatMap(group => group.ids));
-  const visible = visibleProxies();
+  const indexed = Array.isArray(state.display_ids);
+  const count = h("span.muted");
   const search = h("input.input", {
     type: "search",
     placeholder: t("pm.search"),
     dataset: { keep: "search" },
     attrs: { "aria-label": t("pm.search") },
     value: filter.text,
-    oninput: debounce(() => {
+    oninput: () => {
       filter.text = search.value;
-      renderTable();
-    }, 120),
+      ++filterRequest;
+      scheduleFilter();
+    },
   });
   const table = h("div.table-wrap");
-  const renderTable = () => {
+  const scheduleFilter = debounce(() => {
+    if (table.isConnected) renderTable();
+  }, 120);
+  const renderTable = async () => {
+    const request = ++filterRequest;
+    let rows;
+    if (!indexed) {
+      rows = legacyVisibleProxies();
+    } else if (filter.text.trim() || filter.group || filter.favorites) {
+      try {
+        const reply = await call("proxy.filter", { revision: state.filter_rev, ...filter });
+        if (request !== filterRequest || !table.isConnected) return;
+        if (reply.stale) return reload();
+        rows = reply.ids.map(proxyById).filter(Boolean);
+      } catch (error) {
+        if (request === filterRequest && table.isConnected) showError(error);
+        return;
+      }
+    } else {
+      rows = [];
+      for (const id of state.display_ids) {
+        if (showServers || !groupedIds.has(id)) rows.push(proxyById(id));
+      }
+    }
+    displayedProfiles = rows;
+    count.textContent = tn("proxy.pool", rows.length);
     profileRows.clear();
-    const rows = visibleProxies();
     if (state.proxies.length === 0) {
       const empty = emptyState("proxy", t("pm.empty.title"), t("pm.empty.text"));
       empty.append(
@@ -924,6 +997,7 @@ function proxiesView() {
       );
     }
   };
+  displayedProfiles = [];
   renderTable();
   renderBulkBar();
   const groups = [["", t("pm.all_groups")], ...state.groups.map((group) => [group, group])];
@@ -964,7 +1038,7 @@ function proxiesView() {
     modeControl(),
     subscriptionsSection(),
     countryPicker(),
-    !showServers && groupedIds.size && !visible.length && !filter.text && !filter.group && !filter.favorites ? null : h(
+    !showServers && groupedIds.size && !displayedProfiles.length && !filter.text && !filter.group && !filter.favorites ? null : h(
       "div.tools",
       h("div.search-box", icon("search"), search),
       state.groups.length
@@ -986,7 +1060,7 @@ function proxiesView() {
         h("span", { text: t("pm.only_favorites") })
       ),
       h("div.spacer"),
-      h("span.muted", { text: tn("proxy.pool", visible.length) })
+      count
     ),
     bulkBar,
     table,
@@ -1029,12 +1103,26 @@ async function activate(proxy) {
  */
 let batch = null;
 let startingChecks = null;
+const earlyProgress = new Map();
+let batchPaint = null;
+
+function scheduleBatchPaint() {
+  if (batchPaint !== null) return;
+  batchPaint = setTimeout(() => {
+    batchPaint = null;
+    const panel = main.querySelector(".pm-batch");
+    if (panel && batch) panel.replaceWith(batchPanel());
+    else if (current === "proxies" && batch) main.querySelector(".page-header")?.after(batchPanel());
+    const button = main.querySelector('[data-action="test-all"]');
+    if (button) button.disabled = !!startingChecks || !!(batch && !batchDone());
+  }, 120);
+}
 
 /** Failures that mean the proxy could not be reached at all. */
 const UNREACHABLE = new Set(["dns_failure", "refused", "unreachable", "timeout"]);
 
 function batchDone() {
-  return !!batch && batch.results.size >= batch.ids.length;
+  return !!batch && (batch.progress ? batch.progress.done >= batch.progress.total : batch.results.size >= batch.ids.length);
 }
 
 function batchCounts() {
@@ -1053,34 +1141,54 @@ async function testAll(ids = []) {
   // A fast error can be delivered before the reply to proxy.test. Only
   // keep early results for IDs the host actually started in this batch.
   startingChecks = new Map();
+  let patched = false;
+  earlyProgress.clear();
   try {
-    const result = await call("proxy.test", { ids });
+    const result = await call("proxy.test", state.filter_rev == null ? { ids } : { ids, batch: true });
     if (!result.started.length) {
       toast(t("pm.nothing_to_test"));
       return;
     }
-    const started = new Set(result.started);
-    const results = new Map([...startingChecks].filter(([id]) => started.has(id)));
-    batch = { ids: [...started], results, started: Date.now() };
+    if (result.batch != null) {
+      batch = { progress: earlyProgress.get(result.batch) || {
+        token: result.batch, total: result.started.length, done: 0, ok: 0, failed: 0, unreachable: 0,
+      } };
+      if (!loading && current === "proxies" && !state.auto_country) {
+        for (const id of result.started) {
+          const proxy = proxyById(id);
+          if (!proxy || startingChecks.has(id)) continue;
+          proxy.checking = true;
+          const cell = profileRows.get(id)?.querySelector(".probe-cell");
+          if (cell) mount(cell, historyButton(proxy, checkCell(proxy)));
+          if (!showServers && groupedIds.has(id)) queueGroupStatus(id);
+        }
+        rankingsDirty = true;
+        patched = true;
+        scheduleBatchPaint();
+      }
+    } else {
+      const started = new Set(result.started);
+      const results = new Map([...startingChecks].filter(([id]) => started.has(id)));
+      batch = { ids: [...started], started, results };
+    }
   } catch (error) {
     showError(error);
   } finally {
     startingChecks = null;
-    await reload();
+    earlyProgress.clear();
+    if (!patched) await reload();
   }
 }
 
 function batchPanel() {
   if (!batch) return null;
-  const total = batch.ids.length;
-  const done = Math.min(batch.results.size, total);
+  const total = batch.progress?.total ?? batch.ids.length;
+  const done = batch.progress?.done ?? Math.min(batch.results.size, total);
   const finished = done >= total;
-  const counts = batchCounts();
-  // What did not work, to be checked again on its own.
-  const failing = batch.ids.filter((id) => {
-    const result = batch.results.get(id);
-    return result && !result.ok;
-  });
+  const counts = batch.progress || batchCounts();
+  const failing = !finished ? [] : batch.progress?.retry ?? batch.ids.filter(id => !batch.results.get(id)?.ok);
+  const serviceError = batch.progress?.service_error ?? failing.some(id =>
+    ["timeout", "target_unreachable", "target_blocked", "bad_response"].includes(batch.results.get(id).status));
   return h(
     "div.pm-batch",
     { class: finished ? "done" : "", attrs: { role: "status", "aria-live": "polite" } },
@@ -1098,7 +1206,7 @@ function batchPanel() {
       h("span.unreachable", { text: t("pm.batch.unreachable", { count: counts.unreachable }) }),
       h("span.failed", { text: t("pm.batch.failed", { count: counts.failed }) })
     ),
-    finished && failing.some(id => ["timeout", "target_unreachable", "target_blocked", "bad_response"].includes(batch.results.get(id).status))
+    finished && serviceError
       ? h("button.btn.small", {
           text: t("pm.safe.change_service"),
           attrs: { "data-action": "change-check-service" },
@@ -3439,9 +3547,9 @@ function safetyView() {
 function toolsView() {
   const directResult = h("div.test-result");
   const pacOutput = h("pre.pac", { hidden: true });
-  const rows = state.proxies
-    .filter((proxy) => proxy.traffic.connections || proxy.traffic.failures)
-    .map((proxy) =>
+  const active = state.traffic_ids?.map(proxyById) ?? state.proxies
+    .filter((proxy) => proxy.traffic.connections || proxy.traffic.failures);
+  const rows = active.map((proxy) =>
       h(
         "tr",
         h("td", { text: proxy.name }),
@@ -3613,11 +3721,19 @@ function reload() {
     do {
       dirty = false;
       try {
-        const next = await call("proxy.state", { editor: !editor });
+        const next = await call("proxy.state", { editor: !editor, indexed: true });
         if (next.editor) editor = next.editor;
         if (!dirty) {
-          profilesById = new Map(next.proxies.map(p => [p.id, p]));
+          profilesById = new Map();
+          profilePositions.clear();
+          next.proxies.forEach((proxy, index) => {
+            profilesById.set(proxy.id, proxy);
+            profilePositions.set(proxy.id, index);
+          });
           subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
+          clearTimeout(groupTimer);
+          groupTimer = null;
+          changedGroups.clear();
           state = next;
           rankingsDirty = false;
           const ruleIds = new Set(next.rules.map(rule => rule.id));
@@ -3638,19 +3754,26 @@ on("proxy.changed", () => {
   invalidateExplanation();
   reload();
 });
-on("proxy.checked", ({ id, result, patch }) => {
+on("proxy.checked", ({ id, result, patch, progress }) => {
+  if (progress && startingChecks) earlyProgress.set(progress.token, progress);
+  if (progress && batch?.progress?.token === progress.token && progress.done > batch.progress.done) {
+    batch.progress = progress;
+    scheduleBatchPaint();
+  }
   if (startingChecks && result) startingChecks.set(id, result);
-  else if (batch && batch.ids.includes(id) && result) batch.results.set(id, result);
+  else if (batch?.started?.has(id) && result) batch.results.set(id, result);
   const proxy = state && proxyById(id);
   if (proxy) {
     proxy.checking = false;
     proxy.last_check = result;
     if (patch) {
       Object.assign(proxy, patch);
-      // Only rules and deletion need a new replacement ranking. Group
-      // summaries, routing changes and bulk progress still use snapshots.
-      if (!loading && current === "proxies" && !startingChecks && !batch &&
-          (showServers || !groupedIds.has(id)) && !state.auto_country) {
+      // Refresh only the visible summaries containing a changed server.
+      // Automatic routing can also change the selected row and mode card.
+      const grouped = !showServers && groupedIds.has(id);
+      if (!loading && current === "proxies" && (!startingChecks || progress) && (!batch || batch.progress) &&
+          (!grouped || state.filter_rev != null) && !state.auto_country) {
+        if (grouped) queueGroupStatus(id);
         rankingsDirty = true;
         patchRow(proxy);
         return;

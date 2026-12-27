@@ -155,7 +155,67 @@ fn rank(p: &ProxyProfile, down: &[i64]) -> (u8, u32) {
     (health, check.and_then(|c| c.latency_ms).unwrap_or(u32::MAX))
 }
 
+/// Membership follows the full manager snapshot's group order. Members
+/// retain configuration order so equal latencies keep the same winner.
+#[derive(Default)]
+pub(super) struct GroupIndex {
+    groups: Vec<Vec<i64>>,
+    by_profile: HashMap<i64, Vec<usize>>,
+}
+
+impl GroupIndex {
+    fn push(&mut self, members: &[&ProxyProfile]) {
+        let group = self.groups.len();
+        self.groups.push(
+            members
+                .iter()
+                .map(|p| {
+                    self.by_profile.entry(p.id).or_default().push(group);
+                    p.id
+                })
+                .collect(),
+        );
+    }
+}
+
 impl ProxyService {
+    /// Coalesce any number of completed checks into one update per affected
+    /// country or provider pool. Never send membership lists on this path.
+    pub fn group_updates(&self, revision: u64, ids: &[i64]) -> Value {
+        let Some(index) = self
+            .groups
+            .get()
+            .filter(|_| revision == self.manager_revision())
+        else {
+            return json!({"stale":true});
+        };
+        let affected: std::collections::BTreeSet<_> = ids
+            .iter()
+            .filter_map(|id| index.by_profile.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let status = self.shared.router.status();
+        let updates: Vec<_> = affected
+            .into_iter()
+            .map(|at| {
+                let ids = &index.groups[at];
+                let best = ids
+                    .iter()
+                    .filter_map(|&id| self.profile(id))
+                    .min_by_key(|p| rank(p, &status.down));
+                let ms = best
+                    .filter(|p| status.down.binary_search(&p.id).is_err())
+                    .and_then(|p| p.last_check.as_ref())
+                    .filter(|c| c.ok)
+                    .and_then(|c| c.latency_ms);
+                json!({"at":at,"id":best.map(|p|p.id),"ms":ms,
+                "checking":ids.iter().any(|id|self.checking.contains(id))})
+            })
+            .collect();
+        json!({"updates":updates})
+    }
+
     fn country_candidate(&self, p: &ProxyProfile) -> bool {
         p.enabled && !p.subscription_missing && !self.unusable.contains(&p.id)
     }
@@ -246,8 +306,12 @@ impl ProxyService {
                 .push(p);
         }
 
+        let mut index = (!quick && self.groups.get().is_none()).then(GroupIndex::default);
         if !quick {
             for members in groups.values_mut() {
+                if let Some(index) = &mut index {
+                    index.push(members);
+                }
                 members.sort_by_key(|p| rank(p, &status.down));
             }
         }
@@ -309,11 +373,6 @@ impl ProxyService {
             }
             rows.push(row);
         }
-        let by_id: HashMap<i64, &ProxyProfile> = if self.subscription_pools.is_empty() {
-            HashMap::new()
-        } else {
-            self.profiles.iter().map(|p| (p.id, p)).collect()
-        };
         for pool in &self.subscription_pools {
             let Some(&(created, title)) = subs.get(&pool.subscription) else {
                 continue;
@@ -322,13 +381,23 @@ impl ProxyService {
             let mut members: Vec<_> = pool
                 .members
                 .iter()
-                .filter_map(|id| by_id.get(id).copied())
+                .filter_map(|&id| self.profile(id))
                 .filter(|p| self.country_candidate(p))
                 .collect();
-            members.sort_by_key(|p| rank(p, &status.down));
+            if let Some(index) = &mut index {
+                index.push(&members);
+            }
+            let best = if quick {
+                members
+                    .iter()
+                    .copied()
+                    .min_by_key(|p| rank(p, &status.down))
+            } else {
+                members.sort_by_key(|p| rank(p, &status.down));
+                members.first().copied()
+            };
             let selected = settings.proxy_mode == ProxyMode::Fixed
                 && settings.proxy_auto_country.as_ref() == Some(&key);
-            let best = members.first().copied();
             let display = if selected {
                 members
                     .iter()
@@ -356,6 +425,9 @@ impl ProxyService {
                 row["ids"] = members.iter().map(|p| Value::from(p.id)).collect();
             }
             rows.push(row);
+        }
+        if let Some(index) = index {
+            let _ = self.groups.set(index);
         }
         (rows, grouped)
     }

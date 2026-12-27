@@ -512,6 +512,31 @@ pub fn handle(
         };
     }
     match command {
+        "proxy.group_status" => {
+            #[derive(Deserialize)]
+            struct Changed {
+                revision: u64,
+                ids: Vec<i64>,
+            }
+            let changed = parse!(Changed);
+            Some(Ok(core.proxy.group_updates(changed.revision, &changed.ids)))
+        }
+        "proxy.filter" => {
+            #[derive(Deserialize)]
+            struct Filter {
+                revision: u64,
+                text: String,
+                group: String,
+                favorites: bool,
+            }
+            let filter = parse!(Filter);
+            if filter.revision != core.proxy.manager_revision() {
+                return Some(Ok(json!({"stale":true})));
+            }
+            Some(Ok(
+                json!({"ids":core.proxy.filtered_ids(&filter.text, &filter.group, filter.favorites)}),
+            ))
+        }
         "proxy.state" => {
             if raw.get("quick").and_then(Value::as_bool) == Some(true) {
                 return Some(Ok(core.proxy.quick_state(
@@ -520,7 +545,11 @@ pub fn handle(
                     core.proxy_summary(win.strip.active()),
                 )));
             }
-            let mut state = core.proxy.state(&core.settings);
+            let mut state = if raw.get("indexed").and_then(Value::as_bool) == Some(true) {
+                core.proxy.manager_state(&core.settings, true)
+            } else {
+                core.proxy.state(&core.settings)
+            };
             if let Some(object) = state.as_object_mut() {
                 if raw.get("editor").and_then(Value::as_bool) == Some(true) {
                     object.insert("editor".into(), super::model::editor_options());
@@ -1211,7 +1240,11 @@ pub fn handle(
             }
             let started = core.proxy.check(&ids);
             win.mark_dirty();
-            Some(Ok(json!({ "started": started, "check_deltas": true })))
+            let mut reply = json!({ "started": started, "check_deltas": true });
+            if raw.get("batch").and_then(Value::as_bool) == Some(true) {
+                reply["batch"] = core.proxy.track_checks(&started).into();
+            }
+            Some(Ok(reply))
         }
         "proxy.test_draft" => {
             #[derive(Deserialize)]

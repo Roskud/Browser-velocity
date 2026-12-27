@@ -7,6 +7,7 @@
 //! talks to the network itself.
 
 mod countries;
+mod manager;
 pub(super) use countries::region;
 
 use std::{
@@ -573,6 +574,8 @@ pub struct ProxyService {
     vault: Option<Arc<dyn SecretVault>>,
     profiles: Vec<ProxyProfile>,
     profile_index: HashMap<i64, usize>,
+    manager: manager::Manager,
+    groups: std::sync::OnceLock<countries::GroupIndex>,
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
     subscriptions: Vec<super::subscriptions::Subscription>,
@@ -694,6 +697,8 @@ impl ProxyService {
             vault: None,
             profiles: Vec::new(),
             profile_index: HashMap::new(),
+            manager: manager::Manager::default(),
+            groups: std::sync::OnceLock::new(),
             unusable: HashSet::new(),
             rules: Vec::new(),
             subscriptions: Vec::new(),
@@ -770,10 +775,12 @@ impl ProxyService {
             .map(|(i, p)| (p.id, i))
             .collect();
         self.profiles = profiles;
+        self.manager.invalidate();
+        self.groups.take();
     }
 
     /// The manager can patch one row without asking for the full state.
-    pub fn check_event(&self, id: i64, result: &CheckResult) -> Value {
+    pub fn check_event(&mut self, id: i64, result: &CheckResult) -> Value {
         let mut event = json!({"id": id, "result": result});
         if let Some(profile) = self.profile(id) {
             let (down, error) = self.shared.router.proxy_health(id);
@@ -782,6 +789,9 @@ impl ProxyService {
                 "reliability": profile.reliability,
                 "reliability_percent": profile.reliability.percent(),
             });
+        }
+        if let Some(progress) = self.manager.complete(id, result) {
+            event["progress"] = progress;
         }
         event
     }
@@ -1238,6 +1248,8 @@ impl ProxyService {
         if let Some(&index) = self.profile_index.get(&id) {
             let profile = &mut self.profiles[index];
             profile.enabled = enabled;
+            self.groups.take();
+            self.manager.invalidate();
             if let Ok(mut set) = self.shared.enabled.write() {
                 if enabled {
                     set.insert(id);
@@ -2078,6 +2090,11 @@ impl ProxyService {
     /// credentials: user names are included (they are shown in the list),
     /// passwords never leave the vault path.
     pub fn state(&self, settings: &Settings) -> Value {
+        self.manager_state(settings, false)
+    }
+
+    pub fn manager_state(&self, settings: &Settings, indexed: bool) -> Value {
+        let mut traffic_ids = Vec::new();
         let status = self.shared.router.status();
         let traffic = self.shared.router.traffic();
         let (label, state) = self.default_label(settings, &status);
@@ -2100,7 +2117,11 @@ impl ProxyService {
                         members.missing.push(profile.id);
                     }
                 }
-                let mut value = serde_json::to_value(profile).unwrap_or(Value::Null);
+                let mut value = if indexed {
+                    manager::profile_row(profile)
+                } else {
+                    serde_json::to_value(profile).unwrap_or(Value::Null)
+                };
                 let totals = traffic
                     .get(&Via::Proxy(profile.id))
                     .copied()
@@ -2109,21 +2130,38 @@ impl ProxyService {
                     // Router::status returns sorted ids. Only a down proxy
                     // can have an error to fetch under the health lock.
                     let down = status.down.binary_search(&profile.id).is_ok();
-                    object.insert("down".into(), down.into());
-                    let error = if down {
-                        self.shared.router.proxy_error(profile.id)
-                    } else {
-                        None
-                    };
-                    object.insert("error".into(), error.into());
-                    object.insert(
-                        "password_unreadable".into(),
-                        self.unusable.contains(&profile.id).into(),
-                    );
-                    object.insert(
-                        "checking".into(),
-                        self.checking.contains(&profile.id).into(),
-                    );
+                    for (key, flag) in [
+                        ("down", down),
+                        ("password_unreadable", self.unusable.contains(&profile.id)),
+                        ("checking", self.checking.contains(&profile.id)),
+                    ] {
+                        if !indexed || flag {
+                            object.insert(key.into(), flag.into());
+                        }
+                    }
+                    if !indexed {
+                        let error = if down {
+                            self.shared.router.proxy_error(profile.id)
+                        } else {
+                            None
+                        };
+                        object.insert("error".into(), error.into());
+                        object.insert("is_key".into(), profile.kind.is_key().into());
+                        object.insert(
+                            "reliability_percent".into(),
+                            json!(profile.reliability.percent()),
+                        );
+                    }
+                    if !indexed || totals.connections > 0 || totals.failures > 0 {
+                        if indexed {
+                            traffic_ids.push(profile.id);
+                        }
+                        object.insert("traffic".into(), json!(totals));
+                    }
+                    // Manual proxy editors already use the per-kind defaults.
+                    if indexed && !profile.kind.is_key() {
+                        return value;
+                    }
                     let upstream = if profile.kind.is_key() {
                         upstreams_guard
                             .as_ref()
@@ -2146,16 +2184,11 @@ impl ProxyService {
                     // Under a name of their own: "notes" is the user's
                     // own note about the proxy.
                     object.insert("safety".into(), json!(notes));
-                    object.insert("is_key".into(), profile.kind.is_key().into());
-                    object.insert("traffic".into(), json!(totals));
-                    object.insert(
-                        "reliability_percent".into(),
-                        json!(profile.reliability.percent()),
-                    );
                 }
                 value
             })
             .collect();
+        drop(upstreams_guard);
         let mut groups: Vec<&str> = self
             .profiles
             .iter()
@@ -2164,10 +2197,8 @@ impl ProxyService {
             .collect();
         groups.sort_unstable();
         groups.dedup();
-        json!({
+        let mut reply = json!({
             "auto_country": settings.proxy_auto_country,
-            "countries": self.country_state(settings, &status, false).0,
-            "replacements": self.replacement_order(&status.down),
             "mode": settings.proxy_mode,
             "active_id": settings.proxy_active_id,
             "current_id": status.current,
@@ -2196,27 +2227,36 @@ impl ProxyService {
             },
             "restart_needed": self.restart_needed(settings),
             "paused": self.route_paused(settings),
-            "proxies": proxies,
             "groups": groups,
             "rules": self.rules,
-            "subscriptions": self
-                .subscriptions
-                .iter()
-                .map(|subscription| {
-                    let mut value = serde_json::to_value(subscription).unwrap_or(Value::Null);
-                    if let Some(object) = value.as_object_mut() {
-                        let members = membership.remove(&subscription.id).unwrap_or_default();
-                        object.insert("key_ids".into(), json!(members.ids));
-                        object.insert("missing_ids".into(), json!(members.missing));
-                        object.insert(
-                            "refreshing".into(),
-                            self.refreshing.contains(&subscription.id).into(),
-                        );
-                    }
-                    value
-                })
-                .collect::<Vec<_>>(),
-        })
+        });
+        let subscriptions = self
+            .subscriptions
+            .iter()
+            .map(|subscription| {
+                let mut value = serde_json::to_value(subscription).unwrap_or(Value::Null);
+                if let Some(object) = value.as_object_mut() {
+                    let members = membership.remove(&subscription.id).unwrap_or_default();
+                    object.insert("key_ids".into(), json!(members.ids));
+                    object.insert("missing_ids".into(), json!(members.missing));
+                    object.insert(
+                        "refreshing".into(),
+                        self.refreshing.contains(&subscription.id).into(),
+                    );
+                }
+                value
+            })
+            .collect();
+        reply["subscriptions"] = Value::Array(subscriptions);
+        reply["proxies"] = Value::Array(proxies);
+        reply["countries"] = Value::Array(self.country_state(settings, &status, false).0);
+        reply["replacements"] = self.replacement_order(&status.down);
+        if indexed {
+            reply["traffic_ids"] = json!(traffic_ids);
+            reply["filter_rev"] = self.manager_revision().into();
+            reply["display_ids"] = json!(self.filtered_ids("", "", false));
+        }
+        reply
     }
 
     /// The toolbar switcher never needs the manager's rules, traffic,
@@ -2766,6 +2806,78 @@ mod tests {
     }
 
     #[test]
+    fn manager_search_indexes_only_display_fields_and_preserves_stable_order() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8888, Some(("Alice", PASSWORD)));
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        let service = &mut fx.service;
+        for n in [500, 2000] {
+            let revision = service.manager_revision();
+            service.replace_profiles(
+                (1..=n)
+                    .map(|id| ProxyProfile {
+                        id,
+                        name: format!("Сервер {id}"),
+                        favorite: id % 2 == 0,
+                        notes: format!("tag-{id}!"),
+                        group: if id % 3 == 0 { "EU" } else { "AS" }.into(),
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
+            assert_ne!(service.manager_revision(), revision);
+            let all = service.filtered_ids("  СЕРВЕР ", "", false);
+            assert_eq!(all.len(), n as usize);
+            assert_eq!(&all[..3], &[2, 4, 6]);
+            assert_eq!(all[n as usize / 2], 1);
+            assert_eq!(service.filtered_ids("tag-499!", "", false), [499]);
+            assert_eq!(
+                service.filtered_ids("ALICE", "EU", true),
+                (6..=n).step_by(6).collect::<Vec<_>>()
+            );
+            for query in ["8888", "http", &template.host] {
+                assert_eq!(service.filtered_ids(query, "", false).len(), n as usize);
+            }
+            assert!(service.filtered_ids(PASSWORD, "", false).is_empty());
+            assert!(service.filtered_ids("tag-499!", "", true).is_empty());
+            assert!(service.filtered_ids("", "eu", false).is_empty());
+            let bytes = json!({"ids":service.filtered_ids("tag-499!", "",false)})
+                .to_string()
+                .len();
+            assert_eq!(bytes, 13);
+        }
+        service.replace_profiles(Vec::new());
+        assert!(service.filtered_ids("", "", false).is_empty());
+    }
+
+    #[test]
+    fn batch_progress_tracks_disjoint_checks_once_and_only_sends_final_retry_ids() {
+        let mut service = ProxyService::new();
+        assert_eq!(service.track_checks(&[]), None);
+        let first = service.track_checks(&[1, 2, 3]).unwrap();
+        let other = service.track_checks(&[4]).unwrap();
+        let timeout = CheckResult::failed(CheckStatus::Timeout, "test", 0);
+        let event = service.check_event(2, &timeout);
+        assert_eq!(event["progress"]["token"], first);
+        assert_eq!(event["progress"]["unreachable"], 1);
+        assert!(event["progress"].get("retry").is_none());
+        assert!(service.check_event(2, &timeout).get("progress").is_none());
+        assert_eq!(service.check_event(4, &timeout)["progress"]["token"], other);
+        let mut ok = timeout.clone();
+        ok.ok = true;
+        ok.status = CheckStatus::Ok;
+        service.check_event(3, &ok);
+        let failed = CheckResult::failed(CheckStatus::AuthFailed, "test", 0);
+        let last = service.check_event(1, &failed);
+        assert_eq!(
+            last["progress"],
+            json!({"token":first,"total":3,"done":3,"ok":1,
+            "unreachable":1,"failed":1,"retry":[2,1],"service_error":true})
+        );
+        assert!(service.check_event(1, &failed).get("progress").is_none());
+    }
+
+    #[test]
     fn one_check_has_constant_wire_size_and_matches_full_state() {
         let mut fx = fixture();
         fx.add_proxy(ProxyKind::Http, 8888, None);
@@ -2784,7 +2896,31 @@ mod tests {
             fx.service.on_checked(499, &check);
             let event = fx.service.check_event(499, &check);
             let full = fx.service.state(&fx.settings);
+            let compact = fx.service.manager_state(&fx.settings, true);
+            let projected = &compact["proxies"][498];
             let row = &full["proxies"][498];
+            for key in [
+                "name",
+                "kind",
+                "host",
+                "port",
+                "enabled",
+                "favorite",
+                "group",
+                "notes",
+                "username",
+                "last_check",
+                "reliability",
+                "reliability_percent",
+            ] {
+                assert_eq!(projected[key], row[key], "{key}");
+            }
+            assert!(projected.get("created_at").is_none());
+            assert_eq!(compact["traffic_ids"], json!([]));
+            assert_eq!(compact["display_ids"].as_array().unwrap().len(), n as usize);
+            let compact_bytes = compact.to_string().len();
+            assert!(compact_bytes * 2 < full.to_string().len());
+            eprintln!("{n} profiles: indexed snapshot {compact_bytes} bytes");
             assert_eq!(row["last_check"], event["result"]);
             assert_eq!(event["patch"]["reliability"]["total"], 1);
             for (key, value) in event["patch"].as_object().unwrap() {
@@ -4362,6 +4498,29 @@ mod tests {
             .find(|row| row["provider_pool"] == true)
             .expect("provider pool row");
         assert_eq!(pool["count"], 900);
+        let rev = fx.service.manager_revision();
+        let mut check = CheckResult::failed(CheckStatus::Refused, "test", 0);
+        check.ok = true;
+        check.status = CheckStatus::Ok;
+        check.latency_ms = Some(12);
+        fx.service.on_checked(42, &check);
+        let delta = fx.service.group_updates(rev, &[42, 42, 10, 9999]);
+        let updates = delta["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 2);
+        let full = fx.service.state(&fx.settings);
+        for row in updates {
+            let group = &full["countries"][row["at"].as_u64().unwrap() as usize];
+            assert_eq!(row["id"], 42);
+            for key in ["id", "ms", "checking"] {
+                assert_eq!(row[key], group[key]);
+            }
+        }
+        assert!(delta.to_string().len() < 150);
+        eprintln!(
+            "1000 profiles, group updates {} bytes",
+            delta.to_string().len()
+        );
+        assert_eq!(fx.service.group_updates(rev + 1, &[42])["stale"], true);
         let quick = fx
             .service
             .quick_state(&fx.settings, Value::Null, Value::Null);
