@@ -47,12 +47,12 @@ Do **not** re-invest here without fresh measurements showing regressions:
 
 ## 3. IPC Payload Audit (Hot Endpoints)
 
-`scripts/check-ipc-args.py` reports **171** commands used by the UI and zero suspicious calls.
+`scripts/check-ipc-args.py` reports **173** commands used by the UI and zero suspicious calls.
 
 | Command | Payload Strategy | Favicon Handling | Risk / Notes |
 | --- | --- | --- | --- |
 | `chrome.ready` / `state` push | Incremental (`ToolbarTabs`, `bookmarks_rev`, `extension_rev`) | Grouped once in `tab_icons` / `bookmark_icons` | Low; already optimized |
-| `tabs.list({ for_search: true })` | Compact search projection (`tab_popup::search`) | Omitted | Low |
+| `tabs.list({ for_search: true })` | Popup snapshot followed by ranked open/closed IDs | Omitted | Low |
 | `tabs.list` (non-search) | `ListTab<'a>` projection | Omitted (v0.4.7) | Low; no UI caller currently uses this path |
 | `omnibox.query` | Up to ~15 items per keystroke | Deduplicated host icons (`a729562`) | Low |
 | `perf.snapshot` | Revisioned `timeline` + borrowed `TabReport<'a>` | Omitted | Low |
@@ -61,7 +61,7 @@ Do **not** re-invest here without fresh measurements showing regressions:
 | `passwords.list` | Optional `query` returns up to 200 rows with counts | N/A | Linear metadata scan on DB worker |
 | `history.query` | Cursor-paginated (`before`, `before_id`) | Deduplicated host icons (`a729562`) | Low |
 | `downloads.list` + `downloads.progress` | Full list on state change; delta on progress | N/A | Low |
-| `proxy.state` | `quick: true` for menu; manager snapshot plus `proxy.checked` patches | N/A | Aggregate changes still require snapshots |
+| `proxy.state` | `quick: true` for menu; optional indexed manager snapshot, ID filters and check patches | N/A | Aggregate changes still require snapshots |
 | `extensions.list` | Full list on change | Icon payload separated on toolbar | Low-Medium for many large extension icons |
 
 ## 4. What IS Worth Moving to Rust vs Keeping in JS
@@ -88,8 +88,8 @@ Do **not** re-invest here without fresh measurements showing regressions:
    - *Why*: Current self-test covers 20 tiny local pages briefly (`docs/TECHNICAL_DEBT.md`). Real bottlenecks (renderer RSS, background `TitleChanged`/DOM observers, `list_windows()`, session snapshot cost) only show up at 50–100 tabs.
    - *Benchmark*: Track working set, private bytes, browser-process idle CPU over 60 s, `pump()` count/10 s, and max UI stall duration across 20 / 50 / 100 tabs (active, sleeping, discarded).
 
-3. **Proxy manager (single-check patches implemented, see section 6)**
-   Measure bulk subscription refreshes, table rendering time and search latency with large key sets. The text/group filters and favorites-first display order still run in JS when the table is rebuilt.
+3. **Proxy manager (indexed projection and patches implemented, see sections 6–7)**
+   Measure bulk subscription refreshes, table rendering time and search latency with large key sets. Measure the memory cost of the Rust index and compare end-to-end search latency against the legacy JS fallback.
 
 4. **Bound `capture_png` / `print_pdf` / `profiles.list` worker usage via shared thread pool**
    - *Files*: `src/browser/events.rs`, `src/app/shell/platform.rs`, `src/app/shell/data.rs`.
@@ -112,7 +112,7 @@ The host cache, tabs, restored sessions and previews now share `Arc<str>` values
 
 ### Proxy check updates
 
-A Rust ID-to-index map is rebuilt when profiles are replaced. Starting and completing an individual check use this index. The host builds one `proxy.checked` event for all windows, retaining `id` and `result` and adding health and reliability in `patch`. The manager replaces the affected row and refreshes replacement rankings when needed. Old hosts, bulk checks, visible group summaries, automatic country selection and structural changes retain the snapshot path.
+A Rust ID-to-index map is rebuilt when profiles are replaced. Starting and completing an individual check use this index. The host builds one `proxy.checked` event for all windows, retaining `id` and `result` and adding health and reliability in `patch`. The manager replaces the affected row and refreshes replacement rankings when needed. Section 7 extends this path to batch progress and group summaries. Old hosts, automatic routing changes and structural edits still require snapshots.
 
 `cargo test --lib one_check_has_constant_wire_size -- --nocapture` measures serialized JSON for the same failed check on profile 499 in two synthetic lists. The snapshot is the service state before command-specific fields. The event size excludes the IPC envelope.
 
@@ -136,3 +136,37 @@ Verified against main based on `aff6131` with the official Windows x64 CEF distr
 - `python scripts/check-ipc-args.py` found zero suspicious calls across 171 commands.
 - `python scripts/test-release-packaging.py` passed 27 tests and `python scripts/test-perf-bench.py` passed 24.
 - `npx playwright test --workers=4` in `ui-tests/` passed 902 tests with the mock host.
+
+## 7. Indexed manager, tab ranking and import selection
+
+### Proxy Manager
+
+The manager requests `proxy.state({ indexed: true })`. The legacy projection remains available. Rust emits editable fields, non-default status values, active traffic IDs and stable favorites-first display IDs. Manual proxy editors use the existing protocol defaults. Key rows keep their safety notes. Prebuilt arrays move into the response without another serialization pass.
+
+- `proxy.filter` searches a case-folded index over seven display fields. NUL separators keep matches within fields. Group equality is case-sensitive. The revision changes when profiles are replaced or enabled states change. A stale revision triggers a new snapshot. The UI discards late replies.
+- `proxy.group_status` uses reverse membership to find affected countries and provider pools. It selects a winner per affected group without sorting the whole list. The UI merges check notifications for 120 ms and updates only the affected indicators. Quick provider menus now use a minimum scan and reuse the profile ID index.
+- `proxy.test` with batch tracking counts successful, inaccessible and failed checks in Rust. Each started ID contributes once. The last event includes retry IDs in completion order and a flag for check-service failures. A manager with a stable manual route can start a batch and show progress without another snapshot. The original protocol remains available.
+- Indexes trade memory for less repeated work. Each text search still scans the indexed fields, and large affected pools still require a scan of their members. Automatic country selection, routing transitions, old hosts and structural changes can still cause full refreshes.
+
+Measured JSON bytes from `one_check_has_constant_wire_size_and_matches_full_state` and `manager_search_indexes_only_display_fields_and_preserves_stable_order`. The last column uses a text query matching ID 499 alone. Snapshot sizes include display IDs in indexed mode and exclude command-specific fields and transport framing.
+
+| Synthetic profiles | Legacy snapshot | Indexed snapshot | Filter reply |
+| ---: | ---: | ---: | ---: |
+| 500 | 296,926 | 76,944 | 13 |
+| 2,000 | 1,186,929 | 307,948 | 13 |
+
+In `scaling_1000_profiles_with_provider_pools_apply_and_state`, one key belongs to a country and a provider pool. Both summaries together took 97 bytes. The test compares their winners, latency and pending flags against a fresh full snapshot.
+
+### Tab search
+
+Ctrl+Shift+A holds a Rust index for the lifetime of the popup. Each title and URL is folded once. The local and history rankers share the UTF-16 abbreviation scorer and stable tie ordering. Private snapshots exclude closed tabs. A single lazy worker uses an eight-job queue, and queued requests keep only a weak reference to the popup index. JavaScript coalesces requests and handles keyboard navigation, focus and DOM reuse. Immediate keyboard actions during a pending request, oversized inputs, queue saturation and old hosts retain local scoring.
+
+The fixture with 244 open and 12 recently closed tabs includes 10 closed entries in the popup. The snapshot takes 15,525 bytes and the rank response for `page` takes 912 bytes. Ranking adds a local IPC round trip compared with purely client-side filtering. This measures message size only. The shared ranking fixtures also cover Cyrillic, ё/е, emoji, gaps and mixed title/URL queries.
+
+### Extension migration
+
+Rust projects counts and at most 32 positions per selection list for default and select-all choices. A 500-entry fixture checks policy exclusions, disabled items, software-installed extensions, existing versions and unpacked folders. The selection metadata stays below 256 bytes. The host deduplicates selected IDs, validates them against offered entries, preserves their requested order and separates store and unpacked positions. Paths remain host-only. A normal checkbox toggle updates the count without revisiting all boxes unless the selection crosses the limit.
+
+### Verification
+
+Windows x64, CEF 158.0.7, based on `b78b1c3`. Formatting and Clippy with warnings denied passed. The library suite passed 1,828 tests, and both ignored history timing tests passed separately. The IPC audit checked 173 commands with zero suspicious calls. Release packaging passed 27 tests and performance tooling passed 24. Playwright passed 909 tests with four workers and the mock host. End-to-end CEF latency, CPU and RSS were not measured in this run.
