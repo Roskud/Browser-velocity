@@ -1296,11 +1296,15 @@ impl Router {
 
     /// Last error text of a proxy that is down.
     pub fn proxy_error(&self, proxy: i64) -> Option<String> {
+        self.proxy_health(proxy).1
+    }
+
+    pub(super) fn proxy_health(&self, proxy: i64) -> (bool, Option<String>) {
         self.dynamic()
             .health
             .get(&proxy)
             .filter(|health| health.down)
-            .and_then(|health| health.last_error.clone())
+            .map_or((false, None), |health| (true, health.last_error.clone()))
     }
 
     // ------------------------------------------------------- host problems --

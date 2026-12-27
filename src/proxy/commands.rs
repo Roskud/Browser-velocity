@@ -1211,7 +1211,7 @@ pub fn handle(
             }
             let started = core.proxy.check(&ids);
             win.mark_dirty();
-            Some(Ok(json!({ "started": started })))
+            Some(Ok(json!({ "started": started, "check_deltas": true })))
         }
         "proxy.test_draft" => {
             #[derive(Deserialize)]

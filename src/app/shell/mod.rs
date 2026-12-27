@@ -1527,25 +1527,23 @@ impl App {
 
     pub fn on_proxy_event(&mut self, event: crate::proxy::service::ProxyEvent) {
         use crate::proxy::service::ProxyEvent;
-        if let ProxyEvent::Checked { proxy_id, result } = &event {
+        let checked = if let ProxyEvent::Checked { proxy_id, result } = &event {
             self.core.proxy.on_checked(*proxy_id, result);
             self.core
                 .proxy
                 .finish_country_check(&self.core.settings, *proxy_id);
-        }
+            Some(self.core.proxy.check_event(*proxy_id, result))
+        } else {
+            None
+        };
         let current = self.current_window_id();
         for (id, win) in self.windows.iter_mut() {
             win.mark_dirty();
-            match &event {
-                ProxyEvent::Checked { proxy_id, result } => {
-                    win.proxy_page_event(
-                        "proxy.checked",
-                        &json!({ "id": proxy_id, "result": result }),
-                    );
-                    continue;
-                }
-                _ => win.proxy_page_event("proxy.changed", &Value::Null),
+            if let Some(payload) = &checked {
+                win.proxy_page_event("proxy.checked", payload);
+                continue;
             }
+            win.proxy_page_event("proxy.changed", &Value::Null);
             match &event {
                 ProxyEvent::RouteChanged { reason, from, to } => {
                     win.remove_infobars_tagged("proxy-down");

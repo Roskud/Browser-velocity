@@ -1893,3 +1893,21 @@ test("advanced mode stays visible and restart or fallback never advertises an ac
     await expect(card.locator(".mode-current")).toHaveCount(0);
   }
 });
+
+test("one check patches only its row without requesting the manager snapshot", async ({ page }) => {
+  const errors = await open(page, { "proxy.test": { started: [7], check_deltas: true } });
+  const rows = page.locator(".proxy-table tbody tr");
+  await rows.nth(1).evaluate(row => { window.unchangedRow = row; });
+  const before = await count(page, "proxy.state");
+  await rows.first().locator("button[title='Check']").click();
+  await page.evaluate(() => window.__mock.emit("proxy.checked", {
+    id: 7, result: { ok: true, status: "ok", checked_at: Date.now(), latency_ms: 37 },
+    patch: { checking: false, down: false, reliability_percent: 100, reliability: { ok: 1, total: 1 } },
+  }));
+  await expect(rows.first().locator(".probe")).toContainText("37 ms");
+  await expect(rows.first().locator(".reliability")).toContainText("100%");
+  await page.waitForTimeout(250);
+  expect(await count(page, "proxy.state")).toBe(before);
+  expect(await rows.nth(1).evaluate(row => row === window.unchangedRow)).toBe(true);
+  expect(errors).toEqual([]);
+});

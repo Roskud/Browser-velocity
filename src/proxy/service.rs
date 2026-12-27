@@ -572,6 +572,7 @@ pub struct ProxyService {
     blackhole: Option<std::net::TcpListener>,
     vault: Option<Arc<dyn SecretVault>>,
     profiles: Vec<ProxyProfile>,
+    profile_index: HashMap<i64, usize>,
     unusable: HashSet<i64>,
     rules: Vec<SiteRule>,
     subscriptions: Vec<super::subscriptions::Subscription>,
@@ -692,6 +693,7 @@ impl ProxyService {
             blackhole: None,
             vault: None,
             profiles: Vec::new(),
+            profile_index: HashMap::new(),
             unusable: HashSet::new(),
             rules: Vec::new(),
             subscriptions: Vec::new(),
@@ -761,9 +763,32 @@ impl ProxyService {
         );
     }
 
+    fn replace_profiles(&mut self, profiles: Vec<ProxyProfile>) {
+        self.profile_index = profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id, i))
+            .collect();
+        self.profiles = profiles;
+    }
+
+    /// The manager can patch one row without asking for the full state.
+    pub fn check_event(&self, id: i64, result: &CheckResult) -> Value {
+        let mut event = json!({"id": id, "result": result});
+        if let Some(profile) = self.profile(id) {
+            let (down, error) = self.shared.router.proxy_health(id);
+            event["patch"] = json!({
+                "down": down, "error": error, "checking": false,
+                "reliability": profile.reliability,
+                "reliability_percent": profile.reliability.percent(),
+            });
+        }
+        event
+    }
+
     /// Applies proxies and rules loaded by [`load`].
     pub fn set_data(&mut self, data: ProxyData, settings: &Settings) {
-        self.profiles = data.profiles;
+        self.replace_profiles(data.profiles);
         self.unusable = data.unusable;
         self.rules = data.rules;
         self.subscriptions = data.subscriptions;
@@ -1194,11 +1219,11 @@ impl ProxyService {
     }
 
     pub fn exists(&self, id: i64) -> bool {
-        self.profiles.iter().any(|p| p.id == id)
+        self.profile_index.contains_key(&id)
     }
 
     pub fn profile(&self, id: i64) -> Option<&ProxyProfile> {
-        self.profiles.iter().find(|p| p.id == id)
+        self.profile_index.get(&id).map(|&i| &self.profiles[i])
     }
 
     /// Is this proxy switched on? (A proxy that does not exist is not.)
@@ -1210,7 +1235,8 @@ impl ProxyService {
     /// database write and the reload that follows it; the caller applies
     /// the settings again for the router to see it.
     pub fn mark_enabled(&mut self, id: i64, enabled: bool) {
-        if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
+        if let Some(&index) = self.profile_index.get(&id) {
+            let profile = &mut self.profiles[index];
             profile.enabled = enabled;
             if let Ok(mut set) = self.shared.enabled.write() {
                 if enabled {
@@ -1277,10 +1303,9 @@ impl ProxyService {
         let Some(handle) = self.runtime_handle() else {
             return Vec::new();
         };
-        let available: HashSet<_> = self.profiles.iter().map(|p| p.id).collect();
         let mut wanted = Vec::new();
         for &id in ids {
-            if available.contains(&id) && self.checking.insert(id) {
+            if self.profile_index.contains_key(&id) && self.checking.insert(id) {
                 wanted.push(id);
                 handle.spawn(self.shared.clone().check_proxy(id));
             }
@@ -1291,7 +1316,8 @@ impl ProxyService {
     /// Records a finished check in the cached list.
     pub fn on_checked(&mut self, id: i64, result: &CheckResult) {
         self.checking.remove(&id);
-        if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
+        if let Some(&index) = self.profile_index.get(&id) {
+            let profile = &mut self.profiles[index];
             let window = store::RELIABILITY_WINDOW as u32;
             let reliability = &mut profile.reliability;
             if reliability.total >= window {
@@ -2591,7 +2617,8 @@ mod tests {
         for port in 8010..8030 {
             fx.add_proxy(ProxyKind::Http, port, Some(("not-for-popup", PASSWORD)));
         }
-        fx.service.profiles = fx.db.call(|conn| store::list(conn)).unwrap();
+        fx.service
+            .replace_profiles(fx.db.call(|conn| store::list(conn)).unwrap());
         for (i, p) in fx.service.profiles.iter_mut().enumerate() {
             p.favorite = i >= 14;
             p.enabled = i != 3;
@@ -2631,12 +2658,13 @@ mod tests {
         for port in 8110..8114 {
             fx.add_proxy(ProxyKind::Http, port, None);
         }
-        fx.service.profiles = fx.db.call(|conn| store::list(conn)).unwrap();
-        for (i, p) in fx.service.profiles.iter_mut().enumerate() {
+        let mut profiles = fx.db.call(|conn| store::list(conn)).unwrap();
+        for (i, p) in profiles.iter_mut().enumerate() {
             p.id = 10 + i as i64;
             p.subscription_id = [Some(1), None, Some(2), Some(1)][i];
             p.subscription_missing = i >= 2;
         }
+        fx.service.replace_profiles(profiles);
         fx.service.subscriptions = (1..=3)
             .map(|id| crate::proxy::subscriptions::Subscription {
                 id,
@@ -2687,37 +2715,46 @@ mod tests {
         let mut fx = fixture();
         fx.add_proxy(ProxyKind::Http, 8888, None);
         let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
-        fx.service.profiles = (1..=10)
-            .map(|id| {
-                let mut p = template.clone();
-                p.id = id;
-                p.enabled = id != 7;
-                p.favorite = id == 3;
-                p.subscription_missing = id == 4;
-                if id != 5 {
-                    let mut check = CheckResult::failed(CheckStatus::AuthFailed, "test", 0);
-                    if id == 8 {
-                        check.status = CheckStatus::BadResponse;
-                    } else if id != 9 {
-                        check.ok = true;
-                        check.status = CheckStatus::Ok;
-                        check.latency_ms = Some(match id {
-                            4 => 1,
-                            2 => 5,
-                            _ => 10,
-                        });
+        fx.service.replace_profiles(
+            (1..=10)
+                .map(|id| {
+                    let mut p = template.clone();
+                    p.id = id;
+                    p.enabled = id != 7;
+                    p.favorite = id == 3;
+                    p.subscription_missing = id == 4;
+                    if id != 5 {
+                        let mut check = CheckResult::failed(CheckStatus::AuthFailed, "test", 0);
+                        if id == 8 {
+                            check.status = CheckStatus::BadResponse;
+                        } else if id != 9 {
+                            check.ok = true;
+                            check.status = CheckStatus::Ok;
+                            check.latency_ms = Some(match id {
+                                4 => 1,
+                                2 => 5,
+                                _ => 10,
+                            });
+                        }
+                        p.last_check = Some(check);
                     }
-                    p.last_check = Some(check);
-                }
-                p
-            })
-            .collect();
+                    p
+                })
+                .collect(),
+        );
         fx.service.checking.insert(6);
         let result = fx.service.replacement_order(&[6]);
         assert_eq!(result["ids"], json!([2, 3, 1, 10, 5, 8, 4, 9, 6, 7]));
         assert_eq!(result["usable"], 6);
         assert_eq!(result["recommended"], json!(2));
-        fx.service.profiles.retain(|p| p.subscription_missing);
+        let missing = fx
+            .service
+            .profiles
+            .iter()
+            .filter(|p| p.subscription_missing)
+            .cloned()
+            .collect();
+        fx.service.replace_profiles(missing);
         let missing_only = fx.service.replacement_order(&[]);
         assert_eq!(missing_only["ids"], json!([4]));
         assert!(missing_only["recommended"].is_null());
@@ -2729,19 +2766,57 @@ mod tests {
     }
 
     #[test]
+    fn one_check_has_constant_wire_size_and_matches_full_state() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8888, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        let mut previous = None;
+        for n in [500, 2000] {
+            fx.service.replace_profiles(
+                (1..=n)
+                    .map(|id| ProxyProfile {
+                        id,
+                        ..template.clone()
+                    })
+                    .collect(),
+            );
+            let check = CheckResult::failed(CheckStatus::Refused, "test", 0);
+            fx.service.on_checked(499, &check);
+            let event = fx.service.check_event(499, &check);
+            let full = fx.service.state(&fx.settings);
+            let row = &full["proxies"][498];
+            assert_eq!(row["last_check"], event["result"]);
+            assert_eq!(event["patch"]["reliability"]["total"], 1);
+            for (key, value) in event["patch"].as_object().unwrap() {
+                assert_eq!(&row[key], value);
+            }
+            assert!(full["proxies"][499]["last_check"].is_null());
+            let bytes = event.to_string().len();
+            assert_eq!(*previous.get_or_insert(bytes), bytes);
+            assert!(bytes * 100 < full.to_string().len());
+            eprintln!(
+                "{n} profiles: {} bytes, check event {bytes}",
+                full.to_string().len()
+            );
+        }
+    }
+
+    #[test]
     fn measure_quick_state() {
         let mut fx = fixture();
         fx.add_proxy(ProxyKind::Http, 8888, None);
         let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
         for n in [1, 10, 100, 1000] {
-            fx.service.profiles = (1..=n)
-                .map(|id| {
-                    let mut p = template.clone();
-                    p.id = id;
-                    p.name = format!("Server {id}");
-                    p
-                })
-                .collect();
+            fx.service.replace_profiles(
+                (1..=n)
+                    .map(|id| {
+                        let mut p = template.clone();
+                        p.id = id;
+                        p.name = format!("Server {id}");
+                        p
+                    })
+                    .collect(),
+            );
             let full = fx.service.state(&fx.settings).to_string().len();
             let popup = fx
                 .service
@@ -4255,20 +4330,22 @@ mod tests {
             vless_countries: None,
             missing: 0,
         }];
-        fx.service.profiles = (1..=1000i64)
-            .map(|id| {
-                let mut p = template.clone();
-                p.id = id;
-                p.subscription_id = Some(1);
-                p.name = if id % 2 == 0 {
-                    format!("🇩🇪 DE {id}")
-                } else {
-                    format!("🇳🇱 NL {id}")
-                };
-                p.enabled = id % 10 != 0;
-                p
-            })
-            .collect();
+        fx.service.replace_profiles(
+            (1..=1000i64)
+                .map(|id| {
+                    let mut p = template.clone();
+                    p.id = id;
+                    p.subscription_id = Some(1);
+                    p.name = if id % 2 == 0 {
+                        format!("🇩🇪 DE {id}")
+                    } else {
+                        format!("🇳🇱 NL {id}")
+                    };
+                    p.enabled = id % 10 != 0;
+                    p
+                })
+                .collect(),
+        );
         fx.service.subscription_pools = vec![SavedPool {
             subscription: 1,
             key: "pool:all".into(),

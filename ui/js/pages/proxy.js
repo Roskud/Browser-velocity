@@ -41,6 +41,8 @@ const formKinds = () => Object.keys(editor).map(kind => [kind, kind.toUpperCase(
 
 let state = null;
 let profilesById = new Map();
+const profileRows = new Map();
+let rankingsDirty = false;
 let subscriptionsById = new Map();
 let current = ["proxies", "rules", "rotation", "safety", "tools"].includes(info.section)
   ? info.section
@@ -70,7 +72,8 @@ const nav = sidebar(
   current,
   (id) => {
     current = id;
-    render();
+    if (rankingsDirty) reload();
+    else render();
   }
 );
 mount(document.getElementById("app"), nav.node, h("div.main", main));
@@ -451,7 +454,7 @@ function countryPicker() {
       h("div", h("div.mode-title", { text: t(regions.some(region => region.provider_pool) ? "pm.countries_and_profiles" : "pm.countries") }), h("div.mode-desc", { text: t("pm.countries.hint") })),
       h("button.btn.small", {
         attrs: { "data-action": "countries-toggle", "aria-pressed": String(showServers) },
-        onclick: () => { showServers = !showServers; render(); },
+        onclick: () => { showServers = !showServers; if (rankingsDirty) reload(); else render(); },
       }, icon(showServers ? "globe" : "proxy"), t(showServers ? "pm.countries" : "pm.countries.manual"))
     ),
     canSearch ? h("div.search-box.country-search", icon("search"), search) : null,
@@ -835,6 +838,18 @@ function subscriptionsSection() {
   return h("div.sub-list", list.map(subscriptionCard));
 }
 
+function listedRow(proxy) {
+  const row = proxyRow(proxy);
+  if ((!groupedIds.size || showServers) && !filter.text.trim() && !filter.group && !filter.favorites) reorderable(row, proxy);
+  profileRows.set(proxy.id, row);
+  return row;
+}
+
+function patchRow(proxy) {
+  const row = profileRows.get(proxy.id);
+  if (row?.isConnected) row.replaceWith(listedRow(proxy));
+}
+
 function proxiesView() {
   groupedIds = new Set((state.countries || []).flatMap(group => group.ids));
   const visible = visibleProxies();
@@ -851,6 +866,7 @@ function proxiesView() {
   });
   const table = h("div.table-wrap");
   const renderTable = () => {
+    profileRows.clear();
     const rows = visibleProxies();
     if (state.proxies.length === 0) {
       const empty = emptyState("proxy", t("pm.empty.title"), t("pm.empty.text"));
@@ -902,12 +918,7 @@ function proxiesView() {
           ),
           h(
             "tbody",
-            rows.map((proxy) => {
-              const row = proxyRow(proxy);
-              // The whole list in its own order: rows can be moved.
-              if ((!groupedIds.size || showServers) && !filter.text.trim() && !filter.group && !filter.favorites) reorderable(row, proxy);
-              return row;
-            })
+            rows.map(listedRow)
           )
         )
       );
@@ -1106,9 +1117,21 @@ function batchPanel() {
 }
 
 async function test(ids) {
+  // A fast check may finish before the start acknowledgement.
+  const before = new Map(ids.map(id => [id, proxyById(id)?.last_check]));
   try {
     const result = await call("proxy.test", { ids });
     if (result.started.length === 0) toast(t("pm.nothing_to_test"));
+    if (result.check_deltas && current === "proxies" && !loading) {
+      for (const id of result.started) {
+        const proxy = proxyById(id);
+        if (proxy && proxy.last_check === before.get(id)) {
+          proxy.checking = true;
+          patchRow(proxy);
+        }
+      }
+      return;
+    }
   } catch (error) {
     showError(error);
   }
@@ -1226,6 +1249,7 @@ function replacementTable(ranked, recommended) {
 }
 
 async function removeProxies(ids) {
+  if (rankingsDirty) await reload();
   const names = ids.map((id) => proxyById(id)).filter(Boolean);
   if (names.length === 0) return;
   const one = names.length === 1;
@@ -3551,6 +3575,7 @@ function render() {
       end: node.selectionEnd,
     });
   }
+  profileRows.clear();
   mount(main, views[current]());
   if (ruleFocus) {
     const replacement = [...main.querySelectorAll("[data-rule-select]")].find(node => node.dataset.ruleSelect === ruleFocus);
@@ -3594,6 +3619,7 @@ function reload() {
           profilesById = new Map(next.proxies.map(p => [p.id, p]));
           subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
           state = next;
+          rankingsDirty = false;
           const ruleIds = new Set(next.rules.map(rule => rule.id));
           for (const id of selectedRuleIds) if (!ruleIds.has(id)) selectedRuleIds.delete(id);
           render();
@@ -3612,13 +3638,24 @@ on("proxy.changed", () => {
   invalidateExplanation();
   reload();
 });
-on("proxy.checked", ({ id, result }) => {
+on("proxy.checked", ({ id, result, patch }) => {
   if (startingChecks && result) startingChecks.set(id, result);
   else if (batch && batch.ids.includes(id) && result) batch.results.set(id, result);
   const proxy = state && proxyById(id);
   if (proxy) {
     proxy.checking = false;
     proxy.last_check = result;
+    if (patch) {
+      Object.assign(proxy, patch);
+      // Only rules and deletion need a new replacement ranking. Group
+      // summaries, routing changes and bulk progress still use snapshots.
+      if (!loading && current === "proxies" && !startingChecks && !batch &&
+          (showServers || !groupedIds.has(id)) && !state.auto_country) {
+        rankingsDirty = true;
+        patchRow(proxy);
+        return;
+      }
+    }
   }
   // Account for every result above, but avoid rebuilding the whole table
   // for every server. A fixed window also makes progress during long checks.
