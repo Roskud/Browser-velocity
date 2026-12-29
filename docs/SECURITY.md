@@ -950,3 +950,37 @@ WebView2 — сообщения веб-страницы отброшены, пе
 разбора внешних данных (оставшиеся `unwrap`/`expect` — только на
 неизменяемых константах); заимствования `RefCell` в обработчиках WebView2 не
 удерживаются через вызовы в движок.
+
+### Аудит подготовки v0.5.2 (`9ed5d92..06759be` и `[wave-v052-1..3]`)
+
+Локально проверено на `main` (полный прогон Windows CEF CI и Playwright ещё
+предстоит; **сборки остаются неподписанными**, `RELEASE_SIGNING_PUBLIC_KEY = None`,
+сертификат Authenticode отсутствует):
+
+- **`src/app/instance.rs`**: ограничение времени чтения на всё сообщение (защита
+  от медленного перелива байт), `Zeroizing` для `line`, входного `chunk` и
+  энтропии `random_token()`, явная проверка `left.is_zero()`.
+- **`src/update/delta.rs`**: индивидуальные временные файлы `pid+seq` через
+  `File::create_new()`, отказ перезаписи симлинков/нерегулярных файлов,
+  повторяемый откат прерванного журнала и `tracing::warn!` при нечитаемом,
+  нерегулярном или переполненном журнале.
+- **`src/report/mod.rs`**: расширен список `SECRET_KEYS`, экранированные кавычки
+  JSON и цепочки `Cookie:`/`Set-Cookie:` редактируются; для JSON-строк
+  `"cookie"`/`"set-cookie"` сохраняются соседние поля.
+- **`src/security/url_policy.rs`**: `decide_external()` отклоняет однобуквенные
+  диски, пустое тело, кавычки, управляющие символы, ведущие/хвостовые пробелы и
+  схемы длиннее `128` байт; добавлены граничные тесты.
+- **`src/migration/cookies.rs`, `src/passwords/{export,import}.rs`, `src/settings/mod.rs`,
+  `src/webview/icons.rs`, `src/extensions/package.rs`, `src/widgets.rs`**:
+  обнуление секретов на месте (`Zeroizing<Vec<u8>>` в расшифровке cookies),
+  экранирование ведущего `\t` при экспорте CSV, запрет управляющих символов в
+  `normalize_site()`, `is_download_folder()`, `peek`, `parse_place()`/`parse_rates()`
+  и SVG-иконках, проверка `symlink_metadata` для `manifest.json` и файлов в
+  `scripts/prepare-release.py`, отказ `scripts/sign-release.py` при неполной
+  паре переменных окружения ключа (`test-release-packaging.py`: `31` тест OK).
+- **`src/webview/cef/{ipc,view}.rs`**: исправлены отказ от пустых сообщений
+  `CefString` (`bounded_utf16()`) и ранние проверки `closed` в `eval_with_result()` /
+  `devtools_call()`.
+- **Контекстное меню (`5fbb2ee`)**: по решению владельца пункты предпросмотра
+  ссылки и открытия ссылки через прокси убраны из `menu_config()` (закреплено
+  регрессионным тестом в `src/browser/context_menu.rs`).

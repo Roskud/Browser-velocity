@@ -1573,4 +1573,23 @@ mod tests {
             Measured::Nothing
         );
     }
+
+    #[test]
+    fn parse_size_accepts_positive_finite_pairs_and_rejects_malformed_inputs() {
+        assert_eq!(parse_size("[120.5, 240]"), Some((120.5, 240.0)));
+        assert_eq!(parse_size("[300, 200, 999]"), Some((300.0, 200.0)));
+        for bad in [
+            "",
+            "[]",
+            "[300]",
+            "[0, 200]",
+            "[300, -10]",
+            "[\"300\", 200]",
+            "{\"w\":300,\"h\":200}",
+            "null",
+            "{\"needsFrame\":true}",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+    }
 }

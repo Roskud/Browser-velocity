@@ -746,20 +746,18 @@ fn omnibox_query(
             }
             for mark in marks {
                 let Some(url) = mark.url else { continue };
-                if seen.contains(&url) {
+                if !seen.insert(url.clone()) {
                     continue;
                 }
-                seen.insert(url.clone());
                 items.push(json!({
                     "type": "bookmark", "title": mark.title, "url": url,
                     "detail": navigation::display_url(&url).short,
                 }));
             }
             for suggestion in suggestions {
-                if seen.contains(&suggestion.url) {
+                if !seen.insert(suggestion.url.clone()) {
                     continue;
                 }
-                seen.insert(suggestion.url.clone());
                 let detail = navigation::display_url(&suggestion.url).short;
                 items.push(json!({
                     "type": "history",
@@ -873,5 +871,11 @@ mod tests {
         let seventeen_words = (0..17).map(|_| "word").collect::<Vec<_>>().join(" ");
         assert!(valid_tab_search_query(&sixteen_words));
         assert!(!valid_tab_search_query(&seventeen_words));
+        assert!(valid_tab_search_query(&format!("   {sixteen_words}   ")));
+        assert!(matches_folded("Ёжик в тумане", "ежик"));
+        assert_eq!(
+            autocomplete_match("www.example.org", ""),
+            Some("example.org".to_string())
+        );
     }
 }

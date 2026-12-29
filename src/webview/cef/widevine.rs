@@ -229,30 +229,59 @@ fn parse_version(text: &str) -> Option<[u32; 4]> {
     (count > 0).then_some(out)
 }
 
+fn read_manifest_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len > 0 && len <= max_bytes) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_regular_nonempty(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn remove_real_dir(path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 fn inspect_package(dir: &Path) -> Option<Candidate> {
     let manifest_path = dir.join("manifest.json");
-    let meta = fs::metadata(&manifest_path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MANIFEST_BYTES {
+    let meta = fs::symlink_metadata(&manifest_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_MANIFEST_BYTES {
         return None;
     }
     let binary_path = dir
         .join("_platform_specific")
         .join(PLATFORM_DIR)
         .join(CDM_BINARY);
-    let bin_meta = fs::metadata(&binary_path).ok()?;
-    if !bin_meta.is_file() || bin_meta.len() == 0 {
+    if !is_regular_nonempty(&binary_path) {
         return None;
     }
     let sig_path = dir
         .join("_platform_specific")
         .join(PLATFORM_DIR)
         .join(CDM_SIG);
-    let sig_meta = fs::metadata(&sig_path).ok()?;
-    if !sig_meta.is_file() || sig_meta.len() == 0 {
+    if !is_regular_nonempty(&sig_path) {
         return None;
     }
 
-    let manifest_text = fs::read_to_string(&manifest_path).ok()?;
+    let manifest_text = read_manifest_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest_text).ok()?;
     if manifest.get("name").and_then(serde_json::Value::as_str) != Some("WidevineCdm") {
         return None;
@@ -266,7 +295,7 @@ fn inspect_package(dir: &Path) -> Option<Candidate> {
         .get("x-cdm-interface-versions")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if interface_versions.trim().is_empty() {
+    if !valid_host_versions(interface_versions) {
         return None;
     }
     if let Some(host_versions) = manifest
@@ -301,6 +330,14 @@ fn valid_host_versions(text: &str) -> bool {
 }
 
 fn stage_candidate(candidate: &Candidate, target_root: &Path) -> std::io::Result<bool> {
+    if let Ok(meta) = fs::symlink_metadata(target_root) {
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "WidevineCdm target root is not a real directory",
+            ));
+        }
+    }
     let final_dir = target_root.join(&candidate.version_text);
     if inspect_package(&final_dir).is_some() {
         return Ok(false);
@@ -312,17 +349,17 @@ fn stage_candidate(candidate: &Candidate, target_root: &Path) -> std::io::Result
         std::process::id(),
         candidate.version_text
     ));
-    let _ = fs::remove_dir_all(&staging_dir);
+    remove_real_dir(&staging_dir);
     let copy_result = copy_package_files(&candidate.source_dir, &staging_dir);
     if let Err(err) = copy_result {
-        let _ = fs::remove_dir_all(&staging_dir);
+        remove_real_dir(&staging_dir);
         return Err(err);
     }
 
     match fs::rename(&staging_dir, &final_dir) {
         Ok(()) => Ok(true),
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            remove_real_dir(&staging_dir);
             if inspect_package(&final_dir).is_some() {
                 Ok(false)
             } else {
@@ -350,12 +387,12 @@ fn copy_package_files(source_dir: &Path, dest_dir: &Path) -> std::io::Result<()>
     fs::copy(src_platform.join(CDM_SIG), dest_platform.join(CDM_SIG))?;
 
     let src_license = source_dir.join("LICENSE");
-    if src_license.is_file() {
+    if is_regular_file(&src_license) {
         fs::copy(src_license, dest_dir.join("LICENSE"))?;
     }
 
     let src_verified = source_dir.join("_metadata").join("verified_contents.json");
-    if src_verified.is_file() {
+    if is_regular_file(&src_verified) {
         let dest_meta = dest_dir.join("_metadata");
         fs::create_dir_all(&dest_meta)?;
         fs::copy(src_verified, dest_meta.join("verified_contents.json"))?;
@@ -524,5 +561,63 @@ mod tests {
             newest_in_version_dir(&target_root).unwrap().version_text,
             "4.10.3112.1"
         );
+    }
+
+    #[test]
+    fn inspect_package_rejects_malformed_interface_versions_and_read_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg = temp.path().join("pkg");
+        write_fake_package(&pkg, "4.10.3112.1", true);
+        let manifest_path = pkg.join("manifest.json");
+        let original: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+
+        for bad in ["", "0", "+10", "10,abc"] {
+            let mut m = original.clone();
+            m["x-cdm-interface-versions"] = serde_json::json!(bad);
+            fs::write(&manifest_path, m.to_string()).unwrap();
+            assert!(
+                inspect_package(&pkg).is_none(),
+                "expected reject for {bad:?}"
+            );
+        }
+
+        let file = temp.path().join("small.json");
+        fs::write(&file, b"{}").unwrap();
+        assert_eq!(read_manifest_bounded(&file, 2).as_deref(), Some("{}"));
+        assert_eq!(read_manifest_bounded(&file, 1), None);
+        let empty = temp.path().join("empty.json");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(read_manifest_bounded(&empty, 16), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_and_stage_refuse_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        write_fake_package(&real, "4.10.3112.1", true);
+        let pkg = temp.path().join("pkg");
+        write_fake_package(&pkg, "4.10.3112.1", true);
+        let bin = pkg
+            .join("_platform_specific")
+            .join(PLATFORM_DIR)
+            .join(CDM_BINARY);
+        fs::remove_file(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            real.join("_platform_specific")
+                .join(PLATFORM_DIR)
+                .join(CDM_BINARY),
+            &bin,
+        )
+        .unwrap();
+        assert!(inspect_package(&pkg).is_none());
+
+        let candidate = inspect_package(&real).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let linked_root = temp.path().join("WidevineCdm");
+        std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
+        assert!(stage_candidate(&candidate, &linked_root).is_err());
     }
 }

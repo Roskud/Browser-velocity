@@ -1112,4 +1112,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn der_and_verifier_reject_malformed_lengths_tls12_and_low_order_keys() {
+        // DER length parsing boundaries.
+        assert_eq!(der(&[]), None);
+        assert_eq!(der(&[0x30, 0x80]), None); // indefinite length
+        assert_eq!(der(&[0x30, 0x84, 0, 0, 0, 1, 0]), None); // > 3 length bytes
+        assert_eq!(der(&[0x30, 0x82, 0x01]), None); // truncated length
+        assert_eq!(der(&[0x30, 0x02, 0xaa]), None); // truncated body
+        assert_eq!(
+            der(&[0x04, 0x02, 0xaa, 0xbb, 0xcc]),
+            Some((0x04, &[0xaa, 0xbb][..], &[0xcc][..]))
+        );
+
+        // REALITY client config refuses a TLS 1.2-only server end-to-end.
+        let pair = rcgen::generate_simple_self_signed(vec!["www.example.com".into()]).unwrap();
+        let tls12_server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![pair.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(pair.signing_key.serialize_der())
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let name = ServerName::try_from("www.example.com").unwrap();
+        let mut client = ClientConnection::new(Arc::new(client_config([0x11; 32])), name).unwrap();
+        let mut server = rustls::ServerConnection::new(tls12_server).unwrap();
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        server.read_tls(&mut &wire[..]).unwrap();
+        assert!(server.process_new_packets().is_err());
+
+        // Low-order Curve25519 public key (order 1) is rejected.
+        let mut low_order = [0u8; 32];
+        low_order[0] = 1;
+        assert!(auth_key(&[0x22; 32], &low_order, &[0x33; 32]).is_none());
+    }
 }

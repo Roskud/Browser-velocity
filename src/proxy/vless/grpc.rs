@@ -192,15 +192,17 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut header = zeroize::Zeroizing::new(header);
-    if authority.is_empty()
-        || scheme.chars().any(char::is_control)
-        || authority.chars().any(char::is_control)
+    if !matches!(scheme, "http" | "https")
+        || authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
         || service.chars().any(char::is_control)
     {
         return Err(ConnectError::new(
             FailureKind::Protocol,
             Stage::Proxy,
-            "the gRPC address contains a disallowed control character or empty host".to_string(),
+            "the gRPC address contains a disallowed scheme, character, or empty host".to_string(),
         ));
     }
     let request = Request::builder()
@@ -339,15 +341,37 @@ mod tests {
         for (scheme, authority, service) in [
             ("https", "", "svc"),
             ("https", "example.com\r\n", "svc"),
+            ("https", "example.com/evil", "svc"),
+            ("https", "example.com?x=1", "svc"),
+            ("https", "example.com#frag", "svc"),
+            ("https", "user@example.com", "svc"),
+            ("https", "example.com ", "svc"),
             ("https", "example.com", "svc\0"),
             ("http\n", "example.com", "svc"),
+            ("ftp", "example.com", "svc"),
         ] {
             let (client, _server) = tokio::io::duplex(64);
             let err = connect(client, scheme, authority, service, b"secret".to_vec())
                 .await
                 .err()
                 .expect("invalid gRPC address must be rejected");
-            assert_eq!(err.kind, FailureKind::Protocol);
+            assert_eq!(
+                err.kind,
+                FailureKind::Protocol,
+                "{scheme}://{authority}/{service}"
+            );
         }
+    }
+
+    #[test]
+    fn frames_reject_invalid_wire_types_and_accept_exact_max_message() {
+        for bad_tag in [0x0bu8, 0x0c, 0x0e, 0x0f] {
+            assert_eq!(hunk_data(&[bad_tag]), Err(FrameError::NotHunk));
+        }
+        let mut frames = Frames::default();
+        let max_len = (MAX_MESSAGE as u32).to_be_bytes();
+        frames.push(&[0, max_len[0], max_len[1], max_len[2], max_len[3]]);
+        // Header is valid and at the exact limit, just waiting for payload bytes.
+        assert_eq!(frames.next_data(), Ok(None));
     }
 }

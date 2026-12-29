@@ -503,4 +503,36 @@ mod tests {
         assert_eq!(cef_time(i64::MAX), i64::MAX);
         assert_eq!(unix_time(i64::MIN), i64::MIN.div_euclid(1_000_000));
     }
+
+    #[test]
+    fn state_settle_notifies_waiters_without_holding_borrow() {
+        let state = Rc::new(State::default());
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s1 = seen.clone();
+        let st1 = state.clone();
+        state.waiting.borrow_mut().push(Box::new(move |res| {
+            // Confirm `outcome` borrow is released while callbacks run.
+            assert!(st1.outcome.borrow().is_some());
+            s1.borrow_mut().push(res);
+        }));
+        state.settle(Err("policy rejected".into()));
+        assert_eq!(*seen.borrow(), vec![Err("policy rejected".to_string())]);
+        assert!(state.waiting.borrow().is_empty());
+        assert_eq!(
+            *state.outcome.borrow(),
+            Some(Err("policy rejected".to_string()))
+        );
+    }
+
+    #[test]
+    fn same_site_roundtrips_all_variants() {
+        for variant in [
+            SameSite::Unspecified,
+            SameSite::None,
+            SameSite::Lax,
+            SameSite::Strict,
+        ] {
+            assert_eq!(from_same_site(same_site(variant).into()), variant);
+        }
+    }
 }

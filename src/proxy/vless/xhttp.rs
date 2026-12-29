@@ -57,7 +57,11 @@ fn build_request(
     no_grpc_header: bool,
 ) -> Result<Request<()>, ConnectError> {
     let bad = |detail: String| ConnectError::new(FailureKind::Protocol, Stage::Proxy, detail);
-    if authority.is_empty() || authority.chars().any(char::is_control) {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
         return Err(bad("the XHTTP authority is not valid".into()));
     }
     if path.chars().any(char::is_control) {
@@ -134,10 +138,42 @@ mod tests {
 
     #[test]
     fn build_request_rejects_empty_authority_and_control_chars() {
-        assert!(build_request("", "/x/", false).is_err());
-        assert!(build_request("example.com\r\nX:1", "/x/", false).is_err());
-        assert!(build_request("example.com\0", "/x/", false).is_err());
+        for bad_auth in [
+            "",
+            "example.com\r\nX:1",
+            "example.com\0",
+            "example.com/evil",
+            "example.com?x=1",
+            "example.com#frag",
+            "user@example.com",
+            "example.com ",
+        ] {
+            assert!(
+                build_request(bad_auth, "/x/", false).is_err(),
+                "{bad_auth:?}"
+            );
+        }
         assert!(build_request("example.com", "/x/\n", false).is_err());
         assert!(build_request("example.com", "/x/\0", false).is_err());
+        let v6 = build_request("[2001:db8::1]:443", "/x/", false).unwrap();
+        assert_eq!(v6.uri(), "https://[2001:db8::1]:443/x/");
+    }
+
+    #[tokio::test]
+    async fn connect_with_fault_rejects_invalid_authority_before_io() {
+        let (client, _server) = tokio::io::duplex(64);
+        let err = connect_with_fault(
+            client,
+            "evil@example.com",
+            "/x/",
+            false,
+            b"secret-vless-uuid".to_vec(),
+            None,
+        )
+        .await
+        .err()
+        .expect("invalid authority must be rejected");
+        assert_eq!(err.kind, FailureKind::Protocol);
+        assert_eq!(err.stage, Stage::Proxy);
     }
 }

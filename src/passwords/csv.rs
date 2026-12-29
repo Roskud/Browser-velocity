@@ -375,4 +375,20 @@ mod tests {
         assert_eq!(parsed[8].fields[2], "ab\"c");
         assert!(parsed.last().unwrap().unclosed);
     }
+
+    #[test]
+    fn quoted_trailing_text_crlf_line_counts_and_nul_bytes_stay_exact() {
+        let parsed: Vec<Record> =
+            records("\"a\"tail,\"\"x\r\n\"l1\r\nl2\",z\r\n,\r\n\"a\0🌙\",end\r\n").collect();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].line, 1);
+        assert_eq!(parsed[0].fields, vec!["atail", "x"]);
+        assert_eq!(parsed[1].line, 2);
+        assert_eq!(parsed[1].fields, vec!["l1\r\nl2", "z"]);
+        // CRLF inside quotes counts as one physical line break, not two.
+        assert_eq!(parsed[2].line, 4);
+        assert_eq!(parsed[2].fields, vec!["", ""]);
+        assert_eq!(parsed[3].line, 5);
+        assert_eq!(parsed[3].fields, vec!["a\0🌙", "end"]);
+    }
 }

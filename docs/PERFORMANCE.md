@@ -543,4 +543,23 @@ python scripts/perf-bench.py --binary target/release/velocity.exe --output dist/
   вместо повторного линейного поиска по таблице процессов.
 
 Сборки по-прежнему **не подписаны** (`RELEASE_SIGNING_PUBLIC_KEY = None`, нет Authenticode);
-`v0.5.1` ещё не опубликован.
+`v0.5.1` официально опубликован (`2026-12-27T20:40:00Z`).
+
+## Дельты, виртуализация и сокращения аллокаций (`[wave-v052-1..3]`, подготовка v0.5.2)
+
+Новые замеры на реальном Windows x64 с CEF 158 **ещё не выполнялись** (числа
+выше относятся к предыдущим версиям; см. `docs/RUST-MIGRATION.md`, разделы 9–10):
+
+- `9ed5d92..06759be`: дельты `proxy.state` (`wire: 1`), постраничный `proxy.filter`
+  (окна до `500`), виртуализация групп строк по `40` в `proxy.js`, `known`-повторное
+  использование завершённых строк в `downloads.list`, `after`+`offset` пагинация
+  закладок, построение строк истории вне потока окна и отложенные панели расширений.
+- `[wave-v052-2]`: zero-copy `uplink`/`downlink` в `proxy/vless/conn.rs`, сняты
+  клонирования `custom_rules` (до 8 МиБ), `tab.url` и метаданных списков в
+  `privacy/commands.rs`, потоковое чтение `velocity.exe` SHA-256 в
+  `scripts/prepare-release.py`, `Cow`/переиспользование буферов в `net_log.rs`,
+  `migration/{cookies,firefox,mod}.rs`, `profiles/mod.rs`, `browser/infobars.rs`,
+  `ui/js/lib/{dom,smart,appearance,format,page,download-state}.js` и `settings.js`.
+
+Выпуск **`v0.5.2`** ещё не опубликован; сборки остаются **не подписаны**
+(`RELEASE_SIGNING_PUBLIC_KEY = None`, нет Authenticode).

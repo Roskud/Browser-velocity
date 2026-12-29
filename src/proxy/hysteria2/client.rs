@@ -155,7 +155,6 @@ fn evict_unused_from(
     slots: &mut HashMap<Hysteria2Config, Slot>,
     active: &std::collections::HashSet<Hysteria2Config>,
 ) {
-    let now = Instant::now();
     slots.retain(|key, slot| {
         if active.contains(key) {
             return true;
@@ -175,27 +174,7 @@ fn evict_unused_from(
         false
     });
     // Also prune any remaining active-but-closed/expired slots.
-    slots.retain(|_, slot| {
-        if Arc::strong_count(slot) > 1 {
-            return true;
-        }
-        let Ok(mut state) = slot.try_lock() else {
-            return true;
-        };
-        if state.dialing.is_some() {
-            return true;
-        }
-        let keep = state.session.as_ref().is_some_and(|session| {
-            session.connection.close_reason().is_none()
-                && now.duration_since(session.last_used) < SESSION_IDLE_EVICT
-        });
-        if !keep {
-            if let Some(session) = state.session.take() {
-                session.close(b"idle");
-            }
-        }
-        keep
-    });
+    prune_idle_slots(slots);
 }
 
 /// Closes all cached QUIC sessions (e.g., after sleep/wake or a network
@@ -545,6 +524,25 @@ async fn connect_quic_first(
     })?
 }
 
+/// Closes an endpoint and QUIC connection immediately if `dial()` is
+/// cancelled while negotiating HTTP/3 authentication.
+struct DialConnGuard(Option<(quinn::Endpoint, quinn::Connection)>);
+
+impl DialConnGuard {
+    fn take(mut self) -> (quinn::Endpoint, quinn::Connection) {
+        self.0.take().expect("dial connection guard taken once")
+    }
+}
+
+impl Drop for DialConnGuard {
+    fn drop(&mut self) {
+        if let Some((endpoint, connection)) = self.0.take() {
+            connection.close(0u32.into(), b"cancelled");
+            endpoint.close(0u32.into(), b"");
+        }
+    }
+}
+
 /// Makes a QUIC connection to the server and proves the password on it.
 async fn dial(
     config: &Hysteria2Config,
@@ -567,18 +565,19 @@ async fn dial(
         options.connect_timeout,
     )
     .await?;
+    let h3_connection = connection.clone();
+    let guard = DialConnGuard(Some((endpoint, connection)));
 
     let mut tasks = tokio::task::JoinSet::new();
     let negotiate = async {
-        let (mut driver, mut requests) =
-            h3::client::new(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .map_err(|err| {
-                    ConnectError::proxy(
-                        FailureKind::Protocol,
-                        format!("HTTP/3 could not start: {err}"),
-                    )
-                })?;
+        let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(h3_connection))
+            .await
+            .map_err(|err| {
+                ConnectError::proxy(
+                    FailureKind::Protocol,
+                    format!("HTTP/3 could not start: {err}"),
+                )
+            })?;
         // The HTTP/3 layer runs for as long as the connection does.
         tasks.spawn(async move {
             let _ = driver.wait_idle().await;
@@ -589,19 +588,24 @@ async fn dial(
     };
 
     match tokio::time::timeout(options.handshake_timeout, negotiate).await {
-        Ok(Ok(requests)) => Ok(Session {
-            _endpoint: endpoint,
-            _driver: tasks,
-            connection,
-            _requests: requests,
-            last_used: Instant::now(),
-        }),
+        Ok(Ok(requests)) => {
+            let (endpoint, connection) = guard.take();
+            Ok(Session {
+                _endpoint: endpoint,
+                _driver: tasks,
+                connection,
+                _requests: requests,
+                last_used: Instant::now(),
+            })
+        }
         Ok(Err(err)) => {
+            let (endpoint, connection) = guard.take();
             connection.close(0u32.into(), b"the password was not accepted");
             endpoint.close(0u32.into(), b"");
             Err(err)
         }
         Err(_) => {
+            let (endpoint, connection) = guard.take();
             connection.close(0u32.into(), b"no answer to the password");
             endpoint.close(0u32.into(), b"");
             Err(ConnectError::proxy(
@@ -683,13 +687,20 @@ fn padding_header() -> Result<HeaderValue, ConnectError> {
     })
 }
 
+/// Maximum unique resolved addresses retained per lookup so a pathological
+/// DNS reply cannot spawn unbounded QUIC endpoints.
+const MAX_CONNECT_ADDRS: usize = 64;
+
 /// Interleaves IPv4 and IPv6 addresses (preferring IPv4 first) while
 /// removing duplicates so one unreachable family never blocks the other.
 fn interleave_addresses(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let mut unique = Vec::with_capacity(addrs.len());
+    let mut unique = Vec::with_capacity(addrs.len().min(MAX_CONNECT_ADDRS));
     for addr in addrs {
         if !unique.contains(&addr) {
             unique.push(addr);
+            if unique.len() == MAX_CONNECT_ADDRS {
+                break;
+            }
         }
     }
     let (v4, v6): (Vec<_>, Vec<_>) = unique.into_iter().partition(|a| a.is_ipv4());
@@ -952,5 +963,26 @@ mod tests {
             interleave_addresses(vec![a6, b6, a4, a6, b4, a4]),
             vec![a4, a6, b4, b6]
         );
+    }
+
+    #[test]
+    fn interleave_addresses_caps_at_64_and_address_handles_edge_cases() {
+        let mut many = Vec::new();
+        for i in 0..90u8 {
+            let addr = SocketAddr::from(([198, 51, 100, i], 443));
+            many.push(addr);
+            many.push(addr);
+        }
+        let capped = interleave_addresses(many);
+        assert_eq!(capped.len(), MAX_CONNECT_ADDRS);
+        assert_eq!(capped[0], SocketAddr::from(([198, 51, 100, 0], 443)));
+        assert_eq!(capped[63], SocketAddr::from(([198, 51, 100, 63], 443)));
+
+        assert_eq!(address(&Target::new("::1", 0)), "[::1]:0");
+        assert_eq!(
+            address(&Target::new("[2001:db8::1]", u16::MAX)),
+            "[2001:db8::1]:65535"
+        );
+        assert_eq!(address(&Target::new("example.com", 443)), "example.com:443");
     }
 }

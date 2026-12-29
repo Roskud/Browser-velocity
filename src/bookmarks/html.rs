@@ -901,4 +901,31 @@ mod tests {
             .collect();
         assert_eq!(urls, vec!["https://first.example/", "https://ok.example/"]);
     }
+
+    #[test]
+    fn import_html_empty_title_nested_toolbar_and_flush_boundary() {
+        use std::fmt::Write as _;
+        let conn = conn();
+        let mut html = String::from(
+            "<DL><p>\
+             <DT><A HREF=\"https://notitle.example/\">   </A>\n\
+             <DT><H3>Outer</H3><DL><p>\
+             <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Nested Bar</H3><DL><p>\
+             <DT><A HREF=\"https://nested.example/\">Nested</A>\n\
+             </DL><p></DL><p>",
+        );
+        for i in 0..513 {
+            let _ = writeln!(html, "<DT><A HREF=\"https://chunk.example/{i}\">C{i}</A>");
+        }
+        html.push_str("</DL><p>");
+        let stats = import_html(&conn, &html, OTHER_ID).unwrap();
+        assert_eq!((stats.folders, stats.bookmarks, stats.skipped), (2, 515, 0));
+        assert!(children(&conn, BAR_ID).unwrap().is_empty());
+        let top = children(&conn, OTHER_ID).unwrap();
+        assert_eq!(top.len(), 515); // 1 empty-title + 1 Outer folder + 513 chunked
+        assert_eq!(top[0].title, "https://notitle.example/");
+        assert_eq!(top[1].title, "Outer");
+        assert_eq!(top[2].title, "C0");
+        assert_eq!(top[514].title, "C512");
+    }
 }

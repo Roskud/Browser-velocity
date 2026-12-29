@@ -486,4 +486,51 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn tab_search_index_ranked_handles_empty_ties_private_and_unicode() {
+        use crate::tabs::{InsertAt, Tab, TabStrip};
+        let mut strip = TabStrip::new();
+        let add = |strip: &mut TabStrip, url: &str, title: &str| {
+            let id = strip.allocate_id();
+            let mut tab = Tab::new(id, url);
+            tab.title = title.into();
+            strip.insert(tab, InsertAt::End, false);
+            id
+        };
+        let id1 = add(&mut strip, "https://one.example/", "GitHub Docs");
+        let id2 = add(&mut strip, "https://two.example/", "gthb notes");
+        let id3 = add(&mut strip, "https://three.example/", "Ёжик в тумане");
+        let closed_id = add(&mut strip, "https://closed.example/", "GitHub Closed");
+        strip.close(closed_id, 100);
+
+        let public = TabSearchIndex::new(&strip, false);
+        assert_eq!(
+            public.ranked("")["open"],
+            serde_json::json!([id1, id2, id3])
+        );
+        assert_eq!(public.ranked("")["closed"].as_array().unwrap().len(), 1);
+        // Literal match beats abbreviation; Cyrillic folds case & ё.
+        assert_eq!(public.ranked("gthb")["open"], serde_json::json!([id2, id1]));
+        assert_eq!(public.ranked("ЕЖИК")["open"], serde_json::json!([id3]));
+
+        let private = TabSearchIndex::new(&strip, true);
+        assert!(private.ranked("github")["closed"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Explicit scope ignores `displayed` and caps at 20 unique URLs.
+        let many: Vec<Match> = (0..25)
+            .map(|i| Match {
+                title: format!("B{i}"),
+                url: format!("https://b.example/{i}"),
+                host: "b.example".into(),
+                bookmark: true,
+            })
+            .collect();
+        let scoped = visible_matches(many, Scope::Bookmarks, ["https://b.example/0"].into_iter());
+        assert_eq!(scoped.len(), 20);
+        assert_eq!(scoped[0].url, "https://b.example/0");
+    }
 }

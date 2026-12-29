@@ -354,4 +354,54 @@ mod tests {
         let err = client.read(&mut eof).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
+
+    #[tokio::test]
+    async fn large_multi_record_transfer_empty_write_idempotent_shutdown_and_corrupt_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_conn, server_conn) = tls_pair();
+        let (client_sock, server_sock) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut client = OuterIo::new(client_sock.unwrap(), client_conn, Vec::new());
+        let mut server = OuterIo::new(server_sock.unwrap().0, server_conn, Vec::new());
+
+        // Empty write is a no-op returning 0.
+        assert_eq!(client.write(&[]).await.unwrap(), 0);
+
+        // Multi-record payload (> 3x CHUNK) transfers intact in both directions.
+        let payload: Vec<u8> = (0..(CHUNK * 3 + 123)).map(|i| (i % 251) as u8).collect();
+        let send_payload = payload.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&send_payload).await.unwrap();
+            client.flush().await.unwrap();
+            client.shutdown().await.unwrap();
+            // Second shutdown must be idempotent without re-queueing close_notify.
+            client.shutdown().await.unwrap();
+        });
+        let mut received = vec![0u8; payload.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+        let mut eof = [0u8; 1];
+        assert_eq!(server.read(&mut eof).await.unwrap(), 0);
+        writer.await.unwrap();
+
+        // compact_inbound keeps prefix when below threshold.
+        server.inbound = vec![2u8; 8192];
+        server.inbound_offset = 2048;
+        server.compact_inbound();
+        assert_eq!(server.inbound.len(), 8192);
+        assert_eq!(server.inbound_offset, 2048);
+
+        // Garbage TLS record is rejected as InvalidData.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_conn, _server_conn) = tls_pair();
+        let (client_sock, server_sock) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let mut peer = server_sock.unwrap().0;
+        peer.write_all(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+            .await
+            .unwrap();
+        let mut client = OuterIo::new(client_sock.unwrap(), client_conn, Vec::new());
+        let err = client.read(&mut eof).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

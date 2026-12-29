@@ -199,31 +199,34 @@
     [CEF-SANDBOX.md](CEF-SANDBOX.md) и [UPDATE-SIGNING.md](UPDATE-SIGNING.md).
     Шаг `Sign checksums when provisioned` прошёл как no-op; сборки остаются
     **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
-  - В работе (`[wave-v051-1..5]`, `main` @ `8da3eb9`, подготовка **`v0.5.1`**;
-    выпуск ещё **не опубликован**): волны 1–4 проверены локально (`#223`, `#231`,
-    `#241`, `#251`, 0 не-CEF ошибок и 0 новых предупреждений) — `Migration 22`
-    (`7,6×`/`49×` на синтетике), `downloads::recent` PK seek, `notes::add` `2,3×`,
-    поэтапная отрисовка `proxy.js`/`bookmarks.js`, потоковый поиск по `5 000`
-    паролям, zero-alloc `router`/`gateway`/`front`/`subformat`/`ext/package`,
-    редактирование `Basic`/`Token`/`Digest` в отчётах, отказ при конфликтующих
-    дубликатах в `SHA256SUMS.txt`, `symlink_metadata` в `delta::plan()` и
-    `supervisor/windows.rs`, валидация `instance.rs`, `Shared::drain_evals()`,
-    фикс `ChromeHeight` `NaN`/`stale_error_page_for()`, тесты `firefox.rs`,
-    `perf-bench.py` partial-diagnostic teardown safety, потоковый SHA-256 и
-    отказ на ZIP-симлинки в `prepare-release.py`, `sign-release.py` и
-    `check-ipc-args.py` (`test-release-packaging.py` `29` тестов OK).
-    Волна 5 (`update/{delta,mod}.rs`, `browser/context_menu.rs`,
-    `app/shell/platform.rs`, `extensions/windows.rs`): EOCD `comment_len`,
-    symlink-safe `is_real_dir()`/staging/journal и валидация `pending().version`
-    в `delta.rs`, zero-alloc `safe_path()`/`digest_to_hex()`, ограничение
-    выделения `single_line_capped()` и согласование `copyLinkLocation`,
-    `symlink_metadata` + `HashMap` PID в `close_file_holders()`, пропуск
-    симлинков/нерегулярных файлов в `wants_windows()`/`is_equipped()`/
-    `wrapper_path()`, отказ на управляющие символы в `target_of()` и расширенные
-    fault-injection/граничные модульные тесты. Черновик `## 0.5.1` добавлен в
-    `CHANGELOG.md`. Сборки остаются **неподписанными**
-    (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См.
-    `docs/SWARM-STATUS.md`.
+  - **Официальный выпуск `v0.5.1`** (опубликован `2026-12-27T20:40:00Z`):
+    вошли волны `[wave-v051-1..5]` — `Migration 22` (`7,6×`/`49×` на синтетике),
+    `downloads::recent` PK seek, `notes::add` `2,3×`, поэтапная отрисовка
+    `proxy.js`/`bookmarks.js`, потоковый поиск по `5 000` паролям, zero-alloc
+    ядро/прокси/расширения, редактирование `Basic`/`Token`/`Digest` в отчётах,
+    отказ при конфликтующих дубликатах в `SHA256SUMS.txt`, `symlink_metadata` в
+    `delta.rs`/`supervisor/windows.rs`/`extensions/windows.rs`, валидация
+    `instance.rs`, `Shared::drain_evals()`, фикс `ChromeHeight` `NaN`/
+    `stale_error_page_for()`, атомарные пакеты настроек, карантин `-journal` и
+    потоковый SHA-256 в `prepare-release.py`/`sign-release.py`. Сборки остаются
+    **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
+  - В работе (`[wave-v052-1..4]`, `main` @ `bccb046`, подготовка **`v0.5.2`**;
+    выпуск ещё **не опубликован**): аудит и доработка 25 коммитов Codex
+    (`9ed5d92..06759be` — дельты `proxy.state` `wire: 1`, виртуализация `proxy.js`,
+    фильтрация `downloads`/`history`/`bookmarks` и отложенные панели `extensions`)
+    + намеренное удаление владельцем предпросмотра ссылки и открытия через
+    прокси из контекстного меню (`5fbb2ee`). В волнах 1–3 исправлены
+    `history/mod.rs` (`usize: FromSql`), `cef/ipc.rs` (`bounded_utf16()`),
+    `cef/view.rs` (`reset_placed()` и ранние `closed`-гарды), `bookmarks/view.rs`
+    (курсор без `offset`), `app/instance.rs` (`Zeroizing` буферы), `report/mod.rs`
+    (JSON `"cookie"`), `update/delta.rs` (логи заблокированного журнала),
+    `compact_icons()`, `should_apply_zoom()`, `ui/js/pages/*` null-гарды,
+    symlink/stream проверки в `prepare-release.py`/`sign-release.py` и
+    расширены модульные/Playwright-тесты (`test-release-packaging.py` `31 OK`,
+    `test-perf-bench.py` `25 OK`, `check-ipc-args.py` `173/0`). Полный Windows
+    CEF CI, Playwright и живые замеры ещё не запущены; сборки **не подписаны**
+    (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См. `CHANGELOG.md`
+    и `docs/RUST-MIGRATION.md` (разделы 9–10).
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

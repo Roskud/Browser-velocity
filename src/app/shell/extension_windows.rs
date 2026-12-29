@@ -1477,21 +1477,19 @@ impl App {
                     Err("Velocity does not let an extension close the browser's window".into())
                 }
             }
-            Request::GetTab { id } | Request::UpdateTab { id, .. } | Request::RemoveTab { id }
-                if !windows
-                    .windows
-                    .iter()
-                    .any(|own| own.tab == id && belongs(own)) =>
-            {
-                Err(format!("No tab with id: {id}."))
-            }
             Request::GetTab { id } => {
-                let tab = windows
+                let Some(own) = windows
                     .windows
                     .iter()
                     .find(|own| own.tab == id && belongs(own))
-                    .and_then(|own| own.facts().tab);
-                Ok(tab.map(|tab| rules::tab_json(&tab)).unwrap_or(Value::Null))
+                else {
+                    return Some(Err(format!("No tab with id: {id}.")));
+                };
+                Ok(own
+                    .facts()
+                    .tab
+                    .map(|tab| rules::tab_json(&tab))
+                    .unwrap_or(Value::Null))
             }
             Request::UpdateTab { id, active } => {
                 let Some(own) = windows
@@ -1513,15 +1511,16 @@ impl App {
                     .unwrap_or(Value::Null))
             }
             Request::RemoveTab { id } => {
-                let window = windows
+                let Some(window) = windows
                     .windows
                     .iter()
                     .find(|own| own.tab == id && belongs(own))
-                    .map(|own| own.id);
-                if let Some(window) = window {
-                    self.extension_windows
-                        .close(window, "its extension closed its tab");
-                }
+                    .map(|own| own.id)
+                else {
+                    return Some(Err(format!("No tab with id: {id}.")));
+                };
+                self.extension_windows
+                    .close(window, "its extension closed its tab");
                 Ok(Value::Null)
             }
             Request::ActiveTab { from } => {
@@ -1673,5 +1672,17 @@ mod tests {
         ew.forget_context("proxy:1");
         assert!(ew.last_present.contains_key("default"));
         assert!(!ew.last_present.contains_key("proxy:1"));
+    }
+
+    #[test]
+    fn without_fragment_handles_bare_hash_and_view_lookup_when_empty() {
+        assert_eq!(without_fragment("#only"), "");
+        assert_eq!(without_fragment("#"), "");
+        assert_eq!(
+            without_fragment("https://a.example/p#h"),
+            "https://a.example/p"
+        );
+        let ew = ExtensionWindows::default();
+        assert!(ew.view_by_id(1).is_none());
     }
 }

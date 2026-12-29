@@ -1415,6 +1415,8 @@ test("page menu: arrows focus and reveal commands in a short popup", async ({ pa
   expect(errors).toEqual([]);
 });
 
+// Synthetic menu items only: owner decision 5fbb2ee removed Preview link from
+// the default link context menu; this test guards overlay.close scoping.
 test("page menu: choosing preview must not dismiss the new preview header", async ({ page }) => {
   const items = [{ kind: "item", label: "page_menu.peek", icon: "eye", enabled: true, custom: 0 }];
   const errors = await openPopup(page, "page_menu", { request_id: 48, items });
@@ -1426,6 +1428,8 @@ test("page menu: choosing preview must not dismiss the new preview header", asyn
   expect(errors).toEqual([]);
 });
 
+// Synthetic menu items only: owner decision 5fbb2ee removed Open link through
+// proxy from the default link context menu; this test guards custom vs engine replies.
 test("page menu: the browser's entries and the engine's answer differently", async ({ page }) => {
   const items = [
     { kind: "item", label: "Open link in new tab", icon: "tab", hint: "", enabled: true, checked: null, id: null, custom: 0 },

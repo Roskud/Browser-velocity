@@ -93,6 +93,7 @@ async function load(focusId) {
   try {
     const next = await call("profiles.list");
     if (generation !== loadGeneration) return;
+    if (!next || !Array.isArray(next.profiles)) throw new Error("invalid profiles list");
     data = next;
     mount(grid, data.profiles.length ? data.profiles.map(card) : emptyState("user", t("prof.empty"), t("prof.new.hint")));
   } catch (error) {
@@ -101,7 +102,14 @@ async function load(focusId) {
   }
   // Do not steal focus if the user moved elsewhere while the host replied.
   if (focusId !== undefined && (document.activeElement === previous || document.activeElement === document.body)) {
-    const target = Array.from(grid.children).find(el => el.dataset.profileId === (focusId || data.current));
+    const wanted = focusId || data.current;
+    let target = null;
+    for (const el of grid.children) {
+      if (el.dataset.profileId === wanted) {
+        target = el;
+        break;
+      }
+    }
     (target?.querySelector(".icon-btn") || grid.querySelector("button") || document.querySelector(".page-header .btn"))?.focus();
   }
 }
@@ -110,13 +118,15 @@ async function editProfile(profile) {
   // A profile the user never named offers its default name to be changed;
   // left as it is, the profile keeps following the interface's language.
   const shown = profile ? profileName(profile) : "";
-  const name = h("input.input", { type: "text", maxLength: 40, value: shown });
-  const nameError = h("div.error.hidden", { text: t("prof.name_required") });
+  const errorId = "prof-name-error";
+  const name = h("input.input", { type: "text", maxLength: 40, value: shown, attrs: { "aria-describedby": errorId } });
+  const nameError = h("div.error.hidden", { id: errorId, text: t("prof.name_required"), attrs: { role: "alert" } });
   name.addEventListener("input", () => {
     name.classList.remove("invalid");
+    name.removeAttribute("aria-invalid");
     nameError.classList.add("hidden");
   });
-  let color = profile ? profile.color : data.colors[0];
+  let color = profile ? profile.color : data.colors?.[0];
   const saved = await dialog({
     title: t(profile ? "prof.edit" : "prof.new"),
     iconName: "user",
@@ -124,7 +134,7 @@ async function editProfile(profile) {
       h(
         "div.form",
         h("label.field", h("span.field-label", { text: t("common.name") }), name, nameError),
-        h("div.field", h("span.field-label", { text: t("prof.color") }), swatches(data.colors, color, (picked) => (color = picked))),
+        h("div.field", h("span.field-label", { text: t("prof.color") }), swatches(data.colors || [], color, (picked) => (color = picked))),
         profile ? null : h("div.hint", { text: t("prof.new.hint") })
       ),
     buttons: [
@@ -136,6 +146,7 @@ async function editProfile(profile) {
           // The host refuses an empty name too; saying so here is clearer.
           if (!name.value.trim()) {
             name.classList.add("invalid");
+            name.setAttribute("aria-invalid", "true");
             nameError.classList.remove("hidden");
             name.focus();
             return false;
