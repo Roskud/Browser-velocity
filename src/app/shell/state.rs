@@ -752,28 +752,16 @@ impl Core {
         SearchEngine::from_settings(&self.settings)
     }
 
-    /// What the page context menu depends on: language, search engine and
-    /// the proxies a link can be opened through (favorites first).
+    /// The owner explicitly removed link preview and proxy selection from
+    /// the page menu. Keep both out even when enabled elsewhere.
     pub fn menu_config(&self) -> crate::browser::context_menu::MenuConfig {
-        // A proxy switched off carries nothing: a tab opened through it
-        // would only be refused, so it is not offered.
-        let profiles = self.proxy.profiles();
-        let mut proxies = Vec::with_capacity(profiles.iter().filter(|p| p.enabled).count());
-        for favorite in [true, false] {
-            proxies.extend(
-                profiles
-                    .iter()
-                    .filter(|p| p.enabled && p.favorite == favorite)
-                    .map(|p| (p.id, p.name.clone())),
-            );
-        }
         crate::browser::context_menu::MenuConfig {
             search_engine: self.search_engine().name_in(&self.language),
-            proxies,
+            proxies: Vec::new(),
             private_window: true,
             new_window: true,
             web_page: false,
-            peek: self.settings.link_peek,
+            peek: false,
         }
     }
 
