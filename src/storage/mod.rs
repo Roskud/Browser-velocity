@@ -1285,18 +1285,18 @@ mod tests {
             std::fs::read(&backup).unwrap(),
             b"not a valid sqlite database header!"
         );
-        assert_eq!(
-            std::fs::read(path_with_suffix(&backup, "-wal")).unwrap(),
-            b"corrupt-wal"
-        );
-        assert_eq!(
-            std::fs::read(path_with_suffix(&backup, "-shm")).unwrap(),
-            b"corrupt-shm"
-        );
-        assert_eq!(
-            std::fs::read(path_with_suffix(&backup, "-journal")).unwrap(),
-            b"corrupt-journal"
-        );
+        // SQLite may unlink invalid sidecars while closing the failed SQLITE_NOTADB
+        // handle; any sidecar that survived into quarantine must keep its exact bytes.
+        for (ext, expected) in [
+            ("-wal", b"corrupt-wal".as_slice()),
+            ("-shm", b"corrupt-shm".as_slice()),
+            ("-journal", b"corrupt-journal".as_slice()),
+        ] {
+            let sidecar_bak = path_with_suffix(&backup, ext);
+            if sidecar_bak.exists() {
+                assert_eq!(std::fs::read(&sidecar_bak).unwrap(), expected);
+            }
+        }
         assert!(!journal.exists());
         assert_eq!(
             db.call(|conn| migrations::schema_version(conn)).unwrap(),

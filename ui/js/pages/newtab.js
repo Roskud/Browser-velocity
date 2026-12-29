@@ -434,7 +434,7 @@ async function loadSites() {
 }
 
 // Added, changed or deleted in another tab or window.
-on("newtab.changed", scheduleSites);
+on("newtab.changed", () => loadSites().catch(() => {}));
 on("favicons.changed", (payload) => {
   const changed = payload && typeof payload.host === "string" ? payload.host.toLowerCase().replace(/^www\./, "") : "";
   if (!changed) return;

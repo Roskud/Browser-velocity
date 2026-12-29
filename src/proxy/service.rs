@@ -2726,10 +2726,12 @@ mod tests {
             .quick_state(&fx.settings, Value::Null, Value::Null);
         assert_eq!(quick["others"][0]["expire"], 12345);
         assert!(quick["others"][1]["expire"].is_null());
-        for p in &mut fx.service.profiles {
+        let mut profiles = fx.service.profiles.clone();
+        for p in &mut profiles {
             p.name = "DE-01".into();
             p.subscription_missing = false;
         }
+        fx.service.replace_profiles(profiles);
         let groups = &fx.service.state(&fx.settings)["countries"];
         assert_eq!(groups[0]["suffix"], "Group 1");
         assert_eq!(groups[1]["suffix"], "Group 2");

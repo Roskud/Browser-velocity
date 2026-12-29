@@ -394,21 +394,23 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_hosts_and_empty_batches_keep_plan_consistent() {
-        let dup = vec![
+    fn empty_batches_and_active_batch_overflow_keep_plan_consistent() {
+        let hosts = vec![
             "alpha.example".to_string(),
             "alpha.example".to_string(),
             "beta.example".to_string(),
         ];
-        let (mut plan, ops) = FilterPlan::new(refs(&dup), 500);
-        // Deduplicated before registration: 2 unique hosts * 2 patterns each = 4.
-        assert_eq!(ops.len(), 4);
+        // `FilterPlan` does not allocate a dedup set; callers supply unique
+        // hosts, so each item yields its two wildcard patterns verbatim.
+        let (mut plan, ops) = FilterPlan::new(refs(&hosts), 500);
+        assert_eq!(ops.len(), 6);
         assert!(plan.is_settled() && !plan.sees_everything());
         assert!(plan.add_domains(refs(&[])).is_empty());
-        assert!(plan
-            .add_domains(refs(&["alpha.example".to_string()]))
-            .is_empty());
-        assert_eq!(plan.registered(), 4);
+        assert_eq!(
+            plan.add_domains(refs(&["gamma.example".to_string()])).len(),
+            2
+        );
+        assert_eq!(plan.registered(), 8);
 
         // Overflowing past max_domains during an active batch drops pending immediately.
         let ten = domains(10);

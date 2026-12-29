@@ -3072,7 +3072,14 @@ fn multi_browser_partial_failures_preserve_valid_chrome_and_firefox_parts() {
     assert!(conn.is_autocommit());
 
     let ff_source = computer.source("Firefox");
-    let mut ff_gathered = gather(&ff_source, ALL, &computer.own, Language::English).unwrap();
+    let with_cookies = Options {
+        bookmarks: true,
+        history: true,
+        cookies: true,
+        tabs: false,
+    };
+    let mut ff_gathered =
+        gather(&ff_source, with_cookies, &computer.own, Language::English).unwrap();
     let ff_cookies = ff_gathered.take_cookies().unwrap().unwrap();
     assert_eq!(ff_cookies.cookies.len(), 1);
     let ff_report = write(&mut conn, ff_gathered, Language::English).unwrap();

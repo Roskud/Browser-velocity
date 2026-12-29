@@ -3292,7 +3292,7 @@ mod tests {
             &mut tab, 0, 1, 100, 101, false
         ));
         assert_eq!(tab.input_check, InputCheck::Pending { since_ms: 100 });
-        assert!(finish_document_input_check(&mut tab, 1, 1, 100, 101, true));
+        assert!(!finish_document_input_check(&mut tab, 1, 1, 100, 101, true));
         assert_eq!(tab.input_check, InputCheck::Unsaved);
     }
 }

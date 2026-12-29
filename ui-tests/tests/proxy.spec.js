@@ -2148,21 +2148,27 @@ test("virtualized wire v1 proxy table skips stale display_ids and reloads on mis
   };
   const errors = await open(page, { "proxy.state": snapshot });
   const rows = page.locator(".proxy-table tbody tr");
+  const counter = page.locator(".proxy-more-count");
   const more = page.locator(".proxy-table-more button");
 
-  await expect(rows).toHaveCount(120);
   await expect(page.locator(".proxy-table tbody")).toHaveCount(3);
+  await expect(counter).toHaveText("120 / 400");
   await expect(rows.first()).toHaveAttribute("aria-rowindex", "2");
+  // Virtualized offscreen 40-row blocks park into single spacer rows (< 120 live DOM rows).
+  await expect.poll(() => rows.count()).toBeGreaterThanOrEqual(42);
+  await expect.poll(() => rows.count()).toBeLessThan(120);
 
   // Expand all chunks deterministically (total > 3 * 120 enables 40-row virtual blocks).
   await more.evaluate((el) => el.click());
-  await expect(rows).toHaveCount(240);
+  await expect(page.locator(".proxy-table tbody")).toHaveCount(6);
+  await expect(counter).toHaveText("240 / 400");
   await more.evaluate((el) => el.click());
-  await expect(rows).toHaveCount(360);
+  await expect(page.locator(".proxy-table tbody")).toHaveCount(9);
+  await expect(counter).toHaveText("360 / 400");
   await more.evaluate((el) => el.click());
-  await expect(rows).toHaveCount(400);
   await expect(page.locator(".proxy-table tbody")).toHaveCount(10);
   await expect(page.locator(".proxy-table-more")).toHaveCount(0);
+  expect(await rows.count()).toBeLessThan(400);
 
   // When a paged filter reply returns an ID missing locally, appendMore triggers reload().
   await page.evaluate((firstPage) => {

@@ -245,8 +245,8 @@ function captureRowFocus() {
 function rowFor(item, focus) {
   const shape = shapeOf(item);
   const known = rows.get(item.id);
-  if (known && known.shape === shape && known.item.state === item.state && known.item.path === item.path &&
-      known.item.url === item.url && known.item.danger === item.danger) {
+  if (known && known.shape === shape && known.state === item.state && known.path === item.path &&
+      known.url === item.url && known.danger === item.danger) {
     // The same row: only the bar and the line under it change.
     known.item = item;
     updateProgress(known.bar, item);
@@ -262,7 +262,7 @@ function rowFor(item, focus) {
       node.querySelector('[data-action="pause-resume"], [data-action="show"], [data-action="remove"]');
   }
   rows.set(item.id, {
-    shape, node, item,
+    shape, state: item.state, path: item.path, url: item.url, danger: item.danger, node, item,
     bar: node.querySelector(".bar"),
     line: node.querySelector(".grow > .sub:last-child"),
   });
