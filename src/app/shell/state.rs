@@ -757,24 +757,16 @@ impl Core {
     pub fn menu_config(&self) -> crate::browser::context_menu::MenuConfig {
         // A proxy switched off carries nothing: a tab opened through it
         // would only be refused, so it is not offered.
-        let mut proxies = Vec::new();
-        let mut others = Vec::new();
-        for proxy in self.proxy.profiles() {
-            if !proxy.enabled {
-                continue;
-            }
-            if proxy.favorite {
-                proxies.push((proxy.id, proxy.name.clone()));
-            } else {
-                others.push((proxy.id, proxy.name.clone()));
-            }
+        let profiles = self.proxy.profiles();
+        let mut proxies = Vec::with_capacity(profiles.iter().filter(|p| p.enabled).count());
+        for favorite in [true, false] {
+            proxies.extend(
+                profiles
+                    .iter()
+                    .filter(|p| p.enabled && p.favorite == favorite)
+                    .map(|p| (p.id, p.name.clone())),
+            );
         }
-        let proxies = if proxies.is_empty() {
-            others
-        } else {
-            proxies.extend(others);
-            proxies
-        };
         crate::browser::context_menu::MenuConfig {
             search_engine: self.search_engine().name_in(&self.language),
             proxies,

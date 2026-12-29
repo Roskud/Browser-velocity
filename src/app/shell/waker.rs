@@ -53,7 +53,10 @@ impl Waker {
                             }
                         }
                     };
-                    next = Some(next.map_or(request, |current| current.min(request)));
+                    // Fold a burst of earlier requests before arming another
+                    // timed wait. Keep the batch bounded under continuous input.
+                    let first = next.map_or(request, |current| current.min(request));
+                    next = Some(requests.try_iter().take(64).fold(first, Instant::min));
                 }
             });
         if let Err(err) = spawned {

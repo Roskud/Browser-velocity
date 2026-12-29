@@ -118,7 +118,12 @@ pub enum Acquired {
 fn random_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    use std::fmt::Write as _;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
 }
 
 /// Compares two strings without an early exit on the first difference.
@@ -137,20 +142,36 @@ fn handle_connection(
     token: &str,
     on_request: &(dyn Fn(InstanceRequest) + Send),
 ) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(clone) => clone,
-        Err(_) => return,
-    });
-    let mut line = String::new();
-    // Bounded read: a peer cannot make us buffer without limit.
-    let mut limited = (&mut reader).take(MAX_MESSAGE_BYTES as u64);
-    if limited.read_line(&mut line).is_err() {
+    let mut stream = stream;
+    if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
         return;
     }
-    let mut stream = stream;
-    let reply = match serde_json::from_str::<Envelope>(&line) {
+    // A trickle of bytes must not renew a connection slot indefinitely.
+    let deadline = std::time::Instant::now() + IO_TIMEOUT;
+    let mut line = zeroize::Zeroizing::new(Vec::new());
+    let mut chunk = [0; 2048];
+    loop {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return;
+        };
+        if stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let end = chunk[..n].iter().position(|&b| b == b'\n');
+        let used = end.map_or(n, |i| i + 1);
+        if line.len() + used > MAX_MESSAGE_BYTES {
+            return;
+        }
+        line.extend_from_slice(&chunk[..used]);
+        if end.is_some() {
+            break;
+        }
+    }
+    let reply = match serde_json::from_slice::<Envelope>(&line) {
         Ok(envelope) if constant_time_eq(&envelope.token, token) => {
             on_request(envelope.request);
             "ok\n"
@@ -185,15 +206,15 @@ pub fn acquire(
 
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     let port = listener.local_addr()?.port();
-    let token = random_token()?;
     let info = InstanceInfo {
         pid: std::process::id(),
         port,
-        token: token.clone(),
+        token: random_token()?,
     };
     let instance_file = paths.instance_file();
     write_private_file(&instance_file, &serde_json::to_vec(&info)?)?;
 
+    let token: Arc<str> = info.token.into();
     let on_request = Arc::new(on_request);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let spawned = thread::Builder::new()

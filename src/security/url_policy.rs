@@ -52,7 +52,7 @@ fn trim_whatwg(url: &str) -> &str {
 fn scheme_of(url: &str) -> Option<String> {
     let url = trim_whatwg(url);
     let colon = url.find(':')?;
-    let mut scheme = String::with_capacity(colon);
+    let mut scheme = String::with_capacity(colon.min(64));
     for c in url[..colon].chars() {
         // WHATWG URL parsing ignores ASCII tab/LF/CR anywhere in the scheme.
         if matches!(c, '\t' | '\n' | '\r') {
@@ -217,10 +217,21 @@ const BLOCKED_EXTERNAL_SCHEMES: &[&str] = &[
 /// silently blocked, because nothing is ever launched without user consent or
 /// an explicit per-site "always allow" choice.
 pub fn decide_external(url: &str, _user_initiated: bool) -> ExternalDecision {
+    // Reject ambiguous shell input before normalizing the scheme.
+    if url.len() > 16384
+        || url != url.trim()
+        || url.chars().any(char::is_control)
+        || url.contains('"')
+        || url.split_once(':').is_none_or(|(scheme, body)| {
+            scheme.len() <= 1 || scheme.len() > 128 || body.trim().is_empty()
+        })
+    {
+        return ExternalDecision::Block;
+    }
     let Some(scheme) = scheme_of(url) else {
         return ExternalDecision::Block;
     };
-    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) || url.len() > 16384 {
+    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) {
         return ExternalDecision::Block;
     }
     ExternalDecision::Prompt
@@ -560,6 +571,20 @@ mod tests {
                 decide_navigation(target, &ctx(WEB, true)),
                 NavDecision::Allow
             );
+        }
+    }
+
+    #[test]
+    fn shell_rejects_ambiguous_protocol_arguments() {
+        for target in [
+            "x:\\file",
+            "tel:",
+            " mailto:a@b",
+            "zoommtg://x\r\n",
+            "tg:abc\"def",
+            "tg:ab\0cd",
+        ] {
+            assert_eq!(decide_external(target, true), ExternalDecision::Block);
         }
     }
 

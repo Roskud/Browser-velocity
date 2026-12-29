@@ -85,6 +85,9 @@ fn show_now(path: &Path) -> io::Result<()> {
 /// [`EXTERNAL_OPEN_LIMIT`] at the latest: the process exits right after,
 /// and a shell still at work would end with it, the page never shown.
 pub fn open_external_url(url: &str) -> io::Result<()> {
+    if url.len() > 16384 || url.trim() != url || url.contains(['"', '\\']) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let parsed = url::Url::parse(url).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -111,6 +114,10 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
 /// system did. Only called after the user agreed (or agreed for the site
 /// before) and the external-protocol policy let the address through.
 pub fn launch_protocol(url: &str, done: impl FnOnce(io::Result<()>) + Send + 'static) {
+    if crate::security::decide_external(url, true) == crate::security::ExternalDecision::Block {
+        done(Err(io::ErrorKind::InvalidInput.into()));
+        return;
+    }
     let url = url.to_string();
     on_shell_thread(move || open_url_now(&url), done);
 }
