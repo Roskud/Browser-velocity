@@ -382,21 +382,16 @@ impl BrowserWindow {
             };
             match action {
                 "save" => self.save_login(core, pending),
-                "never" => {
-                    if !core.settings.password_never_save.contains(&pending.site) {
-                        let mut never = core.settings.password_never_save.clone();
-                        never.push(pending.site);
-                        if let Err(err) = crate::browser::handlers::set_setting(
-                            self,
-                            core,
-                            "password_never_save",
-                            json!(never),
-                        ) {
-                            tracing::warn!(
-                                ?err,
-                                "cannot remember a site not to save passwords for"
-                            );
-                        }
+                "never" if !core.settings.password_never_save.contains(&pending.site) => {
+                    let mut never = core.settings.password_never_save.clone();
+                    never.push(pending.site);
+                    if let Err(err) = crate::browser::handlers::set_setting(
+                        self,
+                        core,
+                        "password_never_save",
+                        json!(never),
+                    ) {
+                        tracing::warn!(?err, "cannot remember a site not to save passwords for");
                     }
                 }
                 _ => {}

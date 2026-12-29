@@ -2909,10 +2909,10 @@ mod tests {
 
     #[test]
     fn site_hash_and_member_score_avalanche_and_distribute_evenly() {
-        let base = site_hash(0x5eed_a11, "example.com");
-        assert_eq!(base, site_hash(0x5eed_a11, "example.com"));
-        assert_ne!(base, site_hash(0x5eed_a12, "example.com"));
-        assert_ne!(base, site_hash(0x5eed_a11, "example.org"));
+        let base = site_hash(0x5eed_0a11, "example.com");
+        assert_eq!(base, site_hash(0x5eed_0a11, "example.com"));
+        assert_ne!(base, site_hash(0x5eed_0a12, "example.com"));
+        assert_ne!(base, site_hash(0x5eed_0a11, "example.org"));
 
         // Single-bit flips in member IDs (including 0, -1, extremes) avalanche strongly.
         let ids = [0i64, 1, 2, -1, i64::MAX, i64::MIN];
@@ -2931,7 +2931,7 @@ mod tests {
         let mut initial = Vec::with_capacity(1000);
         for i in 0..1000 {
             let site = format!("site-{i}.example");
-            let hash = site_hash(0x5eed_a11, &site);
+            let hash = site_hash(0x5eed_0a11, &site);
             let (idx, &winner) = members
                 .iter()
                 .enumerate()
@@ -2952,7 +2952,7 @@ mod tests {
         let removed = members[3];
         let remaining: Vec<i64> = members.into_iter().filter(|&id| id != removed).collect();
         for (site, was) in initial {
-            let hash = site_hash(0x5eed_a11, &site);
+            let hash = site_hash(0x5eed_0a11, &site);
             let now = *remaining
                 .iter()
                 .max_by_key(|&&id| member_score(hash, id))

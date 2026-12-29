@@ -1642,7 +1642,7 @@ mod tests {
         let empty: Vec<Vec<ClosedTab>> = vec![vec![], vec![]];
         assert!(merge_closed_tabs(empty.iter().map(|w| w.iter())).is_empty());
 
-        let windows = vec![
+        let windows = [
             vec![
                 mk("https://min.example/", i64::MIN),
                 mk("https://zero.example/", 0),
