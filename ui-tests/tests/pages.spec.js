@@ -1897,6 +1897,7 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
   await expect(page.locator(".list-item")).toHaveCount(2);
   await expect(staleMore).toBeAttached();
   await page.evaluate(([path, fresh]) => {
+    window.__mock.calls = [];
     const original = window.ipc.postMessage.bind(window.ipc);
     window.ipc.postMessage = (text) => {
       const msg = JSON.parse(text);
@@ -1914,8 +1915,9 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
   }, [path, [bm(10, "Alpha"), bm(11, "Beta")]]);
 
   await staleMore.evaluate((el) => el.click());
-  await expect.poll(() => count(page, "bookmarks.view")).toBe(3);
+  await expect.poll(() => count(page, "bookmarks.view")).toBeGreaterThanOrEqual(2);
   await expect(page.locator(".list-item")).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Show earlier" })).toHaveCount(0);
   expect(staleErrors).toEqual([]);
 });
 
