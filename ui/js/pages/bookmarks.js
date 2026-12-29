@@ -28,6 +28,8 @@ let searchRevision = 0;
 let viewRevision = 0;
 let found = null;
 
+const searchMode = select([["all", t("common.all")], ["url", t("bm.url")], ["fuzzy", "≈ " + t("common.search")]], "all", () => runSearch());
+searchMode.setAttribute("aria-label", t("bm.search"));
 const crumbs = h("div.crumbs");
 const list = h("div.list");
 const search = h("input.input", {
@@ -59,7 +61,7 @@ mount(
           ])
         )
       ),
-      h("div.tools", h("div.search-box.grow", icon("search"), search)),
+      h("div.tools", h("div.search-box.grow", icon("search"), search), searchMode),
       crumbs,
       list
     )
@@ -288,20 +290,40 @@ function render(focusFolder = false) {
     }
     const nodes = items.slice(0, initial).map(buildRow);
     let footer = null;
-    if (initial < items.length) {
+    const source = found || view;
+    if (initial < items.length || source.more) {
       let shown = initial;
       const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
-      const appendMore = () => {
-        if (!footer?.isConnected || shown >= items.length) {
+      const appendMore = async () => {
+        if (moreBtn.disabled) return;
+        if (!footer?.isConnected || (shown >= items.length && !source.more)) {
           stopBookmarkMoreObserver();
           return;
+        }
+        if (shown === items.length && source.more) {
+          const latestView = viewRevision, latestSearch = searchRevision;
+          const tail = items.at(-1);
+          moreBtn.disabled = true;
+          try {
+            const next = found
+              ? await call("bookmarks.search", { text: source.query, grouped: true, mode: source.mode, before: [tail.created_at, tail.id] })
+              : await call("bookmarks.view", { id: folder, offset: items.length });
+            if (!footer.isConnected || latestView !== viewRevision || latestSearch !== searchRevision) return;
+            if (!found && next.path.at(-1)?.id !== folder) return load();
+            if (next.items.some(row => visibleRows.has(row.id))) return load();
+            indexSites(next, source);
+            if (found) crumbs.firstElementChild.textContent = tn("bm.results", items.length);
+          } catch (error) {
+            if (footer.isConnected) showError(error);
+            return;
+          } finally { moreBtn.disabled = false; }
         }
         const nextEnd = Math.min(items.length, shown + BOOKMARK_RENDER_CHUNK);
         const fragment = document.createDocumentFragment();
         for (let i = shown; i < nextEnd; i++) fragment.appendChild(buildRow(items[i]));
         list.insertBefore(fragment, footer);
         shown = nextEnd;
-        if (shown >= items.length) {
+        if (shown >= items.length && !source.more) {
           stopBookmarkMoreObserver();
           footer.remove();
         }
@@ -341,9 +363,10 @@ async function runSearch() {
   const text = search.value.trim();
   const current = () => revision === searchRevision && text === search.value.trim();
   try {
-    const results = text ? await call("bookmarks.search", { text, grouped: true }) : null;
+    const mode = searchMode.value;
+    const results = text ? await call("bookmarks.search", { text, grouped: true, mode }) : null;
     if (!current()) return;
-    found = results && indexSites(results);
+    found = results && Object.assign(indexSites(results), { query: text, mode });
     render();
   } catch (error) {
     if (current()) showError(error);
@@ -361,11 +384,20 @@ function navigate(id, trigger) {
 async function load(trigger = null) {
   const revision = ++viewRevision;
   try {
-    const next = await call("bookmarks.view", { id: folder });
+    const next = await call("bookmarks.view", { id: folder, offset: 0 });
     if (revision !== viewRevision) return;
     folder = next.path.at(-1).id;
     const first = !view.path.length;
-    view = indexSites(next);
+    const loaded = indexSites(next);
+    // A keyboard move on a later page must keep its target focusable.
+    const target = focusAfterLoad;
+    while (target != null && loaded.more && !loaded.items.some(row => row.id === target)) {
+      const page = await call("bookmarks.view", { id: folder, offset: loaded.items.length });
+      if (revision !== viewRevision) return;
+      if (!page.items.length || page.path.at(-1)?.id !== folder) break;
+      indexSites(page, loaded);
+    }
+    view = loaded;
     // Typing already schedules a search. The initial folder has no old
     // results to refresh, and must not wait on a second copy of that query.
     // Navigation removes the focused row or parent crumb. Move focus only
@@ -493,23 +525,31 @@ const siteKey = host => host.toLowerCase().replace(/^www\./, "");
 
 // Rust has already parsed each URL. Both lists can be open at once, so
 // keep each index with its own results and discard it on replacement.
-function indexSites(page) {
-  const sites = new Map();
+function indexSites(page, target = { path: page.path, items: [], sites: new Map() }) {
+  const { sites } = target;
+  const aliases = page.aliases || {};
+  const icons = page.icons || {};
   for (const row of page.items) {
     if (!row.host || row.is_folder) continue;
     const site = siteKey(row.host);
     if (!sites.has(site)) sites.set(site, []);
     sites.get(site).push(row);
-    row.favicon = Object.hasOwn(page.icons || {}, row.host) ? page.icons[row.host] : null;
+    const key = Object.hasOwn(aliases, row.host) ? aliases[row.host] : row.host;
+    row.favicon = Object.hasOwn(icons, key) ? icons[key] : null;
   }
-  return { path: page.path, items: page.items, sites };
+  target.items.push(...page.items);
+  target.more = !!page.more;
+  return target;
 }
 
-function applyFavicon(page, site, data, changed) {
+function applyFavicon(page, site, data, visible) {
   for (const row of page?.sites?.get(site) || []) {
     if (row.favicon === data) continue;
     row.favicon = data;
-    changed.set(row.id, row.url);
+    if (visible) {
+      const current = visibleRows.get(row.id)?.querySelector(".favicon");
+      if (current) current.replaceWith(favicon(data, row.url));
+    }
   }
 }
 
@@ -517,14 +557,9 @@ on("bookmarks.changed", () => load());
 on("favicons.changed", (payload) => {
   if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
   const { host, data } = payload;
-  const changed = new Map();
   const site = siteKey(host);
   if (!site) return;
-  applyFavicon(view, site, data, changed);
-  applyFavicon(found, site, data, changed);
-  for (const [id, url] of changed) {
-    const current = visibleRows.get(id)?.querySelector(".favicon");
-    if (current) current.replaceWith(favicon(data, url));
-  }
+  applyFavicon(view, site, data, !found);
+  applyFavicon(found, site, data, !!found);
 });
 await load();

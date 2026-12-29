@@ -154,6 +154,36 @@ impl RowIcons {
     }
 }
 
+/// Share one image even across aliases (www, CDN and sibling hosts).
+/// Only opt-in pages understand aliases. Move the original strings once.
+fn compact_icons(reply: &mut Value) {
+    let Some(icons) = reply.get_mut("icons").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut unique = std::collections::HashMap::<String, String>::with_capacity(icons.len());
+    let mut aliases = serde_json::Map::new();
+    for (host, data) in std::mem::take(icons) {
+        if let Value::String(data) = data {
+            match unique.entry(data) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(host);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    aliases.insert(host, slot.get().as_str().into());
+                }
+            }
+        }
+    }
+    icons.extend(
+        unique
+            .into_iter()
+            .map(|(data, host)| (host, Value::String(data))),
+    );
+    if !aliases.is_empty() {
+        reply["aliases"] = Value::Object(aliases);
+    }
+}
+
 fn newtab_reply<'a>(
     sites: Vec<history::NewTabSite>,
     grouped: bool,
@@ -1022,6 +1052,7 @@ pub fn handle(
                 /// When true, return `{ items, icons }` with unique host
                 /// favicons stored once instead of repeating `favicon` per row.
                 grouped_icons: bool,
+                mode: Option<String>,
             }
             let query: Query = parse!(raw);
             let limit = if query.limit == 0 {
@@ -1067,17 +1098,31 @@ pub fn handle(
                 return None;
             }
             let grouped_icons = query.grouped_icons;
+            let compact = grouped_icons && query.mode.is_some();
             core.db_then(
                 move |conn| {
-                    history::query_visits(conn, &query.text, before, limit).map(|visits| {
+                    let visits = history::visit_window(
+                        conn,
+                        &query.text,
+                        before,
+                        limit,
+                        query.mode.as_deref().unwrap_or_default(),
+                    )?;
+                    let days = if compact {
+                        history::day_boundaries(conn, visits.iter().map(|v| v.visit_time))?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((
                         visits
                             .into_iter()
                             .map(|v| (v.stamp(), v))
-                            .collect::<Vec<_>>()
-                    })
+                            .collect::<Vec<_>>(),
+                        days,
+                    ))
                 },
                 move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|visits| {
+                    responder.send(result.map_err(CmdError::from).map(|(visits, days)| {
                         let mut icons = RowIcons::new(grouped_icons);
                         let items = visits
                             .into_iter()
@@ -1092,7 +1137,12 @@ pub fn handle(
                                 row
                             })
                             .collect();
-                        icons.finish(Value::Array(items))
+                        let mut reply = icons.finish(Value::Array(items));
+                        if compact {
+                            compact_icons(&mut reply);
+                            reply["days"] = json!(days);
+                        }
+                        reply
                     }))
                 },
             );
@@ -1183,21 +1233,26 @@ pub fn handle(
             #[derive(Deserialize)]
             struct Folder {
                 id: i64,
+                offset: Option<u32>,
             }
             let folder: Folder = parse!(raw);
             core.db_then(
                 move |conn| {
-                    let page = match bookmarks::view::page(conn, folder.id) {
+                    let (page, more) = match if folder.offset.is_some() {
+                        bookmarks::view::page_window(conn, folder.id, folder.offset)
+                    } else {
+                        bookmarks::view::page(conn, folder.id).map(|page| (page, false))
+                    } {
                         Ok(page) => page,
                         Err(err) => return Ok(Err(bookmark_error(err))),
                     };
                     let hosts = page.hosts();
                     let icons = history::favicons_of(conn, &hosts)?;
-                    Ok(Ok((page, hosts, icons)))
+                    Ok(Ok((page, hosts, icons, more)))
                 },
                 move |app, result| {
                     let reply = match result {
-                        Ok(Ok((page, hosts, mut icons))) => {
+                        Ok(Ok((page, hosts, mut icons, more))) => {
                             merge_live_favicons(hosts, &mut icons, |host| {
                                 app.core.favicon_for_host(host).map(AsRef::as_ref)
                             });
@@ -1221,6 +1276,10 @@ pub fn handle(
                                         .map(|(host, data)| (host, Value::String(data)))
                                         .collect(),
                                 );
+                                if folder.offset.is_some() {
+                                    view["more"] = more.into();
+                                    compact_icons(&mut view);
+                                }
                                 view
                             })
                         }
@@ -1482,18 +1541,38 @@ pub fn handle(
                 text: String,
                 #[serde(default)]
                 grouped: bool,
+                mode: Option<String>,
+                before: Option<(i64, i64)>,
             }
             let search: Search = parse!(raw);
             core.db_then(
-                move |conn| Ok(bookmarks::view::SearchPage::load(conn, &search.text)),
+                move |conn| {
+                    Ok(match search.mode.as_deref() {
+                        Some(mode) if search.grouped => bookmarks::view::SearchPage::window(
+                            conn,
+                            &search.text,
+                            mode,
+                            search.before,
+                        )
+                        .map(|(page, more)| (page, Some(more))),
+                        _ => bookmarks::view::SearchPage::load(conn, &search.text)
+                            .map(|page| (page, None)),
+                    })
+                },
                 move |app, result| {
                     let reply = match result {
-                        Ok(Ok(mut page)) => {
+                        Ok(Ok((mut page, more))) => {
                             page.prefer_live_icons(|host| {
                                 app.core.favicon_for_host(host).map(AsRef::as_ref)
                             });
                             if search.grouped {
-                                to_value(page)
+                                to_value(page).map(|mut view| {
+                                    if let Some(more) = more {
+                                        view["more"] = more.into();
+                                        compact_icons(&mut view);
+                                    }
+                                    view
+                                })
                             } else {
                                 to_value(page.legacy())
                             }

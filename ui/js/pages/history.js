@@ -46,6 +46,9 @@ const search = h("input.input", {
   }, 180),
 });
 
+const mode = select([["all", t("common.all")], ["url", t("bm.url")], ["host", t("perf.col.site")],
+  ["fuzzy", "≈ " + t("common.search")]], "all", () => load(true));
+mode.setAttribute("aria-label", t("hist.search"));
 const bulkBar = h("div.bulk-bar");
 
 mount(
@@ -59,7 +62,7 @@ mount(
         h("h1", { text: t("page.history") }),
         h("div.actions", h("button.btn", { attrs: { "data-action": "clear" }, onclick: clearDialog }, icon("trash"), t("hist.clear")))
       ),
-      h("div.tools", h("div.search-box.grow", icon("search"), search), summary),
+      h("div.tools", h("div.search-box.grow", icon("search"), search), mode, summary),
       bulkBar,
       list,
       h("div.tools.center", more)
@@ -67,7 +70,13 @@ mount(
   )
 );
 
+const visitNodes = new WeakMap();
 function visitRow(visit) {
+  const existing = visitNodes.get(visit);
+  if (existing) {
+    existing.querySelector(".check").checked = selected.has(visit.visit_id);
+    return existing;
+  }
   const check = h("input.check", {
     type: "checkbox",
     checked: selected.has(visit.visit_id),
@@ -117,6 +126,7 @@ function visitRow(visit) {
       ])
     )
   );
+  visitNodes.set(visit, row);
   return row;
 }
 
@@ -135,6 +145,7 @@ async function forget(command, args, keep) {
 }
 
 let deletingSelection = false;
+const removed = new Set();
 
 function renderBulkBar() {
   if (!selected.size) {
@@ -171,9 +182,9 @@ async function deleteSelected(ids, stamps) {
   renderBulkBar();
   try {
     await call("history.delete_selected", { ids, stamps });
-    const removed = new Set(ids);
-    visits = visits.filter((visit) => !removed.has(visit.visit_id));
-    for (const id of removed) selected.delete(id);
+    for (const id of ids) { selected.delete(id); removed.add(id); }
+    visits = visits.filter(visit => !removed.has(visit.visit_id));
+    removed.clear();
     afterRemoval();
   } catch (error) {
     removalFailed(error);
@@ -188,7 +199,7 @@ function afterRemoval() {
   refreshStats();
   // An outstanding query may still contain the deleted visits. Supersede
   // its snapshot, or restart if deleting the last loaded row lost the cursor.
-  if (loading || (!visits.length && !exhausted)) load(true);
+  if (mode.value === "host" || mode.value === "url" || loading || (!visits.length && !exhausted)) load(true);
 }
 
 function render(start = 0) {
@@ -203,12 +214,12 @@ function render(start = 0) {
     // Continue the existing last day instead of recreating every earlier
     // checkbox, icon, event listener and link on every page of results.
     const liveGroup = start && list.lastElementChild?.classList.contains("list") ? list.lastElementChild : null;
-    let day = liveGroup ? dayKey(visits[start - 1].visit_time) : null;
+    let day = liveGroup ? visits[start - 1].day || dayKey(visits[start - 1].visit_time) : null;
     let group = liveGroup;
     let liveBatch = null;
     for (let i = start; i < visits.length; i++) {
       const visit = visits[i];
-      const key = dayKey(visit.visit_time);
+      const key = visit.day || dayKey(visit.visit_time);
       if (key !== day) {
         day = key;
         nodes.push(h("div.day-heading", { text: dayLabel(visit.visit_time) }));
@@ -260,16 +271,20 @@ async function load(reset) {
       before: end ? end.visit_time : null,
       before_id: end ? end.visit_id : null,
       limit: PAGE,
-      grouped_icons: true,
+      grouped_icons: true, mode: mode.value,
     });
+    if (!isCurrent()) return;
     const page = Array.isArray(reply) ? reply : reply?.items || [];
     const icons = !Array.isArray(reply) && reply?.icons && typeof reply.icons === "object" ? reply.icons : null;
-    if (icons) {
-      for (const visit of page) {
-        if (!visit.favicon && visit.host && icons[visit.host]) visit.favicon = icons[visit.host];
-      }
+    const days = reply.days || [];
+    let at = 0, day;
+    for (let i = 0; i < page.length; i++) {
+      if (days[at]?.[0] === i) day = days[at++][1];
+      const visit = page[i];
+      visit.day = day;
+      const host = Object.hasOwn(reply.aliases || {}, visit.host) ? reply.aliases[visit.host] : visit.host;
+      if (!visit.favicon && icons && Object.hasOwn(icons, host)) visit.favicon = icons[host];
     }
-    if (!isCurrent()) return;
     const start = reset ? 0 : visits.length;
     if (reset) {
       selected.clear();

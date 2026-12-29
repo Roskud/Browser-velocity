@@ -169,6 +169,12 @@ fn picker_words(query: &str) -> Vec<Word<'_>> {
     seen.into_iter().map(Word::new).collect()
 }
 
+/// Compile once per worker request. The stored search_text is already folded.
+pub(crate) fn matches_folded(query: &str) -> impl Fn(&str) -> bool + '_ {
+    let words = picker_words(query);
+    move |field| words.iter().all(|word| word.cost(field).is_some())
+}
+
 /// Literal candidates can come from the entire history. Only inspect the
 /// latest hundred visits for abbreviations. Keep input order for equal scores.
 pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {

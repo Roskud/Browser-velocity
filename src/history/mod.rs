@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::storage::Result;
 
 mod picker;
+pub(crate) use picker::matches_folded;
 pub use picker::{saved_matches, tab_search, visible_matches, Scope, TabSearchIndex};
 
 /// How a visit came about. Typed visits weigh more in suggestions.
@@ -395,6 +396,67 @@ pub fn query_visits(
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
+}
+
+/// Modes are explicit. Regular history retains every visit and the indexed
+/// keyset walk. Partition before applying the cursor so a repeated URL or
+/// host cannot reappear on a later page. Return real visit IDs for deletion.
+pub fn visit_window(
+    conn: &Connection,
+    text: &str,
+    before: Option<(i64, i64)>,
+    limit: u32,
+    mode: &str,
+) -> Result<Vec<Visit>> {
+    let partition = match mode {
+        "host" => "CASE WHEN u.host='' THEN u.url ELSE u.host END",
+        "url" => "v.url_id",
+        "fuzzy" if !text.trim().is_empty() => "",
+        _ => return query_visits(conn, text, before, limit),
+    };
+    let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
+    let limit = limit.min(500) as usize;
+    let mut args: Vec<rusqlite::types::Value> = vec![time.into(), id.into()];
+    let sql = if partition.is_empty() {
+        "SELECT v.id,u.id,u.url,u.title,u.host,v.visit_time,u.search_text FROM history_visits v JOIN history_urls u ON u.id=v.url_id
+         WHERE (v.visit_time,v.id)<(?1,?2) ORDER BY v.visit_time DESC,v.id DESC".to_owned()
+    } else {
+        let mut filter = String::new();
+        for word in visit_search_patterns(text) {
+            args.push(word.into());
+            filter.push_str(&format!(
+                " AND u.search_text LIKE ?{} ESCAPE '\\'",
+                args.len()
+            ));
+        }
+        format!("WITH ranked AS (
+            SELECT v.id, v.visit_time, v.url_id, row_number() OVER (PARTITION BY {partition} ORDER BY v.visit_time DESC,v.id DESC) AS rn
+            FROM history_visits v JOIN history_urls u ON u.id=v.url_id WHERE 1=1 {filter})
+            SELECT r.id,u.id,u.url,u.title,u.host,r.visit_time FROM ranked r JOIN history_urls u ON u.id=r.url_id
+            WHERE rn=1 AND (r.visit_time,r.id)<(?1,?2) ORDER BY r.visit_time DESC,r.id DESC LIMIT {limit}")
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    let query = fold(text);
+    let matches = matches_folded(&query);
+    let mut visits = Vec::with_capacity(limit);
+    while visits.len() < limit {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        if partition.is_empty() && !matches(row.get_ref(6)?.as_str().unwrap_or_default()) {
+            continue;
+        }
+        visits.push(Visit {
+            visit_id: row.get(0)?,
+            url_id: row.get(1)?,
+            url: row.get(2)?,
+            title: row.get(3)?,
+            host: row.get(4)?,
+            visit_time: row.get(5)?,
+        });
+    }
+    Ok(visits)
 }
 
 /// Boundaries in a sorted result page. Compute local calendar dates on

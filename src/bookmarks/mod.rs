@@ -487,6 +487,43 @@ pub fn search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Bookmark>
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Page only the bookmark manager. Keep legacy literal search and folder
+/// positions intact. URL mode chooses the newest *matching* bookmark.
+pub(super) fn search_window(
+    conn: &Connection,
+    text: &str,
+    mode: &str,
+    before: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<Vec<Bookmark>> {
+    let query = crate::history::fold(text.trim());
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("%{}%", crate::history::escape_like(&query));
+    let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
+    let mut stmt = if mode == "url" {
+        conn.prepare_cached(&format!("WITH matches AS (SELECT {COLUMNS},search_text,row_number() OVER (PARTITION BY url ORDER BY created_at DESC,id DESC) AS rn FROM bookmarks WHERE is_folder=0 AND search_text LIKE ?3 ESCAPE '\\')
+            SELECT {COLUMNS},search_text FROM matches WHERE rn=1 AND (created_at,id)<(?1,?2) ORDER BY created_at DESC,id DESC LIMIT ?4"))?
+    } else {
+        conn.prepare_cached(&format!("SELECT {COLUMNS},search_text FROM bookmarks WHERE is_folder=0 AND (created_at,id)<(?1,?2) AND (?3 IS NULL OR search_text LIKE ?3 ESCAPE '\\') ORDER BY created_at DESC,id DESC LIMIT ?4"))?
+    };
+    let fuzzy = mode == "fuzzy";
+    let max_rows = if fuzzy { -1i64 } else { limit as i64 };
+    let mut rows = stmt.query(params![time, id, (!fuzzy).then_some(pattern), max_rows])?;
+    let matches = crate::history::matches_folded(&query);
+    let mut items = Vec::with_capacity(limit);
+    while items.len() < limit {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        if !fuzzy || matches(row.get_ref(7)?.as_str().unwrap_or_default()) {
+            items.push(row_to_bookmark(row)?);
+        }
+    }
+    Ok(items)
+}
+
 pub fn count(conn: &Connection) -> Result<i64> {
     Ok(conn
         .prepare_cached("SELECT COUNT(*) FROM bookmarks WHERE is_folder = 0")?

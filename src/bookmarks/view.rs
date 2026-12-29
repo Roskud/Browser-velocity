@@ -55,7 +55,23 @@ impl SearchPage {
     /// Parse each address once on the database worker. Keep image bytes
     /// separate from rows, including when many matches share one host.
     pub fn load(conn: &Connection, text: &str) -> Result<Self> {
-        let items: Vec<_> = super::search(conn, text, 200)?
+        Self::from_rows(conn, super::search(conn, text, 200)?)
+    }
+
+    pub fn window(
+        conn: &Connection,
+        text: &str,
+        mode: &str,
+        before: Option<(i64, i64)>,
+    ) -> Result<(Self, bool)> {
+        let mut rows = super::search_window(conn, text, mode, before, 201)?;
+        let more = rows.len() > 200;
+        rows.truncate(200);
+        Ok((Self::from_rows(conn, rows)?, more))
+    }
+
+    fn from_rows(conn: &Connection, rows: Vec<super::Bookmark>) -> Result<Self> {
+        let items: Vec<_> = rows
             .into_iter()
             .map(|bookmark| {
                 let host = bookmark
@@ -217,6 +233,10 @@ fn ancestors(conn: &Connection, id: i64) -> Result<Vec<Folder>> {
 }
 
 pub fn page(conn: &Connection, id: i64) -> Result<Page> {
+    page_window(conn, id, None).map(|(page, _)| page)
+}
+
+pub fn page_window(conn: &Connection, id: i64, offset: Option<u32>) -> Result<(Page, bool)> {
     let mut path = ancestors(conn, id)?;
     // A folder may have been deleted in another window.
     if !path
@@ -231,27 +251,38 @@ pub fn page(conn: &Connection, id: i64) -> Result<Page> {
                 CASE WHEN b.is_folder = 1 THEN
                   (SELECT COUNT(*) FROM bookmarks c WHERE c.parent_id = b.id)
                 ELSE 0 END
-         FROM bookmarks b WHERE b.parent_id = ?1 ORDER BY b.position, b.id",
+         FROM bookmarks b WHERE b.parent_id = ?1 ORDER BY b.position, b.id LIMIT ?2 OFFSET ?3",
     )?;
     let mut items = statement
-        .query_map([current], |row| {
-            let url: Option<String> = row.get(4)?;
-            let host = url
-                .as_deref()
-                .map(crate::navigation::host_of)
-                .unwrap_or_default();
-            Ok(Row {
-                id: row.get(0)?,
-                parent_id: row.get(1)?,
-                title: row.get(2)?,
-                is_folder: row.get(3)?,
-                child_count: row.get(5)?,
-                url,
-                host,
-            })
-        })?
+        .query_map(
+            [
+                current,
+                if offset.is_some() { 201 } else { -1 },
+                i64::from(offset.unwrap_or_default()),
+            ],
+            |row| {
+                let url: Option<String> = row.get(4)?;
+                let host = url
+                    .as_deref()
+                    .map(crate::navigation::host_of)
+                    .unwrap_or_default();
+                Ok(Row {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    title: row.get(2)?,
+                    is_folder: row.get(3)?,
+                    child_count: row.get(5)?,
+                    url,
+                    host,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if current == BAR_ID {
+    let more = offset.is_some() && items.len() > 200;
+    if more {
+        items.truncate(200);
+    }
+    if current == BAR_ID && !more {
         let count = super::child_count(conn, OTHER_ID)?;
         if count > 0 {
             items.push(Row {
@@ -265,7 +296,7 @@ pub fn page(conn: &Connection, id: i64) -> Result<Page> {
             });
         }
     }
-    Ok(Page { path, items })
+    Ok((Page { path, items }, more))
 }
 
 /// Preorder for both editors. Excluding a folder excludes all descendants.

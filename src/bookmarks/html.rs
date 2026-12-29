@@ -364,6 +364,11 @@ fn import_html_inner(conn: &Connection, html: &str, parent_id: i64) -> Result<Im
                 Some(url) if is_allowed_url(&url) => {
                     let title = if title.is_empty() { url.clone() } else { title };
                     pending_bookmarks.push((title, url));
+                    // Bound temporary strings even for one flat 50k-item file.
+                    // The surrounding transaction still rolls back all chunks.
+                    if pending_bookmarks.len() >= 512 {
+                        flush!();
+                    }
                     stats.bookmarks += 1;
                 }
                 _ => stats.skipped += 1,
