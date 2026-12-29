@@ -218,7 +218,7 @@ impl ProxyService {
 
     // Only structural membership is cached. Health, availability and
     // subscription identity must be checked against the current service.
-    fn region_members(&self) -> &std::collections::BTreeMap<(i64, String), Vec<usize>> {
+    fn region_members(&self) -> &manager::RegionMembers {
         self.manager.regions.get_or_init(|| {
             let mut regions = std::collections::BTreeMap::new();
             for (at, p) in self.profiles.iter().enumerate() {

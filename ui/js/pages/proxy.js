@@ -40,11 +40,11 @@ let editor = null;
 const formKinds = () => Object.keys(editor).map(kind => [kind, kind.toUpperCase()]);
 
 let state = null;
-let profilesById = new Map();
+const profilesById = new Map();
 const profilePositions = new Map();
 const profileRows = new Map();
 let rankingsDirty = false;
-let subscriptionsById = new Map();
+const subscriptionsById = new Map();
 let current = ["proxies", "rules", "rotation", "safety", "tools"].includes(info.section)
   ? info.section
   : "proxies";
@@ -3806,23 +3806,42 @@ function render() {
 // Keep the comparison base separate from live probe patches. A stale base
 // (including one evicted by another window) gets a full response.
 let wireBase = null;
+const wireRows = new Map();
 function decodeManager(reply) {
   if (reply.wire !== 1) {
     wireBase = null;
     return reply;
   }
-  if (reply.base == null) wireBase = reply;
+  if (reply.base == null) {
+    wireBase = reply;
+    wireRows.clear();
+    for (const row of reply.proxies) wireRows.set(row.id, row);
+  }
   else {
     if (reply.base !== wireBase?.token) return null;
-    const { upsert, order, base, ...fields } = reply;
-    const byId = new Map(wireBase.proxies.map(row => [row.id, row]));
+    const { upsert, order, flags, removed, base, ...fields } = reply;
+    const byId = wireRows;
+    for (const id of removed || []) byId.delete(id);
+    for (const [id, bits] of flags || []) {
+      const row = byId.get(id);
+      if (!row) return null;
+      byId.set(id, { ...row, enabled: !!(bits & 1), favorite: !!(bits & 2),
+        checking: !!(bits & 4), down: !!(bits & 8) });
+    }
     for (const row of upsert) byId.set(row.id, row);
-    const proxies = order ? order.map(id => byId.get(id)) : Array.from(byId.values());
+    let proxies = wireBase.proxies;
+    if (order) proxies = order.map(id => byId.get(id));
+    else if (removed || flags || upsert.length) {
+      proxies = [];
+      for (const row of wireBase.proxies) {
+        const updated = byId.get(row.id);
+        if (updated) proxies.push(updated);
+      }
+    }
     if (proxies.some(row => !row)) return null;
     wireBase = { ...wireBase, ...fields, proxies };
   }
-  return { ...wireBase, proxies: wireBase.proxies.map(row => ({ ...row })),
-    countries: wireBase.countries.map(group => ({ ...group })) };
+  return wireBase;
 }
 
 let checkRefresh = null;
@@ -3842,7 +3861,7 @@ function reload() {
       dirty = false;
       try {
         const reply = await call("proxy.state", { editor: !editor, indexed: true, wire: 1, base: wireBase?.token });
-        const next = decodeManager(reply);
+        let next = decodeManager(reply);
         if (!next) {
           wireBase = null;
           dirty = true;
@@ -3865,13 +3884,19 @@ function reload() {
             }
             continue;
           }
-          profilesById = new Map();
+          if (next.wire === 1) {
+            next = { ...next, proxies: next.proxies.map(row => ({ ...row })),
+              countries: next.countries.map(group => ({ ...group })) };
+          }
+          profilesById.clear();
           profilePositions.clear();
           next.proxies.forEach((proxy, index) => {
             profilesById.set(proxy.id, proxy);
             profilePositions.set(proxy.id, index);
           });
-          subscriptionsById = new Map((next.subscriptions || []).map(s => [s.id, s]));
+          subscriptionsById.clear();
+          for (const sub of next.subscriptions || []) subscriptionsById.set(sub.id, sub);
+          for (const id of selected) if (!profilesById.has(id)) selected.delete(id);
           clearTimeout(groupTimer);
           groupTimer = null;
           changedGroups.clear();

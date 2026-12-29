@@ -29,8 +29,8 @@ pub const RELIABILITY_WINDOW: i64 = 20;
 /// rotation pool stay responsive well beyond this).
 pub const MAX_PROXIES: i64 = 20_000;
 pub const MAX_RULES: i64 = 2_000;
-/// Maximum ids interpolated per SQL `IN (...)` clause to stay safely within
-/// SQLite expression limits on bulk updates and deletes.
+/// Keep the regression fixture above the old interpolation boundary.
+#[cfg(test)]
 const SQL_CHUNK: usize = 500;
 
 const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NULL, group_name, \
@@ -272,12 +272,10 @@ pub fn update(
     Ok(true)
 }
 
-fn id_list(ids: &[i64]) -> String {
-    // Integers only: safe to splice into SQL.
-    ids.iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
+// A single bound array keeps the SQL stable and makes each group update
+// atomic even when the selection exceeds SQLite's parameter limit.
+fn id_list(ids: &[i64]) -> Result<String> {
+    serde_json::to_string(ids).map_err(|err| Error::Invalid(err.to_string()))
 }
 
 /// What should happen to a rule whose assigned proxy is being deleted.
@@ -313,17 +311,14 @@ pub fn delete_with_resolution(
     let resolution_by_rule: std::collections::HashMap<i64, &RuleResolution> =
         resolutions.iter().map(|r| (r.rule_id, r)).collect();
     let tx = conn.unchecked_transaction()?;
-    let mut affected = Vec::new();
-    for chunk in ids.chunks(SQL_CHUNK) {
-        let id_csv = id_list(chunk);
-        let mut stmt = tx.prepare(&format!(
-            "SELECT id FROM proxy_rules WHERE proxy_id IN ({id_csv})"
-        ))?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        for row in rows {
-            affected.push(row?);
-        }
-    }
+    let selection = id_list(ids)?;
+    let affected = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM proxy_rules WHERE proxy_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map([&selection], |row| row.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
     {
         let mut disable =
@@ -361,13 +356,9 @@ pub fn delete_with_resolution(
 
     // A key of a subscription is not brought back by its next update.
     super::subscriptions::remember_dropped(&tx, ids)?;
-    let mut deleted = 0usize;
-    for chunk in ids.chunks(SQL_CHUNK) {
-        deleted += tx.execute(
-            &format!("DELETE FROM proxies WHERE id IN ({})", id_list(chunk)),
-            [],
-        )?;
-    }
+    let deleted = tx
+        .prepare_cached("DELETE FROM proxies WHERE id IN (SELECT value FROM json_each(?1))")?
+        .execute([selection])?;
     tx.commit()?;
     Ok(deleted)
 }
@@ -385,17 +376,10 @@ pub fn set_enabled(conn: &Connection, ids: &[i64], enabled: bool) -> Result<usiz
     if ids.is_empty() {
         return Ok(0);
     }
-    let mut changed = 0usize;
-    for chunk in ids.chunks(SQL_CHUNK) {
-        changed += conn.execute(
-            &format!(
-                "UPDATE proxies SET enabled = ?1 WHERE id IN ({})",
-                id_list(chunk)
-            ),
-            [enabled],
-        )?;
-    }
-    Ok(changed)
+    let mut stmt = conn.prepare_cached(
+        "UPDATE proxies SET enabled = ?1 WHERE id IN (SELECT value FROM json_each(?2))",
+    )?;
+    Ok(stmt.execute(params![enabled, id_list(ids)?])?)
 }
 
 pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<usize> {
@@ -403,17 +387,11 @@ pub fn set_favorite(conn: &Connection, ids: &[i64], favorite: bool) -> Result<us
         return Ok(0);
     }
     let now = now_ms();
-    let mut changed = 0usize;
-    for chunk in ids.chunks(SQL_CHUNK) {
-        changed += conn.execute(
-            &format!(
-                "UPDATE proxies SET favorite = ?1, updated_at = ?2 WHERE id IN ({})",
-                id_list(chunk)
-            ),
-            params![favorite, now],
-        )?;
-    }
-    Ok(changed)
+    let mut stmt = conn.prepare_cached(
+        "UPDATE proxies SET favorite = ?1, updated_at = ?2
+         WHERE id IN (SELECT value FROM json_each(?3))",
+    )?;
+    Ok(stmt.execute(params![favorite, now, id_list(ids)?])?)
 }
 
 pub fn set_group(conn: &Connection, ids: &[i64], group: &str) -> Result<usize> {
@@ -422,17 +400,11 @@ pub fn set_group(conn: &Connection, ids: &[i64], group: &str) -> Result<usize> {
     }
     let group: String = group.trim().chars().take(super::model::MAX_GROUP).collect();
     let now = now_ms();
-    let mut changed = 0usize;
-    for chunk in ids.chunks(SQL_CHUNK) {
-        changed += conn.execute(
-            &format!(
-                "UPDATE proxies SET group_name = ?1, updated_at = ?2 WHERE id IN ({})",
-                id_list(chunk)
-            ),
-            params![group, now],
-        )?;
-    }
-    Ok(changed)
+    let mut stmt = conn.prepare_cached(
+        "UPDATE proxies SET group_name = ?1, updated_at = ?2
+         WHERE id IN (SELECT value FROM json_each(?3))",
+    )?;
+    Ok(stmt.execute(params![group, now, id_list(ids)?])?)
 }
 
 /// Names of the groups in use, sorted.

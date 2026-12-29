@@ -2,7 +2,7 @@
 use super::*;
 use std::{
     collections::{BTreeMap, VecDeque},
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
     sync::OnceLock,
 };
 
@@ -11,9 +11,11 @@ use std::{
 struct Baseline {
     token: u64,
     fields: HashMap<String, u64>,
-    rows: HashMap<i64, u64>,
+    rows: HashMap<i64, (u64, u8)>,
     order: Vec<i64>,
 }
+
+pub(super) type RegionMembers = BTreeMap<(i64, String), Vec<usize>>;
 
 struct FilterCache {
     text: String,
@@ -57,9 +59,10 @@ pub(super) struct Manager {
     revision: u64,
     search: OnceLock<Vec<SearchRow>>,
     next_batch: u64,
-    pub(super) regions: OnceLock<BTreeMap<(i64, String), Vec<usize>>>,
+    pub(super) regions: OnceLock<RegionMembers>,
     counts: OnceLock<BTreeMap<String, usize>>,
     filtered: Mutex<Option<FilterCache>>,
+    default_ids: OnceLock<Arc<[i64]>>,
     hash: RandomState,
     token: u64,
     bases: VecDeque<Baseline>,
@@ -111,6 +114,7 @@ impl Manager {
         self.revision = self.revision.wrapping_add(1);
         self.search.take();
         self.counts.take();
+        self.default_ids.take();
         self.regions.take();
         self.filtered = Mutex::default();
     }
@@ -205,15 +209,46 @@ impl ProxyService {
         };
         let old = m.bases.iter().find(|b| Some(b.token) == base);
         let mut rows = state["proxies"].take();
+        let mut flags = Vec::new();
         if let Some(entries) = rows.as_array_mut() {
             entries.retain(|row| {
                 let Some(id) = row["id"].as_i64() else {
                     return true;
                 };
-                let hash = m.hash.hash_one(row);
+                // Keep common bulk changes independent of names, credentials
+                // hints, long notes, check history and safety descriptions.
+                let Some(fields) = row.as_object() else {
+                    return true;
+                };
+                let mut hasher = m.hash.build_hasher();
+                let mut bits = 0u8;
+                for (key, value) in fields {
+                    let bit = match key.as_str() {
+                        "enabled" => 1,
+                        "favorite" => 2,
+                        "checking" => 4,
+                        "down" => 8,
+                        _ => {
+                            (key, value).hash(&mut hasher);
+                            continue;
+                        }
+                    };
+                    if value.as_bool() == Some(true) {
+                        bits |= bit;
+                    }
+                }
+                let digest = hasher.finish();
                 next.order.push(id);
-                next.rows.insert(id, hash);
-                old.is_none_or(|b| b.rows.get(&id) != Some(&hash))
+                next.rows.insert(id, (digest, bits));
+                if let Some(&(prev, previous_bits)) = old.and_then(|b| b.rows.get(&id)) {
+                    if prev == digest {
+                        if bits != previous_bits {
+                            flags.push((id, bits));
+                        }
+                        return false;
+                    }
+                }
+                true
             });
         }
         if let Some(fields) = state.as_object_mut() {
@@ -226,7 +261,28 @@ impl ProxyService {
         }
         if let Some(previous) = old {
             if previous.order != next.order {
-                state["order"] = json!(next.order);
+                if next.order.len() < previous.order.len()
+                    && previous
+                        .order
+                        .iter()
+                        .filter(|id| next.rows.contains_key(*id))
+                        .eq(next.order.iter())
+                {
+                    state["removed"] = Value::Array(
+                        previous
+                            .order
+                            .iter()
+                            .filter(|id| !next.rows.contains_key(*id))
+                            .copied()
+                            .map(Value::from)
+                            .collect(),
+                    );
+                } else {
+                    state["order"] = json!(next.order);
+                }
+            }
+            if !flags.is_empty() {
+                state["flags"] = json!(flags);
             }
             state["base"] = previous.token.into();
             state["upsert"] = rows;
@@ -253,6 +309,12 @@ impl ProxyService {
             return Arc::default();
         }
         let needle = text.trim().to_lowercase();
+        let unfiltered = needle.is_empty() && group.is_empty() && !favorites;
+        if unfiltered {
+            if let Some(ids) = self.manager.default_ids.get() {
+                return Arc::clone(ids);
+            }
+        }
         let mut cache = self
             .manager
             .filtered
@@ -288,7 +350,9 @@ impl ProxyService {
             })
             .map(|(p, _)| p.id)
             .collect();
-        if needle.len() + group.len() <= 4096 {
+        if unfiltered {
+            let _ = self.manager.default_ids.set(Arc::clone(&ids));
+        } else if needle.len() + group.len() <= 4096 {
             *cache = Some(FilterCache {
                 text: needle,
                 group: group.to_owned(),
