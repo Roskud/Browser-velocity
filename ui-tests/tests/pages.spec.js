@@ -1888,8 +1888,18 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
   expect(await last(page, "bookmarks.view")).toMatchObject({ id: 1, offset: 2, after: 11 });
   await expect(more).toHaveCount(0);
   expect(errors).toEqual([]);
+});
 
-  // A stale cursor reply must reload the folder instead of appending duplicates.
+test("bookmarks: stale cursor reply reloads folder without duplicates", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.IntersectionObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  });
+  const path = [{ id: 1, title: "Bookmarks bar", depth: 0 }];
+  const bm = (id, title) => ({ id, parent_id: 1, position: id, is_folder: false, title, url: `https://bm-${id}.example/`, created_at: id });
   const staleErrors = await open(page, "bookmarks", {
     "bookmarks.view": { path, items: [bm(10, "Alpha"), bm(11, "Beta")], more: true, icons: {} },
   });
@@ -1897,7 +1907,6 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
   await expect(page.locator(".list-item")).toHaveCount(2);
   await expect(staleMore).toBeAttached();
   await page.evaluate(([path, fresh]) => {
-    window.__staleSawAfter = false;
     window.__mock.calls = [];
     const original = window.ipc.postMessage.bind(window.ipc);
     window.ipc.postMessage = (text) => {
@@ -1905,7 +1914,6 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
       if (msg.cmd === "bookmarks.view") {
         window.__mock.token = msg.t;
         window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
-        if (msg.args.after) window.__staleSawAfter = true;
         const data = msg.args.after
           ? { stale: true, path, items: [] }
           : { path, items: fresh, more: false, icons: {} };
@@ -1916,10 +1924,8 @@ test("bookmarks: cursor-without-offset paging appends next batch and stale page 
     };
   }, [path, [bm(10, "Alpha"), bm(11, "Beta")]]);
 
-  if (await staleMore.count()) {
-    await staleMore.evaluate((el) => el.click());
-  }
-  await expect.poll(() => page.evaluate(() => window.__staleSawAfter)).toBe(true);
+  await staleMore.evaluate((el) => el.click());
+  await expect.poll(() => count(page, "bookmarks.view")).toBe(2);
   await expect(page.locator(".list-item")).toHaveCount(2);
   await expect(page.getByRole("button", { name: "Show earlier" })).toHaveCount(0);
   expect(staleErrors).toEqual([]);
