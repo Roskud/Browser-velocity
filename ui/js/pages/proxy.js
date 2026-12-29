@@ -915,7 +915,96 @@ function listedRow(proxy) {
 
 function patchRow(proxy) {
   const row = profileRows.get(proxy.id);
-  if (row?.isConnected) row.replaceWith(listedRow(proxy));
+  if (!row?.isConnected) return;
+  const replacement = listedRow(proxy);
+  if (row.hasAttribute("aria-rowindex")) replacement.setAttribute("aria-rowindex", row.getAttribute("aria-rowindex"));
+  const active = document.activeElement;
+  const index = row.contains(active) ? [...row.querySelectorAll("button,input")].indexOf(active) : -1;
+  row.replaceWith(replacement);
+  if (active === row) replacement.focus({ preventScroll: true });
+  else if (index >= 0) {
+    const target = replacement.querySelectorAll("button,input")[index];
+    if (target?.getAttribute("aria-label") === active.getAttribute("aria-label")) target?.focus({ preventScroll: true });
+  }
+}
+
+// A table can have variable-height rows (notes, long errors and wrapping).
+// Measure whole row groups as they leave the viewport. Keep only a spacer
+// in the DOM until the group comes back into the overscan area.
+let proxyBlocks = null;
+const BLOCK_SIZE = 40;
+const blockHeights = new Map();
+
+function proxyRowGroups(rows, total, root, table) {
+  const virtual = state.wire === 1 && total > 3 * PROXY_RENDER_CHUNK &&
+    typeof IntersectionObserver === "function";
+  const blocks = new Map();
+  function show(body) {
+    const block = blocks.get(body);
+    if (!block || block.live) return;
+    const fragment = document.createDocumentFragment();
+    for (let i = block.start; i < block.end; i++) {
+      const row = listedRow(rows[i]);
+      row.setAttribute("aria-rowindex", String(i + 2));
+      fragment.appendChild(row);
+    }
+    block.live = true;
+    body.removeAttribute("aria-hidden");
+    body.replaceChildren(fragment);
+  }
+  function park(body, block, height) {
+    if (!height || body.contains(document.activeElement) || draggedProxy) return;
+    if (block.live) {
+      for (let i = block.start; i < block.end; i++) profileRows.delete(rows[i].id);
+    }
+    block.live = false;
+    if (block.end - block.start === BLOCK_SIZE) blockHeights.set(block.start, height);
+    body.setAttribute("aria-hidden", "true");
+    body.replaceChildren(h("tr", h("td", { colSpan: 7, style: {
+      height: height + "px", padding: "0", border: "0", boxSizing: "border-box",
+    } })));
+  }
+  const observer = virtual ? new IntersectionObserver(entries => {
+    if (observer !== proxyBlocks) return;
+    for (const entry of entries) {
+      const body = entry.target;
+      const block = blocks.get(body);
+      if (!body.isConnected || !block) continue;
+      if (entry.isIntersecting) show(body);
+      else if (block.live) park(body, block, entry.boundingClientRect.height);
+    }
+  }, { root, rootMargin: "1200px 0px" }) : null;
+  proxyBlocks = observer;
+  if (observer) {
+    // Capture Tab before the browser chooses the next focusable control.
+    // Include entry from the header and the "more" button in either direction.
+    table.onkeydown = event => {
+      if (event.key !== "Tab" || observer !== proxyBlocks) return;
+      const body = event.target.closest("tbody");
+      if (body) show(event.shiftKey ? body.previousElementSibling : body.nextElementSibling);
+      else if (!event.shiftKey && event.target.closest("thead")) show(table.querySelector("tbody"));
+      else if (event.shiftKey && event.target.closest(".proxy-table-more")) show(table.querySelector("tbody:last-of-type"));
+    };
+  } else table.onkeydown = null;
+  return (from, to) => {
+    const fragment = document.createDocumentFragment();
+    for (let start = from; start < to; start += BLOCK_SIZE) {
+      const body = h("tbody");
+      const block = { start, end: Math.min(start + BLOCK_SIZE, to), live: false };
+      blocks.set(body, block);
+      const measured = virtual && block.end - start === BLOCK_SIZE && blockHeights.get(start);
+      if (measured && !draggedProxy) park(body, block, measured);
+      else show(body);
+      observer?.observe(body);
+      fragment.appendChild(body);
+    }
+    return fragment;
+  };
+}
+
+function stopProxyBlocks() {
+  proxyBlocks?.disconnect();
+  proxyBlocks = null;
 }
 
 function proxiesView() {
@@ -970,11 +1059,13 @@ function proxiesView() {
     selectionScope = displayedProfiles = rows;
     const nextFilterSig = `${showServers ? "1" : "0"}|${filter.text.trim()}|${filter.group}|${filter.favorites ? "1" : "0"}`;
     if (nextFilterSig !== proxyFilterSignature) {
+      blockHeights.clear();
       proxyFilterSignature = nextFilterSig;
       proxyVisibleLimit = PROXY_RENDER_CHUNK;
     }
     count.textContent = tn("proxy.pool", total);
     stopProxyMoreObserver();
+    stopProxyBlocks();
     profileRows.clear();
     if (state.proxies.length === 0) {
       const empty = emptyState("proxy", t("pm.empty.title"), t("pm.empty.text"));
@@ -1023,14 +1114,15 @@ function proxiesView() {
         renderBulkBar();
       });
       let shown = Math.min(rows.length, proxyVisibleLimit);
-      const tbody = h("tbody", rows.slice(0, shown).map(listedRow));
+      const groupsFor = proxyRowGroups(rows, total, document.querySelector(".main"), table);
+      const grid = h("table.table.proxy-table", { attrs: { "aria-rowcount": total + 1 } });
       let footer = null;
       if (shown < total) {
         const counter = h("span.muted.proxy-more-count", { text: `${shown} / ${total}` });
         const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
         const appendMore = async () => {
           if (moreBtn.disabled || !stillCurrent()) return;
-          if (!tbody.isConnected || shown >= total) {
+          if (!grid.isConnected || shown >= total) {
             stopProxyMoreObserver();
             return;
           }
@@ -1048,9 +1140,7 @@ function proxiesView() {
               return;
             } finally { moreBtn.disabled = false; }
           }
-          const fragment = document.createDocumentFragment();
-          for (let i = shown; i < nextEnd; i++) fragment.appendChild(listedRow(rows[i]));
-          tbody.appendChild(fragment);
+          grid.appendChild(groupsFor(shown, nextEnd));
           shown = nextEnd;
           proxyVisibleLimit = Math.max(proxyVisibleLimit, shown);
           if (shown >= total) {
@@ -1066,10 +1156,7 @@ function proxiesView() {
           const root = document.querySelector(".main");
           proxyMoreObserver = new IntersectionObserver(
             (entries) => {
-              if (!table.isConnected) {
-                stopProxyMoreObserver();
-                return;
-              }
+              if (!table.isConnected || !footer.isConnected) return;
               if (entries.some((entry) => entry.isIntersecting)) appendMore();
             },
             { root, rootMargin: "240px 0px" }
@@ -1077,27 +1164,19 @@ function proxiesView() {
           proxyMoreObserver.observe(footer);
         }
       }
-      mount(
-        table,
-        h(
-          "table.table.proxy-table",
-          h(
-            "thead",
-            h(
-              "tr",
-              h("th.tight", all),
-              h("th.tight"),
-              h("th", { text: t("pm.col.proxy") }),
-              h("th.tight.type", { text: t("pm.col.type") }),
-              h("th.probe-cell", { text: t("pm.col.check") }),
-              h("th.tight.reliability-cell", { text: t("pm.col.reliability"), title: t("pm.col.reliability_hint") }),
-              h("th.tight")
-            )
-          ),
-          tbody
-        ),
-        footer
+      grid.append(
+        h("thead", h("tr",
+          h("th.tight", all),
+          h("th.tight"),
+          h("th", { text: t("pm.col.proxy") }),
+          h("th.tight.type", { text: t("pm.col.type") }),
+          h("th.probe-cell", { text: t("pm.col.check") }),
+          h("th.tight.reliability-cell", { text: t("pm.col.reliability"), title: t("pm.col.reliability_hint") }),
+          h("th.tight")
+        )),
+        groupsFor(0, shown)
       );
+      mount(table, grid, footer);
     }
   };
   selectionScope = displayedProfiles = [];
@@ -3788,6 +3867,7 @@ function render() {
     });
   }
   stopProxyMoreObserver();
+  stopProxyBlocks();
   profileRows.clear();
   mount(main, views[current]());
   if (ruleFocus) {
