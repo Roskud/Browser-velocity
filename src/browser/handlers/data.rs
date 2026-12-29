@@ -1517,6 +1517,7 @@ pub fn handle(
                 offset: u32,
                 before: Option<(i64, i64)>,
                 recent: bool,
+                filter: Option<downloads::ListFilter>,
             }
             let list: List = parse!(raw);
             let limit = downloads_list_limit(list.limit);
@@ -1535,6 +1536,19 @@ pub fn handle(
                 });
             }
             db(core, responder, move |conn| {
+                if let Some(filter) = list.filter {
+                    let items = downloads::list_filtered(
+                        conn,
+                        &list.text,
+                        limit,
+                        list.offset,
+                        private,
+                        list.before,
+                        &filter,
+                    )?;
+                    let days = history::day_boundaries(conn, items.iter().map(|d| d.started_at))?;
+                    return Ok(json!({"items":items,"days":days}));
+                }
                 to_value(downloads::list_before(
                     conn,
                     &list.text,

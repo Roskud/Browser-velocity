@@ -397,6 +397,26 @@ pub fn query_visits(
         .map_err(Into::into)
 }
 
+/// Boundaries in a sorted result page. Compute local calendar dates on
+/// the DB worker, including DST changes. Never use a fixed UTC offset.
+pub fn day_boundaries(
+    conn: &Connection,
+    times: impl Iterator<Item = i64>,
+) -> Result<Vec<(usize, String)>> {
+    let times = serde_json::to_string(&times.collect::<Vec<_>>())
+        .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+    let mut stmt=conn.prepare_cached("SELECT key,coalesce(date(value / 1000.0, 'unixepoch','localtime'),'') FROM json_each(?1) ORDER BY key")?;
+    let mut starts: Vec<(usize, String)> = Vec::new();
+    let mut rows = stmt.query([times])?;
+    while let Some(row) = rows.next()? {
+        let date = row.get_ref(1)?.as_str().unwrap_or_default();
+        if starts.last().is_none_or(|(_, last)| last != date) {
+            starts.push((row.get(0)?, date.to_owned()));
+        }
+    }
+    Ok(starts)
+}
+
 /// Strips the scheme and a leading `www.` for prefix matching.
 fn strip_url_prefix(url: &str) -> &str {
     let rest = url

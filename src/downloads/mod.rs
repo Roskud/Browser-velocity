@@ -656,25 +656,64 @@ pub fn list_before(
     private: bool,
     before: Option<(i64, i64)>,
 ) -> Result<Vec<Download>> {
-    let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
+    list_filtered(
+        conn,
+        text,
+        limit,
+        offset,
+        private,
+        before,
+        &ListFilter::default(),
+    )
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ListFilter {
+    pub state: String,
+    pub extension: String,
+    pub oldest: bool,
+}
+
+pub fn list_filtered(
+    conn: &Connection,
+    text: &str,
+    limit: u32,
+    offset: u32,
+    private: bool,
+    before: Option<(i64, i64)>,
+    filter: &ListFilter,
+) -> Result<Vec<Download>> {
+    let (op, order, edge) = if filter.oldest {
+        (">", "ASC", i64::MIN)
+    } else {
+        ("<", "DESC", i64::MAX)
+    };
+    let (time, id) = before.unwrap_or((edge, edge));
     let limit = limit.min(1000);
     let needle = crate::history::fold(text.trim());
-    if needle.is_empty() {
-        // The list as it is (asked for again with every progress report):
-        // only the page itself is read.
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM downloads WHERE private = ?3 AND (started_at, id) < (?4, ?5)
-             ORDER BY started_at DESC, id DESC LIMIT ?1 OFFSET ?2"
-        ))?;
-        let rows = stmt.query_map(params![limit, offset, private, time, id], row_to_download)?;
+    let extension = filter.extension.trim().trim_start_matches('.');
+    let state = match filter.state.as_str() {
+        "active" => " AND state IN ('in_progress','paused')",
+        "completed" => " AND state='completed'",
+        "cancelled" => " AND state='cancelled'",
+        "interrupted" => " AND state='interrupted'",
+        "paused" => " AND state='paused'",
+        "in_progress" => " AND state='in_progress'",
+        _ => "",
+    };
+    // Only fixed SQL fragments above. Apply both cursor components in
+    // the same direction even when hundreds of transfers share a timestamp.
+    let sql=format!("SELECT {COLUMNS} FROM downloads WHERE private=?1 AND (started_at,id) {op} (?2,?3){state} ORDER BY started_at {order},id {order}");
+    if needle.is_empty() && extension.is_empty() {
+        let mut stmt = conn.prepare_cached(&format!("{sql} LIMIT ?4 OFFSET ?5"))?;
+        let rows = stmt.query_map(params![private, time, id, limit, offset], row_to_download)?;
         return rows
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into);
     }
     let limit = limit as usize;
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM downloads WHERE private = ?1 AND (started_at, id) < (?2, ?3) ORDER BY started_at DESC, id DESC"
-    ))?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params![private, time, id])?;
     let mut found = Vec::new();
     let mut skipped = 0;
@@ -695,7 +734,23 @@ pub fn list_before(
             })?;
             Ok(contains_folded(text, &needle))
         };
-        if !matches(1)? && !matches(2)? {
+        if !extension.is_empty() {
+            let path = row.get_ref(2)?.as_str().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if !name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+            {
+                continue;
+            }
+        }
+        if !needle.is_empty() && !matches(1)? && !matches(2)? {
             continue;
         }
         if skipped < offset {
@@ -715,9 +770,11 @@ pub fn recent(conn: &Connection, private: bool, live: &[i64]) -> Result<Vec<Down
     if live.is_empty() {
         return Ok(rows);
     }
-    let mut missing: Vec<i64> = Vec::new();
+    let mut missing = Vec::with_capacity(live.len());
+    let mut seen = std::collections::HashSet::with_capacity(live.len() + rows.len());
+    seen.extend(rows.iter().map(|row| row.id));
     for &id in live {
-        if !rows.iter().any(|row| row.id == id) && !missing.contains(&id) {
+        if seen.insert(id) {
             missing.push(id);
         }
     }

@@ -3,7 +3,8 @@ import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
-import { initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast } from "../lib/page.js";
+import { dayLabel } from "../lib/format.js";
+import { select, initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast } from "../lib/page.js";
 
 await initPage("page.downloads");
 
@@ -58,6 +59,23 @@ const search = h("input.input", {
     delayedSearch();
   },
 });
+const statusFilter = select([
+  ["", t("common.all")], ["completed", t("common.done")],
+  ["interrupted", t("dl.state.interrupted")], ["cancelled", t("dl.state.cancelled")],
+  ["in_progress", t("common.loading")], ["paused", t("dl.pause")],
+], "", applySearch);
+statusFilter.setAttribute("aria-label", t("perf.col.state"));
+const extension = h("input.input", { placeholder: ".pdf", attrs: { "aria-label": t("dl.search") + " (.pdf)", maxlength: "32" },
+  style: { width: "6em" }, oninput: () => { clear.hidden = more.hidden = true; delayedSearch(); } });
+let oldest = false;
+const direction = h("button.btn", { text: "↓", attrs: { "aria-label": t("page.downloads") + " ↓↑", "aria-pressed": "false" }, onclick: () => {
+  oldest = !oldest;
+  direction.setAttribute("aria-pressed", String(oldest));
+  direction.textContent = oldest ? "↑" : "↓";
+  applySearch();
+} });
+function filters() { return { state: statusFilter.value, extension: extension.value.trim(), oldest }; }
+let appliedFilters = "";
 const delayedSearch = debounce(applySearch, 180);
 
 function applySearch() {
@@ -85,7 +103,7 @@ mount(
           )
         )
       ),
-      h("div.tools", h("div.search-box.grow", icon("search"), search)),
+      h("div.tools", { style: { flexWrap: "wrap" } }, h("div.search-box.grow", icon("search"), search), extension, statusFilter, direction),
       list,
       h("div.tools.center", more)
     )
@@ -250,27 +268,46 @@ function rowFor(item, focus) {
   return node;
 }
 
+const headings = new Map();
 function render() {
   if (items.length === 0) {
     rows.clear();
+    headings.clear();
     mount(
       list,
-      query ? emptySearch(t("dl.no_match"), search, applySearch) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
+      query || extension.value || statusFilter.value ? emptySearch(t("dl.no_match"), search, () => {
+        extension.value = statusFilter.value = "";
+        applySearch();
+      }) : emptyState("download", t("dl.empty.title"), t("dl.empty.text"))
     );
   } else {
     const focus = captureRowFocus();
-    const nodes = items.map(item => rowFor(item, focus));
+    const nodes = [];
+    let lastDay;
+    for (const item of items) {
+      if (item.day && item.day !== lastDay) {
+        lastDay = item.day;
+        if (!headings.has(lastDay)) headings.set(lastDay, h("div.day-heading", { text: dayLabel(item.started_at) }));
+        nodes.push(headings.get(lastDay));
+      }
+      nodes.push(rowFor(item, focus));
+    }
     // Compare node identities directly. Progress updates need no second
     // serialization of the entire list of paths and URLs.
     if (nodes.length !== list.childElementCount || nodes.some((node, i) => node !== list.children[i])) {
-      reconcileDownloads(list, nodes);
+      if (!list.querySelector(".download")) {
+        const batch = document.createDocumentFragment();
+        batch.append(...nodes);
+        list.replaceChildren(batch);
+      } else reconcileDownloads(list, nodes);
+      for (const [day, node] of headings) if (!node.isConnected) headings.delete(day);
       focus.after?.focus({ preventScroll: true });
       const present = new Set(items.map((item) => item.id));
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
     }
   }
   // A search shows part of the list; what "clear" would clear is all of it.
-  clear.hidden = !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
+  clear.hidden = !!extension.value || !!statusFilter.value || !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
   more.hidden = exhausted || search.value.trim() !== query;
 }
 
@@ -297,7 +334,9 @@ let latest = 0;
 
 async function load(append = false) {
   const text = search.value.trim();
-  if (append && (loading || exhausted || text !== query)) return;
+  const filter = filters();
+  const signature = JSON.stringify(filter);
+  if (append && (loading || exhausted || text !== query || signature !== appliedFilters)) return;
   clearTimeout(pending);
   pending = 0;
   loading = true;
@@ -305,7 +344,7 @@ async function load(append = false) {
   again = false;
   lastLoad = performance.now();
   const mine = ++latest;
-  const current = () => mine === latest && text === search.value.trim();
+  const current = () => mine === latest && text === search.value.trim() && signature === JSON.stringify(filters());
   inFlightBytes.clear();
   try {
     // One lookahead row avoids an empty last page. Rebuild the loaded
@@ -316,16 +355,24 @@ async function load(append = false) {
     for (let i = 0; i < pages; i++) {
       const tail = next.at(-1);
       const answer = await call("downloads.list", {
-        text, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
+        text, filter, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
       });
       if (!current()) return;
-      next.push(...answer.slice(0, PAGE));
-      end = answer.length <= PAGE;
+      const entries = Array.isArray(answer) ? answer : answer.items;
+      const days = answer.days || [];
+      let at = 0, day;
+      for (let j = 0; j < Math.min(entries.length, PAGE); j++) {
+        if (days[at]?.[0] === j) day = days[at++][1];
+        entries[j].day = day;
+        next.push(entries[j]);
+      }
+      end = entries.length <= PAGE;
       if (end) break;
     }
     for (const item of next) patchBytes(item, inFlightBytes.get(item.id));
     exhausted = end;
     depth = Math.max(1, Math.ceil(next.length / PAGE));
+    appliedFilters = signature;
     query = text;
     items = next;
     render();
@@ -348,17 +395,30 @@ async function load(append = false) {
   }
 }
 
+const dirtyRows = new Set();
+let paint = 0;
+function flushProgress() {
+  paint = 0;
+  for (const id of dirtyRows) {
+    const known = rows.get(id);
+    if (!known) continue;
+    const focus = captureRowFocus();
+    const node = rowFor(known.item, focus);
+    if (known.node !== node) {
+      known.node.replaceWith(node);
+      focus.after?.focus({ preventScroll: true });
+    }
+  }
+  dirtyRows.clear();
+}
+
 on("downloads.progress", progress => {
   if (document.hidden) return;
   if (loading) inFlightBytes.set(progress.id, progress);
   const known = rows.get(progress.id);
   if (!patchBytes(known?.item, progress)) return;
-  const focus = captureRowFocus();
-  const node = rowFor(known.item, focus);
-  if (known.node !== node) {
-    known.node.replaceWith(node);
-    focus.after?.focus({ preventScroll: true });
-  }
+  dirtyRows.add(progress.id);
+  if (!paint) paint = requestAnimationFrame(flushProgress);
 });
 
 document.addEventListener("visibilitychange", () => {
