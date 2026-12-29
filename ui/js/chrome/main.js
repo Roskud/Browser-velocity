@@ -1686,25 +1686,29 @@ function reportLayout() {
 // Where each tab's middle is (logical pixels from the window's left), told
 // to the host when it changes: a tab dropped onto this window from another
 // one goes between the two it was dropped between.
-let lastBounds = "";
+let lastBounds = null;
 let boundsFrame = 0;
 function reportTabBounds() {
   if (boundsFrame) return;
   boundsFrame = requestAnimationFrame(() => {
     boundsFrame = 0;
     if (!state) return;
-    const tabs = [];
-    let text = "";
-    for (const tab of state.tabs) {
-      const node = tabNodes.get(tab.id);
-      if (!node || !node.isConnected) return;
+    // Keep the previous numeric snapshot. Most resize notifications leave
+    // every midpoint intact and need neither a signature nor an IPC array.
+    let tabs = lastBounds?.length === state.tabs.length ? null : [];
+    for (let i = 0; i < state.tabs.length; i++) {
+      const id = state.tabs[i].id;
+      const node = tabNodes.get(id);
+      if (!node?.isConnected) return;
       const box = node.getBoundingClientRect();
       const mid = Math.round(box.left + box.width / 2);
-      tabs.push([tab.id, mid]);
-      text += `${tab.id}:${mid},`;
+      if (!tabs && (lastBounds[i][0] !== id || lastBounds[i][1] !== mid)) {
+        tabs = lastBounds.slice(0, i);
+      }
+      if (tabs) tabs.push([id, mid]);
     }
-    if (text === lastBounds) return;
-    lastBounds = text;
+    if (!tabs) return;
+    lastBounds = tabs;
     send("tabs.bounds", { tabs });
   });
 }

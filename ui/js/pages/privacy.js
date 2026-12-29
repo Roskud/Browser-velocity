@@ -68,10 +68,16 @@ let reloadDirty = false;
 let webrtcSeq = 0;
 let activeRtc = null;
 let activeRtcTimer = 0;
+let finishRtcWait = null;
+const echoRequests = new Set();
 
-function listsSignature(lists) {
-  if (!lists || !Array.isArray(lists.lists)) return "";
-  return `${lists.fetching ? 1 : 0}|${lists.lists.map((item) => `${item.id}:${item.enabled ? 1 : 0}:${item.rules}:${item.updated_ms}:${item.error || ""}`).join(";")}`;
+function sameLists(a, b) {
+  return a.fetching === b?.fetching && a.lists.length === b?.lists?.length &&
+    a.lists.every((item, i) => {
+      const old = b.lists[i];
+      return item.id === old.id && item.name === old.name && item.enabled === old.enabled &&
+        item.rules === old.rules && item.updated_ms === old.updated_ms && item.error === old.error;
+    });
 }
 
 function stopListsPoll() {
@@ -83,13 +89,16 @@ function stopListsPoll() {
 
 function scheduleListsPoll() {
   stopListsPoll();
+  if (document.hidden || listsLoading) return;
   listsPollTimer = setTimeout(async () => {
     listsPollTimer = 0;
     if (document.hidden || listsLoading || !state) return;
+    const before = state.lists;
     listsLoading = true;
     try {
       const next = await call("privacy.lists");
-      if (next && Array.isArray(next.lists) && listsSignature(next) !== listsSignature(state.lists)) {
+      if (state.lists !== before || document.hidden) return;
+      if (next && Array.isArray(next.lists) && !sameLists(next, before)) {
         state.lists = next;
         render();
       }
@@ -97,6 +106,7 @@ function scheduleListsPoll() {
       // Background refresh failure keeps the current list state visible.
     } finally {
       listsLoading = false;
+      if (state.lists?.fetching) scheduleListsPoll();
     }
   }, 4000);
 }
@@ -105,6 +115,8 @@ function stopWebRtcProbe() {
   if (activeRtcTimer) {
     clearTimeout(activeRtcTimer);
     activeRtcTimer = 0;
+    finishRtcWait?.();
+    finishRtcWait = null;
   }
   if (activeRtc) {
     try {
@@ -445,6 +457,7 @@ function permissionsView() {
 /** Asks an address-echo service from inside the engine. */
 async function echo(url) {
   const controller = new AbortController();
+  echoRequests.add(controller);
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const response = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal });
@@ -454,18 +467,21 @@ async function echo(url) {
   } catch (error) {
     return { error: error.name === "AbortError" ? t("pv.diag.timeout") : t("pv.diag.unreachable") };
   } finally {
+    echoRequests.delete(controller);
     clearTimeout(timer);
   }
 }
 
 async function checkBrowserAddress() {
   if (checks.browser && checks.browser.running) return;
-  checks.browser = { running: true };
+  const probe = { running: true };
+  checks.browser = probe;
   render();
   // Two endpoints of the same public service: one reachable over IPv4 only,
   // one over either protocol - an IPv6 address showing up only on the second
   // reveals an IPv6 route next to the IPv4 one.
   const [v4, any] = await Promise.all([echo("https://api.ipify.org?format=json"), echo("https://api64.ipify.org?format=json")]);
+  if (checks.browser !== probe) return;
   checks.browser = { v4, any, source: "api.ipify.org" };
   render();
 }
@@ -514,7 +530,9 @@ async function checkWebRtc() {
     await connection.setLocalDescription(await connection.createOffer());
     if (mine !== webrtcSeq) return;
     await new Promise((resolve) => {
+      finishRtcWait = resolve;
       activeRtcTimer = setTimeout(() => {
+        finishRtcWait = null;
         activeRtcTimer = 0;
         resolve();
       }, 3500);
@@ -681,6 +699,8 @@ function reload() {
         if (!reloadDirty) {
           state = privacy;
           state.lists = lists;
+          if (lists?.fetching) scheduleListsPoll();
+          else stopListsPoll();
           render();
         }
       } catch (error) {
@@ -693,10 +713,21 @@ function reload() {
   return reloadPromise;
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopListsPoll();
+  else if (state?.lists?.fetching) scheduleListsPoll();
+});
+
 window.addEventListener("pagehide", () => {
   stopListsPoll();
+  for (const controller of echoRequests) controller.abort();
+  if (checks.browser?.running) checks.browser = null;
+  if (checks.webrtc?.running) checks.webrtc = null;
+  ++webrtcSeq;
   stopWebRtcProbe();
 });
+
+window.addEventListener("pageshow", event => { if (event.persisted) reload(); });
 
 on("settings.changed", () => reload());
 await reload();

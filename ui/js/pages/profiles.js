@@ -37,6 +37,7 @@ function swatches(colors, chosen, onPick) {
         event.preventDefault();
         for (const [index, button] of buttons.entries()) {
           const active = colors[index] === color;
+          if (button.classList.contains("active") === active) continue;
           button.classList.toggle("active", active);
           button.setAttribute("aria-pressed", String(active));
         }
@@ -85,12 +86,17 @@ function card(profile) {
   );
 }
 
+let loadGeneration = 0;
 async function load(focusId) {
+  const generation = ++loadGeneration;
   const previous = document.activeElement;
   try {
-    data = await call("profiles.list");
+    const next = await call("profiles.list");
+    if (generation !== loadGeneration) return;
+    data = next;
     mount(grid, data.profiles.length ? data.profiles.map(card) : emptyState("user", t("prof.empty"), t("prof.new.hint")));
   } catch (error) {
+    if (generation !== loadGeneration) return;
     mount(grid, retryList(error, () => load(null)));
   }
   // Do not steal focus if the user moved elsewhere while the host replied.

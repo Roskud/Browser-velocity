@@ -23,6 +23,10 @@ function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+
 function setTitle(node, text) {
   if (node.title !== text) node.title = text;
 }
@@ -41,7 +45,7 @@ function tile(label) {
     set(text, detail) {
       setText(value, text);
       setText(note, detail || "");
-      note.hidden = !detail;
+      setHidden(note, !detail);
     },
   };
 }
@@ -53,6 +57,13 @@ function tile(label) {
  * `update(row, item)` brings it up to date.
  */
 function syncRows(body, rows, items, key, make, update) {
+  if (rows.size === items.length && items.every((item, index) => {
+    const row = rows.get(key(item));
+    return row && body.children[index] === row.node;
+  })) {
+    for (const item of items) update(rows.get(key(item)), item);
+    return;
+  }
   const wanted = items.map((item) => {
     const id = key(item);
     let row = rows.get(id);
@@ -63,6 +74,12 @@ function syncRows(body, rows, items, key, make, update) {
     update(row, item);
     return row.node;
   });
+  if (!body.childElementCount && rows.size === wanted.length) {
+    const fragment = document.createDocumentFragment();
+    for (const node of wanted) fragment.appendChild(node);
+    body.appendChild(fragment);
+    return;
+  }
   const keep = new Set(wanted);
   for (const [id, row] of rows) {
     if (!keep.has(row.node)) {
@@ -205,7 +222,7 @@ async function unload(id) {
 /** The graphics: the acceleration as set and as the engine runs, its
  * graphics process, and the adapters Windows lists. */
 function updateGraphics(gpu, usage) {
-  graphicsSection.hidden = !gpu;
+  setHidden(graphicsSection, !gpu);
   if (!gpu) return;
   const on = (value) => t(value ? "perf.gpu.on" : "perf.gpu.off");
   // The setting holds from the engine's next start: until then the engine
@@ -221,8 +238,8 @@ function updateGraphics(gpu, usage) {
   );
   graphics.failures.set(formatNumber(gpu.failures || 0), t("perf.gpu.failures_note"));
   const adapters = gpu.adapters || [];
-  gpuTable.hidden = adapters.length === 0;
-  gpuNone.hidden = adapters.length > 0;
+  setHidden(gpuTable, adapters.length === 0);
+  setHidden(gpuNone, adapters.length > 0);
   syncRows(
     gpuBody,
     gpuRows,
@@ -250,7 +267,7 @@ function updateGraphics(gpu, usage) {
 
 /** The line about the memory of the system, and what a shortage of it does. */
 function updateMemory(memory) {
-  memoryNote.hidden = !memory;
+  setHidden(memoryNote, !memory);
   if (!memory) return;
   const mb = 1024 * 1024;
   const text = t("perf.system_memory", {
@@ -333,6 +350,10 @@ function update(snapshot) {
       return { node: h("tr", h("td", title, address), state, action), title, address, state, action, button: null };
     },
     (row, tab) => {
+      const prev = row.last;
+      if (prev && prev.title === tab.title && prev.url === tab.url &&
+          prev.state === tab.state && prev.can_unload === tab.can_unload) return;
+      row.last = tab;
       const name = tab.title || tab.url;
       setText(row.title, name);
       setTitle(row.title, name);
@@ -369,8 +390,8 @@ function update(snapshot) {
         setText(result, nav.success ? t("perf.ok") : t("perf.failed"));
       }
     );
-    navTable.hidden = timeline.navigations.length === 0;
-    navNone.hidden = timeline.navigations.length > 0;
+    setHidden(navTable, timeline.navigations.length === 0);
+    setHidden(navNone, timeline.navigations.length > 0);
   }
 
   const counted = snapshot.counters || {};
@@ -401,6 +422,7 @@ let built = false;
 const samples = pollWhileVisible(async () => {
   try {
     const snapshot = await call("perf.snapshot", { timeline: timelineRevision });
+    if (document.hidden) return;
     if (!built) {
       build();
       built = true;

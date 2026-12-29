@@ -1889,7 +1889,8 @@ const views = {
       const element = Array.isArray(node) ? node[0] : node;
       const bar = element.querySelector(".dl-bar");
       if (bar) {
-        bar.firstChild.style.width = percentOf(item) + "%";
+        const width = percentOf(item) + "%";
+        if (bar.firstChild.style.width !== width) bar.firstChild.style.width = width;
         bar.classList.toggle("indeterminate", item.state === "in_progress" && !(item.total_bytes > 0 && item.received_bytes > 0));
       }
       const sub = element.querySelector(".sub");
@@ -1992,15 +1993,31 @@ const views = {
       }
       if (!timer) timer = setTimeout(refresh, Math.max(0, lastLoad + REFRESH_GAP - performance.now()));
     };
+    const dirtyRows = new Set();
+    let progressFrame = 0;
+    const paintProgress = () => {
+      progressFrame = 0;
+      if (current !== mine) return;
+      for (const item of items) {
+        if (!dirtyRows.has(item.id)) continue;
+        const known = rows.get(item.id);
+        if (!known || known.shape !== shapeOf(item)) {
+          redraw();
+          break;
+        }
+        update(known.node, item);
+      }
+      dirtyRows.clear();
+    };
     current.cleanup.push(on("downloads.progress", progress => {
       if (current !== mine) return;
       if (loading) inFlightBytes.set(progress.id, progress);
       const item = items.find(row => row.id === progress.id);
       if (!patchBytes(item, progress)) return;
-      const known = rows.get(progress.id);
-      if (known && known.shape === shapeOf(item)) update(known.node, item);
-      else redraw();
+      dirtyRows.add(progress.id);
+      if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
     }));
+    current.cleanup.push(() => cancelAnimationFrame(progressFrame));
     current.cleanup.push(on("downloads.changed", requestRefresh));
     current.cleanup.push(() => clearTimeout(timer));
     await refresh(true);

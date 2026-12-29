@@ -388,22 +388,43 @@ function addSiteButton() {
 }
 
 let sitesRequest = 0;
+let sitesFrame = 0;
+function scheduleSites() {
+  if (info.private || sitesFrame) return;
+  sitesFrame = requestAnimationFrame(() => {
+    sitesFrame = 0;
+    loadSites().catch(() => {});
+  });
+}
 async function loadSites() {
   if (info.private) {
     mount(sites);
     return;
   }
+  if (sitesFrame) cancelAnimationFrame(sitesFrame);
+  sitesFrame = 0;
   const request = ++sitesRequest;
   const list = await call("newtab.sites", { grouped_icons: true });
   if (request !== sitesRequest) return;
   const focused = sites.contains(document.activeElement) ? document.activeElement : null;
+  const previous = siteList;
   siteList = Array.isArray(list) ? list : list?.items || [];
   if (list?.icons) {
     for (const site of siteList) site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
   }
-  // The "+" is always there, however many sites there are.
-  mount(sites, ...siteList.map(siteTile), addSiteButton());
-  if (focused) {
+  // Event handlers capture the index. Reuse tiles only while the same
+  // shortcut occupies the same slot, and leave the add button in place.
+  if (previous.length === siteList.length && sites.childElementCount === siteList.length + 1) {
+    for (const [i, site] of siteList.entries()) {
+      const old = previous[i];
+      if (site.id === old.id && site.title === old.title && site.url === old.url &&
+          site.host === old.host && site.favicon === old.favicon) continue;
+      sites.children[i].replaceWith(siteTile(site, i));
+    }
+  } else {
+    mount(sites, ...siteList.map(siteTile), addSiteButton());
+  }
+  if (focused && !focused.isConnected) {
     // Match by identity, not position, after a reorder or favicon update.
     const target = focused.dataset?.siteId
       ? sites.querySelector(`[data-site-id="${CSS.escape(focused.dataset.siteId)}"]`)
@@ -413,12 +434,12 @@ async function loadSites() {
 }
 
 // Added, changed or deleted in another tab or window.
-on("newtab.changed", () => loadSites().catch(() => {}));
+on("newtab.changed", scheduleSites);
 on("favicons.changed", (payload) => {
   const changed = payload && typeof payload.host === "string" ? payload.host.toLowerCase().replace(/^www\./, "") : "";
   if (!changed) return;
   if (siteList.some((site) => String(site.host || "").toLowerCase().replace(/^www\./, "") === changed)) {
-    loadSites().catch(() => {});
+    scheduleSites();
   }
 });
 
