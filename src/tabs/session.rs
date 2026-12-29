@@ -234,11 +234,19 @@ pub(crate) fn append_saved_tabs(
     strip.tabs.reserve(window.tabs.len());
     // Pinned tabs first, preserving relative order (older files or manual
     // edits might not have them in front).
+    // Only the prefix through the last pin can need reordering.
+    let end = window
+        .tabs
+        .iter()
+        .rposition(|tab| tab.pinned)
+        .map_or(0, |i| i + 1);
     let saved = window.tabs.iter().enumerate();
-    let ordered = saved
+    let prefix = saved.clone().take(end);
+    let ordered = prefix
         .clone()
         .filter(|(_, tab)| tab.pinned)
-        .chain(saved.filter(|(_, tab)| !tab.pinned));
+        .chain(prefix.filter(|(_, tab)| !tab.pinned))
+        .chain(saved.skip(end));
     for (index, saved) in ordered {
         if !safe_session_url(&saved.url) {
             continue;
@@ -547,6 +555,12 @@ impl SaveSchedule {
 
     pub fn ready(&mut self, now: std::time::Instant, dirty: bool) -> bool {
         if self.busy {
+            return false;
+        }
+        // An explicit checkpoint can clear dirty flags during debounce.
+        // A failed write still owns its retry even without another edit.
+        if !dirty && self.failures == 0 {
+            self.due = None;
             return false;
         }
         if dirty && self.due.is_none() {

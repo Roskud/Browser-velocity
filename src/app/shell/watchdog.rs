@@ -288,7 +288,7 @@ pub fn note_static(what: &'static str) {
     if let Ok(mut note) = noted().lock() {
         note.set_static(what);
     }
-    record_tally(what);
+    count_label(what, || std::borrow::Cow::Borrowed(what));
 }
 
 /// What the UI thread is busy with, in a few words (a command's name).
@@ -301,12 +301,16 @@ pub fn note(what: &str) {
 }
 
 fn record_tally(what: &str) {
+    count_label(what, || std::borrow::Cow::Owned(what.to_owned()));
+}
+
+fn count_label(what: &str, key: impl FnOnce() -> std::borrow::Cow<'static, str>) {
     TALLY.with(|cell| {
         let mut tally = cell.borrow_mut();
         if let Some(count) = tally.counts.get_mut(what) {
             *count = count.saturating_add(1);
         } else if tally.counts.len() < 256 {
-            tally.counts.insert(what.to_owned(), 1);
+            tally.counts.insert(key(), 1);
         }
     });
 }
@@ -332,7 +336,7 @@ fn bounded_label(what: &str) -> &str {
 
 struct Tally {
     since: Instant,
-    counts: std::collections::HashMap<String, u64>,
+    counts: std::collections::HashMap<std::borrow::Cow<'static, str>, u64>,
 }
 
 thread_local! {
@@ -356,25 +360,32 @@ pub fn tally_turn(more: impl FnOnce() -> String) {
             return None;
         }
         tally.since = Instant::now();
-        Some(std::mem::take(&mut tally.counts))
+        let total: u64 = tally.counts.values().sum();
+        if total < TALLY_BUSY {
+            tally.counts.clear();
+            return None;
+        }
+        Some((total, tally.counts.drain().collect::<Vec<_>>()))
     });
-    let Some(counts) = counts else {
+    let Some((total, mut top)) = counts else {
         return;
     };
-    let total: u64 = counts.values().sum();
-    if total < TALLY_BUSY {
-        return;
+    if top.len() > 24 {
+        top.select_nth_unstable_by_key(24, |entry| std::cmp::Reverse(entry.1));
+        top.truncate(24);
     }
-    let mut top: Vec<(String, u64)> = counts.into_iter().collect();
-    top.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let top: Vec<String> = top
-        .into_iter()
-        .take(24)
-        .map(|(what, count)| format!("{what} x{count}"))
-        .collect();
+    top.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1));
+    let mut summary = String::new();
+    for (what, count) in top {
+        use std::fmt::Write;
+        if !summary.is_empty() {
+            summary.push_str("; ");
+        }
+        let _ = write!(summary, "{what} x{count}");
+    }
     tracing::info!(
         total,
-        top = %top.join("; "),
+        top = %summary,
         more = %more(),
         "the browser's thread was busy over the last 10 s"
     );

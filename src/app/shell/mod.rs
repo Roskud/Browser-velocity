@@ -1900,15 +1900,15 @@ impl App {
 
     fn session_snapshot(&self, clean_exit: bool) -> Session {
         // Private windows are never written to disk.
-        let mut windows: Vec<_> = self
+        let windows: Vec<_> = self
             .focus_order
             .iter()
+            .rev()
             .filter_map(|id| self.windows.get(id))
             .filter(|win| !win.private)
             .map(|win| win.session_snapshot())
             .filter(|window| !window.tabs.is_empty())
             .collect();
-        windows.reverse();
         Session {
             version: session::SESSION_VERSION,
             windows,
@@ -2308,18 +2308,17 @@ impl App {
             self.refresh_due_subscriptions(false);
         }
 
-        let dirty = self
-            .windows
-            .values()
-            .any(|win| !win.private && win.session_dirty);
+        watchdog::note_static("extension popups");
+        let mut dirty = false;
+        for win in self.windows.values_mut() {
+            dirty |= !win.private && win.session_dirty;
+            if win.extension_popup_due().is_some_and(|due| due <= now) {
+                win.extension_popup_tick(&self.core, now);
+            }
+        }
         if self.session_save.ready(now, dirty) {
             watchdog::note_static("saving the session");
             self.save_session(false);
-        }
-
-        watchdog::note_static("extension popups");
-        for win in self.windows.values_mut() {
-            win.extension_popup_tick(&self.core, now);
         }
 
         #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
@@ -2431,21 +2430,17 @@ impl App {
             .as_ref()
             .filter(|test| !test.is_finished())
             .map(|_| Instant::now() + selftest::POLL_INTERVAL);
-        let popup_due = self
-            .windows
-            .values()
-            .filter_map(|win| win.extension_popup_due())
-            .min();
-        let state_due = self
-            .windows
-            .values()
-            .filter_map(|win| win.flush_due(&self.core))
-            .min();
+        for win in self.windows.values() {
+            if let Some(due) = win.extension_popup_due() {
+                next = next.min(due);
+            }
+            if let Some(due) = win.flush_due(&self.core) {
+                next = next.min(due);
+            }
+        }
         for due in [
-            popup_due,
             self.tab_work.deadline(),
             self.extension_windows.click_due,
-            state_due,
             self.session_save.deadline(),
             #[cfg(all(windows, target_arch = "x86_64", feature = "cef-engine"))]
             self.recovery_save

@@ -280,6 +280,10 @@ impl<T: Copy> PressureBatch<T> {
             self.entries.sort_by_key(|entry| entry.map(|(at, _)| at));
             self.sorted = true;
         }
+        // Later ties lose to the earlier candidate, preserving stable order.
+        if self.entries[self.len - 1].is_some_and(|(last, _)| time >= last) {
+            return;
+        }
         let index = self
             .entries
             .partition_point(|entry| entry.is_some_and(|(at, _)| at <= time));
