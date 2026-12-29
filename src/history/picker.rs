@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 struct Word<'a> {
     text: &'a str,
-    abbreviation: Option<Vec<u16>>,
+    abbreviation: bool,
 }
 
 impl<'a> Word<'a> {
@@ -14,9 +14,7 @@ impl<'a> Word<'a> {
         let len = text.encode_utf16().take(65).count();
         Self {
             text,
-            abbreviation: (3..=64)
-                .contains(&len)
-                .then(|| text.encode_utf16().collect()),
+            abbreviation: (3..=64).contains(&len),
         }
     }
 
@@ -24,7 +22,9 @@ impl<'a> Word<'a> {
         if let Some(at) = field.find(self.text) {
             return Some(usize::from(at != 0));
         }
-        let word = self.abbreviation.as_ref()?;
+        if !self.abbreviation {
+            return None;
+        }
         if field.is_ascii() && self.text.is_ascii() {
             let haystack = field.as_bytes();
             let needle = self.text.as_bytes();
@@ -58,13 +58,15 @@ impl<'a> Word<'a> {
             return best;
         }
         let mut best = None;
+        let mut word = self.text.encode_utf16();
+        let first = word.next()?;
         let mut units = field.encode_utf16();
         while let Some(unit) = units.next() {
-            if unit != word[0] {
+            if unit != first {
                 continue;
             }
             let mut rest = units.clone();
-            let gaps = word[1..].iter().try_fold(0, |sum, &ch| {
+            let gaps = word.clone().try_fold(0, |sum, ch| {
                 rest.by_ref()
                     .take(4)
                     .position(|next| next == ch)
@@ -79,7 +81,7 @@ impl<'a> Word<'a> {
 }
 
 fn score(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
-    score_folded(&fold(title), &fold(url), words)
+    score_folded(&super::folded(title), &super::folded(url), words)
 }
 
 fn score_folded(title: &str, url: &str, words: &[Word<'_>]) -> Option<(bool, usize)> {
@@ -138,35 +140,50 @@ impl TabSearchIndex {
     }
 
     pub fn ranked(&self, query: &str) -> serde_json::Value {
-        let folded = fold(query);
+        let folded = super::folded(query);
         // Keep repeated words as weights, as in the original local picker.
         let words: Vec<_> = folded.split_whitespace().map(Word::new).collect();
         let rank = |entries: &[IndexedTab]| {
-            let mut hits: Vec<_> = entries
-                .iter()
-                .filter_map(|row| {
-                    score_folded(&row.title, &row.url, &words).map(|key| (key, row.id))
-                })
-                .collect();
-            hits.sort_by_key(|(key, _)| *key);
-            hits.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+            if words.is_empty() {
+                return serde_json::Value::Array(entries.iter().map(|row| row.id.into()).collect());
+            }
+            // Position is the final tie breaker so an in-place unstable sort
+            // produces exactly the same order as the original stable sort.
+            let mut hits = Vec::with_capacity(entries.len());
+            for (position, row) in entries.iter().enumerate() {
+                if let Some(key) = score_folded(&row.title, &row.url, &words) {
+                    hits.push((key, position));
+                }
+            }
+            hits.sort_unstable();
+            serde_json::Value::Array(
+                hits.into_iter()
+                    .map(|(_, i)| entries[i].id.into())
+                    .collect(),
+            )
         };
-        serde_json::json!({"open":rank(&self.open),"closed":rank(&self.closed)})
+        let mut out = serde_json::Map::with_capacity(2);
+        out.insert("open".into(), rank(&self.open));
+        out.insert("closed".into(), rank(&self.closed));
+        serde_json::Value::Object(out)
     }
 }
 
 /// Deduplicates and bounds query words to match `visit_search_patterns` (max 8).
 fn picker_words(query: &str) -> Vec<Word<'_>> {
-    let mut seen: Vec<&str> = Vec::new();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: Vec<Word<'_>> = Vec::with_capacity(8);
     for word in query.split_whitespace() {
-        if !seen.contains(&word) {
-            seen.push(word);
+        if !seen.iter().any(|w| w.text == word) {
+            seen.push(Word::new(word));
             if seen.len() >= 8 {
                 break;
             }
         }
     }
-    seen.into_iter().map(Word::new).collect()
+    seen
 }
 
 /// Compile once per worker request. The stored search_text is already folded.
@@ -178,10 +195,10 @@ pub(crate) fn matches_folded(query: &str) -> impl Fn(&str) -> bool + '_ {
 /// Literal candidates can come from the entire history. Only inspect the
 /// latest hundred visits for abbreviations. Keep input order for equal scores.
 pub fn tab_search(conn: &Connection, text: &str, limit: u32) -> Result<Vec<Visit>> {
-    let query = fold(text);
+    let query = super::folded(text);
     let words = picker_words(&query);
     let mut visits = addresses(conn, text, limit)?;
-    if words.iter().any(|word| word.abbreviation.is_some()) {
+    if words.iter().any(|word| word.abbreviation) {
         visits.extend(query_visits(conn, "", None, 100)?);
     }
     let mut seen = HashSet::with_capacity(visits.len());
@@ -263,7 +280,7 @@ fn bookmarks(conn: &Connection, text: &str) -> Result<Vec<Match>> {
     let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
-    let query = fold(text);
+    let query = super::folded(text);
     let words = picker_words(&query);
     let mut ranked = Vec::new();
     for row in rows {
@@ -323,7 +340,7 @@ pub fn visible_matches<'a>(
     };
     let mut bookmarks = 0;
     let mut visits = 0;
-    let mut visible = Vec::<Match>::new();
+    let mut visible = Vec::<Match>::with_capacity(items.len().min(20));
     for item in items {
         let count = if item.bookmark {
             &mut bookmarks
@@ -341,6 +358,9 @@ pub fn visible_matches<'a>(
         {
             *count += 1;
             visible.push(item);
+            if scope == Scope::All && bookmarks == 5 && visits == 10 {
+                break;
+            }
         }
     }
     visible

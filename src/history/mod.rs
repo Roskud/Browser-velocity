@@ -90,6 +90,14 @@ fn search_text(url: &str, title: &str) -> String {
 /// Text as it is searched: lower case in every alphabet, and "ё" read as
 /// "е" - Russian is mostly written without the dots, and "ежик" has to find
 /// "Ёжик" (and the other way round).
+pub(super) fn folded(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(fold(text))
+    }
+}
+
 pub fn fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
@@ -639,7 +647,7 @@ pub fn suggest(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let needle = fold(text.trim());
+    let needle = folded(text.trim());
     if needle.is_empty() {
         return Ok(Vec::new());
     }
@@ -651,21 +659,26 @@ pub fn suggest(
     let word_count = 1 + remaining_words.len();
     let pattern = format!("%{}%", escape_like(first_word));
     let rows = suggestion_candidates(conn, &pattern, &remaining_words)?;
-    let typed_prefix = strip_url_prefix(&needle).to_string();
-    let mut suggestions = Vec::new();
+    let typed_prefix = strip_url_prefix(&needle);
+    let mut suggestions = Vec::with_capacity(rows.len());
     for (url, title, visits, typed, last_visit) in rows {
-        let url_lower = url.to_lowercase();
+        let url_lower = if url.is_ascii() {
+            folded(&url)
+        } else {
+            std::borrow::Cow::Owned(url.to_lowercase())
+        };
         let stripped = strip_url_prefix(&url_lower);
         let host_prefix_match =
-            word_count == 1 && !typed_prefix.is_empty() && stripped.starts_with(&typed_prefix);
+            word_count == 1 && !typed_prefix.is_empty() && stripped.starts_with(typed_prefix);
         let frequency = (visits as f64 + 2.0 * typed as f64).max(1.0);
-        let mut score = frequency.ln_1p() * 10.0 * recency_weight(now_ms - last_visit);
+        let mut score =
+            frequency.ln_1p() * 10.0 * recency_weight(now_ms.saturating_sub(last_visit));
         if host_prefix_match {
             score += 50.0;
             // Prefer the site root over deep pages for a host prefix.
             let path_len = stripped.find('/').map_or(0, |i| stripped.len() - i);
             score -= (path_len as f64).min(20.0);
-        } else if url_lower.contains(&needle) {
+        } else if url_lower.contains(needle.as_ref()) {
             score += 5.0;
         }
         suggestions.push(Suggestion {

@@ -49,9 +49,9 @@ pub fn menu<'a>(
         "can_close_others": strip.other_ids(tab).next().is_some(),
         "can_close_right": strip.right_ids(index).next().is_some(),
         "duplicates": strip.duplicate_ids(tab).count(),
-        "windows": windows_list,
-        "proxies": proxies_list,
     });
+    out["windows"] = Value::Array(windows_list);
+    out["proxies"] = Value::Array(proxies_list);
     if windows_more > 0 {
         out["windows_more"] = json!(windows_more);
     }
@@ -86,16 +86,30 @@ pub(crate) fn queue_search(job: impl FnOnce() + Send + 'static) -> bool {
 }
 
 pub fn search(strip: &TabStrip, private: bool) -> Value {
-    json!({
-        "private": private,
-        "active": strip.active_id(),
-        "tabs": strip.tabs().iter().map(|tab| json!({
-            "id": tab.id, "title": tab.title, "url": tab.url
-        })).collect::<Vec<_>>(),
-        "closed": strip.closed_entries().take(if private { 0 } else { 10 }).map(|(id, tab)| json!({
-            "closed_id": id, "title": tab.title, "url": tab.url
-        })).collect::<Vec<_>>(),
-    })
+    let mut out = json!({"private":private,"active":strip.active_id()});
+    out["tabs"] = Value::Array(
+        strip
+            .tabs()
+            .iter()
+            .map(|tab| {
+                json!({
+                    "id": tab.id, "title": tab.title, "url": tab.url
+                })
+            })
+            .collect(),
+    );
+    out["closed"] = Value::Array(
+        strip
+            .closed_entries()
+            .take(if private { 0 } else { 10 })
+            .map(|(id, tab)| {
+                json!({
+                    "closed_id":id,"title":tab.title,"url":tab.url
+                })
+            })
+            .collect(),
+    );
+    out
 }
 
 #[cfg(test)]

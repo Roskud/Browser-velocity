@@ -13,7 +13,7 @@ pub fn reply(caller: Principal, mut items: Vec<Value>, autocomplete: Option<Stri
             items[..=index].rotate_right(1);
         }
     }
-    items.truncate(if new_tab { 7 } else { 9 });
+    items.truncate(if new_tab { 7 } else { ICON_KEYS.len() });
     let mut result = serde_json::Map::with_capacity(3);
     result.insert("items".into(), Value::Array(items));
     result.insert(
@@ -36,21 +36,20 @@ pub fn reply_with_icons<'a>(
     lookup: impl Fn(&Value) -> Option<&'a str>,
 ) -> Value {
     let mut result = reply(caller, items, autocomplete);
-    let mut keys: std::collections::HashMap<&'a str, std::borrow::Cow<'static, str>> =
-        std::collections::HashMap::new();
-    let mut icons = serde_json::Map::with_capacity(result["items"].as_array().map_or(0, Vec::len));
+    // reply() caps both surfaces at nine rows. Avoid allocating a hash
+    // table and hashing every byte of a data URI for this small dictionary.
+    let mut seen = [""; ICON_KEYS.len()];
+    let mut icons = serde_json::Map::new();
     for row in result["items"].as_array_mut().into_iter().flatten() {
         if let Some(data) = lookup(row).filter(|data| !data.is_empty()) {
-            let key = keys.entry(data).or_insert_with(|| {
-                let idx = icons.len();
-                let key = match ICON_KEYS.get(idx) {
-                    Some(&k) => std::borrow::Cow::Borrowed(k),
-                    None => std::borrow::Cow::Owned(format!("i{idx}")),
-                };
-                icons.insert(key.clone().into_owned(), Value::from(data));
-                key
+            let used = icons.len();
+            let existing = seen[..used].iter().position(|&s| s == data);
+            let index = existing.unwrap_or_else(|| {
+                seen[used] = data;
+                icons.insert(ICON_KEYS[used].into(), data.into());
+                used
             });
-            row["icon_key"] = Value::String(key.clone().into_owned());
+            row["icon_key"] = ICON_KEYS[index].into();
         }
     }
     result["icons"] = Value::Object(icons);

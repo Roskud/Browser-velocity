@@ -91,8 +91,10 @@ impl MissingFavicons {
 }
 
 fn unique_non_empty_hosts<'a>(hosts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let hosts = hosts.into_iter();
+    let capacity = hosts.size_hint().0.min(500);
+    let mut seen = std::collections::HashSet::with_capacity(capacity);
+    let mut out = Vec::with_capacity(capacity);
     for host in hosts {
         if !host.is_empty() && seen.insert(host) {
             out.push(host.to_string());
