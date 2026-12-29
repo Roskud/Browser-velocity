@@ -629,7 +629,11 @@ impl Shared {
     }
 
     fn send(&self, event: ViewEvent) {
-        (self.owner.events)(event);
+        // Download notifications can outlive a tab. No other late event
+        // should mutate the UI once the final close has been delivered.
+        if !self.closed.get() || matches!(event, ViewEvent::Closed | ViewEvent::Download(_)) {
+            (self.owner.events)(event);
+        }
     }
 
     /// Keeps a question for the browser's answer; its id.
@@ -804,6 +808,9 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             icon_urls: Option<&mut CefStringList>,
         ) {
+            if self.shared.closed.get() || self.shared.close_source.get().is_some() {
+                return;
+            }
             let urls: Vec<String> = icon_urls
                 .map(|list| list.clone().into_iter().collect())
                 .unwrap_or_default();
@@ -830,10 +837,12 @@ wrap_download_image_callback! {
             let png = image.and_then(|image| {
                 let (mut width, mut height) = (0, 0);
                 let bytes = image.as_png(1.0, 1, Some(&mut width), Some(&mut height))?;
-                let mut buffer = vec![0u8; bytes.size()];
-                let read = bytes.data(Some(&mut buffer), 0);
-                buffer.truncate(read.min(buffer.len()));
-                (!buffer.is_empty()).then_some(buffer)
+                let size = bytes.size();
+                if !(1..=crate::webview::icons::MAX_ICON_BYTES).contains(&size) {
+                    return None;
+                }
+                let mut buffer = vec![0u8; size];
+                (bytes.data(Some(&mut buffer), 0) == size).then_some(buffer)
             });
             if let Some(done) = self.done.borrow_mut().take() {
                 done(http_status_code, png);

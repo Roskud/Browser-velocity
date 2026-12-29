@@ -3167,9 +3167,12 @@ fn fetch_first_icon(
             }
             continue;
         }
-        let still = page.clone();
+        let still = page.downgrade();
         let failed_url = url.clone();
         page.fetch_icon(&url, ICON_PIXELS, move |status, png| {
+            let Some(still) = still.upgrade() else {
+                return;
+            };
             if !request.accept_status(status)
                 || super::icons::pause_icon_requests(still.main_response().status())
                 || !request.applies_to(&still.url())

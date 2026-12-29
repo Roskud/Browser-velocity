@@ -120,7 +120,7 @@ impl Session {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tab_count() == 0
+        self.windows.iter().all(|window| window.tabs.is_empty())
     }
 }
 
@@ -129,12 +129,23 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
     let mut tabs = Vec::with_capacity(strip.len());
     let mut active = None;
     let mut fallback = None;
+    // A selected empty tab is omitted. Track its most recent predecessor
+    // while serializing, so the common fallback needs no second scan or map.
+    let predecessor = strip
+        .mru()
+        .iter()
+        .rev()
+        .copied()
+        .find(|&id| Some(id) != strip.active_id());
+    let mut previous = None;
     for tab in strip.tabs() {
         if !is_restorable(&tab.url) && !tab.pinned {
             continue;
         }
         if strip.active_id() == Some(tab.id) {
             active = Some(tabs.len());
+        } else if Some(tab.id) == predecessor {
+            previous = Some(tabs.len());
         }
         let candidate = (tabs.len(), tab.last_active_ms);
         if fallback.is_none_or(|(_, last_active_ms)| candidate.1 > last_active_ms) {
@@ -153,7 +164,7 @@ pub fn snapshot_window(strip: &TabStrip, placement: Option<WindowPlacement>) -> 
             last_active_ms: tab.last_active_ms,
         });
     }
-    let active = active.or_else(|| {
+    let active = active.or(previous).or_else(|| {
         if tabs.is_empty() || strip.mru().is_empty() {
             return None;
         }
@@ -589,6 +600,16 @@ impl SaveSchedule {
             self.due = Some(now + std::time::Duration::from_secs(1 << self.failures));
         }
     }
+}
+
+#[test]
+fn cleared_dirty_flags_cancel_a_debounced_checkpoint() {
+    let now = std::time::Instant::now();
+    let mut schedule = SaveSchedule::default();
+    assert!(!schedule.ready(now, true));
+    let due = schedule.deadline().unwrap();
+    assert!(!schedule.ready(due, false));
+    assert_eq!(schedule.deadline(), None);
 }
 
 #[test]
