@@ -379,9 +379,20 @@ pub struct Router {
     listener: RwLock<Option<Listener>>,
 }
 
+#[cfg(test)]
 fn fnv1a(seed: u64, text: &str, id: i64) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
-    for byte in text.bytes().chain(id.to_le_bytes()) {
+    member_score(site_hash(seed, text), id)
+}
+
+fn site_hash(seed: u64, site: &str) -> u64 {
+    site.bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64 ^ seed, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+fn member_score(mut hash: u64, id: i64) -> u64 {
+    for byte in id.to_le_bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -715,14 +726,14 @@ impl Router {
     /// every other mode, instead of this one quietly handing back a proxy
     /// it already knows is down.
     fn sticky_pick(compiled: &Compiled, dynamic: &Dynamic, host: &str) -> Option<i64> {
-        let site = rules::site_key(host);
+        let prefix = site_hash(dynamic.sticky_seed, rules::site_key(host));
         let skip_unhealthy = compiled.config.rotation.skip_unhealthy;
         compiled
             .pool
             .iter()
             .copied()
             .filter(|id| !skip_unhealthy || !Self::is_down(dynamic, *id))
-            .max_by_key(|id| fnv1a(dynamic.sticky_seed, site, *id))
+            .max_by_key(|id| member_score(prefix, *id))
     }
 
     fn decide_with(compiled: &Compiled, dynamic: &Dynamic, scope: Scope, host: &str) -> Decision {

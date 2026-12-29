@@ -435,6 +435,9 @@ const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 /// Connects to the first address that answers, starting attempts one after
 /// another with a short stagger and alternating address families.
 async fn connect_first(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    if let [addr] = addrs.as_slice() {
+        return TcpStream::connect(*addr).await;
+    }
     // Interleave families so one broken family cannot delay the other.
     let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
     let mut ordered = Vec::with_capacity(v6.len() + v4.len());
@@ -622,7 +625,11 @@ pub async fn read_head<S: AsyncRead + Unpin>(
         let scan_from = buffer.len().saturating_sub(3);
         buffer.extend_from_slice(&chunk[..n]);
         if let Some(end) = find_head_end(&buffer[scan_from..]) {
-            let rest = buffer.split_off(scan_from + end);
+            let end = scan_from + end;
+            if end > limit {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "head too large"));
+            }
+            let rest = buffer.split_off(end);
             return Ok((buffer, rest));
         }
         if buffer.len() >= limit {

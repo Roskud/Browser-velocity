@@ -335,7 +335,10 @@ impl Frames {
         if b.len() < end {
             return Ok(None);
         }
-        let mut payload = b[at..end].to_vec();
+        let mut payload = match opcode {
+            0x0..=0x2 | 0x9 => b[at..end].to_vec(),
+            _ => Vec::new(),
+        };
         if let Some(mask) = mask {
             for (i, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[i % 4];
@@ -370,13 +373,17 @@ impl ResponseHeader {
         if self.done {
             return Ok(bytes);
         }
-        self.buffer.extend_from_slice(&bytes);
+        if self.buffer.is_empty() {
+            self.buffer = bytes;
+        } else {
+            self.buffer.extend_from_slice(&bytes);
+        }
         match codec::response_len(&self.buffer)? {
             Some(length) => {
                 self.done = true;
-                let rest = self.buffer.split_off(length);
-                self.buffer = Vec::new();
-                Ok(rest)
+                let mut payload = std::mem::take(&mut self.buffer);
+                payload.drain(..length);
+                Ok(payload)
             }
             None => Ok(Vec::new()),
         }

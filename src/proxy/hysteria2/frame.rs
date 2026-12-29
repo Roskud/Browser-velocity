@@ -95,23 +95,11 @@ pub enum Answer {
     Refused(String),
 }
 
-/// Reads the server's answer to a request, and the padding after it.
-pub async fn read_answer<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Answer, FrameError> {
-    let status = reader.read_u8().await.map_err(|_| FrameError::Truncated)?;
-    let message_length = read_varint(reader).await?;
-    if message_length > MAX_MESSAGE_BYTES as u64 {
-        return Err(FrameError::TooLong(message_length));
-    }
-    let mut message = vec![0u8; message_length as usize];
-    reader
-        .read_exact(&mut message)
-        .await
-        .map_err(|_| FrameError::Truncated)?;
-    let padding_length = read_varint(reader).await?;
-    if padding_length > MAX_PADDING_BYTES as u64 {
-        return Err(FrameError::TooLong(padding_length));
-    }
-    let mut remaining = padding_length as usize;
+async fn discard_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    length: usize,
+) -> Result<(), FrameError> {
+    let mut remaining = length;
     let mut discard = [0u8; 512];
     while remaining > 0 {
         let take = remaining.min(discard.len());
@@ -121,6 +109,32 @@ pub async fn read_answer<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Answer,
             .map_err(|_| FrameError::Truncated)?;
         remaining -= take;
     }
+    Ok(())
+}
+
+/// Reads the server's answer to a request, and the padding after it.
+pub async fn read_answer<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Answer, FrameError> {
+    let status = reader.read_u8().await.map_err(|_| FrameError::Truncated)?;
+    let message_length = read_varint(reader).await?;
+    if message_length > MAX_MESSAGE_BYTES as u64 {
+        return Err(FrameError::TooLong(message_length));
+    }
+    let message = if status == 0 {
+        discard_bytes(reader, message_length as usize).await?;
+        Vec::new()
+    } else {
+        let mut bytes = vec![0; message_length as usize];
+        reader
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|_| FrameError::Truncated)?;
+        bytes
+    };
+    let padding_length = read_varint(reader).await?;
+    if padding_length > MAX_PADDING_BYTES as u64 {
+        return Err(FrameError::TooLong(padding_length));
+    }
+    discard_bytes(reader, padding_length as usize).await?;
     Ok(if status == 0 {
         Answer::Connected
     } else {

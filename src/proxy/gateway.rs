@@ -567,7 +567,8 @@ async fn pump<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; 64 * 1024];
+    // Idle tunnels retain two buffers. Grow only for sustained transfers.
+    let mut buffer = vec![0u8; 8 * 1024];
     let mut lingering = false;
     loop {
         let read = if lingering {
@@ -588,14 +589,26 @@ async fn pump<R, W>(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if writer.write_all(&buffer[..n]).await.is_err() || writer.flush().await.is_err() {
+        // Bound backpressure even if the peer stalls mid-write. A partial
+        // write must end the stream, never replay the beginning of the chunk.
+        let send = async {
+            writer.write_all(&buffer[..n]).await?;
+            writer.flush().await
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(120), send).await,
+            Ok(Ok(()))
+        ) {
             break;
+        }
+        if n == buffer.len() && n < 64 * 1024 {
+            buffer.resize(n * 2, 0);
         }
         counter(&tunnel).fetch_add(n as u64, Ordering::Relaxed);
         tunnel.touch();
     }
-    let _ = writer.shutdown().await;
     self_done.notify_one();
+    let _ = tokio::time::timeout(LINGER, writer.shutdown()).await;
 }
 
 fn up_counter(tunnel: &Tunnel) -> &AtomicU64 {
