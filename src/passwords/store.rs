@@ -97,12 +97,15 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<SearchPage
 }
 
 /// A saved password row `(site, username, protected_blob)` returned in
-/// display order by [`list_with_secrets`].
+/// display order by [`visit_secrets`].
 pub(crate) type StoredSecretRow = (String, String, Zeroizing<Vec<u8>>);
 
 /// Every saved password along with its protected vault blob, in display order,
 /// read in one SQL query for consistent-snapshot exports.
-pub(crate) fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow>> {
+pub(crate) fn visit_secrets(
+    conn: &Connection,
+    mut visit: impl FnMut(StoredSecretRow),
+) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "SELECT site, username, secret FROM saved_passwords
          ORDER BY site, username COLLATE NOCASE, id",
@@ -114,7 +117,17 @@ pub(crate) fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow
             Zeroizing::new(row.get::<_, Vec<u8>>(2)?),
         ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    for row in rows {
+        visit(row?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow>> {
+    let mut rows = Vec::new();
+    visit_secrets(conn, |row| rows.push(row))?;
+    Ok(rows)
 }
 
 /// The password of one entry, as the vault gives it back. The caller shows
@@ -125,7 +138,7 @@ pub fn reveal(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<Sec
         .query_row([id], |row| row.get(0))
         .optional()?
         .ok_or(Error::NotFound)?;
-    vault.unprotect(&blob).map_err(read_error)
+    vault.unprotect(&Zeroizing::new(blob)).map_err(read_error)
 }
 
 /// Stores a password, unless the site and user name already have one that the

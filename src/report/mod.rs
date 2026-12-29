@@ -471,6 +471,17 @@ fn redact_bearer_tokens(line: &str) -> String {
 const SECRET_KEYS: &[&str] = &[
     "proxy-authorization",
     "access_token",
+    "access-token",
+    "accesstoken",
+    "refreshtoken",
+    "refresh-token",
+    "clientsecret",
+    "api-key",
+    "x-auth-token",
+    "privatekey",
+    "idtoken",
+    "authenticator",
+    "credentials",
     "refresh_token",
     "client_secret",
     "bearer_token",
@@ -502,32 +513,29 @@ fn redact_secret_fields(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while !rest.is_empty() {
-        let mut matched: Option<(usize, usize)> = None;
-        for key in SECRET_KEYS {
-            let mut offset = 0usize;
-            while let Some((rel_at, rel_end)) = find_range_ignoring_case(&rest[offset..], key) {
-                let at = offset + rel_at;
-                let end = offset + rel_end;
-                let before_ok = at == 0 || !is_word_byte(rest.as_bytes()[at - 1]);
-                let after = &rest[end..];
-                let delim_ok = after.starts_with('=') || after.starts_with(':');
-                if before_ok && delim_ok {
-                    match matched {
-                        Some((best_at, best_end))
-                            if (at, usize::MAX - end) >= (best_at, usize::MAX - best_end) => {}
-                        _ => matched = Some((at, end)),
-                    }
-                    break;
-                }
-                offset = end;
-            }
-        }
-        let Some((at, end)) = matched else {
+        // Scan delimiters once instead of lowercasing and searching the
+        // whole suffix once per key. Accept JSON keys and spaced assignments.
+        let matched = rest.match_indices(['=', ':']).find_map(|(end, _)| {
+            let before = rest[..end].trim_end();
+            let before = before.strip_suffix(['"', '\'']).unwrap_or(before);
+            let len = before
+                .bytes()
+                .rev()
+                .take_while(|&b| is_word_byte(b))
+                .count();
+            let key = &before[before.len() - len..];
+            SECRET_KEYS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+                .then_some((key, end))
+        });
+        let Some((key, end)) = matched else {
             out.push_str(rest);
             break;
         };
-        let is_auth_header = rest[at..end].eq_ignore_ascii_case("authorization")
-            || rest[at..end].eq_ignore_ascii_case("proxy-authorization");
+        let is_auth_header = key.eq_ignore_ascii_case("authorization")
+            || key.eq_ignore_ascii_case("proxy-authorization");
+        let cookie = key.eq_ignore_ascii_case("cookie") || key.eq_ignore_ascii_case("set-cookie");
         out.push_str(&rest[..end]);
         let after = &rest[end..];
         let after_delim = &after[1..];
@@ -545,17 +553,27 @@ fn redact_secret_fields(line: &str) -> String {
         if let Some(prefix) = scheme_prefix {
             out.push_str(prefix);
         }
-        let (val, remainder) = if is_digest {
+        let (val, remainder) = if cookie && after.starts_with(':') {
+            let stop = val_src.find(['\r', '\n']).unwrap_or(val_src.len());
+            val_src.split_at(stop)
+        } else if is_digest {
             take_digest_value(val_src)
         } else {
             take_secret_value(val_src)
         };
-        let lower_val = val.to_ascii_lowercase();
         let benign = val.is_empty()
-            || matches!(
-                lower_val.as_str(),
-                "<redacted>" | "***" | "true" | "false" | "null" | "none" | "0" | "1"
-            );
+            || [
+                "<redacted>",
+                "***",
+                "true",
+                "false",
+                "null",
+                "none",
+                "0",
+                "1",
+            ]
+            .iter()
+            .any(|marker| marker.eq_ignore_ascii_case(val));
         if benign {
             out.push_str(val);
         } else {
@@ -600,11 +618,12 @@ fn take_digest_value(src: &str) -> (&str, &str) {
 fn take_secret_value(src: &str) -> (&str, &str) {
     if let Some(quote) = src.chars().next().filter(|&c| c == '"' || c == '\'') {
         let inner = &src[quote.len_utf8()..];
-        if let Some(close) = inner.find(quote) {
-            return (
-                &src[..quote.len_utf8() + close + quote.len_utf8()],
-                &inner[close + quote.len_utf8()..],
-            );
+        let mut escaped = false;
+        for (index, ch) in inner.char_indices() {
+            if !escaped && ch == quote {
+                return src.split_at(index + 2 * quote.len_utf8());
+            }
+            escaped = !escaped && ch == '\\';
         }
         return (src, "");
     }
@@ -622,7 +641,7 @@ fn without_urls(line: &str) -> String {
     while let Some(at) = rest.find("://") {
         let scheme_start = rest[..at]
             .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| i + rest[i..].chars().next().unwrap().len_utf8());
         let scheme = &rest[scheme_start..at];
         let end = rest[at + 3..]
             .find(|c: char| {
@@ -1110,6 +1129,23 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
         assert_eq!(
             sanitize("local addr=[::1]:8080", None),
             "local addr=[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn json_escapes_spaced_keys_and_cookie_chains_stay_private() {
+        let line = r#"{"accessToken" : "ab\"cd", "refresh-token":"private"}"#;
+        assert_eq!(
+            sanitize(line, None),
+            r#"{"accessToken" : <redacted>, "refresh-token":<redacted>}"#
+        );
+        assert_eq!(
+            sanitize("Cookie: first=one; second=two", None),
+            "Cookie: <redacted>"
+        );
+        assert_eq!(
+            sanitize("ключ＝https://example.com", None),
+            "ключ＝https://…"
         );
     }
 

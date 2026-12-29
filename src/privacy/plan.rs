@@ -92,7 +92,7 @@ impl FilterPlan {
         if self.domains > self.max_domains {
             // Too many for a pattern each.
             self.catch_all_for_good = true;
-            self.pending.clear();
+            self.pending = Default::default();
             if !self.catch_all {
                 self.catch_all = true;
                 ops.push(FilterOp::Add(CATCH_ALL.to_string()));
@@ -101,6 +101,7 @@ impl FilterPlan {
         }
         let patterns = domains.flat_map(patterns_for);
         if !self.catch_all && self.pending.is_empty() && added <= Self::AT_ONCE {
+            ops.reserve(added * 2);
             // A few hosts and nothing in progress: no need for the detour.
             for pattern in patterns {
                 self.registered += 1;

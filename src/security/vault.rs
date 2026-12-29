@@ -228,11 +228,19 @@ mod dpapi {
 
     /// Copies an output blob allocated by DPAPI and frees the original.
     unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        take_with_prefix(out, &[])
+    }
+
+    // Write the format marker and the protected bytes into the final
+    // allocation directly, then wipe and release the DPAPI buffer.
+    unsafe fn take_with_prefix(out: CRYPT_INTEGER_BLOB, prefix: &[u8]) -> Vec<u8> {
         if out.pbData.is_null() {
-            return Vec::new();
+            return prefix.to_vec();
         }
         let slice = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
-        let copy = slice.to_vec();
+        let mut copy = Vec::with_capacity(prefix.len() + slice.len());
+        copy.extend_from_slice(prefix);
+        copy.extend_from_slice(slice);
         slice.zeroize();
         let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
         copy
@@ -305,11 +313,7 @@ mod dpapi {
                     &mut output,
                 )
                 .map_err(|e| VaultError::Os(e.message()))?;
-                let mut protected = take(output);
-                let mut result = Vec::with_capacity(protected.len() + 4);
-                result.extend_from_slice(DPAPI_MAGIC);
-                result.append(&mut protected);
-                Ok(result)
+                Ok(take_with_prefix(output, DPAPI_MAGIC))
             }
         }
 

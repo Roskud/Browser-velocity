@@ -477,18 +477,13 @@ impl FilterSet {
         } else {
             host
         };
-        loop {
-            if !candidate.as_bytes().contains(&b'.') {
-                return false;
-            }
+        while let Some((_, parent)) = candidate.split_once('.') {
             if set.contains(candidate) {
                 return true;
             }
-            match candidate.split_once('.') {
-                Some((_, parent)) => candidate = parent,
-                None => return false,
-            }
+            candidate = parent;
         }
+        false
     }
 
     fn normalize_host(host: &str) -> Cow<'_, str> {
@@ -527,6 +522,9 @@ impl FilterSet {
         if kind == Kind::Document || request_host.is_empty() {
             return false;
         }
+        if self.net.is_empty() {
+            return self.should_block(request_host, page_host, RequestKind::Subresource);
+        }
         let request_host = Self::normalize_host(request_host);
         let page_host = Self::normalize_host(page_host);
         // The host list, URL rules and exceptions all use the same site boundary.
@@ -547,7 +545,11 @@ impl FilterSet {
     /// Should a request from a page on `page_host` to `request_host` be
     /// blocked?
     pub fn should_block(&self, request_host: &str, page_host: &str, kind: RequestKind) -> bool {
-        if kind == RequestKind::MainFrame || request_host.is_empty() {
+        if kind == RequestKind::MainFrame
+            || request_host.is_empty()
+            || self.blocked.is_empty()
+            || request_host.eq_ignore_ascii_case(page_host)
+        {
             return false;
         }
         let request_host = Self::normalize_host(request_host);

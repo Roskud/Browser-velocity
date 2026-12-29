@@ -53,12 +53,12 @@ pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported
     let mut text = Zeroizing::new(String::from("name,url,username,password\r\n"));
     let mut count = 0;
     let mut unreadable = 0;
-    for (site, username, blob) in store::list_with_secrets(conn)? {
+    store::visit_secrets(conn, |(site, username, blob)| {
         let password = match vault.unprotect(&blob) {
             Ok(password) => password,
             Err(_) => {
                 unreadable += 1;
-                continue;
+                return;
             }
         };
         field(&mut text, &name_of(&site));
@@ -70,7 +70,7 @@ pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported
         field(&mut text, password.expose());
         text.push_str("\r\n");
         count += 1;
-    }
+    })?;
     Ok(Exported {
         text,
         count,
@@ -87,6 +87,9 @@ pub fn write_new_file(
     text: &str,
 ) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
+    if stem.is_empty() || stem.contains(['/', '\\', ':']) || stem.chars().any(char::is_control) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     std::fs::create_dir_all(folder)?;
     let stamp = crate::storage::now_ms() / 1000;
     for attempt in 0..20 {
@@ -110,7 +113,9 @@ pub fn write_new_file(
                     .and_then(|()| file.sync_all())
                 {
                     drop(file);
-                    let _ = std::fs::remove_file(&path);
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        tracing::error!(%error, "partial password export could not be removed");
+                    }
                     return Err(err);
                 }
                 return Ok(path);
