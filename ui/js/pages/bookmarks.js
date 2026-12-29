@@ -364,7 +364,7 @@ async function runSearch() {
   const current = () => revision === searchRevision && text === search.value.trim();
   try {
     const mode = searchMode.value;
-    const results = text ? await call("bookmarks.search", { text, grouped: true, mode }) : null;
+    const results = text ? await call("bookmarks.search", { text, grouped: true, ...(searchMode.hidden ? {} : { mode }) }) : null;
     if (!current()) return;
     found = results && Object.assign(indexSites(results), { query: text, mode });
     render();
@@ -384,8 +384,9 @@ function navigate(id, trigger) {
 async function load(trigger = null) {
   const revision = ++viewRevision;
   try {
-    const next = await call("bookmarks.view", { id: folder, offset: 0 });
+    const next = await call("bookmarks.view", searchMode.hidden ? { id: folder } : { id: folder, offset: 0 });
     if (revision !== viewRevision) return;
+    searchMode.hidden = typeof next.more !== "boolean";
     folder = next.path.at(-1).id;
     const first = !view.path.length;
     const loaded = indexSites(next);
@@ -537,7 +538,7 @@ function indexSites(page, target = { path: page.path, items: [], sites: new Map(
     const key = Object.hasOwn(aliases, row.host) ? aliases[row.host] : row.host;
     row.favicon = Object.hasOwn(icons, key) ? icons[key] : null;
   }
-  target.items.push(...page.items);
+  for (const row of page.items) target.items.push(row);
   target.more = !!page.more;
   return target;
 }

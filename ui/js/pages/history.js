@@ -271,18 +271,20 @@ async function load(reset) {
       before: end ? end.visit_time : null,
       before_id: end ? end.visit_id : null,
       limit: PAGE,
-      grouped_icons: true, mode: mode.value,
+      grouped_icons: true, ...(mode.hidden ? {} : { mode: mode.value }),
     });
     if (!isCurrent()) return;
     const page = Array.isArray(reply) ? reply : reply?.items || [];
     const icons = !Array.isArray(reply) && reply?.icons && typeof reply.icons === "object" ? reply.icons : null;
-    const days = reply.days || [];
+    mode.hidden = !Array.isArray(reply?.days);
+    const days = reply?.days || [];
+    const aliases = reply?.aliases || {};
     let at = 0, day;
     for (let i = 0; i < page.length; i++) {
       if (days[at]?.[0] === i) day = days[at++][1];
       const visit = page[i];
       visit.day = day;
-      const host = Object.hasOwn(reply.aliases || {}, visit.host) ? reply.aliases[visit.host] : visit.host;
+      const host = Object.hasOwn(aliases, visit.host) ? aliases[visit.host] : visit.host;
       if (!visit.favicon && icons && Object.hasOwn(icons, host)) visit.favicon = icons[host];
     }
     const start = reset ? 0 : visits.length;

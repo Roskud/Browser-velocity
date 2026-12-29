@@ -542,6 +542,9 @@ pub fn handle(
             let ids = core
                 .proxy
                 .matching_ids(&filter.text, &filter.group, filter.favorites);
+            if filter.offset.is_none() && filter.limit.is_none() {
+                return Some(Ok(json!({"ids":ids})));
+            }
             let start = filter.offset.unwrap_or_default().min(ids.len());
             let limit = filter.limit.map_or(ids.len(), |n| n.clamp(1, 500));
             let end = start.saturating_add(limit).min(ids.len());

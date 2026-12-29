@@ -536,6 +536,8 @@ function countryPicker() {
 }
 
 let displayedProfiles = [];
+let selectionScope = [];
+let selectionTotal = 0;
 let filterRequest = 0;
 
 // Compatibility with hosts predating proxy.filter.
@@ -690,11 +692,11 @@ function syncProxySelectAll() {
   if (!table) return;
   const header = table.querySelector("thead input.check");
   if (!header) return;
-  if (displayedProfiles.length) {
+  if (selectionScope.length) {
     let checked = 0;
-    for (const proxy of displayedProfiles) if (selected.has(proxy.id)) checked++;
-    header.checked = checked === displayedProfiles.length;
-    header.indeterminate = checked > 0 && checked < displayedProfiles.length;
+    for (const proxy of selectionScope) if (selected.has(proxy.id)) checked++;
+    header.checked = checked === selectionTotal;
+    header.indeterminate = checked > 0 && checked < selectionTotal;
     return;
   }
   const boxes = table.querySelectorAll("tbody input.check");
@@ -940,7 +942,9 @@ function proxiesView() {
     const request = ++filterRequest;
     let rows;
     let matches;
-    const getPage = (offset, limit) => call("proxy.filter", { revision: state.filter_rev, ...filter, offset, limit });
+    const getPage = (offset, limit) => call("proxy.filter", {
+      revision: state.filter_rev, ...filter, ...(state.wire === 1 ? { offset, limit } : {}),
+    });
     const stillCurrent = () => request === filterRequest && table.isConnected;
     if (!indexed) {
       rows = legacyVisibleProxies();
@@ -962,7 +966,8 @@ function proxiesView() {
       }
     }
     const total = matches ?? rows.length;
-    displayedProfiles = rows;
+    selectionTotal = total;
+    selectionScope = displayedProfiles = rows;
     const nextFilterSig = `${showServers ? "1" : "0"}|${filter.text.trim()}|${filter.group}|${filter.favorites ? "1" : "0"}`;
     if (nextFilterSig !== proxyFilterSignature) {
       proxyFilterSignature = nextFilterSig;
@@ -989,29 +994,30 @@ function proxiesView() {
       const picked = rows.reduce((total, proxy) => total + (selected.has(proxy.id) ? 1 : 0), 0);
       const all = h("input.check", {
         type: "checkbox",
-        checked: picked === rows.length,
+        checked: picked === total,
         attrs: { "aria-label": t("edit.select_all") },
       });
-      all.indeterminate = picked > 0 && picked < rows.length;
+      all.indeterminate = picked > 0 && picked < total;
       all.addEventListener("change", async () => {
-        let targets = rows;
-        if (total > rows.length) {
+        const checked = all.checked;
+        if (total > selectionScope.length) {
           all.disabled = true;
           try {
             // Select all matches, not just the mounted part of the list.
             const page = await getPage(0, undefined);
             if (!stillCurrent()) return;
             if (page.stale) return reload();
-            targets = page.ids.map(proxyById).filter(Boolean);
+            selectionScope = page.ids.map(proxyById).filter(Boolean);
           } catch (error) {
             if (stillCurrent()) { syncProxySelectAll(); showError(error); }
             return;
           } finally { all.disabled = false; }
         }
-        for (const proxy of targets) {
-          if (all.checked) selected.add(proxy.id);
+        for (const proxy of selectionScope) {
+          if (checked) selected.add(proxy.id);
           else selected.delete(proxy.id);
         }
+        all.checked = checked;
         all.indeterminate = false;
         for (const box of table.querySelectorAll("tbody input.check")) box.checked = all.checked;
         renderBulkBar();
@@ -1094,7 +1100,8 @@ function proxiesView() {
       );
     }
   };
-  displayedProfiles = [];
+  selectionScope = displayedProfiles = [];
+  selectionTotal = 0;
   renderTable();
   renderBulkBar();
   const groups = [["", t("pm.all_groups")], ...state.groups.map(group => [group, state.group_counts?.[group] ? `${group} (${state.group_counts[group]})` : group])];

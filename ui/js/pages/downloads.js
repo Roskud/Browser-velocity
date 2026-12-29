@@ -350,14 +350,15 @@ async function load(append = false) {
     // One lookahead row avoids an empty last page. Rebuild the loaded
     // window only on structural changes, never on a byte update.
     const next = append ? items.slice() : [];
-    const pages = append || text !== query ? 1 : depth;
+    const pages = append || text !== query || signature !== appliedFilters ? 1 : depth;
     let end = false;
     for (let i = 0; i < pages; i++) {
       const tail = next.at(-1);
       const answer = await call("downloads.list", {
-        text, filter, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
+        text, ...(direction.hidden ? {} : { filter }), limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
       });
       if (!current()) return;
+      direction.hidden = extension.hidden = statusFilter.hidden = Array.isArray(answer);
       const entries = Array.isArray(answer) ? answer : answer.items;
       const days = answer.days || [];
       let at = 0, day;
@@ -378,10 +379,11 @@ async function load(append = false) {
     render();
   } catch (error) {
     if (!current()) return;
-    if (items.length && query === text) showError(error);
+    if (items.length && query === text && signature === appliedFilters) showError(error);
     else {
       items = [];
       rows.clear();
+      headings.clear();
       clear.hidden = more.hidden = true;
       mount(list, retryList(error, applySearch));
     }
