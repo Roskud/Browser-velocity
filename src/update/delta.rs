@@ -409,15 +409,16 @@ pub struct Pending {
 /// place so a crash never leaves a truncated metadata file.
 fn write_synced_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
+    // A competing process may also be flushing metadata. Each writer owns
+    // only its own scratch file, even if publishing the result fails.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}-{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
+    let file = fs::File::create_new(&tmp)?;
     let written = (|| -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut file = file;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -596,6 +597,9 @@ pub fn recover_interrupted(dir: &Path) -> bool {
 
 /// Removes the staging directory if present (best effort).
 pub fn discard_staging(dir: &Path) {
+    if require_clear_journal(dir).is_err() {
+        return;
+    }
     let staging = dir.join(STAGING_DIR);
     if is_real_dir(&staging) {
         let _ = fs::remove_dir_all(&staging);
@@ -676,20 +680,28 @@ pub fn stage(
 
 /// The update waiting in `dir`'s staging folder, if there is a complete one.
 pub fn pending(dir: &Path) -> Option<Pending> {
+    read_pending(dir).ok().flatten()
+}
+
+// Do not treat unreadable metadata as evidence of disposable staging.
+fn read_pending(dir: &Path) -> io::Result<Option<Pending>> {
     let staging = dir.join(STAGING_DIR);
     if !is_real_dir(&staging) {
-        return None;
+        return Ok(None);
     }
     let pending_path = staging.join(PENDING_FILE);
-    if !fs::symlink_metadata(&pending_path).is_ok_and(|meta| meta.file_type().is_file()) {
-        return None;
+    if regular_metadata(&pending_path)?.is_none() {
+        return Ok(None);
     }
-    let bytes = read_metadata_file(&pending_path).ok()?;
-    let pending: Pending = serde_json::from_slice(&bytes).ok()?;
+    let bytes = read_metadata_file(&pending_path)?;
+    let Ok(pending) = serde_json::from_slice::<Pending>(&bytes) else {
+        return Ok(None);
+    };
     let valid_version =
         !pending.version.is_empty() && !pending.version.chars().any(char::is_control);
     let mut seen = HashSet::new();
-    (valid_version
+    Ok((valid_version
+        && !pending.files.is_empty()
         && pending.files.len() <= MAX_FILES
         && pending.files.iter().all(|file| {
             safe_path(&file.path)
@@ -697,7 +709,7 @@ pub fn pending(dir: &Path) -> Option<Pending> {
                 && is_hex_digest(&file.sha256)
                 && seen.insert(file.path.to_ascii_lowercase())
         }))
-    .then_some(pending)
+    .then_some(pending))
 }
 
 /// Upper bound on numbered `.velocity-old` sidecar names before giving up.
@@ -716,7 +728,11 @@ fn free_old_name_with_limit(path: &Path, limit: u32) -> io::Result<PathBuf> {
         name
     });
     let mut n = 1u32;
-    while candidate.symlink_metadata().is_ok() {
+    while match candidate.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    } {
         // An old copy still in use from an earlier update: try to remove it,
         // and if it cannot be, take another name.
         if fs::remove_file(&candidate).is_ok() {
@@ -771,19 +787,21 @@ fn undo(done: Vec<Done>) -> bool {
 /// Puts the staged files of `dir` in place: each one checked once more,
 /// the file it replaces renamed aside, the new one moved in. If any step
 /// fails, all of them are undone and the error returned. The staging folder
-/// is removed either way. Returns the version put in place.
+/// is retained if rollback still needs recovery. Returns the installed version.
 pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
     let _ = recover_interrupted(dir);
     require_clear_journal(dir)?;
     let staging = dir.join(STAGING_DIR);
-    let Some(pending) = pending(dir) else {
+    let Some(pending) = read_pending(dir)? else {
         if is_real_dir(&staging) {
             let _ = fs::remove_dir_all(&staging);
         }
         return Ok(None);
     };
     let result = apply_files(dir, &staging, &pending);
-    let _ = fs::remove_dir_all(&staging);
+    if require_clear_journal(dir).is_ok() {
+        let _ = fs::remove_dir_all(&staging);
+    }
     result.map(|()| Some(pending.version))
 }
 
@@ -818,15 +836,14 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             }
             if regular_metadata(&target)?.is_some() {
                 let aside = free_old_name(&target)?;
-                if let (Some(from_rel), Some(to_rel)) =
-                    (relative_slash(dir, &target), relative_slash(dir, &aside))
-                {
-                    journal.steps.push(JournalStep::MovedAside {
-                        from: from_rel,
-                        to: to_rel,
-                    });
-                    persist_journal(&journal_path, &journal)?;
-                }
+                let to = relative_slash(dir, &aside)
+                    .filter(|name| safe_relative_in_dir(name))
+                    .ok_or_else(|| io::Error::other("invalid update backup path"))?;
+                journal.steps.push(JournalStep::MovedAside {
+                    from: file.path.clone(),
+                    to,
+                });
+                persist_journal(&journal_path, &journal)?;
                 if let Err(err) = fs::rename(&target, &aside) {
                     // Rename never happened: drop the unapplied intent before undo.
                     journal.steps.pop();
@@ -882,7 +899,7 @@ pub fn cleanup(dir: &Path) {
         return;
     }
     let staging = dir.join(STAGING_DIR);
-    if is_real_dir(&staging) && pending(dir).is_none() {
+    if is_real_dir(&staging) && matches!(read_pending(dir), Ok(None)) {
         let _ = fs::remove_dir_all(&staging);
     }
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
