@@ -12,14 +12,23 @@
 const root = document.documentElement;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 const MODES = ["dark", "light", "system"];
+const ALLOWED_FONTS = ["small", "medium", "large"];
+const ALLOWED_CORNERS = ["square", "rounded", "round"];
+const ALLOWED_CLOSE = ["hover", "always"];
+const ALLOWED_BACKDROPS = ["plain", "glow", "aurora"];
+const ACCENT_RE = /^[a-z]{3,10}$/;
 const listeners = new Set();
+
+function setDataset(key, value) {
+  if (root.dataset[key] !== value) root.dataset[key] = value;
+}
 
 // boot.js leaves the mode it applied here.
 let mode = MODES.includes(root.dataset.themeMode) ? root.dataset.themeMode : root.dataset.theme === "light" ? "light" : "dark";
 
 function resolve() {
   const theme = mode === "system" ? (systemLight.matches ? "light" : "dark") : mode;
-  root.dataset.themeMode = mode;
+  setDataset("themeMode", mode);
   if (root.dataset.theme === theme) return;
   root.dataset.theme = theme;
   for (const listener of listeners) listener(theme);
@@ -36,27 +45,22 @@ systemLight.addEventListener("change", resolve);
 export function applyUi(ui) {
   if (!ui) return;
   if (MODES.includes(ui.theme)) mode = ui.theme;
-  if (typeof ui.accent === "string" && /^[a-z]{3,10}$/.test(ui.accent)) root.dataset.accent = ui.accent;
-  if (ui.density) root.dataset.density = ui.density === "compact" ? "compact" : "comfortable";
-  if (typeof ui.ui_animations === "boolean") root.dataset.animations = ui.ui_animations ? "on" : "off";
-  if (typeof ui.floating_tabs === "boolean") root.dataset.floatingTabs = ui.floating_tabs ? "on" : "off";
-  if (typeof ui.translucent_surfaces === "boolean") root.dataset.surfaces = ui.translucent_surfaces ? "on" : "off";
-  if (typeof ui.tab_animations === "boolean") root.dataset.tabMotion = ui.tab_animations ? "on" : "off";
-  if (typeof ui.popup_animations === "boolean") root.dataset.popupMotion = ui.popup_animations ? "on" : "off";
-  if (typeof ui.page_animations === "boolean") root.dataset.pageMotion = ui.page_animations ? "on" : "off";
-  const pick = (value, allowed) => (allowed.includes(value) ? value : null);
-  const font = pick(ui.ui_font_size, ["small", "medium", "large"]);
-  if (font) root.dataset.fontSize = font;
-  const corners = pick(ui.corner_style, ["square", "rounded", "round"]);
-  if (corners) root.dataset.corners = corners;
-  if (typeof ui.tinted_chrome === "boolean") root.dataset.tint = ui.tinted_chrome ? "on" : "off";
-  const close = pick(ui.tab_close_buttons, ["hover", "always"]);
-  if (close) root.dataset.tabClose = close;
-  if (typeof ui.thin_scrollbars === "boolean") root.dataset.scrollbars = ui.thin_scrollbars ? "thin" : "wide";
-  if (typeof ui.menu_icons === "boolean") root.dataset.menuIcons = ui.menu_icons ? "on" : "off";
-  const backdrop = pick(ui.newtab_background, ["plain", "glow", "aurora"]);
-  if (backdrop) root.dataset.ntBackground = backdrop;
-  if (typeof ui.newtab_clock === "boolean") root.dataset.ntClock = ui.newtab_clock ? "on" : "off";
+  if (typeof ui.accent === "string" && ACCENT_RE.test(ui.accent)) setDataset("accent", ui.accent);
+  if (ui.density) setDataset("density", ui.density === "compact" ? "compact" : "comfortable");
+  if (typeof ui.ui_animations === "boolean") setDataset("animations", ui.ui_animations ? "on" : "off");
+  if (typeof ui.floating_tabs === "boolean") setDataset("floatingTabs", ui.floating_tabs ? "on" : "off");
+  if (typeof ui.translucent_surfaces === "boolean") setDataset("surfaces", ui.translucent_surfaces ? "on" : "off");
+  if (typeof ui.tab_animations === "boolean") setDataset("tabMotion", ui.tab_animations ? "on" : "off");
+  if (typeof ui.popup_animations === "boolean") setDataset("popupMotion", ui.popup_animations ? "on" : "off");
+  if (typeof ui.page_animations === "boolean") setDataset("pageMotion", ui.page_animations ? "on" : "off");
+  if (ALLOWED_FONTS.includes(ui.ui_font_size)) setDataset("fontSize", ui.ui_font_size);
+  if (ALLOWED_CORNERS.includes(ui.corner_style)) setDataset("corners", ui.corner_style);
+  if (typeof ui.tinted_chrome === "boolean") setDataset("tint", ui.tinted_chrome ? "on" : "off");
+  if (ALLOWED_CLOSE.includes(ui.tab_close_buttons)) setDataset("tabClose", ui.tab_close_buttons);
+  if (typeof ui.thin_scrollbars === "boolean") setDataset("scrollbars", ui.thin_scrollbars ? "thin" : "wide");
+  if (typeof ui.menu_icons === "boolean") setDataset("menuIcons", ui.menu_icons ? "on" : "off");
+  if (ALLOWED_BACKDROPS.includes(ui.newtab_background)) setDataset("ntBackground", ui.newtab_background);
+  if (typeof ui.newtab_clock === "boolean") setDataset("ntClock", ui.newtab_clock ? "on" : "off");
   resolve();
 }
 

@@ -253,19 +253,16 @@ impl App {
         // been told and answered since, and an empty unavailable report must
         // not clear previously reported refusals.
         if should_apply_report(report) {
+            let mut has_extensions = false;
             if let Some(engine) = self.core.contexts.get(context) {
+                has_extensions = engine.extensions;
                 let previous = store::read_synced(&engine.data_dir);
                 store::write_synced(
                     &engine.data_dir,
                     &store::synced_after(&previous, &report.given_before, given, report),
                 );
             }
-            if self
-                .core
-                .contexts
-                .get(context)
-                .is_some_and(|engine| engine.extensions)
-            {
+            if has_extensions {
                 // What runs there now: the extensions among these that open
                 // windows of their own get their bridge pages.
                 self.extension_bridges_wanted(context, &report.present);
@@ -395,5 +392,16 @@ mod tests {
             Some("its files are missing")
         );
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn should_apply_report_accepts_refusals_when_fresh_and_available() {
+        let report = EngineReport {
+            refused: vec![("bad".into(), "manifest error".into())],
+            ..Default::default()
+        };
+        assert!(should_apply_report(&report));
+        let empty = build_extension_problems(&EngineReport::default(), &[], &[]);
+        assert!(empty.is_empty());
     }
 }

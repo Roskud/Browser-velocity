@@ -182,10 +182,8 @@ pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: Pop
         PopupAlign::Center => anchor.x + (anchor.width - width) / 2.0,
     };
     let mut y = popup_top(anchor, align);
-    x = x.clamp(
-        MARGIN.min(window_width),
-        (window_width - width - MARGIN).max(MARGIN.min(window_width)),
-    );
+    let margin = MARGIN.min(window_width);
+    x = x.clamp(margin, (window_width - width - MARGIN).max(margin));
     let below = room_below(window_height, anchor, align);
     let above = room_above(anchor, align);
     let mut height = size.1.max(1.0);
@@ -474,5 +472,19 @@ mod tests {
         assert!(centered.is_finite());
         assert!(centered.x >= POPUP_MARGIN && centered.right() <= 1280.0 - POPUP_MARGIN);
         assert!(centered.bottom() <= 720.0 - POPUP_MARGIN);
+    }
+
+    #[test]
+    fn tiny_window_smaller_than_double_margin_stays_finite() {
+        let rect = popup_rect(
+            (8.0, 8.0),
+            Rect::new(4.0, 4.0, 2.0, 2.0),
+            (200.0, 200.0),
+            PopupAlign::Center,
+        );
+        assert!(rect.is_finite());
+        assert_eq!(rect.width, 1.0);
+        assert_eq!(rect.height, 1.0);
+        assert_eq!(rect.x, POPUP_MARGIN);
     }
 }

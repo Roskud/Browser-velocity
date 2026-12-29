@@ -80,46 +80,52 @@ const CONSTANTS = { pi: Math.PI, "π": Math.PI, e: Math.E };
 const MAX_EXPRESSION = 200;
 const MAX_DEPTH = 32;
 
+const SYMBOLS = { "×": "*", "·": "*", "∙": "*", "÷": "/", "−": "-", "–": "-" };
+const SPACE_RE = /[\s\u00a0\u202f]+/y;
+const NUMBER_RE = /(\d+(?:[.,]\d+)?|[.,]\d+)(?:e[+-]?\d+)?/iy;
+const WORD_RE = /[a-zа-яё_π][a-zа-яё_0-9]*/iy;
+
 /** The tokens of an expression, or null for a character it has no use for. */
 function tokenize(text) {
   const tokens = [];
   let at = 0;
   while (at < text.length) {
-    const rest = text.slice(at);
-    const space = /^[\s\u00a0\u202f]+/.exec(rest);
+    SPACE_RE.lastIndex = at;
+    const space = SPACE_RE.exec(text);
     if (space) {
-      at += space[0].length;
+      at = SPACE_RE.lastIndex;
       continue;
     }
     // A number: digits with a decimal point or comma (a comma between two
     // numbers with a space after it is a separator, never in an expression).
-    const number = /^(\d+(?:[.,]\d+)?|[.,]\d+)(?:e[+-]?\d+)?/i.exec(rest);
+    NUMBER_RE.lastIndex = at;
+    const number = NUMBER_RE.exec(text);
     if (number) {
       const value = Number(number[0].replace(",", "."));
       if (!Number.isFinite(value)) return null;
       tokens.push({ type: "num", value });
-      at += number[0].length;
+      at = NUMBER_RE.lastIndex;
       continue;
     }
-    const word = /^[a-zа-яё_π][a-zа-яё_0-9]*/i.exec(rest);
+    WORD_RE.lastIndex = at;
+    const word = WORD_RE.exec(text);
     if (word) {
       const name = word[0].toLowerCase();
       if (name === "of" || name === "от") tokens.push({ type: "op", value: "*" });
       else if (name in FUNCTIONS) tokens.push({ type: "fn", value: name });
       else if (name in CONSTANTS) tokens.push({ type: "num", value: CONSTANTS[name], constant: true });
       else return null;
-      at += word[0].length;
+      at = WORD_RE.lastIndex;
       continue;
     }
-    const symbol = { "×": "*", "·": "*", "∙": "*", "÷": "/", "−": "-", "–": "-" };
-    if (rest.startsWith("**")) {
+    const char = text[at];
+    if (char === "*" && text[at + 1] === "*") {
       tokens.push({ type: "op", value: "^" });
       at += 2;
       continue;
     }
-    const char = rest[0];
     if ("+-*/^%()".includes(char)) tokens.push({ type: char === "(" || char === ")" ? char : "op", value: char });
-    else if (symbol[char]) tokens.push({ type: "op", value: symbol[char] });
+    else if (SYMBOLS[char]) tokens.push({ type: "op", value: SYMBOLS[char] });
     else return null;
     at += 1;
   }
@@ -154,11 +160,19 @@ export function evaluate(text) {
   if (!source || source.length > MAX_EXPRESSION || notMath(source)) return null;
   const tokens = tokenize(source);
   if (!tokens || !tokens.length) return null;
-  const operators = tokens.filter((token) => token.type === "op" || token.type === "fn").length;
-  const numbers = tokens.filter((token) => token.type === "num").length;
+  let operators = 0;
+  let numbers = 0;
+  let hasConstant = false;
+  for (const token of tokens) {
+    if (token.type === "op" || token.type === "fn") operators += 1;
+    else if (token.type === "num") {
+      numbers += 1;
+      if (token.constant) hasConstant = true;
+    }
+  }
   // Something to compute: an operator, a function or a constant ("2π"),
   // and a number.
-  if ((!operators && !tokens.some((token) => token.constant)) || !numbers) return null;
+  if ((!operators && !hasConstant) || !numbers) return null;
   let at = 0;
   let depth = 0;
   const peek = () => tokens[at];
@@ -369,14 +383,14 @@ function convertValue(value, from, to) {
 export function convert(text, locale) {
   const quantity = parseQuantity(text);
   if (!quantity) return [];
-  const results = quantity.unit.to
-    .map((id) => BY_ID.get(id))
-    .filter(Boolean)
-    .map((unit) => {
-      const value = convertValue(quantity.value, quantity.unit, unit);
-      const symbol = SYMBOL[unit.id] || unit.id;
-      return { value, unit: unit.id, text: `${formatNumber(Number(value.toPrecision(6)), locale)} ${symbol}` };
-    });
+  const results = [];
+  for (const id of quantity.unit.to) {
+    const unit = BY_ID.get(id);
+    if (!unit) continue;
+    const value = convertValue(quantity.value, quantity.unit, unit);
+    const symbol = SYMBOL[unit.id] || unit.id;
+    results.push({ value, unit: unit.id, text: `${formatNumber(Number(value.toPrecision(6)), locale)} ${symbol}` });
+  }
   // "90 min" is "1.5 h", not "0.0625 d": units that give a value under one
   // are left out, unless every one does (a temperature may be anything).
   if (quantity.unit.kind === "temperature" || quantity.value === 0) return results;

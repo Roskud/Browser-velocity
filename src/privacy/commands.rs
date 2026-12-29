@@ -46,7 +46,7 @@ fn valid_host(host: &str) -> bool {
         return address.parse::<std::net::Ipv6Addr>().is_ok();
     }
     host.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'))
 }
 
 /// Switches blocking on or off for the pages of `host`, and says whether
@@ -218,20 +218,15 @@ fn lists_value(core: &Core) -> Value {
     let lists: Vec<Value> = super::lists::CATALOG
         .iter()
         .map(|list| {
-            let meta = core
-                .filter_lists
-                .meta
-                .get(list.id)
-                .cloned()
-                .unwrap_or_default();
+            let meta = core.filter_lists.meta.get(list.id);
             json!({
                 "id": list.id,
                 "name": list.name,
                 "url": list.url,
                 "enabled": core.filter_lists.is_on(list.id),
-                "updated_ms": meta.updated_ms,
-                "rules": meta.rules,
-                "error": meta.error,
+                "updated_ms": meta.map_or(0, |m| m.updated_ms),
+                "rules": meta.map_or(0, |m| m.rules),
+                "error": meta.and_then(|m| m.error.as_deref()),
             })
         })
         .collect();
@@ -257,12 +252,12 @@ pub fn handle(
     match command {
         "privacy.site_state" => {
             let tab = win.strip.active();
-            let url = tab.map(|t| t.url.clone()).unwrap_or_default();
-            let display = navigation::display_url(&url);
+            let url = tab.map_or("", |t| t.url.as_str());
+            let display = navigation::display_url(url);
             // Only a web page has a site to protect or to clear. One of the
             // browser's own pages has none ("history" is not a host).
-            let host = if navigation::is_web_url(&url) {
-                navigation::host_of(&url)
+            let host = if navigation::is_web_url(url) {
+                navigation::host_of(url)
             } else {
                 String::new()
             };
@@ -284,7 +279,6 @@ pub fn handle(
         }
         "privacy.state" => {
             let filter = core.filter.current();
-            let custom_rules = core.custom_rules.clone();
             let blocked = core.metrics.counters();
             let summary = json!({
                 "adblock_enabled": core.settings.adblock_enabled,
@@ -295,7 +289,7 @@ pub fn handle(
                 "filter": {
                     "builtin": super::filter::BUILTIN_BLOCKLIST.len(),
                     "total": filter.len(),
-                    "custom_rules": custom_rules,
+                    "custom_rules": &core.custom_rules,
                     // Requests are intercepted by the WebView2 integration.
                     "active": cfg!(windows),
                 },
@@ -325,7 +319,7 @@ pub fn handle(
             core.db_reply(responder, move |conn| {
                 let mut summary = summary;
                 let sites: Vec<String> = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT host FROM site_settings WHERE key = ?1 AND value = 'off' ORDER BY host",
                     )?
                     .query_map([SITE_PROTECTION_KEY], |row| row.get(0))?
@@ -662,5 +656,19 @@ mod tests {
         // With blocking off everywhere, nothing is protected.
         filter.set_enabled(false);
         assert!(!switch_site_protection(&filter, "news.example", true));
+    }
+
+    #[test]
+    fn valid_host_accepts_253_byte_domain_and_rejects_control_chars() {
+        let label = "a".repeat(60);
+        let exact = format!("{label}.{label}.{label}.{label}.abcd");
+        assert_eq!(exact.len(), 248);
+        assert!(valid_host(&exact));
+        let max = format!("{}{}", exact, "z".repeat(253 - exact.len()));
+        assert_eq!(max.len(), 253);
+        assert!(valid_host(&max));
+        assert!(!valid_host("example.com\n"));
+        assert!(!valid_host("example.com\0"));
+        assert!(!valid_host("example.com\t"));
     }
 }

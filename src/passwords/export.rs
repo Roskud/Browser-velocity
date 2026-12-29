@@ -20,10 +20,11 @@ pub struct Exported {
 }
 
 /// One CSV field, quoted when it has to be. A field that a spreadsheet would
-/// take for a formula (`=`, `+`, `-`, `@` first) is quoted too, but kept as it
+/// take for a formula (`=`, `+`, `-`, `@`, `\t` first) is quoted too, but kept as it
 /// is: the file is for browsers, which read it back exactly.
 fn field(out: &mut String, value: &str) {
-    if value.contains([',', '"', '\n', '\r']) || value.starts_with([' ', '=', '+', '-', '@']) {
+    if value.contains([',', '"', '\n', '\r']) || value.starts_with([' ', '=', '+', '-', '@', '\t'])
+    {
         out.push('"');
         // Stream directly into the caller's Zeroizing buffer so passwords
         // containing quotes never create an unzeroized heap copy.
@@ -40,14 +41,6 @@ fn field(out: &mut String, value: &str) {
     }
 }
 
-/// The name column of a site, as Chrome writes it: the host.
-fn name_of(site: &str) -> String {
-    url::Url::parse(site)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| site.to_string())
-}
-
 /// Every saved password the vault can read, as CSV text, fetched in one query.
 pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported> {
     let mut text = Zeroizing::new(String::from("name,url,username,password\r\n"));
@@ -61,7 +54,12 @@ pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported
                 return;
             }
         };
-        field(&mut text, &name_of(&site));
+        let parsed = url::Url::parse(&site).ok();
+        let name = parsed
+            .as_ref()
+            .and_then(url::Url::host_str)
+            .unwrap_or(&site);
+        field(&mut text, name);
         text.push(',');
         field(&mut text, &site);
         text.push(',');
@@ -210,12 +208,23 @@ mod tests {
             &Secret::new("a\"b\"\"c"),
         )
         .unwrap();
+        store::save(
+            &conn,
+            &vault,
+            "https://tab.example",
+            "\t=1",
+            &Secret::new("pw"),
+        )
+        .unwrap();
         let exported = export_csv(&conn, &vault).unwrap();
-        assert_eq!(exported.count, 1);
+        assert_eq!(exported.count, 2);
         assert_eq!(exported.unreadable, 1);
         assert!(exported
             .text
             .contains("quoted.example,https://quoted.example,\"=cmd\",\"a\"\"b\"\"\"\"c\"\r\n"));
+        assert!(exported
+            .text
+            .contains("tab.example,https://tab.example,\"\t=1\",pw\r\n"));
         assert!(!exported.text.contains("unreadable.example"));
     }
 

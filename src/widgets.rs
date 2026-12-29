@@ -70,12 +70,23 @@ pub fn parse_place(answer: &[u8]) -> Option<Place> {
     if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
         return None;
     }
+    let name: String = first["name"]
+        .as_str()?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
     Some(Place {
-        name: first["name"].as_str()?.chars().take(100).collect(),
+        name,
         country: first["country"]
             .as_str()
             .unwrap_or("")
             .chars()
+            .filter(|c| !c.is_control())
             .take(100)
             .collect(),
         latitude,
@@ -85,6 +96,9 @@ pub fn parse_place(answer: &[u8]) -> Option<Place> {
 
 /// The address of the weather now at `place`.
 pub fn forecast_url(place: &Place) -> Option<url::Url> {
+    if !(-90.0..=90.0).contains(&place.latitude) || !(-180.0..=180.0).contains(&place.longitude) {
+        return None;
+    }
     let mut address = url::Url::parse("https://api.open-meteo.com/v1/forecast").ok()?;
     address
         .query_pairs_mut()
@@ -102,12 +116,18 @@ pub fn forecast_url(place: &Place) -> Option<url::Url> {
 pub fn parse_weather(place: Place, answer: &[u8]) -> Option<Weather> {
     let value: Value = serde_json::from_slice(answer).ok()?;
     let current = &value["current"];
-    let temperature = current["temperature_2m"].as_f64()?;
+    let temperature = current["temperature_2m"]
+        .as_f64()
+        .filter(|t| t.is_finite())?;
     Some(Weather {
         place,
         temperature,
-        feels_like: current["apparent_temperature"].as_f64(),
-        wind: current["wind_speed_10m"].as_f64(),
+        feels_like: current["apparent_temperature"]
+            .as_f64()
+            .filter(|v| v.is_finite()),
+        wind: current["wind_speed_10m"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0),
         code: current["weather_code"]
             .as_u64()
             .and_then(|code| u32::try_from(code).ok())
@@ -121,10 +141,21 @@ static LAST: Mutex<Option<(String, Instant, Weather)>> = Mutex::new(None);
 
 /// The forecast kept for `city`, while it is fresh.
 pub fn kept_weather(city: &str) -> Option<Weather> {
-    let key = city.trim().to_lowercase();
+    let trimmed = city.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let last = LAST.lock().ok()?;
     let (place, at, weather) = last.as_ref()?;
-    (*place == key && at.elapsed() < WEATHER_FRESH_FOR).then(|| weather.clone())
+    if at.elapsed() >= WEATHER_FRESH_FOR {
+        return None;
+    }
+    let matches = if trimmed.chars().any(char::is_uppercase) {
+        *place == trimmed.to_lowercase()
+    } else {
+        *place == trimmed
+    };
+    matches.then(|| weather.clone())
 }
 
 /// Keeps `weather` as the forecast for `city`.
@@ -194,6 +225,7 @@ pub fn parse_rates(base: &str, answer: &[u8]) -> Option<Rates> {
             .as_str()
             .unwrap_or("")
             .chars()
+            .filter(|c| !c.is_control())
             .take(64)
             .collect(),
     })
@@ -354,5 +386,54 @@ mod tests {
         let load = system_load();
         assert!(load.get("cpu_percent").is_some());
         assert!(load.get("memory_total_mb").is_some());
+    }
+
+    #[test]
+    fn widgets_sanitize_control_chars_and_reject_invalid_bounds_and_rates() {
+        assert!(
+            parse_place(br#"{"results":[{"name":"  \n\t ","latitude":10,"longitude":20}]}"#)
+                .is_none()
+        );
+        let cleaned = parse_place(
+            br#"{"results":[{"name":"Ri\nga","country":"Lat\tvia","latitude":56.95,"longitude":24.11}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cleaned.name, "Riga");
+        assert_eq!(cleaned.country, "Latvia");
+        assert!(forecast_url(&Place {
+            name: "Bad".into(),
+            country: String::new(),
+            latitude: f64::NAN,
+            longitude: 0.0,
+        })
+        .is_none());
+        assert!(forecast_url(&Place {
+            name: "Bad".into(),
+            country: String::new(),
+            latitude: 0.0,
+            longitude: 181.0,
+        })
+        .is_none());
+
+        let w = parse_weather(
+            cleaned,
+            br#"{"current":{"temperature_2m":5.0,"wind_speed_10m":-3.0,"weather_code":9999999999999999999,"is_day":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(w.wind, None);
+        assert_eq!(w.code, 0);
+        assert!(!w.is_day);
+
+        let r = parse_rates(
+            "RUB",
+            br#"{"result":"success","base_code":"RUB","time_last_update_utc":"Fri\r\n00:00","rates":{"USD":0.0,"EUR":-1.0,"CNY":0.1}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.updated, "Fri00:00");
+        assert_eq!(r.rates, [("CNY".to_string(), 10.0)]);
+        keep_rates(&r);
+        assert_eq!(kept_rates("RUB").as_ref(), Some(&r));
+        assert!(kept_rates("EUR").is_none());
+        assert!(kept_weather("   ").is_none());
     }
 }

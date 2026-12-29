@@ -31,31 +31,42 @@ function append(node, child) {
  * key is set as a DOM property.
  */
 export function h(spec, props, ...children) {
-  const parts = spec.split(".");
-  const node = document.createElement(parts[0] || "div");
-  if (parts.length > 1) node.className = parts.slice(1).join(" ");
+  const dot = spec.indexOf(".");
+  const node = document.createElement((dot < 0 ? spec : spec.slice(0, dot)) || "div");
+  if (dot >= 0) {
+    const classes = spec.slice(dot + 1);
+    if (classes) node.className = classes.includes(".") ? classes.replaceAll(".", " ") : classes;
+  }
   if (props && (props instanceof Node || typeof props !== "object" || Array.isArray(props))) {
     children.unshift(props);
     props = null;
   }
   if (props) {
-    for (const [key, value] of Object.entries(props)) {
+    for (const key in props) {
+      if (!Object.hasOwn(props, key)) continue;
+      const value = props[key];
       if (value === undefined || value === null) continue;
       if (key === "class") {
         if (value) node.className = (node.className + " " + value).trim();
       } else if (key === "text") {
         node.textContent = String(value);
       } else if (key === "dataset") {
-        for (const [name, data] of Object.entries(value)) {
+        for (const name in value) {
+          if (!Object.hasOwn(value, name)) continue;
+          const data = value[name];
           if (data !== undefined && data !== null) node.dataset[name] = String(data);
         }
       } else if (key === "style") {
-        for (const [name, css] of Object.entries(value)) {
+        for (const name in value) {
+          if (!Object.hasOwn(value, name)) continue;
+          const css = value[name];
           if (name.startsWith("--")) node.style.setProperty(name, css);
           else node.style[name] = css;
         }
       } else if (key === "attrs") {
-        for (const [name, attr] of Object.entries(value)) {
+        for (const name in value) {
+          if (!Object.hasOwn(value, name)) continue;
+          const attr = value[name];
           if (attr !== undefined && attr !== null && attr !== false) {
             node.setAttribute(name, attr === true ? "" : String(attr));
           }
@@ -144,12 +155,16 @@ export function favicon(dataUrl, label) {
   return letterTile(label);
 }
 
+const STRIP_SCHEME_WWW = /^(https?:\/\/)?(www\.)?/;
+
 /** The letter tile of a site with no icon: its first letter, a hue of its own. */
 function letterTile(label) {
-  const name = (label || "").replace(/^(https?:\/\/)?(www\.)?/, "");
+  const name = (label || "").replace(STRIP_SCHEME_WWW, "");
   const letter = initial(name) || "•";
+  const slash = name.indexOf("/");
+  const host = slash < 0 ? name : name.slice(0, slash);
   // A colour of its own for each site, so letters are told apart.
-  return h("span.favicon.letter", { text: letter, style: { "--letter-hue": String(hueOf(name.split("/")[0] || letter)) } });
+  return h("span.favicon.letter", { text: letter, style: { "--letter-hue": String(hueOf(host || letter)) } });
 }
 
 /** A hue (0-359) of its own for a name, the same each time. */

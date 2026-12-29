@@ -140,4 +140,16 @@ mod tests {
         assert_eq!(page.empty_error_url(200), None);
         assert_eq!(page.empty_error_url(404).as_deref(), Some(A));
     }
+
+    #[test]
+    fn unknown_length_and_query_mismatch_are_handled_strictly() {
+        let page = MainResponse::default();
+        let req = page.begin(format!("{A}?v=1"));
+        page.received(&req, 502);
+        page.complete(&req, format!("{A}?v=1"), 502, -1);
+        assert_eq!(page.empty_error_url(502), None);
+        assert_eq!(page.failure_status(&format!("{A}?v=1#top")), 502);
+        assert_eq!(page.failure_status(&format!("{A}?v=2")), 0);
+        assert_eq!(page.failure_status(A), 0);
+    }
 }

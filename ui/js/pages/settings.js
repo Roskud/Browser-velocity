@@ -3183,11 +3183,17 @@ function restoreFocus(spot) {
     target.dataset.carried = "1";
   }
   if (!target) {
-    const item = [...pane.querySelectorAll(".row")].find((node) => rowName(node) === spot.name);
+    let item = null;
+    for (const node of pane.querySelectorAll(".row")) {
+      if (rowName(node) === spot.name) {
+        item = node;
+        break;
+      }
+    }
     if (!item) return;
     // The same control: by its name, else by its place among the row's.
     const named = spot.action ? item.querySelector(`[data-action="${CSS.escape(spot.action)}"]`) : null;
-    target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : named || [item, ...item.querySelectorAll(CONTROLS)][spot.index];
+    target = spot.radio ? item.querySelector('[role="radio"][tabindex="0"]') : named || (spot.index === 0 ? item : item.querySelectorAll(CONTROLS)[spot.index - 1]);
   }
   // A control that cannot be used now does not get the focus - nor does
   // another one in its place, which the next key would then press.

@@ -65,6 +65,29 @@ fn storage_error(err: passwords::Error) -> crate::storage::Error {
     crate::storage::Error::Invalid(err.to_string())
 }
 
+fn build_fill_offer_payload(site: &str, accounts: &[(i64, String)]) -> (Value, Vec<InfobarAction>) {
+    let mut params = json!({ "site": display_site(site), "count": accounts.len() });
+    let mut actions = Vec::with_capacity(accounts.len().min(ACCOUNTS_SHOWN) + 1);
+    for (index, (id, username)) in accounts.iter().take(ACCOUNTS_SHOWN).enumerate() {
+        params[USER_KEYS[index]] = Value::String(username.clone());
+        actions.push(InfobarAction {
+            id: format!("fill:{id}"),
+            label_key: if username.is_empty() {
+                "infobar.password_no_user".into()
+            } else {
+                USER_LABEL_KEYS[index].into()
+            },
+            primary: index == 0,
+        });
+    }
+    actions.push(InfobarAction {
+        id: "not_here".into(),
+        label_key: "infobar.password_not_here".into(),
+        primary: false,
+    });
+    (params, actions)
+}
+
 impl BrowserWindow {
     fn document_of(&self, tab: TabId) -> u64 {
         self.nav.get(&tab).map_or(0, |meta| meta.document)
@@ -137,31 +160,7 @@ impl BrowserWindow {
     }
 
     fn show_fill_offer(&mut self, tab: TabId, offer: FillOffer) {
-        let mut params =
-            json!({ "site": display_site(&offer.site), "count": offer.accounts.len() });
-        let mut actions = Vec::new();
-        for (index, (id, username)) in offer.accounts.iter().take(ACCOUNTS_SHOWN).enumerate() {
-            let key = USER_KEYS[index];
-            params[key] = Value::String(if username.is_empty() {
-                String::new()
-            } else {
-                username.clone()
-            });
-            actions.push(InfobarAction {
-                id: format!("fill:{id}"),
-                label_key: if username.is_empty() {
-                    "infobar.password_no_user".into()
-                } else {
-                    USER_LABEL_KEYS[index].into()
-                },
-                primary: index == 0,
-            });
-        }
-        actions.push(InfobarAction {
-            id: "not_here".into(),
-            label_key: "infobar.password_not_here".into(),
-            primary: false,
-        });
+        let (params, actions) = build_fill_offer_payload(&offer.site, &offer.accounts);
         let tag = fill_tag(tab);
         self.remove_infobars_tagged(&tag);
         self.fill_offers.insert(tab, offer);
@@ -384,17 +383,20 @@ impl BrowserWindow {
             match action {
                 "save" => self.save_login(core, pending),
                 "never" => {
-                    let mut never = core.settings.password_never_save.clone();
-                    if !never.contains(&pending.site) {
+                    if !core.settings.password_never_save.contains(&pending.site) {
+                        let mut never = core.settings.password_never_save.clone();
                         never.push(pending.site);
-                    }
-                    if let Err(err) = crate::browser::handlers::set_setting(
-                        self,
-                        core,
-                        "password_never_save",
-                        json!(never),
-                    ) {
-                        tracing::warn!(?err, "cannot remember a site not to save passwords for");
+                        if let Err(err) = crate::browser::handlers::set_setting(
+                            self,
+                            core,
+                            "password_never_save",
+                            json!(never),
+                        ) {
+                            tracing::warn!(
+                                ?err,
+                                "cannot remember a site not to save passwords for"
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -521,6 +523,33 @@ mod tests {
         assert_ne!(new_tag(tab), fill_tag(tab));
         assert_ne!(fill_tag(tab), save_tag(tab));
         assert_ne!(new_tag(tab), save_tag(tab));
+    }
+
+    #[test]
+    fn fill_offer_payload_caps_at_five_accounts_and_marks_empty_usernames() {
+        let accounts: Vec<(i64, String)> = (0..7)
+            .map(|i| {
+                let name = if i == 1 {
+                    String::new()
+                } else {
+                    format!("user{i}")
+                };
+                (100 + i, name)
+            })
+            .collect();
+        let (params, actions) = build_fill_offer_payload("https://auth.example", &accounts);
+        assert_eq!(params["count"], 7);
+        assert_eq!(params["site"], "auth.example");
+        assert_eq!(params["user_0"], "user0");
+        assert_eq!(params["user_1"], "");
+        assert_eq!(params["user_4"], "user4");
+        assert!(params.get("user_5").is_none());
+        assert_eq!(actions.len(), ACCOUNTS_SHOWN + 1);
+        assert!(actions[0].primary);
+        assert_eq!(actions[0].label_key, "@user_0");
+        assert_eq!(actions[1].label_key, "infobar.password_no_user");
+        assert!(!actions[1].primary);
+        assert_eq!(actions[5].id, "not_here");
     }
 
     #[test]

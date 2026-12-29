@@ -887,6 +887,9 @@ impl Settings {
 /// to the next. On Windows it must also be on a drive of this computer
 /// ([`is_drive_path`]).
 pub fn is_download_folder(path: &str) -> bool {
+    if path.chars().any(char::is_control) {
+        return false;
+    }
     if cfg!(windows) {
         is_drive_path(path)
     } else {
@@ -1481,6 +1484,15 @@ mod tests {
         assert!(!is_drive_path(r"//server/share"));
         assert!(!is_drive_path(r"\\?\C:\Downloads"));
         assert!(!is_drive_path(r"C:relative"));
+        for bad in [
+            "C:\\Downloads\0",
+            "C:\\Downloads\r\n",
+            "C:\\Downloads\t",
+            "/tmp/dl\0",
+            "/tmp/dl\n",
+        ] {
+            assert!(!is_download_folder(bad), "{bad:?}");
+        }
     }
 
     #[test]

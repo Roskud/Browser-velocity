@@ -39,6 +39,18 @@ struct Row {
     url: Option<String>,
 }
 
+/// Maps a bookmark GUID to the static root identifier without allocating.
+fn root_guid(guid: &str) -> Option<&'static str> {
+    if guid == TOOLBAR {
+        Some(TOOLBAR)
+    } else {
+        ROOTS
+            .iter()
+            .find(|(known, _)| *known == guid)
+            .map(|(known, _)| *known)
+    }
+}
+
 /// Reads the bookmark tree.
 pub(crate) fn read_bookmarks(
     conn: &Connection,
@@ -49,7 +61,7 @@ pub(crate) fn read_bookmarks(
     // The whole tree, grouped by parent, in the order it is shown. More
     // rows than an import can take are not even looked at.
     let mut children: HashMap<i64, Vec<Row>> = HashMap::new();
-    let mut roots: HashMap<String, i64> = HashMap::new();
+    let mut roots: HashMap<&'static str, i64> = HashMap::new();
     {
         let mut statement = conn.prepare(
             "SELECT b.id, b.type, b.parent, b.title, b.guid, p.url
@@ -66,9 +78,11 @@ pub(crate) fn read_bookmarks(
             ) else {
                 continue;
             };
-            if let Ok(guid) = row.get::<_, String>(4) {
-                if guid == TOOLBAR || ROOTS.iter().any(|(known, _)| *known == guid) {
-                    roots.entry(guid).or_insert(id);
+            if let Ok(rusqlite::types::ValueRef::Text(raw)) = row.get_ref(4) {
+                if let Ok(guid) = std::str::from_utf8(raw) {
+                    if let Some(known) = root_guid(guid) {
+                        roots.entry(known).or_insert(id);
+                    }
                 }
             }
             children.entry(parent).or_default().push(Row {
@@ -273,5 +287,28 @@ mod tests {
         assert_eq!(set.pages[0].visit_count, 5);
         assert_eq!(set.pages[0].typed_count, 0);
         assert_eq!(set.pages[0].last_visit, 1_700_000_001_000);
+    }
+
+    #[test]
+    fn read_bookmarks_ignores_non_text_guid_and_maps_all_known_roots() {
+        let conn = places_db();
+        conn.execute_batch(
+            "INSERT INTO moz_places (id, url, title) VALUES
+                (1, 'https://menu.example/', 'MenuLink'),
+                (2, 'https://unfiled.example/', 'UnfiledLink'),
+                (3, 'https://mobile.example/', 'MobileLink');
+             INSERT INTO moz_bookmarks VALUES
+                (1, 2, NULL, 0, 0, 'BadGuid', X'FFFE'),
+                (2, 2, NULL, 0, 1, 'Menu', 'menu________'),
+                (3, 1, 1, 2, 0, 'MenuLink', 'm1'),
+                (4, 2, NULL, 0, 2, 'Unfiled', 'unfiled_____'),
+                (5, 1, 2, 4, 0, 'UnfiledLink', 'u1'),
+                (6, 2, NULL, 0, 3, 'Mobile', 'mobile______'),
+                (7, 1, 3, 6, 0, 'MobileLink', 'mb1');",
+        )
+        .unwrap();
+        let set = read_bookmarks(&conn, Language::English).unwrap();
+        assert!(set.bar.is_empty());
+        assert_eq!(set.roots.len(), 3);
     }
 }

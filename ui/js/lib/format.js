@@ -59,14 +59,17 @@ const dateTimeFormat = new Intl.DateTimeFormat(locale, {
 });
 
 export function formatTime(ms) {
+  if (!Number.isFinite(ms)) return "";
   return timeFormat.format(new Date(ms));
 }
 
 export function formatDate(ms) {
+  if (!Number.isFinite(ms)) return "";
   return dateFormat.format(new Date(ms));
 }
 
 export function formatDateTime(ms) {
+  if (!Number.isFinite(ms)) return "";
   return dateTimeFormat.format(new Date(ms));
 }
 
@@ -76,23 +79,27 @@ function startOfDay(date) {
 
 /** "Today", "Yesterday" or a date ("Thursday, November 26"), for grouping lists by day. */
 export function dayLabel(ms) {
+  if (!Number.isFinite(ms)) return "";
+  const date = new Date(ms);
   const today = startOfDay(new Date());
-  const day = startOfDay(new Date(ms));
+  const day = startOfDay(date);
   const diff = Math.round((today - day) / 86400000);
   if (diff === 0) return t("time.today");
   if (diff === 1) return t("time.yesterday");
-  const text = diff < 7 ? dayFormat.format(new Date(ms)) : formatDate(ms);
+  const text = diff < 7 ? dayFormat.format(date) : dateFormat.format(date);
   // Russian weekdays come in lower case; a heading starts with a capital.
   return text.charAt(0).toLocaleUpperCase(locale) + text.slice(1);
 }
 
 /** Identifier of the local day a timestamp falls on (for grouping). */
 export function dayKey(ms) {
+  if (!Number.isFinite(ms)) return 0;
   return startOfDay(new Date(ms));
 }
 
 /** "just now", "5 min ago", "3 h ago", or a date. */
 export function relativeTime(ms) {
+  if (!Number.isFinite(ms)) return "";
   const seconds = Math.max(0, (Date.now() - ms) / 1000);
   if (seconds < 45) return t("time.just_now");
   // Compared against the already-rounded minute, not the raw seconds: 59
@@ -106,9 +113,12 @@ export function relativeTime(ms) {
 
 /** Percentage 0..100 with at most one decimal. */
 export function formatPercent(value) {
+  if (!Number.isFinite(value)) return "";
   return `${(percentFormat ??= new Intl.NumberFormat(locale, { maximumFractionDigits: 1 })).format(value)}%`;
 }
 
 export function formatNumber(value) {
-  return (integerFormat ??= new Intl.NumberFormat(locale)).format(Number(value));
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "";
+  return (integerFormat ??= new Intl.NumberFormat(locale)).format(number);
 }

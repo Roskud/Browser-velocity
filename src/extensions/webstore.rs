@@ -348,7 +348,7 @@ fn extract_app_updatecheck(
 ) -> Result<Vec<(String, String)>, UpdateCheckError> {
     use UpdateCheckError::{BadAnswer, NotInStore};
     let text = std::str::from_utf8(answer).map_err(|_| BadAnswer("it is not text"))?;
-    let mut app_status: Option<String> = None;
+    let mut app_ok: Option<bool> = None;
     let mut check: Option<Vec<(String, String)>> = None;
     let mut inside = false;
     for tag in xml_tags(text).map_err(BadAnswer)? {
@@ -360,10 +360,10 @@ fn extract_app_updatecheck(
             } if local_name(&name) == "app" => {
                 inside = false;
                 if attribute(&attributes, "appid") == Some(id) {
-                    if app_status.is_some() {
+                    if app_ok.is_some() {
                         return Err(BadAnswer("it names the extension twice"));
                     }
-                    app_status = Some(attribute(&attributes, "status").unwrap_or("").into());
+                    app_ok = Some(attribute(&attributes, "status") == Some("ok"));
                     inside = !closed;
                 }
             }
@@ -376,8 +376,8 @@ fn extract_app_updatecheck(
             _ => {}
         }
     }
-    let app_status = app_status.ok_or(BadAnswer("it is not about the extension asked for"))?;
-    if app_status != "ok" {
+    let ok = app_ok.ok_or(BadAnswer("it is not about the extension asked for"))?;
+    if !ok {
         return Err(NotInStore);
     }
     check.ok_or(BadAnswer("it names no package"))
@@ -1747,6 +1747,38 @@ mod tests {
         assert_eq!(pkg.id.as_deref(), Some(ID));
         assert!(
             store_package("https://example.org/download/пакет.zip", "пакет.zip", &page).is_none()
+        );
+    }
+
+    #[test]
+    fn parse_chrome_update_check_rejects_http_userinfo_and_duplicate_app() {
+        let http = format!(
+            r#"<gupdate><app appid="{ID}" status="ok"><updatecheck status="ok" codebase="http://clients2.googleusercontent.com/crx/a.crx" version="1.2.3"/></app></gupdate>"#
+        );
+        assert!(matches!(
+            parse_chrome_update_check(http.as_bytes(), ID),
+            Err(UpdateCheckError::BadAnswer(_))
+        ));
+        let userinfo = format!(
+            r#"<gupdate><app appid="{ID}" status="ok"><updatecheck status="ok" codebase="https://u:p@clients2.googleusercontent.com/crx/a.crx" version="1.2.3"/></app></gupdate>"#
+        );
+        assert!(matches!(
+            parse_chrome_update_check(userinfo.as_bytes(), ID),
+            Err(UpdateCheckError::BadAnswer(_))
+        ));
+        let dup = format!(
+            r#"<gupdate><app appid="{ID}" status="ok"><updatecheck status="noupdate"/></app><app appid="{ID}" status="ok"><updatecheck status="noupdate"/></app></gupdate>"#
+        );
+        assert!(matches!(
+            parse_chrome_update_check(dup.as_bytes(), ID),
+            Err(UpdateCheckError::BadAnswer(_))
+        ));
+        let noupdate = format!(
+            r#"<gupdate><app appid="{ID}" status="ok"><updatecheck status="noupdate"/></app></gupdate>"#
+        );
+        assert_eq!(
+            parse_chrome_update_check(noupdate.as_bytes(), ID),
+            Ok(ChromeUpdate::UpToDate)
         );
     }
 }

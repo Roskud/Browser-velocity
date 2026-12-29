@@ -38,6 +38,8 @@ def main(argv=None):
             if not seed and not public:
                 print("Release signing not configured. No signature generated.")
                 return 0
+            if not seed or not public:
+                raise ValueError("both signing seed and public key are required")
             if sums.is_symlink() or not sums.is_file():
                 raise ValueError("checksum list must be a regular file")
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey

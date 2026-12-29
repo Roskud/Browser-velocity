@@ -215,6 +215,9 @@ impl Core {
     /// [`Core::sweep_proxy_stores`] removes it; the proxy's id is never given
     /// to another proxy, so nothing can pick the store up in between.
     pub fn remove_proxy_stores(&mut self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
         let stores = self
             .profile_paths
             .proxy_stores()
@@ -279,6 +282,9 @@ impl ClearJob {
     fn settle(job: &Rc<RefCell<ClearJob>>, result: Result<(), String>) {
         let finished = {
             let mut job = job.borrow_mut();
+            if job.finish.is_none() {
+                return;
+            }
             if let Err(err) = result {
                 job.errors.push(err);
             }
@@ -508,8 +514,9 @@ mod tests {
             "not finished before the last answer"
         );
         ClearJob::settle(&job, Err("store c".into()));
-        // A late duplicate answer changes nothing.
-        ClearJob::settle(&job, Ok(()));
+        // A late duplicate answer changes nothing and retains no errors.
+        ClearJob::settle(&job, Err("late error".into()));
+        assert!(job.borrow().errors.is_empty());
         assert_eq!(
             *seen.borrow(),
             vec![vec!["store b".to_string(), "store c".to_string()]]

@@ -314,6 +314,20 @@ impl Infobars {
     ) -> bool {
         let site = display_site(origin);
         let has_site = !site.is_empty() && !origin.is_empty();
+        let tag = external_tag(tab, scheme);
+        if let Some(bar) = self.bars.iter_mut().find(|bar| bar.tag == tag) {
+            // The page asked again: update only the changing params without
+            // allocating actions or cloning the whole params map.
+            bar.params = json!({
+                "site": site,
+                "origin": origin,
+                "scheme": scheme,
+                "app": app_name,
+                "tab": tab,
+                "url": url,
+            });
+            return false;
+        }
         let params = json!({
             "site": site,
             "origin": origin,
@@ -331,16 +345,8 @@ impl Infobars {
         } else {
             "infobar.external_open_unknown"
         };
-        let tag = external_tag(tab, scheme);
-        let (id, added) = self.add(Some(tab), "info", &tag, text_key, params.clone(), actions);
-        if !added {
-            // The page asked again: the latest address is the one to open.
-            if let Some(bar) = self.bars.iter_mut().find(|b| b.id == id) {
-                bar.params = params;
-            }
-            return false;
-        }
-        if has_site {
+        let (id, added) = self.add(Some(tab), "info", &tag, text_key, params, actions);
+        if added && has_site {
             if let Some(bar) = self.bars.iter_mut().find(|b| b.id == id) {
                 bar.checkbox = Some(InfobarCheckbox {
                     id: "always".to_string(),
@@ -441,12 +447,18 @@ impl Infobars {
     /// Takes away the bar of a page's dialog the engine took back. Returns
     /// whether there was one.
     pub fn dialog_gone(&mut self, tab: TabId, request: u64) -> bool {
+        if self.bars.is_empty() {
+            return false;
+        }
         self.remove_tagged(&dialog_tag(tab, request))
     }
 
     /// Takes away the bar of a site's login its page no longer waits for.
     /// Returns whether there was one.
     pub fn login_gone(&mut self, tab: TabId, request: u64) -> bool {
+        if self.bars.is_empty() {
+            return false;
+        }
         self.remove_tagged(&login_tag(tab, request))
     }
 
@@ -499,6 +511,9 @@ impl Infobars {
 
     #[cfg(any(windows, test))]
     pub fn permission_gone(&mut self, tab: TabId, request: u64) -> bool {
+        if self.bars.is_empty() {
+            return false;
+        }
         self.remove_tagged(&permission_tag(tab, request))
     }
 
@@ -535,6 +550,9 @@ impl Infobars {
     /// launch is cancelled there), and a sign-in page often moves on to a
     /// "you can close this tab" page right after asking.
     pub fn forget_tab_keeping(&mut self, tab: TabId, keep_external: bool) -> (Vec<u64>, bool) {
+        if self.bars.is_empty() {
+            return (Vec::new(), false);
+        }
         let asking = format!("permission:{tab}:");
         let ext_asking = format!("external:{tab}:");
         let save_offer = password_save_tag(tab);
@@ -896,6 +914,25 @@ mod tests {
         let unknown = bars.iter().next().unwrap();
         assert_eq!(unknown.text_key, "infobar.external_open_unknown");
         assert!(unknown.checkbox.is_none());
+    }
+
+    #[test]
+    fn empty_bars_short_circuit_and_sibling_tab_ids_do_not_collide() {
+        let mut bars = Infobars::default();
+        assert!(!bars.dialog_gone(1, 1));
+        assert!(!bars.login_gone(1, 1));
+        assert!(!bars.permission_gone(1, 1));
+        assert_eq!(bars.forget_tab_keeping(1, false), (Vec::new(), false));
+
+        assert!(bars.ask_permission(10, 55, "https://ten.example", "camera"));
+        assert!(bars.ask_external(1, "https://one.example", "tg", "TG", "tg://a"));
+        assert!(bars.ask_external(10, "https://ten.example", "tg", "TG", "tg://b"));
+        // Closing tab 1 must not touch tab 10's permission or external bars.
+        assert_eq!(bars.forget_tab_keeping(1, false), (Vec::new(), true));
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars.forget_tab_keeping(10, true), (vec![55], true));
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars.iter().next().unwrap().tab, Some(10));
     }
 
     #[test]

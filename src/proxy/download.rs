@@ -447,9 +447,10 @@ fn user_agent(agent: &str) -> String {
 }
 
 fn digest_to_hex(digest: ring::digest::Digest) -> String {
+    use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for byte in digest.as_ref() {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
 }
@@ -623,16 +624,18 @@ async fn stream_once<W: Write>(
         .map_err(|_| DownloadError::Tls("the server did not complete TLS in time".into()))?;
     let mut stream = handshake.map_err(DownloadError::Tls)?;
 
-    let mut request = format!(
-        "GET {origin_form} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
-         Accept: */*\r\nConnection: close\r\n\r\n",
-        user_agent(agent),
-    )
-    .into_bytes();
+    let request = zeroize::Zeroizing::new(
+        format!(
+            "GET {origin_form} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\n\
+             Accept: */*\r\nConnection: close\r\n\r\n",
+            user_agent(agent),
+        )
+        .into_bytes(),
+    );
     let exchange =
         |err: std::io::Error| DownloadError::Exchange(format!("the connection broke: {err}"));
     let sent = stream.write_all(&request).await;
-    zeroize::Zeroize::zeroize(&mut request);
+    drop(request);
     sent.map_err(exchange)?;
     stream.flush().await.map_err(exchange)?;
 
@@ -642,7 +645,7 @@ async fn stream_once<W: Write>(
         if let Some(end) = upstream::find_head_end(&head_buf) {
             break end;
         }
-        if head_buf.len() > upstream::MAX_HEAD_BYTES {
+        if head_buf.len() >= upstream::MAX_HEAD_BYTES {
             return Err(DownloadError::Exchange(
                 "the answer head is too large".into(),
             ));
@@ -1574,5 +1577,15 @@ mod tests {
         assert!(!content_range_is("bytes 10-19/15", 10, 10));
         assert!(!content_range_is("bytes 10-19/20", 10, 11));
         assert!(!content_range_is("items 10-19/20", 10, 10));
+    }
+
+    #[test]
+    fn digest_to_hex_formats_lowercase_sha256() {
+        let digest = ring::digest::digest(&ring::digest::SHA256, b"velocity");
+        let hex = digest_to_hex(digest);
+        assert_eq!(hex.len(), 64);
+        assert!(hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }
 }

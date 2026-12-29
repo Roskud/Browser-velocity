@@ -66,9 +66,9 @@ export function reconcileDownloads(list, nodes) {
 // A progress event never changes a terminal or paused transfer back into
 // a running one. State changes always arrive as a fresh list.
 export function patchBytes(item, progress) {
-  if (item?.state !== "in_progress" || !progress) return false;
+  if (item?.state !== "in_progress" || !progress || !Number.isFinite(progress.received_bytes)) return false;
   item.received_bytes = Math.max(0, progress.received_bytes);
-  if (progress.total_bytes > 0) item.total_bytes = progress.total_bytes;
+  if (Number.isFinite(progress.total_bytes) && progress.total_bytes > 0) item.total_bytes = progress.total_bytes;
   return true;
 }
 
@@ -118,12 +118,15 @@ export function extensionOf(path) {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
+const EXT_TO_KIND = new Map();
+for (const [kind, list] of Object.entries(KINDS)) {
+  for (const ext of list) EXT_TO_KIND.set(ext, kind);
+}
+
 /** The kind of a file by its name: program, archive, image, video, audio,
  * document or other. */
 export function fileKind(path) {
-  const extension = extensionOf(path);
-  for (const [kind, list] of Object.entries(KINDS)) if (list.includes(extension)) return kind;
-  return "other";
+  return EXT_TO_KIND.get(extensionOf(path)) || "other";
 }
 
 /** The few letters a file's badge shows: its extension, at most four. */

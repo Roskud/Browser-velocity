@@ -288,12 +288,13 @@ fn decode_base64(text: &str) -> Option<String> {
 // ------------------------------------------------------------------ links --
 
 fn pct(raw: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(&mut out, "%{b:02X}");
         }
     }
     out
@@ -973,9 +974,9 @@ fn yaml_links(text: &str) -> Option<String> {
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("")
         };
-        let kind = get("type").to_ascii_lowercase();
+        let kind = get("type");
         let name = get("name");
-        if kind.is_empty() || is_routing_only(&kind) {
+        if kind.is_empty() || is_routing_only(kind) {
             continue;
         }
         let server = get("server");
@@ -986,67 +987,71 @@ fn yaml_links(text: &str) -> Option<String> {
             continue;
         }
         let truthy = |key: &str| get(key) == "1" || get(key).eq_ignore_ascii_case("true");
-        match kind.as_str() {
-            "vless" => {
-                let id = get("uuid");
-                if id.is_empty() {
-                    continue;
-                }
-                let security = if !get("public-key").is_empty() {
-                    "reality"
-                } else if truthy("tls") {
-                    "tls"
-                } else {
-                    "none"
-                };
-                let sni = if get("servername").is_empty() {
-                    get("sni")
-                } else {
-                    get("servername")
-                };
-                let network = match get("network").to_ascii_lowercase().as_str() {
-                    "" => "tcp".to_string(),
-                    "http" => "h2".to_string(),
-                    other => other.to_string(),
-                };
-                let mut params: Vec<(&str, String)> = vec![
-                    ("flow", get("flow").to_string()),
-                    ("type", network.to_string()),
-                    ("security", security.to_string()),
-                    ("sni", sni.to_string()),
-                    ("fp", get("client-fingerprint").to_string()),
-                    ("pbk", get("public-key").to_string()),
-                    ("sid", get("short-id").to_string()),
-                    ("serviceName", get("grpc-service-name").to_string()),
-                    ("path", get("path").to_string()),
-                    ("host", get("host").to_string()),
-                ];
-                let alpn = get("alpn")
-                    .trim_matches(|c| c == '[' || c == ']')
-                    .replace(' ', "");
-                params.push(("alpn", alpn));
-                if truthy("skip-cert-verify") {
-                    params.push(("allowInsecure", "1".into()));
-                }
-                lines.push(link("vless", id, server, port, &params, name));
+        if kind.eq_ignore_ascii_case("vless") {
+            let id = get("uuid");
+            if id.is_empty() {
+                continue;
             }
-            "hysteria2" | "hy2" => {
-                let password = get("password");
-                if password.is_empty() {
-                    continue;
-                }
-                let mut params: Vec<(&str, String)> = vec![
-                    ("sni", get("sni").to_string()),
-                    ("obfs", get("obfs").to_string()),
-                    ("obfs-password", get("obfs-password").to_string()),
-                    ("pinSHA256", get("fingerprint").to_string()),
-                ];
-                if truthy("skip-cert-verify") {
-                    params.push(("insecure", "1".into()));
-                }
-                lines.push(link("hysteria2", password, server, port, &params, name));
+            let security = if !get("public-key").is_empty() {
+                "reality"
+            } else if truthy("tls") {
+                "tls"
+            } else {
+                "none"
+            };
+            let sni = if get("servername").is_empty() {
+                get("sni")
+            } else {
+                get("servername")
+            };
+            let raw_network = get("network");
+            let network = if raw_network.is_empty() {
+                "tcp".to_string()
+            } else if raw_network.eq_ignore_ascii_case("http") {
+                "h2".to_string()
+            } else {
+                raw_network.to_ascii_lowercase()
+            };
+            let mut params: Vec<(&str, String)> = vec![
+                ("flow", get("flow").to_string()),
+                ("type", network),
+                ("security", security.to_string()),
+                ("sni", sni.to_string()),
+                ("fp", get("client-fingerprint").to_string()),
+                ("pbk", get("public-key").to_string()),
+                ("sid", get("short-id").to_string()),
+                ("serviceName", get("grpc-service-name").to_string()),
+                ("path", get("path").to_string()),
+                ("host", get("host").to_string()),
+            ];
+            let raw_alpn = get("alpn");
+            let alpn = raw_alpn
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_alpn)
+                .replace(' ', "");
+            params.push(("alpn", alpn));
+            if truthy("skip-cert-verify") {
+                params.push(("allowInsecure", "1".into()));
             }
-            other => lines.push(unsupported(other, name)),
+            lines.push(link("vless", id, server, port, &params, name));
+        } else if kind.eq_ignore_ascii_case("hysteria2") || kind.eq_ignore_ascii_case("hy2") {
+            let password = get("password");
+            if password.is_empty() {
+                continue;
+            }
+            let mut params: Vec<(&str, String)> = vec![
+                ("sni", get("sni").to_string()),
+                ("obfs", get("obfs").to_string()),
+                ("obfs-password", get("obfs-password").to_string()),
+                ("pinSHA256", get("fingerprint").to_string()),
+            ];
+            if truthy("skip-cert-verify") {
+                params.push(("insecure", "1".into()));
+            }
+            lines.push(link("hysteria2", password, server, port, &params, name));
+        } else {
+            lines.push(unsupported(&kind.to_ascii_lowercase(), name));
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -1435,5 +1440,15 @@ mod tests {
         assert!(is_routing_only("DIRECT"));
         assert!(is_routing_only("Freedom"));
         assert!(!is_routing_only("VLESS"));
+        assert_eq!(
+            pct("a-b_c.d~e /привет"),
+            "a-b_c.d~e%20%2F%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"
+        );
+        let yaml = format!(
+            "proxies:\n  - {{name: Alpn, type: VLESS, server: a.example, port: 443, uuid: {ID}, tls: true, network: HTTP, alpn: [h2, http/1.1]}}"
+        );
+        let parsed = links(&yaml).unwrap();
+        assert!(parsed.contains("type=h2"), "{parsed}");
+        assert!(parsed.contains("alpn=h2%2Chttp%2F1.1"), "{parsed}");
     }
 }

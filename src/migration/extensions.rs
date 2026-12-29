@@ -483,7 +483,7 @@ fn is_plain_name(name: &str) -> bool {
 pub(super) fn unlinked(base: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = base.to_path_buf();
     for part in parts {
-        if part.is_empty() || *part == ".." || part.contains(['/', '\\', '\0']) {
+        if part.is_empty() || *part == "." || *part == ".." || part.contains(['/', '\\', '\0']) {
             return None;
         }
         path.push(part);
@@ -1055,6 +1055,7 @@ mod tests {
     #[test]
     fn unlinked_rejects_traversal_and_separator_components() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(unlinked(dir.path(), &["."]).is_none());
         assert!(unlinked(dir.path(), &[".."]).is_none());
         assert!(unlinked(dir.path(), &["a/b"]).is_none());
         assert!(unlinked(dir.path(), &["a\\b"]).is_none());

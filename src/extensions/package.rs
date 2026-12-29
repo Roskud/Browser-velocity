@@ -247,7 +247,7 @@ impl Package {
     /// archive. `languages` are the languages its name is wanted in, best
     /// first.
     pub fn from_bytes(bytes: &[u8], languages: &[&str]) -> Result<Package, PackageError> {
-        if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_PACKAGE_BYTES) {
             return Err(PackageError::TooLarge);
         }
         let (archive_bytes, proven) = if crx::looks_like_crx(bytes) {
@@ -317,7 +317,9 @@ impl Package {
 
     /// Reads an unpacked extension from a folder. Links are not followed.
     pub fn from_folder(folder: &Path, languages: &[&str]) -> Result<Package, PackageError> {
-        if !folder.join("manifest.json").is_file() {
+        if !fs::symlink_metadata(folder.join("manifest.json"))
+            .is_ok_and(|meta| meta.file_type().is_file())
+        {
             return Err(ManifestError::Missing.into());
         }
         let mut files = Vec::new();
@@ -363,7 +365,8 @@ impl Package {
                 // that it pushed the package's total over budget.
                 let remaining = LIMITS.max_total_bytes.saturating_sub(total);
                 let content = read_limited(&entry.path(), LIMITS.max_file_bytes.min(remaining))?;
-                total += content.len() as u64;
+                let len = u64::try_from(content.len()).map_err(|_| PackageError::TooLarge)?;
+                total = total.saturating_add(len);
                 files.push((path, content));
             }
         }
@@ -546,7 +549,7 @@ pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PackageError> {
     Read::by_ref(&mut file)
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= limit) {
         return Err(PackageError::TooLarge);
     }
     Ok(bytes)
@@ -1059,5 +1062,33 @@ mod tests {
         assert_eq!(icon_type("icons/icon.PNG"), Some("image/png"));
         assert_eq!(icon_type("icons/icon.JpEg"), Some("image/jpeg"));
         assert_eq!(icon_type("icons/icon.svg"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_folder_rejects_symlink_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-manifest.json");
+        fs::write(&target, MANIFEST.as_bytes()).unwrap();
+        let ext = dir.path().join("ext");
+        fs::create_dir(&ext).unwrap();
+        std::os::unix::fs::symlink(&target, ext.join("manifest.json")).unwrap();
+        assert!(matches!(
+            Package::from_folder(&ext, &["en"]),
+            Err(PackageError::Manifest(ManifestError::Missing))
+        ));
+    }
+
+    #[test]
+    fn read_limited_accepts_empty_file_and_litter_filters_vcs_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        fs::write(&empty, b"").unwrap();
+        assert!(read_limited(&empty, 0).unwrap().is_empty());
+        assert!(is_litter(".hg/store"));
+        assert!(is_litter("a/desktop.ini"));
+        assert!(!is_litter("src/index.js"));
+        assert!(is_reserved_top_level("_metadata/x.json"));
+        assert!(!is_reserved_top_level("_locales/en/messages.json"));
     }
 }

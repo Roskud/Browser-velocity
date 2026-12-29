@@ -86,7 +86,11 @@ impl Columns {
 /// The site an address names, as `scheme://host[:port]`: lower case, with
 /// no user name, password, path or query. Only http and https.
 pub fn normalize_site(raw: &str) -> std::result::Result<String, SkipReason> {
-    let url = url::Url::parse(raw.trim()).map_err(|_| SkipReason::BadAddress)?;
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(SkipReason::BadAddress);
+    }
+    let url = url::Url::parse(trimmed).map_err(|_| SkipReason::BadAddress)?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(SkipReason::NotWebAddress);
@@ -462,6 +466,14 @@ mod tests {
             normalize_site("https://exa mple.com"),
             Err(SkipReason::BadAddress)
         );
+        for bad in [
+            "https://evil.com\r\n.org",
+            "https://evil.com\n.org",
+            "https://evil.com\t.org",
+            "https://evil.com\0.org",
+        ] {
+            assert_eq!(normalize_site(bad), Err(SkipReason::BadAddress), "{bad:?}");
+        }
     }
 
     #[test]

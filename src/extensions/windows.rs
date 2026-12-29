@@ -80,6 +80,7 @@ pub const BROWSER_WINDOW_ID: i64 = 1;
 /// The JavaScript files an extension's code is looked through, at most.
 const MAX_SCANNED_FILES: usize = 2_000;
 const MAX_SCANNED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SCAN_DEPTH: usize = 32;
 
 /// Does the extension's code use windows of its own, or ask from its pages
 /// for the active tab of the current window? Only then is the bridge kept
@@ -87,8 +88,8 @@ const MAX_SCANNED_BYTES: u64 = 64 * 1024 * 1024;
 pub fn wants_windows(dir: &Path) -> bool {
     let mut files = 0usize;
     let mut bytes = 0u64;
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(folder) = pending.pop() {
+    let mut pending = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((folder, depth)) = pending.pop() {
         let Ok(entries) = fs::read_dir(&folder) else {
             continue;
         };
@@ -102,7 +103,9 @@ pub fn wants_windows(dir: &Path) -> bool {
                 continue;
             };
             if kind.is_dir() {
-                pending.push(path);
+                if depth < MAX_SCAN_DEPTH {
+                    pending.push((path, depth + 1));
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -119,10 +122,10 @@ pub fn wants_windows(dir: &Path) -> bool {
             }
             files += 1;
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            bytes = bytes.saturating_add(size);
-            if files > MAX_SCANNED_FILES || bytes > MAX_SCANNED_BYTES {
+            if files > MAX_SCANNED_FILES || size > MAX_SCANNED_BYTES.saturating_sub(bytes) {
                 return false;
             }
+            bytes = bytes.saturating_add(size);
             if let Ok(text) = fs::read(&path) {
                 let text = String::from_utf8_lossy(&text);
                 // Windows of its own; or its pages ask which tab is the
@@ -1629,5 +1632,17 @@ mod tests {
         assert_eq!(placed.top, 20.0);
         assert_eq!(placed.width, 300.0);
         assert_eq!(placed.height, 200.0);
+    }
+
+    #[test]
+    fn wants_windows_stops_at_max_scan_depth_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for i in 0..=(MAX_SCAN_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("bg.js"), b"chrome.windows.create({})").unwrap();
+        assert!(!wants_windows(dir.path()));
     }
 }

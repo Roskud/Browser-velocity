@@ -82,7 +82,10 @@ fn row_to_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     })
 }
 
-const COLUMNS: &str = "id, name, color, created_at, last_used, position";
+const SELECT_ALL_SQL: &str =
+    "SELECT id, name, color, created_at, last_used, position FROM profiles ORDER BY position, created_at";
+const SELECT_ONE_SQL: &str =
+    "SELECT id, name, color, created_at, last_used, position FROM profiles WHERE id = ?1";
 
 pub(crate) fn clean_name(name: &str) -> Result<String> {
     let mut cleaned = String::with_capacity(name.len());
@@ -99,15 +102,13 @@ pub(crate) fn clean_name(name: &str) -> Result<String> {
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Profile>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM profiles ORDER BY position, created_at"
-    ))?;
+    let mut stmt = conn.prepare_cached(SELECT_ALL_SQL)?;
     let rows = stmt.query_map([], row_to_profile)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn get(conn: &Connection, id: &str) -> Result<Profile> {
-    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM profiles WHERE id = ?1"))?
+    conn.prepare_cached(SELECT_ONE_SQL)?
         .query_row([id], row_to_profile)
         .optional()?
         .ok_or(ProfileError::NotFound)
@@ -179,12 +180,27 @@ fn slug(name: &str) -> String {
     }
 }
 
-fn random_suffix() -> String {
+fn push_hex_lower(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
+fn push_random_suffix(out: &mut String) {
     let mut bytes = [0u8; 4];
     if getrandom::fill(&mut bytes).is_err() {
         bytes = (now_ms() as u32).to_le_bytes();
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    push_hex_lower(out, &bytes);
+}
+
+#[cfg(test)]
+fn random_suffix() -> String {
+    let mut out = String::with_capacity(8);
+    push_random_suffix(&mut out);
+    out
 }
 
 /// Creates a profile and returns it. The id is derived from the name plus a
@@ -194,15 +210,23 @@ pub fn create(conn: &Connection, name: &str, color: &str) -> Result<Profile> {
     if !PROFILE_COLORS.contains(&color) {
         return Err(ProfileError::InvalidColor);
     }
-    let position: i64 = conn
-        .prepare_cached("SELECT COALESCE(MAX(position), -1) + 1 FROM profiles")?
+    let max_position: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(position), -1) FROM profiles")?
         .query_row([], |r| r.get(0))?;
+    let position = max_position.checked_add(1).ok_or_else(|| {
+        ProfileError::Storage(storage::Error::Invalid("position overflow".into()))
+    })?;
+    let prefix = slug(&name);
     let mut insert = conn.prepare_cached(
         "INSERT OR IGNORE INTO profiles (id, name, color, created_at, last_used, position)
          VALUES (?1, ?2, ?3, ?4, 0, ?5)",
     )?;
+    let mut id = String::with_capacity(prefix.len() + 1 + 8);
     for _ in 0..8 {
-        let id = format!("{}-{}", slug(&name), random_suffix());
+        id.clear();
+        id.push_str(&prefix);
+        id.push('-');
+        push_random_suffix(&mut id);
         debug_assert!(is_valid_profile_id(&id));
         let inserted = insert.execute(params![id, name, color, now_ms(), position])?;
         if inserted == 1 {
@@ -307,12 +331,16 @@ pub fn delete(conn: &Connection, paths: &AppPaths, id: &str) -> Result<()> {
                 // row: on Windows this fails immediately if any process still
                 // holds a file open inside the profile, closing the TOCTOU
                 // window between `is_running()` and `remove_dir_all()`.
-                let trash = profiles_dir.join(format!(
-                    ".deleting-{}-{}-{}",
-                    profile.id,
-                    std::process::id(),
-                    random_suffix()
-                ));
+                let mut trash_name = String::with_capacity(11 + profile.id.len() + 20);
+                trash_name.push_str(".deleting-");
+                trash_name.push_str(&profile.id);
+                trash_name.push('-');
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(trash_name, "{}-", std::process::id());
+                }
+                push_random_suffix(&mut trash_name);
+                let trash = profiles_dir.join(trash_name);
                 match fs::rename(dir, &trash) {
                     Ok(()) => moved_to = Some(trash),
                     Err(err) if is_dir_busy(&err) => return Err(ProfileError::InUse),
@@ -669,6 +697,27 @@ mod tests {
         assert!(matches!(
             delete(&conn, &paths, DEFAULT_PROFILE_ID),
             Err(ProfileError::LastProfile)
+        ));
+    }
+
+    #[test]
+    fn create_rejects_position_overflow_and_suffix_is_lowercase_hex() {
+        let suffix = random_suffix();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        let conn = conn();
+        conn.execute(
+            "INSERT INTO profiles (id, name, color, created_at, last_used, position)
+             VALUES ('edge', 'Edge', '#7c5cff', 1, 0, ?1)",
+            [i64::MAX],
+        )
+        .unwrap();
+        assert!(matches!(
+            create(&conn, "Next", PROFILE_COLORS[0]),
+            Err(ProfileError::Storage(_))
         ));
     }
 }

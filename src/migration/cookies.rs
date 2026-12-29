@@ -609,7 +609,9 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
 /// A text column that must be text: `None` for a blob or anything else.
 fn text(row: &rusqlite::Row<'_>, index: usize) -> Option<String> {
     match row.get_ref(index).ok()? {
-        rusqlite::types::ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        }
         rusqlite::types::ValueRef::Null => Some(String::new()),
         _ => None,
     }
@@ -723,20 +725,20 @@ enum Decrypted {
     Unreadable,
 }
 
-/// Strips Chromium 130+ SHA-256(`host`) domain binding when present and
-/// converts the remaining cookie value to UTF-8.
-fn strip_domain_binding(host: &str, mut bytes: Vec<u8>) -> Option<String> {
+/// Strips Chromium 130+ SHA-256(`host`) domain binding in place and
+/// converts the remaining cookie value to UTF-8 without unzeroized copies.
+fn strip_domain_binding(host: &str, mut bytes: Zeroizing<Vec<u8>>) -> Option<String> {
     // Since version 130 the encrypted text starts with the SHA-256 of the
     // cookie's domain, which binds the value to it; the value follows.
     let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
-    let value = if let Some(rest) = bytes.strip_prefix(digest.as_ref()) {
-        let stripped = rest.to_vec();
-        bytes.zeroize();
-        stripped
-    } else {
-        bytes
-    };
-    match String::from_utf8(value) {
+    if bytes.starts_with(digest.as_ref()) {
+        let prefix = digest.as_ref().len();
+        let remain = bytes.len() - prefix;
+        bytes.copy_within(prefix.., 0);
+        bytes[remain..].zeroize();
+        bytes.truncate(remain);
+    }
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Some(text),
         Err(err) => {
             let mut raw = err.into_bytes();
@@ -807,9 +809,7 @@ fn decrypt_value(
         // legally.
         b"v20" => Decrypted::AppBound,
         // A DPAPI blob of its own, as versions before 80 kept every value.
-        _ => match dpapi_unwrap(encrypted)
-            .and_then(|bytes| strip_domain_binding(host, bytes.to_vec()))
-        {
+        _ => match dpapi_unwrap(encrypted).and_then(|bytes| strip_domain_binding(host, bytes)) {
             Some(value) => Decrypted::Value(value),
             None => Decrypted::Unreadable,
         },
@@ -818,18 +818,25 @@ fn decrypt_value(
 
 /// AES-256-GCM decryption: `body` is the ciphertext followed by the 16-byte
 /// tag, `nonce` is 12 bytes. `None` unless the tag proves the text genuine.
-fn aes_gcm_open(opening: &ring::aead::LessSafeKey, nonce: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+fn aes_gcm_open(
+    opening: &ring::aead::LessSafeKey,
+    nonce: &[u8],
+    body: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
     use ring::aead;
     let nonce: [u8; 12] = nonce.try_into().ok()?;
     let mut buffer = Zeroizing::new(body.to_vec());
-    let plain = opening
+    let plain_len = opening
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce),
             aead::Aad::empty(),
             &mut buffer,
         )
-        .ok()?;
-    Some(plain.to_vec())
+        .ok()?
+        .len();
+    buffer[plain_len..].zeroize();
+    buffer.truncate(plain_len);
+    Some(buffer)
 }
 
 /// Reads cookies from a Chromium `Cookies` database, decrypting each value
@@ -917,8 +924,11 @@ pub(crate) fn read_chromium(
         let Cookie {
             host, name, path, ..
         } = probe;
-        let encrypted = row.get::<_, Vec<u8>>(3).unwrap_or_default();
-        let value = match decrypt_value(&host, &plain, &encrypted, opening.as_ref()) {
+        let encrypted = match row.get_ref(3) {
+            Ok(rusqlite::types::ValueRef::Blob(bytes)) => bytes,
+            _ => &[],
+        };
+        let value = match decrypt_value(&host, &plain, encrypted, opening.as_ref()) {
             Decrypted::Value(value) => value,
             Decrypted::AppBound => {
                 set.app_bound += 1;
@@ -1640,5 +1650,24 @@ mod tests {
             set.cookies.len() + set.duplicates + set.app_bound + set.unreadable + set.skipped,
             set.total
         );
+    }
+
+    #[test]
+    fn strip_domain_binding_strips_sha256_prefix_in_place_and_rejects_bad_utf8() {
+        let host = ".example.com";
+        let digest = ring::digest::digest(&ring::digest::SHA256, host.as_bytes());
+        let mut bound = digest.as_ref().to_vec();
+        bound.extend_from_slice(b"secret-val");
+        assert_eq!(
+            strip_domain_binding(host, Zeroizing::new(bound)).as_deref(),
+            Some("secret-val")
+        );
+        assert_eq!(
+            strip_domain_binding(host, Zeroizing::new(b"plain".to_vec())).as_deref(),
+            Some("plain")
+        );
+        let mut invalid = digest.as_ref().to_vec();
+        invalid.extend_from_slice(&[0xff, 0xfe]);
+        assert!(strip_domain_binding(host, Zeroizing::new(invalid)).is_none());
     }
 }

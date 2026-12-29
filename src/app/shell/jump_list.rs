@@ -56,24 +56,18 @@ fn quote(value: &str) -> String {
         match c {
             '\\' => backslashes += 1,
             '"' => {
-                for _ in 0..backslashes * 2 + 1 {
-                    out.push('\\');
-                }
+                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
                 out.push('"');
                 backslashes = 0;
             }
             _ => {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
+                out.extend(std::iter::repeat('\\').take(backslashes));
                 out.push(c);
                 backslashes = 0;
             }
         }
     }
-    for _ in 0..backslashes * 2 {
-        out.push('\\');
-    }
+    out.extend(std::iter::repeat('\\').take(backslashes * 2));
     out.push('"');
     out
 }
@@ -277,5 +271,13 @@ mod tests {
             r"--user-data-dir=C:\Dir "
         );
         assert_eq!(labels("uk"), ("Нове вікно", "Нове приватне вікно"));
+        assert_eq!(quote(r#"a\\"b"#), r#""a\\\\\"b""#);
+        assert_eq!(
+            profile_arguments(
+                Some("Work Profile"),
+                Some(std::path::Path::new(r#"C:\My "Data"\Dir\"#))
+            ),
+            "--user-data-dir=\"C:\\My \\\"Data\\\"\\Dir\\\\\" --profile=\"Work Profile\" "
+        );
     }
 }

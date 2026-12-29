@@ -191,8 +191,14 @@ mod imp {
         pub fn set_labels(&self, (open, exit): (&str, &str)) {
             STATE.with(|state| {
                 if let Some(state) = state.borrow_mut().as_mut() {
-                    state.open = open.to_string();
-                    state.exit = exit.to_string();
+                    if state.open != open {
+                        state.open.clear();
+                        state.open.push_str(open);
+                    }
+                    if state.exit != exit {
+                        state.exit.clear();
+                        state.exit.push_str(exit);
+                    }
                 }
             });
         }

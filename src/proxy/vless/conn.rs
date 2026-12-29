@@ -689,6 +689,7 @@ pub(super) async fn uplink(
     wait: Option<Duration>,
 ) -> io::Result<()> {
     let mut padder = vision.map(Padder::new);
+    let has_padder = padder.is_some();
     let mut frame = |data: Option<&[u8]>, out: &mut Vec<u8>| match &mut padder {
         Some(padder) => {
             let mut traffic = link
@@ -731,6 +732,10 @@ pub(super) async fn uplink(
             let read = app.read(&mut chunk).await?;
             if read == 0 {
                 break;
+            }
+            if !has_padder {
+                link.send(&chunk[..read], Via::Outer).await?;
+                continue;
             }
             out.clear();
             let via = frame(Some(&chunk[..read]), &mut out);
@@ -818,7 +823,13 @@ pub(super) async fn downlink(
         if read == 0 {
             break;
         }
-        inbound.extend_from_slice(&chunk[..read]);
+        // In steady-state direct/plain mode with no remaining response header
+        // or Vision unpadder, write directly without copying via inbound/out.
+        if direct && header.is_none() && unpadder.is_none() {
+            app.write_all(&chunk[..read]).await?;
+        } else {
+            inbound.extend_from_slice(&chunk[..read]);
+        }
     }
     app.shutdown().await
 }

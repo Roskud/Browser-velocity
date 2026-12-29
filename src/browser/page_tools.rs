@@ -44,13 +44,14 @@ pub fn page_script(settings: &Settings) -> Option<String> {
     if !settings.link_peek && !settings.smart_selection {
         return None;
     }
+    let peek_key = match settings.link_peek_key {
+        crate::settings::PeekKey::Shift => "\"shift\"",
+        crate::settings::PeekKey::Alt => "\"alt\"",
+    };
     Some(
         SCRIPT
             .replace("__PEEK__", bool_js(settings.link_peek))
-            .replace(
-                "__PEEK_KEY__",
-                &format!("\"{}\"", settings.link_peek_key.as_str()),
-            )
+            .replace("__PEEK_KEY__", peek_key)
             .replace("__SELECT__", bool_js(settings.smart_selection)),
     )
 }
@@ -80,7 +81,10 @@ pub fn parse(body: &str) -> Option<PageTool> {
     match message.get("kind")?.as_str()? {
         "peek" => {
             let url = message.get("url")?.as_str()?;
-            if url.len() > MAX_URL_BYTES || !crate::navigation::is_web_url(url) {
+            if url.len() > MAX_URL_BYTES
+                || url.chars().any(char::is_control)
+                || !crate::navigation::is_web_url(url)
+            {
                 return None;
             }
             let parsed = url::Url::parse(url).ok()?;
@@ -311,5 +315,18 @@ mod tests {
         assert!(header.x >= 0.0 && header.x + header.width <= 300.0);
         assert!(page.y + page.height <= 200.0);
         assert!(SCRIPT.contains("e.composedPath"));
+    }
+
+    #[test]
+    fn peek_rejects_control_chars_and_selection_anchor_handles_zero_zoom() {
+        assert_eq!(
+            parse("{\"velocity_tools\":{\"kind\":\"peek\",\"url\":\"https://a.example/\\npath\"}}"),
+            None
+        );
+        let content = Rect::new(10.0, 20.0, 100.0, 80.0);
+        assert_eq!(
+            selection_anchor(content, 0.0, [-5.0, -10.0, 20.0, 30.0]),
+            Rect::new(10.0, 20.0, 5.0, 10.0)
+        );
     }
 }

@@ -32,7 +32,13 @@ function focusSearchOnSlash(event) {
   if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
   // Under an open dialog the page's own field is not the user's to type in.
   if (document.querySelector('[aria-modal="true"]')) return;
-  const field = [...document.querySelectorAll('input[type="search"]')].find((input) => input.offsetParent !== null);
+  let field = null;
+  for (const input of document.querySelectorAll('input[type="search"]')) {
+    if (input.offsetParent !== null) {
+      field = input;
+      break;
+    }
+  }
   if (!field) return;
   event.preventDefault();
   field.focus();
@@ -329,6 +335,7 @@ let dialogIds = 0;
 // What Tab can reach inside a dialog.
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const SUPPORTS_SELECT_OPEN = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("selector(select:open)");
 
 /**
  * Is `node` a one-line field, where Enter means "go ahead" as in a form? Not
@@ -435,7 +442,7 @@ export function dialog({ title, iconName, build, buttons, large }) {
       if (event.isComposing) return;
       // A customizable select shares the dialog's key events. Let Chromium
       // close its top-layer picker before handling keys in the dialog.
-      if (CSS.supports("selector(select:open)") && box.querySelector("select:open")) return;
+      if (SUPPORTS_SELECT_OPEN && box.querySelector("select:open")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -575,7 +582,7 @@ export function segmented(options, value, onChange) {
     // The highlight of the choice moves over to it (see .seg-thumb).
     node.append(thumb);
     placeThumb();
-    if (focus) node.querySelector('[tabindex="0"]').focus();
+    if (focus) node.querySelector('[tabindex="0"]')?.focus();
   };
   const thumb = h("span.seg-thumb", { attrs: { "aria-hidden": "true" } });
   const placeThumb = () => {

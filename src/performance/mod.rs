@@ -99,6 +99,14 @@ fn valid_elapsed_ms(elapsed_ms: f64) -> Option<f64> {
     (elapsed_ms.is_finite() && elapsed_ms >= 0.0).then_some(elapsed_ms)
 }
 
+fn avg_ms(total: f64, count: u64) -> f64 {
+    if count > 0 {
+        total / count as f64
+    } else {
+        0.0
+    }
+}
+
 impl Metrics {
     /// Starts measuring; call as early in `main` as possible.
     pub fn new() -> Metrics {
@@ -289,24 +297,12 @@ impl Metrics {
             tabs_unloaded_for_memory: inner.tabs_unloaded_for_memory,
             blocked_requests: inner.blocked_requests,
             webviews_created: inner.webview_creations.0,
-            webview_create_avg_ms: if inner.webview_creations.0 > 0 {
-                inner.webview_creations.1 / inner.webview_creations.0 as f64
-            } else {
-                0.0
-            },
+            webview_create_avg_ms: avg_ms(inner.webview_creations.1, inner.webview_creations.0),
             webview_create_max_ms: inner.webview_creations.2,
             prepared_views_used: inner.prepared_views_used.0,
-            prepared_view_avg_ms: if inner.prepared_views_used.0 > 0 {
-                inner.prepared_views_used.1 / inner.prepared_views_used.0 as f64
-            } else {
-                0.0
-            },
+            prepared_view_avg_ms: avg_ms(inner.prepared_views_used.1, inner.prepared_views_used.0),
             tab_switches: inner.tab_switches.0,
-            tab_switch_avg_ms: if inner.tab_switches.0 > 0 {
-                inner.tab_switches.1 / inner.tab_switches.0 as f64
-            } else {
-                0.0
-            },
+            tab_switch_avg_ms: avg_ms(inner.tab_switches.1, inner.tab_switches.0),
             tab_switch_max_ms: inner.tab_switches.2,
         })
         .unwrap_or_default()
@@ -441,9 +437,9 @@ pub fn process_usage(pid: u32) -> Option<ProcessUsage> {
     // development path targets.
     Some(ProcessUsage {
         pid,
-        working_set: resident_pages * 4096,
+        working_set: resident_pages.saturating_mul(4096),
         private_bytes,
-        cpu_ms: (utime + stime) * 10,
+        cpu_ms: utime.saturating_add(stime).saturating_mul(10),
     })
 }
 
@@ -454,8 +450,8 @@ fn private_of_smaps(text: &str) -> u64 {
     text.lines()
         .filter(|line| line.starts_with("Private_Clean:") || line.starts_with("Private_Dirty:"))
         .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .sum::<u64>()
-        * 1024
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(1024)
 }
 
 #[cfg(test)]
@@ -605,5 +601,19 @@ mod tests {
         assert_eq!(counters.tab_switches, 200);
         assert_eq!(counters.tab_switch_avg_ms, 100.5);
         assert_eq!(counters.tab_switch_max_ms, 200.0);
+    }
+
+    #[test]
+    fn smaps_parser_saturates_and_empty_counters_average_zero() {
+        let huge = format!("Private_Clean: {} kB\nPrivate_Dirty: 10 kB\n", u64::MAX);
+        assert_eq!(private_of_smaps(&huge), u64::MAX);
+        assert_eq!(private_of_smaps("Private_Clean: bad kB\nRss: 99 kB\n"), 0);
+
+        let empty = Metrics::new().counters();
+        assert_eq!(empty.webview_create_avg_ms, 0.0);
+        assert_eq!(empty.prepared_view_avg_ms, 0.0);
+        assert_eq!(empty.tab_switch_avg_ms, 0.0);
+        assert_eq!(valid_elapsed_ms(0.0), Some(0.0));
+        assert_eq!(valid_elapsed_ms(f64::MIN_POSITIVE), Some(f64::MIN_POSITIVE));
     }
 }

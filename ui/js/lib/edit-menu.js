@@ -106,7 +106,9 @@ function show(field, x, y) {
       navigator.clipboard
         ?.readText()
         .then((pasted) => {
-          if (pasted) insert(field, field instanceof HTMLInputElement ? pasted.replace(/\r?\n/g, " ") : pasted);
+          if (pasted && field.isConnected && !field.readOnly && !field.disabled) {
+            insert(field, field instanceof HTMLInputElement ? pasted.replace(/\r?\n/g, " ") : pasted);
+          }
         })
         .catch(() => {});
     }, field.readOnly || field.disabled),

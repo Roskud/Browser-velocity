@@ -625,21 +625,15 @@ pub(crate) fn folder_name(name: &str) -> String {
 /// Is `name` a table of the database behind `conn`? A view of that name
 /// could run anything its author put into it, and is not read.
 pub(crate) fn require_table(conn: &Connection, name: &str) -> Result<(), Unusable> {
-    let kind: Option<String> = conn
-        .query_row(
-            "SELECT type FROM sqlite_master WHERE name = ?1",
-            [name],
-            |row| row.get(0),
-        )
-        .map(Some)
-        .or_else(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    match kind.as_deref() {
-        Some("table") => Ok(()),
-        Some(other) => Err(Unusable(format!("'{name}' is a {other}, not a table"))),
-        None => Err(Unusable(format!("there is no table '{name}'"))),
+    let mut stmt = conn.prepare_cached("SELECT type FROM sqlite_master WHERE name = ?1")?;
+    let mut rows = stmt.query([name])?;
+    let Some(row) = rows.next()? else {
+        return Err(Unusable(format!("there is no table '{name}'")));
+    };
+    match row.get_ref(0)?.as_str() {
+        Ok("table") => Ok(()),
+        Ok(other) => Err(Unusable(format!("'{name}' is a {other}, not a table"))),
+        Err(_) => Err(Unusable(format!("'{name}' has an unreadable type"))),
     }
 }
 
@@ -701,8 +695,10 @@ impl SourceRegistry {
 
     /// An id that says nothing about the profile it stands for.
     fn new_id(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let taken = |id: &str| self.ids.values().any(|used| used == id);
         let mut attempt = 0u64;
+        let mut id = String::with_capacity(16);
         loop {
             let mut bytes = [0u8; 8];
             if getrandom::fill(&mut bytes).is_err() {
@@ -711,7 +707,11 @@ impl SourceRegistry {
                 bytes = (self.ids.len() as u64 + attempt).to_le_bytes();
             }
             attempt += 1;
-            let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            id.clear();
+            for &byte in &bytes {
+                id.push(HEX[(byte >> 4) as usize] as char);
+                id.push(HEX[(byte & 0x0f) as usize] as char);
+            }
             if !taken(&id) {
                 return id;
             }

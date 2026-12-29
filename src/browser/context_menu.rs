@@ -1355,4 +1355,27 @@ mod tests {
         assert_eq!(single_line_capped("abc", 0), (String::new(), true));
         assert_eq!(single_line_capped("   \n\t ", 0), (String::new(), false));
     }
+
+    #[test]
+    fn owner_default_menu_config_omits_link_preview_and_proxy_choices() {
+        let target = ContextTarget {
+            link_url: Some("https://example.com/article".into()),
+            ..ContextTarget::default()
+        };
+        let owner_cfg = MenuConfig {
+            search_engine: "DuckDuckGo".into(),
+            proxies: Vec::new(),
+            private_window: true,
+            new_window: true,
+            web_page: false,
+            peek: false,
+        };
+        let built = build(&target, &owner_cfg, &[]);
+        assert_eq!(built.proxies_more, 0);
+        assert!(built.to_overlay_json(1).get("proxies_more").is_none());
+        assert!(built
+            .rows
+            .iter()
+            .all(|row| row.label != label_key::PEEK && row.label != label_key::THROUGH_PROXY));
+    }
 }

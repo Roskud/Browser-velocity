@@ -240,7 +240,9 @@ impl BrowserWindow {
             if let Some(view) = self.views.remove(&tab) {
                 self.view_tabs.remove(&view.id);
             }
-            self.hide_later.retain(|t| *t != tab);
+            if !self.hide_later.is_empty() {
+                self.hide_later.retain(|t| *t != tab);
+            }
             if let Some(t) = self.strip.get_mut(tab) {
                 t.state = TabState::Unloaded;
                 t.loading = false;

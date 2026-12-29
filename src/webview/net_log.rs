@@ -8,6 +8,7 @@
 //! leaves cookies and credentials out.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
@@ -99,7 +100,10 @@ impl Findings {
 /// record while it runs, so it ends anywhere: a last line cut short is
 /// left out.
 pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
-    let events_at = text.find("\"events\"").ok_or("the record has no events")?;
+    let events_at = text
+        .find("\"events\":")
+        .or_else(|| text.find("\"events\""))
+        .ok_or("the record has no events")?;
     let types = event_types(&text[..events_at])?;
     let events = &text[events_at..];
     let events = &events[events.find('[').ok_or("the record has no events")? + 1..];
@@ -114,6 +118,7 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
     };
     // The sources (lookups) whose events tell what became of a name.
     let mut sources: HashMap<u64, Vec<&str>> = HashMap::new();
+    let mut matching: Vec<&str> = Vec::new();
     for line in events.lines() {
         let line = line.trim().trim_end_matches(',');
         if !line.starts_with('{') {
@@ -121,11 +126,12 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
         }
         // Only an event that mentions a name is worth parsing; a record
         // holds many thousands of events.
-        let matching: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|name| line.contains(name))
-            .collect();
+        matching.clear();
+        for &name in names {
+            if line.contains(name) {
+                matching.push(name);
+            }
+        }
         if matching.is_empty() {
             findings.events += 1;
             continue;
@@ -134,11 +140,11 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
             continue;
         };
         findings.events += 1;
-        let kind = event["type"]
+        let kind: Cow<'_, str> = event["type"]
             .as_u64()
             .and_then(|number| types.get(&number))
-            .cloned()
-            .unwrap_or_else(|| format!("type {}", event["type"]));
+            .map(|name| Cow::Borrowed(name.as_str()))
+            .unwrap_or_else(|| Cow::Owned(format!("type {}", event["type"])));
         if is_network_lookup(&kind) {
             findings
                 .network
@@ -147,16 +153,18 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
         if is_lookup(&kind) {
             if let Some(source) = event["source"]["id"].as_u64() {
                 let entry = sources.entry(source).or_default();
-                for name in &matching {
-                    if !entry.contains(name) {
+                for &name in &matching {
+                    if !entry.contains(&name) {
                         entry.push(name);
                     }
                 }
             }
         }
-        for name in matching {
+        for &name in &matching {
             if let Some(types) = findings.mentions.get_mut(name) {
-                types.insert(kind.clone());
+                if !types.contains(kind.as_ref()) {
+                    types.insert(kind.as_ref().to_owned());
+                }
             }
         }
     }
@@ -179,11 +187,11 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
         else {
             continue;
         };
-        let kind = event["type"]
+        let kind: Cow<'_, str> = event["type"]
             .as_u64()
             .and_then(|number| types.get(&number))
-            .cloned()
-            .unwrap_or_else(|| format!("type {}", event["type"]));
+            .map(|name| Cow::Borrowed(name.as_str()))
+            .unwrap_or_else(|| Cow::Owned(format!("type {}", event["type"])));
         if !is_lookup(&kind) {
             continue;
         }
@@ -195,7 +203,7 @@ pub fn read(text: &str, names: &[&str]) -> Result<Findings, String> {
                 .extend(named.iter().map(|name| name.to_string()));
         }
         let described = describe(&kind, &event);
-        for name in named {
+        for &name in named {
             let kept = findings.lookups.entry(name.to_string()).or_default();
             if kept.len() < LOOKUP_EVENTS_KEPT {
                 kept.push(described.clone());
@@ -403,5 +411,26 @@ mod tests {
             switch(Path::new("C:\\a b\\x.json")),
             "--log-net-log=\"C:\\a b\\x.json\""
         );
+    }
+
+    #[test]
+    fn read_ignores_events_word_in_constants_and_caps_lookup_events() {
+        let mut record = String::from(concat!(
+            r#"{"constants":{"note":"contains \"events\" text","logEventTypes":{"HOST_RESOLVER_MANAGER_REQUEST":4}},"#,
+            "\n\"events\": [\n",
+        ));
+        for i in 0..(LOOKUP_EVENTS_KEPT + 4) {
+            record.push_str(&format!(
+                r#"{{"params":{{"host":"a.invalid:{i}"}},"phase":1,"source":{{"id":9,"type":7}},"type":4}},"#
+            ));
+            record.push('\n');
+        }
+        // Malformed line mentioning name is skipped without incrementing events.
+        record.push_str(r#"{"params":{"host":"a.invalid""#);
+        record.push('\n');
+        let findings = read(&record, &["a.invalid"]).unwrap();
+        assert_eq!(findings.events, LOOKUP_EVENTS_KEPT + 4);
+        assert_eq!(findings.lookups["a.invalid"].len(), LOOKUP_EVENTS_KEPT);
+        assert_eq!(findings.asked_locally(), ["a.invalid"]);
     }
 }

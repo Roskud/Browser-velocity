@@ -32,7 +32,7 @@ def fail(message: str) -> None:
 
 def report(dist: pathlib.Path, name: str) -> dict:
     path = dist / name
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         fail(f"{name} is missing: this build was not put through the self-test")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if data.get("suite") != "full":
@@ -259,7 +259,8 @@ def main() -> None:
     portable = f"VelocityBrowser-{version}-windows-x64.zip"
     setup = f"VelocityBrowser-{version}-setup.exe"
     for name in (setup, portable, "velocity.exe"):
-        if not (dist / name).is_file():
+        asset = dist / name
+        if asset.is_symlink() or not asset.is_file():
             fail(f"{name} is not in the build")
 
     # Never publish a CEF executable without its runtime, or a ZIP
@@ -289,7 +290,11 @@ def main() -> None:
             damaged = archive.testzip()
             if damaged is not None:
                 fail(f"the CEF portable ZIP contains a damaged file: {damaged}")
-            if archive.read("velocity.exe") != (dist / "velocity.exe").read_bytes():
+            exe_digest = hashlib.sha256()
+            with archive.open("velocity.exe") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    exe_digest.update(chunk)
+            if exe_digest.hexdigest() != sha256_file(dist / "velocity.exe"):
                 fail("the portable CEF executable differs from the tested build")
             licenses_bytes = archive.read("LICENSES-THIRD-PARTY.txt")
     except (OSError, zipfile.BadZipFile, KeyError, RuntimeError, zlib.error) as error:

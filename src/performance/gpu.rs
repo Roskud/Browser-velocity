@@ -145,7 +145,14 @@ const NO_3D_DRIVERS: &[&str] = &[
 fn drm_adapters(root: &std::path::Path, pci_ids: &str) -> Vec<Adapter> {
     let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok();
     let hex = |text: Option<String>| {
-        text.and_then(|text| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok())
+        text.and_then(|text| {
+            let trimmed = text.trim();
+            let raw = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            u32::from_str_radix(raw, 16).ok()
+        })
     };
     let mut cards: Vec<_> = std::fs::read_dir(root)
         .map(|entries| {
@@ -154,7 +161,7 @@ fn drm_adapters(root: &std::path::Path, pci_ids: &str) -> Vec<Adapter> {
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| {
                     name.strip_prefix("card")
-                        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
                 })
                 .collect()
         })
@@ -337,5 +344,30 @@ mod tests {
             pci_name(ids, 0x10de, 0x1234).as_deref(),
             Some("NVIDIA Corporation")
         );
+    }
+
+    #[test]
+    fn drm_adapters_handles_uppercase_hex_bad_files_and_empty_mark_primary() {
+        let mut empty: Vec<Adapter> = Vec::new();
+        mark_primary(&mut empty);
+        assert!(empty.is_empty());
+
+        let root = std::env::temp_dir().join(format!("velocity-drm-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let good = root.join("card0/device");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("vendor"), "0X1002\n").unwrap();
+        std::fs::write(good.join("device"), "0X744C\n").unwrap();
+        std::fs::write(good.join("mem_info_vram_total"), "1024\n").unwrap();
+        let bad = root.join("card1/device");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("vendor"), "not-hex\n").unwrap();
+        std::fs::write(bad.join("device"), "0x1234\n").unwrap();
+        let found = drm_adapters(&root, "");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].vendor, "amd");
+        assert_eq!(found[0].dedicated_memory, 1024);
+        assert_eq!(found[0].name, "1002:744c");
     }
 }

@@ -287,21 +287,18 @@ pub fn icon_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
 pub fn inline_icon_data_url(url: &str) -> Option<String> {
     use base64::Engine;
     let trimmed = url.trim();
-    let rest = trimmed.strip_prefix("data:").or_else(|| {
-        trimmed
-            .get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &trimmed[5..])
-    })?;
-    let (meta, payload) = rest.split_once(',')?;
-    let meta_lower = meta.to_ascii_lowercase();
-    if !meta_lower.starts_with("image/") {
+    if !starts_ascii(trimmed, "data:") {
         return None;
     }
-    let is_base64 = meta_lower
+    let rest = &trimmed[5..];
+    let (meta, payload) = rest.split_once(',')?;
+    if !starts_ascii(meta, "image/") {
+        return None;
+    }
+    let is_base64 = meta
         .split(';')
         .skip(1)
-        .any(|part| part.trim() == "base64");
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
     let decoded = if is_base64 {
         // Bound the compacted buffer while scanning so an oversized data URL
         // is rejected without allocating the whole raw payload first.
@@ -339,6 +336,12 @@ pub fn sanitize_svg_icon(bytes: &[u8]) -> Option<&[u8]> {
     let text = std::str::from_utf8(bytes).ok()?;
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    if bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -476,8 +479,12 @@ fn has_unsafe_svg_attributes(lower: &str) -> bool {
             {
                 return true;
             }
-            // `href`, `xlink:href`, and `src` may only reference internal `#id` fragments.
-            if matches!(attr_name, "href" | "xlink:href" | "src") {
+            // `href`, `xlink:href`, `src`, `action`, and `formaction` may only
+            // reference internal `#id` fragments.
+            if matches!(
+                attr_name,
+                "href" | "xlink:href" | "src" | "action" | "formaction"
+            ) {
                 let val = attr_value.trim();
                 if !val.is_empty() && !val.starts_with('#') {
                     return true;
@@ -842,5 +849,25 @@ mod tests {
         let xsl_svg =
             br#"<?xml-stylesheet type="text/xsl" href="https://evil.example/x.xsl"?><svg></svg>"#;
         assert_eq!(icon_data_url_from_bytes(xsl_svg), None);
+    }
+
+    #[test]
+    fn sanitize_svg_rejects_control_bytes_and_inline_accepts_mixed_case_meta() {
+        assert_eq!(sanitize_svg_icon(b"<svg>\x00<path/></svg>"), None);
+        assert_eq!(sanitize_svg_icon(b"<svg>\x07<path/></svg>"), None);
+        assert_eq!(
+            sanitize_svg_icon(b"<svg><a formaction=\"https://evil.example/\"></a></svg>"),
+            None
+        );
+        assert!(sanitize_svg_icon(b"<svg>\n\t<path d=\"M0 0\"/>\r\n</svg>").is_some());
+
+        let mixed = "DATA:IMAGE/PNG;CHARSET=utf-8;BASE64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+        assert!(inline_icon_data_url(mixed)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(
+            inline_icon_data_url("data:text/html;base64,PGgxPkE8L2gxPg=="),
+            None
+        );
     }
 }
