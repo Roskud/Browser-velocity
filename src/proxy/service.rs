@@ -2184,14 +2184,7 @@ impl ProxyService {
             })
             .collect();
         drop(upstreams_guard);
-        let groups: Vec<&str> = self
-            .profiles
-            .iter()
-            .map(|p| p.group.as_str())
-            .filter(|g| !g.is_empty())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let groups: Vec<_> = self.group_counts().keys().collect();
         let mut reply = json!({
             "auto_country": settings.proxy_auto_country,
             "mode": settings.proxy_mode,
@@ -2247,6 +2240,7 @@ impl ProxyService {
         reply["countries"] = Value::Array(self.country_state(settings, &status, false).0);
         reply["replacements"] = self.replacement_order(&status.down);
         if indexed {
+            reply["group_counts"] = json!(self.group_counts());
             reply["traffic_ids"] = json!(traffic_ids);
             reply["filter_rev"] = self.manager_revision().into();
             reply["display_ids"] = json!(self.filtered_ids("", "", false));

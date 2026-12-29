@@ -1,6 +1,26 @@
 //! Manager-only indexes and projections. Only index display fields, excluding passwords and raw keys.
 use super::*;
-use std::sync::OnceLock;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    hash::{BuildHasher, RandomState},
+    sync::OnceLock,
+};
+
+// One bounded cache per service. Tokens are comparison hints only, never
+// permission to read a profile. No passwords, keys or row bodies retained.
+struct Baseline {
+    token: u64,
+    fields: HashMap<String, u64>,
+    rows: HashMap<i64, u64>,
+    order: Vec<i64>,
+}
+
+struct FilterCache {
+    text: String,
+    group: String,
+    favorites: bool,
+    ids: Arc<[i64]>,
+}
 
 /// The indexed manager consumes the editable fields and non-default
 /// status values. Avoid constructing a full serde tree just to remove keys.
@@ -37,6 +57,12 @@ pub(super) struct Manager {
     revision: u64,
     search: OnceLock<Vec<SearchRow>>,
     next_batch: u64,
+    pub(super) regions: OnceLock<BTreeMap<(i64, String), Vec<usize>>>,
+    counts: OnceLock<BTreeMap<String, usize>>,
+    filtered: Mutex<Option<FilterCache>>,
+    hash: RandomState,
+    token: u64,
+    bases: VecDeque<Baseline>,
     pending: HashMap<i64, u64>,
     batches: HashMap<u64, Batch>,
 }
@@ -84,6 +110,9 @@ impl Manager {
     pub(super) fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.search.take();
+        self.counts.take();
+        self.regions.take();
+        self.filtered = Mutex::default();
     }
 
     fn detach_pending(&mut self, id: i64) {
@@ -146,13 +175,95 @@ impl ProxyService {
         self.manager.revision
     }
 
+    pub(super) fn group_counts(&self) -> &BTreeMap<String, usize> {
+        self.manager.counts.get_or_init(|| {
+            let mut counts = BTreeMap::<String, usize>::new();
+            for p in &self.profiles {
+                if p.group.is_empty() {
+                    continue;
+                }
+                if let Some(n) = counts.get_mut(&p.group) {
+                    *n += 1;
+                } else {
+                    counts.insert(p.group.clone(), 1);
+                }
+            }
+            counts
+        })
+    }
+
+    /// The search revision deliberately excludes health. A separate wire
+    /// token covers dynamic fields, rule changes and changes of order.
+    pub fn manager_delta(&mut self, mut state: Value, base: Option<u64>) -> Value {
+        let m = &mut self.manager;
+        m.token = (m.token % 9_007_199_254_740_991) + 1;
+        let mut next = Baseline {
+            token: m.token,
+            fields: HashMap::new(),
+            rows: HashMap::with_capacity(self.profiles.len()),
+            order: Vec::with_capacity(self.profiles.len()),
+        };
+        let old = m.bases.iter().find(|b| Some(b.token) == base);
+        let mut rows = state["proxies"].take();
+        if let Some(entries) = rows.as_array_mut() {
+            entries.retain(|row| {
+                let Some(id) = row["id"].as_i64() else {
+                    return true;
+                };
+                let hash = m.hash.hash_one(row);
+                next.order.push(id);
+                next.rows.insert(id, hash);
+                old.is_none_or(|b| b.rows.get(&id) != Some(&hash))
+            });
+        }
+        if let Some(fields) = state.as_object_mut() {
+            fields.remove("proxies");
+            fields.retain(|key, value| {
+                let hash = m.hash.hash_one(&*value);
+                next.fields.insert(key.clone(), hash);
+                old.is_none_or(|b| b.fields.get(key) != Some(&hash))
+            });
+        }
+        if let Some(previous) = old {
+            if previous.order != next.order {
+                state["order"] = json!(next.order);
+            }
+            state["base"] = previous.token.into();
+            state["upsert"] = rows;
+        } else {
+            state["proxies"] = rows;
+        }
+        state["wire"] = 1.into();
+        state["token"] = next.token.into();
+        if m.bases.len() >= 4 {
+            m.bases.pop_front();
+        }
+        m.bases.push_back(next);
+        state
+    }
+
     /// Build the stable favorites-first order once per profile reload.
     /// The original profile order remains available for drag and drop.
     pub fn filtered_ids(&self, text: &str, group: &str, favorites: bool) -> Vec<i64> {
+        self.matching_ids(text, group, favorites).to_vec()
+    }
+
+    pub fn matching_ids(&self, text: &str, group: &str, favorites: bool) -> Arc<[i64]> {
         if text.contains('\0') {
-            return Vec::new();
+            return Arc::default();
         }
         let needle = text.trim().to_lowercase();
+        let mut cache = self
+            .manager
+            .filtered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache
+            .as_ref()
+            .filter(|c| c.text == needle && c.group == group && c.favorites == favorites)
+        {
+            return Arc::clone(&hit.ids);
+        }
         let rows = self.manager.search.get_or_init(|| {
             let mut rows = Vec::with_capacity(self.profiles.len());
             let mut others = Vec::new();
@@ -167,7 +278,8 @@ impl ProxyService {
             rows.extend(others);
             rows
         });
-        rows.iter()
+        let ids: Arc<[i64]> = rows
+            .iter()
             .map(|row| (&self.profiles[row.index], &row.text))
             .take_while(|(p, _)| !favorites || p.favorite)
             .filter(|(p, haystack)| {
@@ -175,7 +287,16 @@ impl ProxyService {
                     && (needle.is_empty() || haystack.contains(&needle))
             })
             .map(|(p, _)| p.id)
-            .collect()
+            .collect();
+        if needle.len() + group.len() <= 4096 {
+            *cache = Some(FilterCache {
+                text: needle,
+                group: group.to_owned(),
+                favorites,
+                ids: Arc::clone(&ids),
+            });
+        }
+        ids
     }
 
     /// check() normally excludes duplicate and in-flight IDs, but track_checks

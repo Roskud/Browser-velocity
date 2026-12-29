@@ -939,14 +939,18 @@ function proxiesView() {
   const renderTable = async () => {
     const request = ++filterRequest;
     let rows;
+    let matches;
+    const getPage = (offset, limit) => call("proxy.filter", { revision: state.filter_rev, ...filter, offset, limit });
+    const stillCurrent = () => request === filterRequest && table.isConnected;
     if (!indexed) {
       rows = legacyVisibleProxies();
     } else if (filter.text.trim() || filter.group || filter.favorites) {
       try {
-        const reply = await call("proxy.filter", { revision: state.filter_rev, ...filter });
+        const reply = await getPage(0, PROXY_RENDER_CHUNK);
         if (request !== filterRequest || !table.isConnected) return;
         if (reply.stale) return reload();
         rows = reply.ids.map(proxyById).filter(Boolean);
+        matches = reply.total;
       } catch (error) {
         if (request === filterRequest && table.isConnected) showError(error);
         return;
@@ -957,13 +961,14 @@ function proxiesView() {
         if (showServers || !groupedIds.has(id)) rows.push(proxyById(id));
       }
     }
+    const total = matches ?? rows.length;
     displayedProfiles = rows;
     const nextFilterSig = `${showServers ? "1" : "0"}|${filter.text.trim()}|${filter.group}|${filter.favorites ? "1" : "0"}`;
     if (nextFilterSig !== proxyFilterSignature) {
       proxyFilterSignature = nextFilterSig;
       proxyVisibleLimit = PROXY_RENDER_CHUNK;
     }
-    count.textContent = tn("proxy.pool", rows.length);
+    count.textContent = tn("proxy.pool", total);
     stopProxyMoreObserver();
     profileRows.clear();
     if (state.proxies.length === 0) {
@@ -988,8 +993,22 @@ function proxiesView() {
         attrs: { "aria-label": t("edit.select_all") },
       });
       all.indeterminate = picked > 0 && picked < rows.length;
-      all.addEventListener("change", () => {
-        for (const proxy of rows) {
+      all.addEventListener("change", async () => {
+        let targets = rows;
+        if (total > rows.length) {
+          all.disabled = true;
+          try {
+            // Select all matches, not just the mounted part of the list.
+            const page = await getPage(0, undefined);
+            if (!stillCurrent()) return;
+            if (page.stale) return reload();
+            targets = page.ids.map(proxyById).filter(Boolean);
+          } catch (error) {
+            if (stillCurrent()) { syncProxySelectAll(); showError(error); }
+            return;
+          } finally { all.disabled = false; }
+        }
+        for (const proxy of targets) {
           if (all.checked) selected.add(proxy.id);
           else selected.delete(proxy.id);
         }
@@ -1000,25 +1019,39 @@ function proxiesView() {
       let shown = Math.min(rows.length, proxyVisibleLimit);
       const tbody = h("tbody", rows.slice(0, shown).map(listedRow));
       let footer = null;
-      if (shown < rows.length) {
-        const counter = h("span.muted.proxy-more-count", { text: `${shown} / ${rows.length}` });
+      if (shown < total) {
+        const counter = h("span.muted.proxy-more-count", { text: `${shown} / ${total}` });
         const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
-        const appendMore = () => {
-          if (!tbody.isConnected || shown >= rows.length) {
+        const appendMore = async () => {
+          if (moreBtn.disabled || !stillCurrent()) return;
+          if (!tbody.isConnected || shown >= total) {
             stopProxyMoreObserver();
             return;
           }
-          const nextEnd = Math.min(rows.length, shown + PROXY_RENDER_CHUNK);
+          const nextEnd = Math.min(total, shown + PROXY_RENDER_CHUNK);
+          if (nextEnd > rows.length) {
+            moreBtn.disabled = true;
+            try {
+              const page = await getPage(rows.length, PROXY_RENDER_CHUNK);
+              if (!stillCurrent()) return;
+              if (page.stale || page.total !== total || page.offset !== rows.length || !page.ids.length) return reload();
+              rows.push(...page.ids.map(proxyById));
+              syncProxySelectAll();
+            } catch (error) {
+              if (stillCurrent()) showError(error);
+              return;
+            } finally { moreBtn.disabled = false; }
+          }
           const fragment = document.createDocumentFragment();
           for (let i = shown; i < nextEnd; i++) fragment.appendChild(listedRow(rows[i]));
           tbody.appendChild(fragment);
           shown = nextEnd;
           proxyVisibleLimit = Math.max(proxyVisibleLimit, shown);
-          if (shown >= rows.length) {
+          if (shown >= total) {
             stopProxyMoreObserver();
             footer.remove();
           } else {
-            counter.textContent = `${shown} / ${rows.length}`;
+            counter.textContent = `${shown} / ${total}`;
           }
         };
         moreBtn.addEventListener("click", appendMore);
@@ -1064,7 +1097,7 @@ function proxiesView() {
   displayedProfiles = [];
   renderTable();
   renderBulkBar();
-  const groups = [["", t("pm.all_groups")], ...state.groups.map((group) => [group, group])];
+  const groups = [["", t("pm.all_groups")], ...state.groups.map(group => [group, state.group_counts?.[group] ? `${group} (${state.group_counts[group]})` : group])];
   // Only the main actions sit beside the title; the rest are in a menu.
   const more = menuButton(t("common.more"), () => [
     { label: t("pm.import.open"), icon: "upload", action: "import", onclick: () => importDialog() },
@@ -3770,6 +3803,28 @@ function render() {
   if (scroll) scroll.scrollTop = top;
 }
 
+// Keep the comparison base separate from live probe patches. A stale base
+// (including one evicted by another window) gets a full response.
+let wireBase = null;
+function decodeManager(reply) {
+  if (reply.wire !== 1) {
+    wireBase = null;
+    return reply;
+  }
+  if (reply.base == null) wireBase = reply;
+  else {
+    if (reply.base !== wireBase?.token) return null;
+    const { upsert, order, base, ...fields } = reply;
+    const byId = new Map(wireBase.proxies.map(row => [row.id, row]));
+    for (const row of upsert) byId.set(row.id, row);
+    const proxies = order ? order.map(id => byId.get(id)) : Array.from(byId.values());
+    if (proxies.some(row => !row)) return null;
+    wireBase = { ...wireBase, ...fields, proxies };
+  }
+  return { ...wireBase, proxies: wireBase.proxies.map(row => ({ ...row })),
+    countries: wireBase.countries.map(group => ({ ...group })) };
+}
+
 let checkRefresh = null;
 let loading = null;
 let dirty = false;
@@ -3786,9 +3841,30 @@ function reload() {
     do {
       dirty = false;
       try {
-        const next = await call("proxy.state", { editor: !editor, indexed: true });
+        const reply = await call("proxy.state", { editor: !editor, indexed: true, wire: 1, base: wireBase?.token });
+        const next = decodeManager(reply);
+        if (!next) {
+          wireBase = null;
+          dirty = true;
+          continue;
+        }
         if (next.editor) editor = next.editor;
         if (!dirty) {
+          // A health-only refresh cannot change membership, ordering or controls.
+          const patchOnly = reply.base != null && reply.base === state?.token && current === "proxies" &&
+            !rankingsDirty && !startingChecks && !batch && !groupTimer && !readingGroups &&
+            Object.keys(reply).every(key => ["wire", "token", "base", "upsert", "replacements"].includes(key));
+          if (patchOnly) {
+            state.token = next.token;
+            state.replacements = next.replacements;
+            for (const row of reply.upsert) {
+              const old = proxyById(row.id);
+              for (const key of Object.keys(old)) if (!(key in row)) delete old[key];
+              Object.assign(old, row);
+              patchRow(old);
+            }
+            continue;
+          }
           profilesById = new Map();
           profilePositions.clear();
           next.proxies.forEach((proxy, index) => {

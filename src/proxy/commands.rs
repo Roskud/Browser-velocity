@@ -528,6 +528,8 @@ pub fn handle(
         "proxy.filter" => {
             #[derive(Deserialize)]
             struct Filter {
+                offset: Option<usize>,
+                limit: Option<usize>,
                 revision: u64,
                 text: String,
                 group: String,
@@ -537,8 +539,14 @@ pub fn handle(
             if filter.revision != core.proxy.manager_revision() {
                 return Some(Ok(json!({"stale":true})));
             }
+            let ids = core
+                .proxy
+                .matching_ids(&filter.text, &filter.group, filter.favorites);
+            let start = filter.offset.unwrap_or_default().min(ids.len());
+            let limit = filter.limit.map_or(ids.len(), |n| n.clamp(1, 500));
+            let end = start.saturating_add(limit).min(ids.len());
             Some(Ok(
-                json!({"ids":core.proxy.filtered_ids(&filter.text, &filter.group, filter.favorites)}),
+                json!({"ids":&ids[start..end],"offset":start,"limit":limit,"total":ids.len(),"revision":filter.revision}),
             ))
         }
         "proxy.state" => {
@@ -572,6 +580,13 @@ pub fn handle(
                         "persistent": core.vault.is_persistent(),
                     }),
                 );
+            }
+            if raw.get("wire").and_then(Value::as_u64) == Some(1)
+                && state.get("filter_rev").is_some()
+            {
+                state = core
+                    .proxy
+                    .manager_delta(state, raw.get("base").and_then(Value::as_u64));
             }
             Some(Ok(state))
         }

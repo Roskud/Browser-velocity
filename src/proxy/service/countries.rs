@@ -216,6 +216,22 @@ impl ProxyService {
         json!({"updates":updates})
     }
 
+    // Only structural membership is cached. Health, availability and
+    // subscription identity must be checked against the current service.
+    fn region_members(&self) -> &std::collections::BTreeMap<(i64, String), Vec<usize>> {
+        self.manager.regions.get_or_init(|| {
+            let mut regions = std::collections::BTreeMap::new();
+            for (at, p) in self.profiles.iter().enumerate() {
+                if let Some(sub) = p.subscription_id {
+                    if let Some(code) = region(&p.name) {
+                        regions.entry((sub, code)).or_insert_with(Vec::new).push(at);
+                    }
+                }
+            }
+            regions
+        })
+    }
+
     fn country_candidate(&self, p: &ProxyProfile) -> bool {
         p.enabled && !p.subscription_missing && !self.unusable.contains(&p.id)
     }
@@ -269,13 +285,12 @@ impl ProxyService {
                 .map(|p| (rank(p, &down), p.id))
                 .collect()
         } else {
-            self.profiles
-                .iter()
-                .filter(|p| {
-                    p.subscription_id == Some(key.0)
-                        && self.country_candidate(p)
-                        && region(&p.name).as_ref() == Some(&key.1)
-                })
+            self.region_members()
+                .get(&(key.0, key.1.clone()))
+                .into_iter()
+                .flatten()
+                .map(|&at| &self.profiles[at])
+                .filter(|p| self.country_candidate(p))
                 .map(|p| (rank(p, &down), p.id))
                 .collect()
         };
@@ -302,20 +317,18 @@ impl ProxyService {
             })
             .collect();
         let mut groups = std::collections::BTreeMap::<CountryKey, Vec<_>>::new();
-        for p in &self.profiles {
-            let Some(sub) = p.subscription_id else {
-                continue;
-            };
-            if !self.country_candidate(p) {
-                continue;
+        for ((sub, code), indices) in self.region_members() {
+            let members: Vec<_> = indices
+                .iter()
+                .map(|&i| &self.profiles[i])
+                .filter(|p| self.country_candidate(p))
+                .collect();
+            if !members.is_empty() {
+                groups.insert(
+                    (*sub, code.clone(), subs.get(sub).map_or(0, |s| s.0)),
+                    members,
+                );
             }
-            let Some(code) = region(&p.name) else {
-                continue;
-            };
-            groups
-                .entry((sub, code, subs.get(&sub).map_or(0, |s| s.0)))
-                .or_default()
-                .push(p);
         }
 
         let mut index = (!quick && self.groups.get().is_none()).then(GroupIndex::default);
