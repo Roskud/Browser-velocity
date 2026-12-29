@@ -138,7 +138,7 @@ pub async fn fetch_and_verify_installer(
         sig_bytes.as_deref(),
         RELEASE_SIGNING_PUBLIC_KEY,
     )?;
-    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
+    let sums_txt = String::from_utf8_lossy(&sums_bytes);
     let bytes = fetch(installer_url, MAX_INSTALLER_BYTES).await?;
     verify_installer_bytes(&sums_txt, installer, &bytes)?;
     Ok((installer.name.clone(), bytes))
@@ -189,7 +189,7 @@ pub async fn fetch_and_verify_installer_to_file(
         sig_bytes.as_deref(),
         RELEASE_SIGNING_PUBLIC_KEY,
     )?;
-    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
+    let sums_txt = String::from_utf8_lossy(&sums_bytes);
     let (written, digest) = download_to_file(
         &installer_url,
         route_for,
@@ -205,7 +205,9 @@ pub async fn fetch_and_verify_installer_to_file(
         _ => UpdateError::Network,
     })?;
     if let Err(err) = verify_installer_digest(&sums_txt, installer, written, &digest) {
-        let _ = std::fs::remove_file(dest);
+        if let Err(error) = std::fs::remove_file(dest) {
+            tracing::warn!(%error, "could not delete rejected installer");
+        }
         return Err(err);
     }
     Ok((installer.name.clone(), written))
@@ -276,7 +278,7 @@ pub async fn fetch_delta(
         sig_bytes.as_deref(),
         RELEASE_SIGNING_PUBLIC_KEY,
     )?;
-    let sums_txt = String::from_utf8_lossy(&sums_bytes).into_owned();
+    let sums_txt = String::from_utf8_lossy(&sums_bytes);
     let manifest_bytes = fetch(parse(manifest_asset)?, MAX_METADATA_BYTES).await?;
     if !checksum_matches(&sums_txt, delta::MANIFEST_FILE, &manifest_bytes) {
         return Err(UpdateError::ChecksumMismatch);

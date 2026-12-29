@@ -225,12 +225,21 @@ where
     // orphan `-wal`/`-shm` files with no database file.
     for ext in SQLITE_SIDE_EXTS {
         let src = path_with_suffix(path, ext);
-        if !path_present(&src)? {
-            continue;
-        }
         let dst = path_with_suffix(&target, ext);
-        match rename(&src, &dst) {
-            Ok(()) => moved.push((src, dst)),
+        // A metadata failure is a partial quarantine failure too. Never
+        // return through ? after moving an earlier sidecar.
+        let result = (|| {
+            if !path_present(&src)? {
+                return Ok(false);
+            }
+            if path_present(&dst)? {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            rename(&src, &dst).map(|()| true)
+        })();
+        match result {
+            Ok(true) => moved.push((src, dst)),
+            Ok(false) => continue,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 rollback_renames(moved, &mut rename);

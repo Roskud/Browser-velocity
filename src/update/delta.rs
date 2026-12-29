@@ -488,6 +488,40 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
+fn regular_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected regular update file",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_metadata_file(path: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized update metadata",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn require_clear_journal(dir: &Path) -> io::Result<()> {
+    if regular_metadata(&dir.join(JOURNAL_FILE))?.is_some() {
+        return Err(io::Error::other("previous update still needs recovery"));
+    }
+    Ok(())
+}
+
 /// Rolls back an interrupted delta apply if a journal file was left behind.
 /// Safe to call repeatedly: missing targets or already-restored files are skipped.
 pub fn recover_interrupted(dir: &Path) -> bool {
@@ -495,7 +529,7 @@ pub fn recover_interrupted(dir: &Path) -> bool {
     if !fs::symlink_metadata(&journal_path).is_ok_and(|meta| meta.file_type().is_file()) {
         return false;
     }
-    let Ok(bytes) = fs::read(&journal_path) else {
+    let Ok(bytes) = read_metadata_file(&journal_path) else {
         return false;
     };
     let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) else {
@@ -507,9 +541,23 @@ pub fn recover_interrupted(dir: &Path) -> bool {
         return false;
     };
     let mut rolled_back_cleanly = true;
-    for step in journal.steps.into_iter().rev() {
+    if journal.steps.len() > MAX_FILES * 2 {
+        return false;
+    }
+    let mut steps = journal.steps.into_iter().rev().peekable();
+    while let Some(step) = steps.next() {
         match step {
             JournalStep::Placed { path } if safe_relative_in_dir(&path) => {
+                // A previous rollback may have restored this file while
+                // another file remained locked. Never delete it on replay.
+                if let Some(JournalStep::MovedAside { from, to }) = steps.peek() {
+                    if from == &path
+                        && (!safe_relative_in_dir(to)
+                            || !matches!(regular_metadata(&local_path(dir, to)), Ok(Some(_))))
+                    {
+                        continue;
+                    }
+                }
                 let full = local_path(dir, &path);
                 if let Err(err) = fs::remove_file(&full) {
                     if err.kind() != io::ErrorKind::NotFound {
@@ -522,20 +570,21 @@ pub fn recover_interrupted(dir: &Path) -> bool {
             {
                 let from_path = local_path(dir, &from);
                 let to_path = local_path(dir, &to);
-                if to_path.symlink_metadata().is_ok() && from_path.symlink_metadata().is_err() {
-                    if let Err(err) = fs::rename(&to_path, &from_path) {
-                        if err.kind() != io::ErrorKind::NotFound {
+                match (regular_metadata(&to_path), regular_metadata(&from_path)) {
+                    (Ok(Some(_)), Ok(None)) => {
+                        if fs::rename(&to_path, &from_path).is_err() {
                             rolled_back_cleanly = false;
                         }
                     }
+                    (Ok(None), Ok(Some(_))) => {} // already restored or never moved
+                    _ => rolled_back_cleanly = false,
                 }
             }
             _ => {}
         }
     }
     if rolled_back_cleanly {
-        let _ = fs::remove_file(&journal_path);
-        true
+        fs::remove_file(&journal_path).is_ok()
     } else {
         tracing::warn!(
             path = %journal_path.display(),
@@ -577,6 +626,7 @@ pub fn stage(
     version: &str,
     files: &[(FileEntry, Vec<u8>)],
 ) -> Result<PathBuf, DeltaError> {
+    require_clear_journal(dir)?;
     if version.is_empty() || version.chars().any(char::is_control) {
         return Err(DeltaError::Manifest("invalid version".into()));
     }
@@ -634,11 +684,20 @@ pub fn pending(dir: &Path) -> Option<Pending> {
     if !fs::symlink_metadata(&pending_path).is_ok_and(|meta| meta.file_type().is_file()) {
         return None;
     }
-    let bytes = fs::read(pending_path).ok()?;
+    let bytes = read_metadata_file(&pending_path).ok()?;
     let pending: Pending = serde_json::from_slice(&bytes).ok()?;
     let valid_version =
         !pending.version.is_empty() && !pending.version.chars().any(char::is_control);
-    (valid_version && pending.files.iter().all(|file| safe_path(&file.path))).then_some(pending)
+    let mut seen = HashSet::new();
+    (valid_version
+        && pending.files.len() <= MAX_FILES
+        && pending.files.iter().all(|file| {
+            safe_path(&file.path)
+                && file.size <= MAX_FILE_BYTES
+                && is_hex_digest(&file.sha256)
+                && seen.insert(file.path.to_ascii_lowercase())
+        }))
+    .then_some(pending)
 }
 
 /// Upper bound on numbered `.velocity-old` sidecar names before giving up.
@@ -715,6 +774,7 @@ fn undo(done: Vec<Done>) -> bool {
 /// is removed either way. Returns the version put in place.
 pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
     let _ = recover_interrupted(dir);
+    require_clear_journal(dir)?;
     let staging = dir.join(STAGING_DIR);
     let Some(pending) = pending(dir) else {
         if is_real_dir(&staging) {
@@ -756,7 +816,7 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if target.symlink_metadata().is_ok() {
+            if regular_metadata(&target)?.is_some() {
                 let aside = free_old_name(&target)?;
                 if let (Some(from_rel), Some(to_rel)) =
                     (relative_slash(dir, &target), relative_slash(dir, &aside))
@@ -774,12 +834,13 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
                 }
                 done.push(Done::MovedAside(target.clone(), aside));
             }
+            // Persist placement intent before changing the directory.
+            journal.steps.push(JournalStep::Placed {
+                path: file.path.clone(),
+            });
+            persist_journal(&journal_path, &journal)?;
             fs::rename(&staged, &target)?;
             done.push(Done::Placed(target.clone()));
-            if let Some(path_rel) = relative_slash(dir, &target) {
-                journal.steps.push(JournalStep::Placed { path: path_rel });
-                persist_journal(&journal_path, &journal)?;
-            }
             Ok(())
         })();
         if let Err(err) = step {
@@ -794,7 +855,14 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
             return Err(DeltaError::Io(format!("{}: {err}", file.path)));
         }
     }
-    let _ = fs::remove_file(&journal_path);
+    // Journal removal commits the update. A leftover journal would
+    // otherwise silently revert an update reported as successful.
+    if let Err(err) = fs::remove_file(&journal_path) {
+        if undo(done) {
+            let _ = fs::remove_file(&journal_path);
+        }
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -804,7 +872,7 @@ fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), Delt
 /// untouched.
 pub fn cleanup(dir: &Path) {
     let _ = recover_interrupted(dir);
-    if dir.join(JOURNAL_FILE).symlink_metadata().is_ok() {
+    if require_clear_journal(dir).is_err() {
         // Never remove `.velocity-old` backups or staging while an unrecovered
         // journal still references them for rollback.
         tracing::warn!(
@@ -1129,6 +1197,38 @@ mod tests {
             unpack_entry(&item, &header, &want),
             Err(DeltaError::Archive(_))
         ));
+    }
+
+    #[test]
+    fn journal_replay_after_partial_rollback_keeps_restored_files() {
+        let dir = TempDir::new("replay-after-lock");
+        let target = dir.0.join("a.dll");
+        let backup = dir.0.join("a.dll.velocity-old");
+        let blocker = dir.0.join("locked.dll");
+        fs::write(&target, b"new").unwrap();
+        fs::write(&backup, b"old").unwrap();
+        fs::create_dir(&blocker).unwrap();
+        let journal = ApplyJournal {
+            steps: vec![
+                JournalStep::Placed {
+                    path: "locked.dll".into(),
+                },
+                JournalStep::MovedAside {
+                    from: "a.dll".into(),
+                    to: "a.dll.velocity-old".into(),
+                },
+                JournalStep::Placed {
+                    path: "a.dll".into(),
+                },
+            ],
+        };
+        persist_journal(&dir.0.join(JOURNAL_FILE), &journal).unwrap();
+        assert!(!recover_interrupted(&dir.0));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(apply_pending(&dir.0).is_err());
+        fs::remove_dir(blocker).unwrap();
+        assert!(recover_interrupted(&dir.0));
+        assert_eq!(fs::read(target).unwrap(), b"old");
     }
 
     #[test]

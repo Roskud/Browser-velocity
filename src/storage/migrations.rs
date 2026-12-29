@@ -656,7 +656,13 @@ pub fn create_pre_migration_backup(
     let mut backup_name = db_path.as_os_str().to_os_string();
     backup_name.push(format!(".bak-v{from_version}"));
     let backup = PathBuf::from(backup_name);
-    if backup.symlink_metadata().is_ok() {
+    let already_saved = || match backup.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() != 0 => Ok(true),
+        Ok(_) => Err(std::io::Error::other("invalid pre-migration backup file")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    };
+    if already_saved()? {
         return Ok(backup);
     }
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -664,19 +670,30 @@ pub fn create_pre_migration_backup(
     let mut tmp_name = backup.as_os_str().to_os_string();
     tmp_name.push(format!(".{}-{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
-    let _ = std::fs::remove_file(&tmp);
-    let escaped = tmp.to_string_lossy().replace('\'', "''");
-    if let Err(err) = conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    if let Err(err) = std::fs::rename(&tmp, &backup) {
-        let _ = std::fs::remove_file(&tmp);
-        if backup.symlink_metadata().is_ok() {
-            return Ok(backup);
+    // Reserve our own empty file. VACUUM INTO accepts an empty target.
+    // Never truncate or remove another process's scratch file on failure.
+    std::fs::File::create_new(&tmp)?;
+    let result = (|| -> Result<()> {
+        let path = tmp
+            .to_str()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        conn.execute("VACUUM INTO ?1", [path])?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        if already_saved()? {
+            return Ok(());
         }
-        return Err(err.into());
-    }
+        if let Err(err) = std::fs::rename(&tmp, &backup) {
+            if !already_saved()? {
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result?;
     Ok(backup)
 }
 
