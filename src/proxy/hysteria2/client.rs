@@ -47,6 +47,8 @@ const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 struct Session {
     /// Kept so that the UDP socket lives as long as the connection.
     _endpoint: quinn::Endpoint,
+    // Dropping a cancelled dial or evicted session aborts its HTTP/3 driver.
+    _driver: tokio::task::JoinSet<()>,
     connection: quinn::Connection,
     /// The HTTP/3 side of the connection. Kept so that the HTTP/3 layer does
     /// not close the connection once the authentication request is answered.
@@ -214,9 +216,10 @@ fn reset_all_from(slots: &mut HashMap<Hysteria2Config, Slot>) -> usize {
                 session.close(b"network changed");
                 closed += 1;
             }
-            // Keep the slot in the map while another caller holds it or a dial
-            // is in flight so concurrent callers still coalesce on one slot.
-            return Arc::strong_count(slot) > 1 || state.dialing.is_some();
+            // Detach the old dial. Calls on the new network can immediately
+            // coalesce again without accepting an answer from the old route.
+            let had_dial = state.dialing.take().is_some();
+            return Arc::strong_count(slot) > 1 || had_dial;
         }
         true
     });
@@ -382,7 +385,7 @@ async fn live_connection(
             if let Some(dialing) = &state.dialing {
                 Ok(dialing.rx.clone())
             } else {
-                state.next_dial_id += 1;
+                state.next_dial_id = state.next_dial_id.wrapping_add(1);
                 let id = state.next_dial_id;
                 let (tx, rx) = watch::channel(None);
                 state.dialing = Some(Dialing { id, rx });
@@ -410,10 +413,16 @@ async fn live_connection(
                 let started = Instant::now();
                 let outcome = dial(config, tls, options).await;
                 let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.dialing.as_ref().is_some_and(|d| d.id == id) {
-                    state.dialing = None;
-                }
                 guard.armed = false;
+                if state.dialing.as_ref().is_none_or(|d| d.id != id) {
+                    drop(state);
+                    if let Ok(fresh) = outcome {
+                        fresh.close(b"network changed");
+                    }
+                    // Dropping tx wakes all waiters to join the replacement.
+                    continue;
+                }
+                state.dialing = None;
                 return match outcome {
                     Ok(fresh) => {
                         let connection = fresh.connection.clone();
@@ -559,6 +568,7 @@ async fn dial(
     )
     .await?;
 
+    let mut tasks = tokio::task::JoinSet::new();
     let negotiate = async {
         let (mut driver, mut requests) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
@@ -570,7 +580,7 @@ async fn dial(
                     )
                 })?;
         // The HTTP/3 layer runs for as long as the connection does.
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _ = driver.wait_idle().await;
         });
         authenticate(&mut requests, &config.auth)
@@ -581,6 +591,7 @@ async fn dial(
     match tokio::time::timeout(options.handshake_timeout, negotiate).await {
         Ok(Ok(requests)) => Ok(Session {
             _endpoint: endpoint,
+            _driver: tasks,
             connection,
             _requests: requests,
             last_used: Instant::now(),

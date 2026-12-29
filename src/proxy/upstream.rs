@@ -501,21 +501,37 @@ pub(super) async fn connect_tcp(
         ));
     }
     let work = async {
-        let addrs: Vec<SocketAddr> = match bare.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => match tokio::net::lookup_host((bare, port)).await {
-                Ok(found) => found.collect(),
-                Err(_) => Vec::new(),
-            },
+        let result = if let Ok(ip) = bare.parse::<IpAddr>() {
+            TcpStream::connect(SocketAddr::new(ip, port)).await
+        } else {
+            if bare.is_empty() || host.contains(['[', ']']) || bare.contains(':') {
+                return Err(ConnectError::new(
+                    FailureKind::Dns,
+                    stage,
+                    "invalid address",
+                ));
+            }
+            let mut addrs = Vec::new();
+            if let Ok(found) = tokio::net::lookup_host((bare, port)).await {
+                for addr in found {
+                    if !addrs.contains(&addr) {
+                        addrs.push(addr);
+                        if addrs.len() == 64 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if addrs.is_empty() {
+                return Err(ConnectError::new(
+                    FailureKind::Dns,
+                    stage,
+                    format!("the address of {what} ({host}) could not be resolved"),
+                ));
+            }
+            connect_first(addrs).await
         };
-        if addrs.is_empty() {
-            return Err(ConnectError::new(
-                FailureKind::Dns,
-                stage,
-                format!("the address of {what} ({host}) could not be resolved"),
-            ));
-        }
-        connect_first(addrs).await.map_err(|err| {
+        result.map_err(|err| {
             let kind = classify_io(&err);
             let text = match kind {
                 FailureKind::Refused => format!("{what} refused the connection"),
@@ -1686,6 +1702,13 @@ mod tests {
             .unwrap();
         assert!(target_phase.load(std::sync::atomic::Ordering::Acquire));
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn complete_head_cannot_cross_the_limit_in_the_last_chunk() {
+        let mut bytes = &b"HTTP/1.1 200 OK\r\n\r\ntail"[..];
+        let error = read_head(&mut bytes, 18).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

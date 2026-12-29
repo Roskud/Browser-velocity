@@ -114,50 +114,23 @@ where
     io.flush().await.map_err(broke)?;
 
     // The answer head; what follows it already belongs to the stream.
-    let mut received = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
-    let head_end = {
-        let mut search_from = 0usize;
-        loop {
-            if let Some(pos) = received[search_from..]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
-                break search_from + pos + 4;
-            }
-            if received.len() >= MAX_HEAD {
-                return Err(failed(
-                    "the server's answer to the WebSocket request is too long",
-                ));
-            }
-            let read = io.read(&mut chunk).await.map_err(broke)?;
-            if read == 0 {
-                return Err(failed(
-                    "the server closed the connection instead of opening the WebSocket",
-                ));
-            }
-            search_from = received.len().saturating_sub(3);
-            received.extend_from_slice(&chunk[..read]);
-        }
-    };
-    let head = String::from_utf8_lossy(&received[..head_end]).into_owned();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
-    if status != "101" {
+    let (received, leftover) = crate::proxy::upstream::read_head(&mut io, MAX_HEAD)
+        .await
+        .map_err(broke)?;
+    let status = crate::proxy::upstream::parse_status_line(&received);
+    if status != Some(101) {
         return Err(failed(format!(
             "the server refused the WebSocket (status {})",
-            if status.is_empty() { "none" } else { status }
+            status.map_or_else(|| "none".into(), |code| code.to_string())
         )));
     }
+    let head = String::from_utf8_lossy(&received);
     if mode == Mode::Framed {
         let accept = head.lines().skip(1).find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.trim()
                 .eq_ignore_ascii_case("sec-websocket-accept")
-                .then(|| value.trim().to_string())
+                .then(|| value.trim())
         });
         // A server that says nothing is let through, as Xray does; a wrong
         // key is an answer to someone else.
@@ -167,7 +140,6 @@ where
             ));
         }
     }
-    let leftover = received.split_off(head_end);
 
     let (app, theirs) = tokio::io::duplex(PIPE);
     let (from_app, to_app) = tokio::io::split(app);
@@ -213,9 +185,8 @@ async fn send<W: AsyncWrite + Unpin>(
     let mut write = write.lock().await;
     match mode {
         Mode::Framed => {
-            write
-                .write_all(&client_frame(opcode, payload, new_mask()))
-                .await?
+            let frame = zeroize::Zeroizing::new(client_frame(opcode, payload, new_mask()));
+            write.write_all(&frame).await?
         }
         Mode::Raw => write.write_all(payload).await?,
     }
@@ -444,6 +415,13 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
         }
         match server.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
+            // After stripping the response header, raw transfers need
+            // neither an intermediate Vec nor a copy per read.
+            Ok(read) if mode == Mode::Raw && header.done => {
+                if to_app.write_all(&buffer[..read]).await.is_err() {
+                    return;
+                }
+            }
             Ok(read) => incoming.extend_from_slice(&buffer[..read]),
         }
     }
