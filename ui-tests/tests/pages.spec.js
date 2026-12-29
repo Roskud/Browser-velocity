@@ -1815,3 +1815,221 @@ test("bookmarks: large folders render in 200-item chunks and expand with Show ea
   await expect(more).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("downloads: delta known retries on missing ID and reuses unchanged completed row", async ({ page }) => {
+  const day = 1700000000000;
+  const row1 = { id: 1, url: "https://example.com/a.zip", path: "C:\\Users\\me\\Downloads\\a.zip", mime: "", total_bytes: 1000, received_bytes: 200, state: "in_progress", danger: "safe", error: null, started_at: day, ended_at: null, cache_key: "k1" };
+  const row2 = { id: 2, url: "https://example.com/b.pdf", path: "C:\\Users\\me\\Downloads\\b.pdf", mime: "application/pdf", total_bytes: 500, received_bytes: 500, state: "completed", danger: "safe", error: null, started_at: day - 1000, ended_at: day, cache_key: "k2" };
+  const errors = await open(page, "downloads", {
+    "downloads.list": { items: [row1, row2], days: [[0, day]] },
+  });
+  await expect(page.locator(".list-item.download")).toHaveCount(2);
+  await page.evaluate(() => {
+    window.__completedNode = document.querySelector(".list-item.download.completed");
+  });
+
+  await page.evaluate(([updatedRow1, day]) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "downloads.list") {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = msg.args.known?.length
+          // Return an unknown local ID (999) to force a retry without known.
+          ? { items: [999, 2], days: [[0, day]] }
+          : { items: [updatedRow1, 2], days: [[0, day]] };
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, [{ ...row1, received_bytes: 900, cache_key: "k1-next" }, day]);
+
+  await page.evaluate(() => window.__mock.emit("downloads.changed", {}));
+  await expect.poll(() => count(page, "downloads.list")).toBeGreaterThanOrEqual(3);
+  expect("known" in (await last(page, "downloads.list"))).toBe(false);
+  await expect(page.locator(".list-item.download.in_progress")).toContainText("900");
+  expect(await page.evaluate(() => window.__completedNode === document.querySelector(".list-item.download.completed"))).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: cursor-without-offset paging appends next batch and stale page triggers reload", async ({ page }) => {
+  const path = [{ id: 1, title: "Bookmarks bar", depth: 0 }];
+  const bm = (id, title) => ({ id, parent_id: 1, position: id, is_folder: false, title, url: `https://bm-${id}.example/`, created_at: id });
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.view": { path, items: [bm(10, "Alpha"), bm(11, "Beta")], more: true, icons: {} },
+  });
+  const rows = page.locator(".list-item");
+  const more = page.getByRole("button", { name: "Show earlier" });
+  await expect(rows).toHaveCount(2);
+  await expect(more).toBeAttached();
+
+  await page.evaluate(([path, third]) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "bookmarks.view") {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = msg.args.after === 11
+          ? { path, items: [third], more: false, icons: {} }
+          : { path, items: [], more: false, icons: {} };
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, [path, bm(12, "Gamma")]);
+
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(3);
+  await expect(rows.last()).toContainText("Gamma");
+  expect(await last(page, "bookmarks.view")).toMatchObject({ id: 1, offset: 2, after: 11 });
+  await expect(more).toHaveCount(0);
+  expect(errors).toEqual([]);
+
+  // A stale cursor reply must reload the folder instead of appending duplicates.
+  const staleErrors = await open(page, "bookmarks", {
+    "bookmarks.view": { path, items: [bm(10, "Alpha"), bm(11, "Beta")], more: true, icons: {} },
+  });
+  await page.evaluate(([path, fresh]) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "bookmarks.view") {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = msg.args.after
+          ? { stale: true, path, items: [] }
+          : { path, items: fresh, more: false, icons: {} };
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, [path, [bm(10, "Alpha"), bm(11, "Beta")]]);
+
+  await page.getByRole("button", { name: "Show earlier" }).evaluate((el) => el.click());
+  await expect.poll(() => count(page, "bookmarks.view")).toBe(3);
+  await expect(page.locator(".list-item")).toHaveCount(2);
+  expect(staleErrors).toEqual([]);
+});
+
+test("history: deleting a visit removes only affected row and empty day heading while keeping Shift range", async ({ page }) => {
+  const midday = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const visits = [
+    { visit_id: 31, stamp: "visit-31", url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: midday - 60_000, favicon: null },
+    { visit_id: 30, stamp: "visit-30", url_id: 2, url: "https://docs.rs/", title: "Docs.rs", host: "docs.rs", visit_time: midday - 3_600_000, favicon: null },
+    { visit_id: 29, stamp: "visit-29", url_id: 1, url: "https://www.rust-lang.org/learn", title: "Learn Rust", host: "www.rust-lang.org", visit_time: midday - 2 * 86_400_000, favicon: null },
+  ];
+  const errors = await open(page, "history", { "history.query": visits, "history.delete_visit": null });
+  await expect(page.locator(".day-heading")).toHaveCount(2);
+  await expect(page.locator(".list-item")).toHaveCount(3);
+  await page.evaluate(() => {
+    window.__firstVisit = document.querySelectorAll(".list-item")[0];
+    window.__secondVisit = document.querySelectorAll(".list-item")[1];
+  });
+
+  const lastRow = page.locator(".list-item").nth(2);
+  await lastRow.hover();
+  await lastRow.locator('[data-action="more"]').click();
+  await page.locator('.page-menu [data-action="delete-visit"]').click();
+  await expect(page.locator(".list-item")).toHaveCount(2);
+  await expect(page.locator(".day-heading")).toHaveCount(1);
+  expect(await page.evaluate(() => {
+    const items = document.querySelectorAll(".list-item");
+    return items[0] === window.__firstVisit && items[1] === window.__secondVisit;
+  })).toBe(true);
+
+  await page.locator(".list-item").nth(0).locator(".check").check();
+  await page.locator(".list-item").nth(1).locator(".check").click({ modifiers: ["Shift"] });
+  await expect(page.locator(".bulk-bar")).toContainText("2 selected");
+  expect(errors).toEqual([]);
+});
+
+test("extensions: deferred details load on expand and stats.problem deduplicates and filters", async ({ page }) => {
+  const extA = {
+    id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    name: "Broken blocker",
+    version: "1.2.3",
+    description: "Has a problem and missing files.",
+    enabled: true,
+    origin: "crx",
+    source: "chrome_web_store",
+    verified: true,
+    manifest_version: 3,
+    details_pending: true,
+    options_page: null,
+    popup_page: null,
+    icon: null,
+    installed_at: 1,
+    updated_at: 10,
+    problem: "failed to load",
+    files_missing: true,
+    pinned: false,
+  };
+  const extB = {
+    ...extA,
+    id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    name: "Healthy helper",
+    enabled: false,
+    problem: null,
+    files_missing: false,
+    updated_at: 5,
+  };
+  const detailsReply = {
+    revision: 5,
+    id: extA.id,
+    version: extA.version,
+    updated_at: extA.updated_at,
+    assessment: { blockers: [], sites: { kind: "listed", hosts: ["example.org"] }, files: false, warnings: [], other: ["storage"], optional: [], old_manifest: false, overrides_pages: false },
+    sites: { kind: "listed", hosts: ["example.org"] },
+    homepage_url: null,
+    store_url: null,
+  };
+  const errors = await open(page, "extensions", {
+    "extensions.list": {
+      revision: 5,
+      supported: true,
+      running: true,
+      restart_needed: false,
+      held: false,
+      piece_bytes: 1048576,
+      max_bytes: 134217728,
+      stats: { total: 2, enabled: 1, disabled: 1, problem: 1 },
+      extensions: [extA, extB],
+    },
+  });
+  await expect(page.locator(".ext-card")).toHaveCount(2);
+  const stateSelect = page.getByLabel("State");
+  await expect(stateSelect.locator('option[value="problem"]')).toHaveText("Didn't start (1)");
+
+  await page.evaluate(([detailsReply, extAId]) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "extensions.list" && (msg.args.details || msg.args.filter)) {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = msg.args.details
+          ? detailsReply
+          : { revision: 5, ids: [extAId] };
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, [detailsReply, extA.id]);
+
+  const cardA = page.locator(`.ext-card[data-id="${extA.id}"]`);
+  await cardA.locator('[data-action="details"]').click();
+  await expect(cardA.locator(".ext-details")).toContainText("example.org");
+  expect(await last(page, "extensions.list")).toEqual({ details: extA.id });
+
+  await stateSelect.selectOption("problem");
+  await expect(page.locator(".ext-card")).toHaveCount(1);
+  await expect(page.locator(".ext-card")).toContainText("Broken blocker");
+  expect(await last(page, "extensions.list")).toEqual({ filter: { text: "", mode: "problem", recent: false } });
+  expect(errors).toEqual([]);
+});

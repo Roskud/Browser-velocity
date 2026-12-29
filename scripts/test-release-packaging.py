@@ -413,6 +413,54 @@ class ReleaseGates(unittest.TestCase):
         self.assertNotIn("update-manifest.json", sums)
         self.assertNotIn("update-manifest.json", notes)
 
+    def test_sign_release_rejects_partial_signing_env_without_writing_sig(self):
+        import os
+        sign_script = pathlib.Path(__file__).with_name("sign-release.py")
+        release_dir = self.root / "sign-fixture"
+        release_dir.mkdir()
+        (release_dir / "SHA256SUMS.txt").write_text("0" * 64 + "  a.exe\n", encoding="utf-8")
+        for extra_env in (
+            {"VELOCITY_ED25519_SEED": "seed-only", "VELOCITY_ED25519_PUBLIC": ""},
+            {"VELOCITY_ED25519_SEED": "", "VELOCITY_ED25519_PUBLIC": "pub-only"},
+        ):
+            env = {**os.environ, **extra_env}
+            res = subprocess.run(
+                [sys.executable, str(sign_script), "sign", str(release_dir)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1, extra_env)
+            self.assertFalse((release_dir / "SHA256SUMS.txt.sig").exists())
+            self.assertNotIn("seed-only", res.stdout + res.stderr)
+            self.assertNotIn("pub-only", res.stdout + res.stderr)
+
+
+    def test_sign_release_noop_when_unprovisioned_and_refuses_preexisting_sig(self):
+        import os
+        sign_script = pathlib.Path(__file__).with_name("sign-release.py")
+        release_dir = self.root / "sign-noop"
+        release_dir.mkdir()
+        (release_dir / "SHA256SUMS.txt").write_text("0" * 64 + "  a.exe\n", encoding="utf-8")
+        env = {**os.environ, "VELOCITY_ED25519_SEED": "", "VELOCITY_ED25519_PUBLIC": ""}
+        res = subprocess.run(
+            [sys.executable, str(sign_script), "sign", str(release_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("No signature generated", res.stdout)
+        self.assertFalse((release_dir / "SHA256SUMS.txt.sig").exists())
+        (release_dir / "SHA256SUMS.txt.sig").write_bytes(b"\x00" * 64)
+        res2 = subprocess.run(
+            [sys.executable, str(sign_script), "sign", str(release_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res2.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

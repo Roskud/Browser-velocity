@@ -3040,3 +3040,45 @@ fn gather_with_progress_isolates_corrupt_cookies_from_bookmarks_and_history() {
     assert_eq!(report.history.unwrap().imported, 1);
     assert!(!scratch_dir(&computer.own).exists() || files_under(&computer.own).is_empty());
 }
+
+#[test]
+fn multi_browser_partial_failures_preserve_valid_chrome_and_firefox_parts() {
+    let computer = Computer::new();
+    let (bar, _, _) = chrome_marks();
+    let chrome = computer.chrome("Default");
+    write_chromium_bookmarks(&chrome, &bar, &[], &[]).unwrap();
+    fs::write(chrome.join("History"), b"corrupt history sqlite").unwrap();
+
+    let ff_base = computer.roaming("Mozilla/Firefox");
+    let ff = ff_base.join("Profiles/abcd1234.default-release");
+    write_firefox_profile(&ff, &FirefoxProfile::default()).unwrap();
+    write_profiles_ini(&ff_base, &[("Main", "Profiles/abcd1234.default-release")]).unwrap();
+    fs::write(ff.join("places.sqlite"), b"corrupt places sqlite").unwrap();
+    write_firefox_cookies(&ff, &[FixtureCookie::new(".ff.example", "sid", "ok")]).unwrap();
+
+    let chrome_source = computer.source("Chrome");
+    let mut conn = conn();
+    let chrome_report = run_import(
+        &mut conn,
+        &chrome_source,
+        ALL,
+        &computer.own,
+        Language::English,
+    )
+    .unwrap();
+    let saved_bookmarks = chrome_report.bookmarks.unwrap().imported;
+    assert!(saved_bookmarks > 0);
+    assert!(chrome_report.history.unwrap().error.is_some());
+    assert!(conn.is_autocommit());
+
+    let ff_source = computer.source("Firefox");
+    let mut ff_gathered = gather(&ff_source, ALL, &computer.own, Language::English).unwrap();
+    let ff_cookies = ff_gathered.take_cookies().unwrap().unwrap();
+    assert_eq!(ff_cookies.cookies.len(), 1);
+    let ff_report = write(&mut conn, ff_gathered, Language::English).unwrap();
+    assert!(ff_report.bookmarks.unwrap().error.is_some());
+    assert!(ff_report.history.unwrap().error.is_some());
+    assert_eq!(bookmarks::count(&conn).unwrap(), saved_bookmarks as i64);
+    assert!(conn.is_autocommit());
+    assert!(!scratch_dir(&computer.own).exists() || files_under(&computer.own).is_empty());
+}

@@ -1266,4 +1266,79 @@ mod tests {
             .unwrap();
         assert_eq!(val, "1");
     }
+
+    #[test]
+    fn open_with_recovery_quarantines_corrupt_main_with_wal_shm_and_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        let shm = path_with_suffix(&path, "-shm");
+        let journal = path_with_suffix(&path, "-journal");
+        std::fs::write(&path, b"not a valid sqlite database header!").unwrap();
+        std::fs::write(&wal, b"corrupt-wal").unwrap();
+        std::fs::write(&shm, b"corrupt-shm").unwrap();
+        std::fs::write(&journal, b"corrupt-journal").unwrap();
+
+        let (db, backup) = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap();
+        let backup = backup.expect("corrupt db with sidecars should be quarantined");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"not a valid sqlite database header!"
+        );
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-wal")).unwrap(),
+            b"corrupt-wal"
+        );
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-shm")).unwrap(),
+            b"corrupt-shm"
+        );
+        assert_eq!(
+            std::fs::read(path_with_suffix(&backup, "-journal")).unwrap(),
+            b"corrupt-journal"
+        );
+        assert!(!journal.exists());
+        assert_eq!(
+            db.call(|conn| migrations::schema_version(conn)).unwrap(),
+            PROFILE_SCHEMA.migrations.last().unwrap().version
+        );
+        assert!(db.close(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn quarantine_rolls_back_all_moved_sidecars_when_journal_move_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let wal = path_with_suffix(&path, "-wal");
+        let shm = path_with_suffix(&path, "-shm");
+        let journal = path_with_suffix(&path, "-journal");
+        std::fs::write(&path, b"main-keep").unwrap();
+        std::fs::write(&wal, b"wal-keep").unwrap();
+        std::fs::write(&shm, b"shm-keep").unwrap();
+        std::fs::write(&journal, b"journal-keep").unwrap();
+
+        let err = quarantine_with_rename(&path, |src, dst| {
+            let src_str = src.to_string_lossy();
+            let dst_str = dst.to_string_lossy();
+            if dst_str.contains(".corrupt-") && src_str.ends_with("-journal") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated journal lock",
+                ));
+            }
+            std::fs::rename(src, dst)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"main-keep");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"wal-keep");
+        assert_eq!(std::fs::read(&shm).unwrap(), b"shm-keep");
+        assert_eq!(std::fs::read(&journal).unwrap(), b"journal-keep");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 }

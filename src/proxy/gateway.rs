@@ -557,12 +557,39 @@ async fn open_route(
 /// Copies one direction of a tunnel, recording traffic. When the opposite
 /// direction has finished, this one may stay silent for [`LINGER`] at most.
 async fn pump<R, W>(
+    reader: R,
+    writer: W,
+    tunnel: Arc<Tunnel>,
+    counter: fn(&Tunnel) -> &AtomicU64,
+    peer_done: Arc<Notify>,
+    self_done: Arc<Notify>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    pump_with_timeouts(
+        reader,
+        writer,
+        tunnel,
+        counter,
+        peer_done,
+        self_done,
+        LINGER,
+        Duration::from_secs(120),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_with_timeouts<R, W>(
     mut reader: R,
     mut writer: W,
     tunnel: Arc<Tunnel>,
     counter: fn(&Tunnel) -> &AtomicU64,
     peer_done: Arc<Notify>,
     self_done: Arc<Notify>,
+    linger: Duration,
+    write_timeout: Duration,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -572,7 +599,7 @@ async fn pump<R, W>(
     let mut lingering = false;
     loop {
         let read = if lingering {
-            match tokio::time::timeout(LINGER, reader.read(&mut buffer)).await {
+            match tokio::time::timeout(linger, reader.read(&mut buffer)).await {
                 Ok(read) => read,
                 Err(_) => break,
             }
@@ -595,10 +622,7 @@ async fn pump<R, W>(
             writer.write_all(&buffer[..n]).await?;
             writer.flush().await
         };
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(120), send).await,
-            Ok(Ok(()))
-        ) {
+        if !matches!(tokio::time::timeout(write_timeout, send).await, Ok(Ok(()))) {
             break;
         }
         if n == buffer.len() && n < 64 * 1024 {
@@ -608,7 +632,7 @@ async fn pump<R, W>(
         tunnel.touch();
     }
     self_done.notify_one();
-    let _ = tokio::time::timeout(LINGER, writer.shutdown()).await;
+    let _ = tokio::time::timeout(linger, writer.shutdown()).await;
 }
 
 fn up_counter(tunnel: &Tunnel) -> &AtomicU64 {
@@ -2695,5 +2719,251 @@ mod tests {
         assert!(!built.contains("X-Secret-Hop"));
         assert!(!built.contains("Keep-Alive"));
         assert!(!built.contains("Basic old"));
+    }
+
+    struct FullReader {
+        remaining: usize,
+    }
+
+    impl AsyncRead for FullReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let take = self.remaining.min(buf.remaining());
+            if take == 0 {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&vec![0x5a; take]);
+            self.remaining -= take;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct RecordingWriter {
+        sizes: Arc<std::sync::Mutex<Vec<usize>>>,
+        stalled: bool,
+        fail_after_partial: bool,
+        wrote_once: bool,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if self.stalled {
+                return std::task::Poll::Pending;
+            }
+            if self.fail_after_partial {
+                if !self.wrote_once {
+                    self.wrote_once = true;
+                    let half = (buf.len() / 2).max(1);
+                    self.sizes.lock().unwrap().push(half);
+                    return std::task::Poll::Ready(Ok(half));
+                }
+                return std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+            self.sizes.lock().unwrap().push(buf.len());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct PendingReader;
+
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_grows_buffer_to_64k_and_caps_it() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let guard = router.open_tunnel(Scope::Default, "bulk.example", Via::Direct);
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = FullReader {
+            remaining: (8 + 16 + 32 + 64 + 64) * 1024,
+        };
+        let writer = RecordingWriter {
+            sizes: sizes.clone(),
+            stalled: false,
+            fail_after_partial: false,
+            wrote_once: false,
+        };
+        let (peer_done, self_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        pump_with_timeouts(
+            reader,
+            writer,
+            guard.shared(),
+            down_counter,
+            peer_done,
+            self_done.clone(),
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            *sizes.lock().unwrap(),
+            vec![8192, 16384, 32768, 65536, 65536]
+        );
+        assert_eq!(
+            guard.shared().bytes_down.load(Ordering::Relaxed),
+            ((8 + 16 + 32 + 64 + 64) * 1024) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_bounds_stalled_writes_partial_writes_and_linger() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+
+        // Stalled writer times out within write_timeout and notifies self_done.
+        let guard = router.open_tunnel(Scope::Default, "stall.example", Via::Direct);
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer_done, self_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let started = Instant::now();
+        pump_with_timeouts(
+            FullReader { remaining: 1024 },
+            RecordingWriter {
+                sizes: sizes.clone(),
+                stalled: true,
+                fail_after_partial: false,
+                wrote_once: false,
+            },
+            guard.shared(),
+            up_counter,
+            peer_done,
+            self_done,
+            Duration::from_millis(50),
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(guard.shared().bytes_up.load(Ordering::Relaxed), 0);
+
+        // Partial write followed by error stops without replaying the chunk.
+        let guard = router.open_tunnel(Scope::Default, "partial.example", Via::Direct);
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer_done, self_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        pump_with_timeouts(
+            FullReader { remaining: 1024 },
+            RecordingWriter {
+                sizes: sizes.clone(),
+                stalled: false,
+                fail_after_partial: true,
+                wrote_once: false,
+            },
+            guard.shared(),
+            up_counter,
+            peer_done,
+            self_done,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(*sizes.lock().unwrap(), vec![512]);
+        assert_eq!(guard.shared().bytes_up.load(Ordering::Relaxed), 0);
+
+        // Linger timeout ends an idle half-closed direction promptly.
+        let guard = router.open_tunnel(Scope::Default, "linger.example", Via::Direct);
+        let (peer_done, self_done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        peer_done.notify_one();
+        let started = Instant::now();
+        pump_with_timeouts(
+            PendingReader,
+            RecordingWriter {
+                sizes: Arc::new(std::sync::Mutex::new(Vec::new())),
+                stalled: false,
+                fail_after_partial: false,
+                wrote_once: false,
+            },
+            guard.shared(),
+            down_counter,
+            peer_done,
+            self_done,
+            Duration::from_millis(60),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn gateway_returns_503_busy_when_handshake_limit_is_full() {
+        let router = Router::new();
+        router.configure(config(ProxyMode::Direct, vec![]));
+        let context = Arc::new(Context {
+            router,
+            tls: tls(),
+            options: GatewayOptions::new(Scope::Default),
+            handshakes: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_client(stream, peer, context).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let (head, _) = read_head(&mut client, MAX_HEAD_BYTES).await.unwrap();
+        let text = String::from_utf8_lossy(&head);
+        assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+        assert!(text.contains("X-Velocity-Gateway: busy"), "{text}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn split_lines_and_request_head_reject_ambiguous_syntax() {
+        assert_eq!(split_lines(b"a\nb"), None);
+        assert_eq!(split_lines(b"a\rb"), None);
+        assert_eq!(split_lines(b"a\r\nb"), Some(vec![&b"a"[..], &b"b"[..]]));
+        assert!(parse_request_head(b"GET http://example.com/ HTTP/1.0\r\n\r\n").is_some());
+        assert!(parse_request_head(b"GET http://example.com/  HTTP/1.1\r\n\r\n").is_none());
+        assert!(
+            parse_request_head(b"GET http://example.com/ HTTP/1.1\r\nBad Name: 1\r\n\r\n")
+                .is_none()
+        );
+        assert!(parse_request_head(b"GET http://example.com/ HTTP/1.1\r\n: val\r\n\r\n").is_none());
+        assert!(closing_response_head(b"HTTP/1.0 200 OK\r\nX-NoColon\r\n\r\n").is_some());
+        for hdr in [
+            "expect",
+            "te",
+            "trailer",
+            "upgrade-insecure-requests",
+            "content-type",
+            "content-encoding",
+        ] {
+            let raw = format!(
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: {hdr}\r\n\r\n"
+            );
+            let head = parse_request_head(raw.as_bytes()).unwrap();
+            assert_eq!(check_forwardable(&head), Err((400, "bad_request")), "{hdr}");
+        }
     }
 }

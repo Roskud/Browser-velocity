@@ -198,4 +198,42 @@ mod tests {
         assert_eq!(v6[39], ADDRESS_IPV6);
         assert_eq!(v6.len(), 40 + 16);
     }
+
+    #[test]
+    fn request_and_response_boundaries_cover_ports_ipv4_mapped_and_versions() {
+        // Port 0 and 65535 big-endian encoding.
+        let low = request(&ID, Flow::Plain, "127.0.0.1", 0).unwrap();
+        assert_eq!(&low[19..21], &[0x00, 0x00]);
+        let high = request(&ID, Flow::Plain, "127.0.0.1", u16::MAX).unwrap();
+        assert_eq!(&high[19..21], &[0xff, 0xff]);
+
+        // IPv4-mapped IPv6 literals are encoded as ADDRESS_IPV6 (16 bytes).
+        let mapped = request(&ID, Flow::Plain, "[::ffff:192.0.2.1]", 443).unwrap();
+        let bare = request(&ID, Flow::Plain, "::ffff:192.0.2.1", 443).unwrap();
+        assert_eq!(mapped, bare);
+        assert_eq!(mapped[21], ADDRESS_IPV6);
+        assert_eq!(mapped.len(), 22 + 16);
+
+        // Vision flow with 255-byte domain name succeeds; 256-byte fails.
+        let ok = request(&ID, Flow::Vision, &"b".repeat(255), 443).unwrap();
+        assert_eq!(ok[39], ADDRESS_NAME);
+        assert_eq!(ok[40], 255);
+        assert_eq!(ok.len(), 41 + 255);
+        assert_eq!(
+            request(&ID, Flow::Vision, &"b".repeat(256), 443),
+            Err(CodecError::NameTooLong)
+        );
+        assert_eq!(
+            request(&ID, Flow::Vision, "", 443),
+            Err(CodecError::EmptyName)
+        );
+
+        // Invalid response versions always fail cleanly.
+        for version in [1u8, 2, 127, 255] {
+            assert_eq!(
+                response_len(&[version, 0]),
+                Err(CodecError::BadVersion(version))
+            );
+        }
+    }
 }

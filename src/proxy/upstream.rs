@@ -432,6 +432,24 @@ fn classify_io(err: &io::Error) -> FailureKind {
 /// 250 ms).
 const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 
+/// Maximum unique resolved socket addresses retained per lookup.
+const MAX_CONNECT_ADDRS: usize = 64;
+
+/// Deduplicates resolved addresses in order and caps the list at
+/// [`MAX_CONNECT_ADDRS`].
+fn collect_unique_addrs(found: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    for addr in found {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+            if addrs.len() == MAX_CONNECT_ADDRS {
+                break;
+            }
+        }
+    }
+    addrs
+}
+
 /// Connects to the first address that answers, starting attempts one after
 /// another with a short stagger and alternating address families.
 async fn connect_first(addrs: Vec<SocketAddr>) -> io::Result<TcpStream> {
@@ -511,17 +529,10 @@ pub(super) async fn connect_tcp(
                     "invalid address",
                 ));
             }
-            let mut addrs = Vec::new();
-            if let Ok(found) = tokio::net::lookup_host((bare, port)).await {
-                for addr in found {
-                    if !addrs.contains(&addr) {
-                        addrs.push(addr);
-                        if addrs.len() == 64 {
-                            break;
-                        }
-                    }
-                }
-            }
+            let addrs = match tokio::net::lookup_host((bare, port)).await {
+                Ok(found) => collect_unique_addrs(found),
+                Err(_) => Vec::new(),
+            };
             if addrs.is_empty() {
                 return Err(ConnectError::new(
                     FailureKind::Dns,
@@ -1770,6 +1781,73 @@ mod tests {
         });
         let up = upstream(ProxyKind::Socks5, 1080, None);
         let err = socks5_connect(&mut client, &up, &Target::new("a.example", 80), &phase)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.stage), (FailureKind::Protocol, Stage::Proxy));
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn collect_unique_addrs_dedups_in_order_and_caps_at_64() {
+        assert!(collect_unique_addrs(std::iter::empty()).is_empty());
+
+        let v4_a = SocketAddr::from(([198, 51, 100, 1], 443));
+        let v6_a: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4_b = SocketAddr::from(([198, 51, 100, 2], 443));
+        assert_eq!(
+            collect_unique_addrs([v4_a, v6_a, v4_a, v4_b, v6_a]),
+            vec![v4_a, v6_a, v4_b]
+        );
+
+        let mut many = Vec::new();
+        for i in 0..90u8 {
+            let addr = SocketAddr::from(([198, 51, 100, i], 443));
+            many.push(addr);
+            many.push(addr);
+        }
+        let capped = collect_unique_addrs(many);
+        assert_eq!(capped.len(), MAX_CONNECT_ADDRS);
+        assert_eq!(capped[0], SocketAddr::from(([198, 51, 100, 0], 443)));
+        assert_eq!(capped[63], SocketAddr::from(([198, 51, 100, 63], 443)));
+    }
+
+    #[tokio::test]
+    async fn malformed_http_and_socks5_headers_fail_as_proxy_protocol_error() {
+        for bad in [
+            &b""[..],
+            &b"HTTP/1.1 200 OK\r\n"[..],
+            &b"HTTP/2 200 OK\r\n\r\n"[..],
+            &b"HTTP/1.1 abc OK\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\n\r\n"[..],
+        ] {
+            let (client, mut server) = tokio::io::duplex(128);
+            server.write_all(bad).await.unwrap();
+            drop(server);
+            let up = upstream(ProxyKind::Http, 8080, None);
+            let err = http_connect(client, &up, &Target::new("example.com", 443))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.stage, Stage::Proxy, "{bad:?}");
+            assert!(
+                matches!(err.kind, FailureKind::Protocol | FailureKind::Closed),
+                "{bad:?} -> {err:?}"
+            );
+        }
+
+        // SOCKS5 server returns an unknown ATYP on a success reply.
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let peer = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            server.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            server.read_exact(&mut req).await.unwrap();
+            server.write_all(&[0x05, 0x00, 0x00, 0x09]).await.unwrap();
+        });
+        let up = upstream(ProxyKind::Socks5, 1080, None);
+        let phase = std::sync::atomic::AtomicBool::new(false);
+        let err = socks5_connect(&mut client, &up, &Target::new("1.2.3.4", 80), &phase)
             .await
             .unwrap_err();
         assert_eq!((err.kind, err.stage), (FailureKind::Protocol, Stage::Proxy));

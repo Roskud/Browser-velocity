@@ -1522,4 +1522,25 @@ mod tests {
         assert!(answer_holds_input("\u{2003}true"));
         assert!(!answer_holds_input("\tfalse\r\n"));
     }
+
+    #[test]
+    fn pressure_batch_stress_two_hundred_tabs_picks_oldest_eight_deterministically() {
+        let mut batch = PressureBatch::new();
+        let mut expected = Vec::with_capacity(200);
+        for id in 0..200usize {
+            let stamp = match id {
+                173 => i64::MIN,
+                99 => i64::MAX,
+                _ => ((id * 37 + 11) % 29) as i64 - 10,
+            };
+            batch.push(stamp, id);
+            expected.push((stamp, id));
+        }
+        expected.sort();
+        expected.truncate(8);
+        assert_eq!(
+            batch.actions().collect::<Vec<_>>(),
+            expected.into_iter().map(|(_, id)| id).collect::<Vec<_>>()
+        );
+    }
 }

@@ -358,4 +358,36 @@ mod tests {
         assert!(data.get("windows_more").is_none());
         assert!(data.get("proxies_more").is_none());
     }
+
+    #[test]
+    fn empty_strip_and_missing_tab_return_null_menu_and_empty_search() {
+        let strip = TabStrip::new();
+        assert!(menu_for(&strip, 1).is_null());
+        let found = search(&strip, false);
+        assert!(found["active"].is_null());
+        assert_eq!(found["tabs"], json!([]));
+        assert_eq!(found["closed"], json!([]));
+        assert_eq!(found["private"], false);
+    }
+
+    #[test]
+    fn search_256_tabs_preserves_order_and_bounds_closed_for_public_vs_private() {
+        let mut strip = sample(256);
+        for id in 241..=256 {
+            strip.close(id, 1000);
+        }
+        let public = search(&strip, false);
+        let tabs = public["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 240);
+        assert_eq!(tabs[0]["id"], 1);
+        assert_eq!(tabs[239]["id"], 240);
+        let closed = public["closed"].as_array().unwrap();
+        assert_eq!(closed.len(), 10);
+        assert_eq!(closed[0]["title"], "Page 256");
+
+        let private = search(&strip, true);
+        assert_eq!(private["private"], true);
+        assert_eq!(private["tabs"].as_array().unwrap().len(), 240);
+        assert_eq!(private["closed"], json!([]));
+    }
 }

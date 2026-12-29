@@ -1070,4 +1070,43 @@ mod tests {
             Script,
         ));
     }
+
+    #[test]
+    fn fast_paths_handle_empty_lists_same_host_and_trailing_dots() {
+        use crate::privacy::netrules::Kind::Script;
+        let empty = FilterSet::default();
+        assert!(!empty.should_block("ads.example", "page.example", SUB));
+        assert!(!empty.should_block_url(
+            "https://ads.example/a.js",
+            "ads.example",
+            "https://page.example/",
+            "page.example",
+            Script,
+        ));
+        assert!(!empty.should_block("", "page.example", SUB));
+        assert!(!empty.should_block_url(
+            "https://ads.example/a.js",
+            "",
+            "https://page.example/",
+            "page.example",
+            Script,
+        ));
+
+        let mut host_only = FilterSet::default();
+        host_only.add_list("0.0.0.0 tracker.example\n");
+        // Empty `net` falls back cleanly to `should_block`.
+        assert!(host_only.should_block_url(
+            "https://sub.tracker.example/x.js",
+            "sub.tracker.example",
+            "https://news.example/",
+            "news.example",
+            Script,
+        ));
+        // Same-host case-insensitive fast exit and trailing-dot normalization.
+        assert!(!host_only.should_block("TRACKER.EXAMPLE", "tracker.example", SUB));
+        assert!(!host_only.should_block("tracker.example.", "tracker.example", SUB));
+        assert!(!host_only.is_listed("com"));
+        assert!(!host_only.is_listed("localhost"));
+        assert!(host_only.is_listed("SUB.TRACKER.EXAMPLE."));
+    }
 }

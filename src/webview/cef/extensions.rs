@@ -1101,4 +1101,59 @@ mod tests {
         queue_disable_rollback(&mut tasks, "ext_a".into());
         assert_eq!(tasks.len(), 3);
     }
+
+    #[test]
+    fn queue_disable_rollback_handles_empty_and_enabled_same_id() {
+        let mut empty = VecDeque::new();
+        queue_disable_rollback(&mut empty, "ext_a".into());
+        assert!(matches!(
+            empty.front(),
+            Some(Task::SetEnabled(id, false)) if id == "ext_a"
+        ));
+        assert_eq!(empty.len(), 1);
+
+        // An existing disable deeper in the queue still deduplicates.
+        let mut deep = VecDeque::from([
+            Task::Report,
+            Task::SetEnabled("ext_b".into(), false),
+            Task::SetEnabled("ext_a".into(), false),
+        ]);
+        queue_disable_rollback(&mut deep, "ext_a".into());
+        assert_eq!(deep.len(), 3);
+    }
+
+    #[test]
+    fn removal_page_retry_respects_u8_max_and_unrecognized_errors() {
+        assert!(!removal_page_should_retry(
+            ERR_ABORTED,
+            true,
+            false,
+            false,
+            u8::MAX
+        ));
+        assert!(!removal_page_should_retry(
+            ERR_FILE_NOT_FOUND,
+            true,
+            false,
+            true,
+            0
+        ));
+        assert!(!removal_page_should_retry(-105, true, false, false, 0));
+    }
+
+    #[test]
+    fn skip_tasks_for_failed_install_handles_empty_and_preserves_remove() {
+        let mut empty = VecDeque::new();
+        skip_tasks_for_failed_install(&mut empty, "ext_a");
+        assert!(empty.is_empty());
+
+        let mut tasks = VecDeque::from([
+            Task::Remove("ext_a".into()),
+            Task::SetEnabled("ext_a".into(), true),
+            Task::Report,
+        ]);
+        skip_tasks_for_failed_install(&mut tasks, "ext_a");
+        let names: Vec<String> = tasks.iter().map(Task::name).collect();
+        assert_eq!(names, vec!["remove ext_a", "report"]);
+    }
 }

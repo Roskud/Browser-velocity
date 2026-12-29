@@ -1294,4 +1294,175 @@ mod tests {
         assert_eq!(parse_update_hours("12.4"), Some(12));
         assert_eq!(parse_update_hours("745"), None);
     }
+
+    #[test]
+    fn metadata_and_fingerprint_edge_cases() {
+        assert!(SubscriptionMeta::default().is_empty());
+        assert!(!SubscriptionMeta {
+            title: Some("x".into()),
+            ..SubscriptionMeta::default()
+        }
+        .is_empty());
+
+        // Fingerprint boundary rejections.
+        assert_eq!(parse_fingerprint(""), None);
+        assert_eq!(parse_fingerprint(&"a".repeat(63)), None);
+        assert_eq!(parse_fingerprint(&"a".repeat(65)), None);
+        assert_eq!(parse_fingerprint(&vec!["aa"; 31].join(":")), None);
+        assert_eq!(parse_fingerprint(&vec!["aa"; 33].join(":")), None);
+        assert_eq!(
+            parse_fingerprint(&format!("  {}  ", "Ab".repeat(32))),
+            Some([0xab; 32])
+        );
+
+        // Title decoding strips control chars, truncates UTF-8 safely, rejects bad UTF-8.
+        assert_eq!(decode_profile_title("  \r\n\t\x07 "), None);
+        assert_eq!(
+            decode_profile_title("  My\x07\tVPN\n "),
+            Some("MyVPN".into())
+        );
+        let long_utf8 = "ж".repeat(150);
+        assert_eq!(
+            decode_profile_title(&long_utf8).map(|s| s.chars().count()),
+            Some(120)
+        );
+        let bad_utf8 = format!(
+            "base64:{}",
+            base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe])
+        );
+        assert_eq!(decode_profile_title(&bad_utf8), None);
+
+        // Userinfo case-insensitive keys, negatives, malformed entries, update-hours bounds.
+        let meta = parse_userinfo("noequals; UPLOAD=10; Download=-5; TOTAL=99.9; expire=inf; ;");
+        assert_eq!(meta.upload, Some(10));
+        assert_eq!(meta.download, None);
+        assert_eq!(meta.total, Some(99));
+        assert_eq!(meta.expire, None);
+        assert_eq!(parse_update_hours("0.4"), None);
+        assert_eq!(parse_update_hours("0.5"), Some(1));
+        assert_eq!(parse_update_hours("744"), Some(744));
+        assert_eq!(parse_update_hours("NaN"), None);
+        assert_eq!(parse_update_hours("inf"), None);
+
+        // flag_set / panel_notice / FetchError codes.
+        for falsy in ["", "false", "FALSE", "0", "no", "NO", "off", "Off"] {
+            let head = format!("HTTP/1.1 200 OK\r\nx-hwid-limit: {falsy}\r\n");
+            assert!(!flag_set(&head, "x-hwid-limit"), "{falsy:?}");
+        }
+        assert!(flag_set(
+            "HTTP/1.1 200 OK\r\nx-hwid-limit: on\r\n",
+            "x-hwid-limit"
+        ));
+        assert_eq!(panel_notice("HTTP/1.1 200 OK\r\n"), "");
+        let long_notice = "я".repeat(350);
+        let head = format!("HTTP/1.1 200 OK\r\nannounce: {long_notice}\r\n");
+        assert_eq!(panel_notice(&head).chars().count(), 300);
+
+        let codes = [
+            (FetchError::BadAddress, "bad_address"),
+            (
+                FetchError::Connect(ConnectError::proxy(
+                    crate::proxy::upstream::FailureKind::Refused,
+                    "refused",
+                )),
+                "unreachable",
+            ),
+            (
+                FetchError::Untrusted {
+                    fingerprint: [0; 32],
+                    detail: String::new(),
+                },
+                "certificate_untrusted",
+            ),
+            (FetchError::Tls("x".into()), "tls_error"),
+            (FetchError::Exchange("x".into()), "bad_response"),
+            (FetchError::Status(500), "bad_status"),
+            (FetchError::TooManyRedirects, "too_many_redirects"),
+            (FetchError::Timeout, "timeout"),
+            (
+                FetchError::DeviceNotAccepted("x".into()),
+                "device_not_accepted",
+            ),
+            (FetchError::DeviceLimit("x".into()), "device_limit"),
+        ];
+        for (err, expected) in codes {
+            assert_eq!(err.code(), expected);
+        }
+    }
+
+    #[test]
+    fn extend_routes_dedups_and_ignores_non_link_payloads() {
+        let mut non_link = FetchedSubscription {
+            text: "<html>not links</html>".into(),
+            meta: SubscriptionMeta::default(),
+            pools: None,
+        };
+        extend_routes(&mut non_link, KEYS);
+        assert_eq!(non_link.text, "<html>not links</html>");
+
+        let mut base = FetchedSubscription {
+            text:
+                "vless://00000000-0000-4000-8000-000000000001@one.example:443?encryption=none#One"
+                    .into(),
+            meta: SubscriptionMeta::default(),
+            pools: None,
+        };
+        let extra = concat!(
+            "vless://00000000-0000-4000-8000-000000000001@one.example:443?encryption=none#Dup\n",
+            "vless://00000000-0000-4000-8000-000000000002@two.example:443?encryption=none#Two"
+        );
+        extend_routes(&mut base, extra);
+        let parsed = crate::proxy::keys::read(&base.text, false);
+        let names: Vec<_> = parsed
+            .iter()
+            .map(|row| row.outcome.as_ref().unwrap().name())
+            .collect();
+        assert_eq!(names, ["One", "Two"]);
+    }
+
+    #[tokio::test]
+    async fn redirects_reject_downgrade_control_chars_and_loops() {
+        // HTTPS -> HTTP downgrade is refused.
+        let (first, roots) = HttpOrigin::start_tls(
+            OriginBehavior {
+                status: 302,
+                headers: vec![("location".into(), "http://127.0.0.1:80/sub".into())],
+                ..OriginBehavior::text("")
+            },
+            "localhost",
+        )
+        .await;
+        let trusted = TlsSettings::with_roots(roots).unwrap();
+        let url = url::Url::parse(&format!("https://localhost:{}/sub", first.port())).unwrap();
+        assert_eq!(
+            fetch(&url, None, &trusted, None, None).await,
+            Err(FetchError::Status(302))
+        );
+
+        // Control character in Location header is refused.
+        let origin = HttpOrigin::start(OriginBehavior {
+            status: 302,
+            headers: vec![("location".into(), "/next\x07x".into())],
+            ..OriginBehavior::text("")
+        })
+        .await;
+        let url = url::Url::parse(&format!("http://127.0.0.1:{}/sub", origin.port())).unwrap();
+        assert_eq!(
+            fetch(&url, None, &no_roots(), None, None).await,
+            Err(FetchError::Status(302))
+        );
+
+        // Self-redirect loop stops at MAX_HOPS with TooManyRedirects.
+        let origin = HttpOrigin::start(OriginBehavior {
+            status: 302,
+            headers: vec![("location".into(), "/loop".into())],
+            ..OriginBehavior::text("")
+        })
+        .await;
+        let url = url::Url::parse(&format!("http://127.0.0.1:{}/loop", origin.port())).unwrap();
+        assert_eq!(
+            fetch(&url, None, &no_roots(), None, None).await,
+            Err(FetchError::TooManyRedirects)
+        );
+    }
 }

@@ -156,4 +156,29 @@ mod tests {
         waker.arm(past);
         assert!(wait_for(&count, 1));
     }
+
+    #[test]
+    fn burst_of_earlier_deadlines_folds_cleanly_to_earliest() {
+        let (waker, count) = counting();
+        let base = Instant::now();
+        // Send 100 decreasing deadlines (exceeds the 64-item try_iter batch cap).
+        for step in (0..100).rev() {
+            waker.arm(base + Duration::from_millis(30 + step * 20));
+        }
+        assert!(wait_for(&count, 1));
+        assert!(base.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn arm_after_sender_disconnect_does_not_panic() {
+        let (deadlines, requests) = mpsc::channel::<Instant>();
+        drop(requests);
+        let waker = Waker {
+            deadlines,
+            armed: Cell::new(None),
+        };
+        waker.arm(Instant::now() + Duration::from_secs(1));
+        waker.fired();
+        assert_eq!(waker.armed.get(), None);
+    }
 }

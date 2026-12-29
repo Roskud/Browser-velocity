@@ -1223,3 +1223,55 @@ test("new tab: system widget skips redundant DOM rebuilds when stats are unchang
   expect(await page.evaluate(() => window.__sysMutations)).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("smart.js: sticky tokenizer handles symbols, exponents, implicit products and rejects bad input", async ({ page }) => {
+  await open(page, "newtab");
+  const result = await page.evaluate(async () => {
+    const lib = await import("/js/lib/smart.js");
+    return {
+      evalOk: ["2×3+4÷2", "2**3", "15% от 200", "2π", "1.5e2+50", "2(3+4)", "  12  −  7  ="].map(lib.evaluate),
+      evalBad: ["123-45-67", "foo(1)", "1++", ""].map(lib.evaluate),
+      convLen: lib.convert("10 km", "en").map((row) => row.unit),
+      convBad: lib.convert("bad", "en"),
+      fmtInf: lib.formatNumber(Infinity, "en"),
+    };
+  });
+  expect(result.evalOk[0]).toBeCloseTo(8, 9);
+  expect(result.evalOk[1]).toBeCloseTo(8, 9);
+  expect(result.evalOk[2]).toBeCloseTo(30, 9);
+  expect(result.evalOk[3]).toBeCloseTo(2 * Math.PI, 9);
+  expect(result.evalOk[4]).toBeCloseTo(200, 9);
+  expect(result.evalOk[5]).toBeCloseTo(14, 9);
+  expect(result.evalOk[6]).toBeCloseTo(5, 9);
+  expect(result.evalBad).toEqual([null, null, null, null]);
+  expect(result.convLen).toEqual(["mi"]);
+  expect(result.convBad).toEqual([]);
+  expect(result.fmtInf).toBe("");
+});
+
+test("format.js: non-finite timestamps and numbers return safe empty values", async ({ page }) => {
+  await open(page, "newtab");
+  const result = await page.evaluate(async () => {
+    const fmt = await import("/js/lib/format.js");
+    const bad = [NaN, Infinity, -Infinity, undefined];
+    const now = Date.now();
+    return {
+      times: bad.map(fmt.formatTime),
+      dates: bad.map(fmt.formatDate),
+      dateTimes: bad.map(fmt.formatDateTime),
+      days: bad.map(fmt.dayLabel),
+      dayKeys: bad.map(fmt.dayKey),
+      rel: bad.map(fmt.relativeTime),
+      pct: bad.map(fmt.formatPercent),
+      num: bad.map(fmt.formatNumber),
+      today: fmt.dayLabel(now),
+      yesterday: fmt.dayLabel(now - 86400000),
+    };
+  });
+  for (const key of ["times", "dates", "dateTimes", "days", "rel", "pct", "num"]) {
+    expect(result[key], key).toEqual(["", "", "", ""]);
+  }
+  expect(result.dayKeys).toEqual([0, 0, 0, 0]);
+  expect(result.today).toBe("Today");
+  expect(result.yesterday).toBe("Yesterday");
+});

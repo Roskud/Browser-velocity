@@ -1560,6 +1560,101 @@ mod tests {
         save_closed_tabs(&mut conn, &make(2)).unwrap();
         assert_eq!(load_closed_tabs(&conn).unwrap().len(), 2);
     }
+
+    #[test]
+    fn two_hundred_tab_session_snapshot_save_restore_and_closed_merge() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let mut strip = TabStrip::new();
+        let mut active_id = None;
+        for i in 0..200usize {
+            let id = strip.allocate_id();
+            let url = if i == 50 || i == 150 {
+                "velocity://newtab".to_string()
+            } else {
+                format!("https://tab-{i}.example/")
+            };
+            let mut tab = Tab::new(id, url);
+            tab.title = format!("Title {i}");
+            tab.zoom = if i % 2 == 0 { 1.25 } else { 1.0 };
+            tab.context = if i % 5 == 0 {
+                "proxy:3".into()
+            } else {
+                DEFAULT_CONTEXT.into()
+            };
+            strip.insert(tab, InsertAt::End, false);
+            if i < 12 {
+                strip.set_pinned(id, true);
+            }
+            if i == 147 {
+                active_id = Some(id);
+            }
+        }
+        strip.activate(active_id.unwrap());
+        let window = snapshot_window(&strip, None);
+        assert_eq!(window.tabs.len(), 198);
+        let session = Session {
+            windows: vec![window],
+            ..Session::default()
+        };
+        let closed: Vec<ClosedTab> = (0..(CLOSED_TABS_LIMIT + 10))
+            .map(|i| ClosedTab {
+                url: format!("https://closed-{i}.example/"),
+                title: format!("Closed {i}"),
+                pinned: false,
+                context: DEFAULT_CONTEXT.into(),
+                index: i,
+                closed_at_ms: 1_000 + i as i64,
+            })
+            .collect();
+        // save_current_with_closed_tabs expects newest-first order.
+        let closed_newest_first: Vec<ClosedTab> = closed.into_iter().rev().collect();
+        save_current_with_closed_tabs(&mut conn, &session, &closed_newest_first).unwrap();
+
+        let rotated = rotate_at_startup(&conn).unwrap().unwrap();
+        assert_eq!(rotated.windows.len(), 1);
+        let restored = restore_window(&rotated.windows[0]);
+        assert_eq!(restored.len(), 198);
+        assert!(restored.tabs()[..12].iter().all(|t| t.pinned));
+        assert!(restored.tabs()[12..].iter().all(|t| !t.pinned));
+        let active = restored.get(restored.active_id().unwrap()).unwrap();
+        assert_eq!(active.url, "https://tab-147.example/");
+        assert_eq!(active.title, "Title 147");
+        let saved_closed = load_closed_tabs(&conn).unwrap();
+        assert_eq!(saved_closed.len(), CLOSED_TABS_LIMIT);
+        // load_closed_tabs returns oldest-first so callers can push in order.
+        assert_eq!(saved_closed[0].url, "https://closed-10.example/");
+        assert_eq!(
+            saved_closed.last().unwrap().url,
+            format!("https://closed-{}.example/", CLOSED_TABS_LIMIT + 9)
+        );
+    }
+
+    #[test]
+    fn merge_closed_tabs_handles_empty_and_extreme_timestamps() {
+        let mk = |url: &str, ms: i64| ClosedTab {
+            url: url.into(),
+            title: String::new(),
+            pinned: false,
+            context: DEFAULT_CONTEXT.into(),
+            index: 0,
+            closed_at_ms: ms,
+        };
+        let empty: Vec<Vec<ClosedTab>> = vec![vec![], vec![]];
+        assert!(merge_closed_tabs(empty.iter().map(|w| w.iter())).is_empty());
+
+        let windows = vec![
+            vec![
+                mk("https://min.example/", i64::MIN),
+                mk("https://zero.example/", 0),
+            ],
+            vec![mk("https://max.example/", i64::MAX)],
+        ];
+        let merged = merge_closed_tabs(windows.iter().map(|w| w.iter()));
+        assert_eq!(
+            merged.iter().map(|t| t.closed_at_ms).collect::<Vec<_>>(),
+            vec![i64::MAX, 0, i64::MIN]
+        );
+    }
 }
 
 #[test]

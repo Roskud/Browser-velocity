@@ -392,4 +392,32 @@ mod tests {
         assert!(plan.next_ops(0).is_empty());
         assert!(!plan.is_settled() && plan.sees_everything());
     }
+
+    #[test]
+    fn duplicate_hosts_and_empty_batches_keep_plan_consistent() {
+        let dup = vec![
+            "alpha.example".to_string(),
+            "alpha.example".to_string(),
+            "beta.example".to_string(),
+        ];
+        let (mut plan, ops) = FilterPlan::new(refs(&dup), 500);
+        // Deduplicated before registration: 2 unique hosts * 2 patterns each = 4.
+        assert_eq!(ops.len(), 4);
+        assert!(plan.is_settled() && !plan.sees_everything());
+        assert!(plan.add_domains(refs(&[])).is_empty());
+        assert!(plan
+            .add_domains(refs(&["alpha.example".to_string()]))
+            .is_empty());
+        assert_eq!(plan.registered(), 4);
+
+        // Overflowing past max_domains during an active batch drops pending immediately.
+        let ten = domains(10);
+        let (mut plan, first) = FilterPlan::new(refs(&ten), 12);
+        assert_eq!(first, vec![FilterOp::Add(CATCH_ALL.to_string())]);
+        assert!(!plan.is_settled());
+        let overflow = domains(5);
+        assert!(plan.add_domains(refs(&overflow)).is_empty());
+        assert!(plan.is_settled() && plan.sees_everything());
+        assert!(plan.next_ops(16).is_empty());
+    }
 }

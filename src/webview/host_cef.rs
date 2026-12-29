@@ -3639,4 +3639,125 @@ mod policy_tests {
             IpcOutcome::Rejected
         ));
     }
+
+    #[test]
+    fn should_emit_address_change_allows_idle_and_same_origin_spa_only() {
+        assert!(!super::should_emit_address_change(
+            false,
+            "https://a.example/1",
+            "https://a.example/1"
+        ));
+        assert!(super::should_emit_address_change(
+            false,
+            "https://a.example/1",
+            "https://b.example/2"
+        ));
+        assert!(super::should_emit_address_change(
+            true,
+            "https://a.example/1",
+            "https://a.example/2"
+        ));
+        assert!(!super::should_emit_address_change(
+            true,
+            "https://a.example/1",
+            "https://b.example/1"
+        ));
+        assert!(!super::should_emit_address_change(
+            true,
+            "about:blank",
+            "https://a.example/"
+        ));
+    }
+
+    #[test]
+    fn collect_clear_origins_merges_dedups_and_ignores_non_web_current_url() {
+        let cookie_answer = r#"{"cookies":[{"domain":".example.com"},{"domain":"::1"}]}"#;
+        let extra = vec![
+            "https://example.com".to_string(),
+            "http://localhost:3000".to_string(),
+        ];
+        assert_eq!(
+            super::collect_clear_origins(cookie_answer, "https://active.example/page", &extra),
+            vec![
+                "http://[::1]",
+                "http://example.com",
+                "http://localhost:3000",
+                "https://[::1]",
+                "https://active.example",
+                "https://example.com",
+            ]
+        );
+        assert_eq!(
+            super::collect_clear_origins("{}", "about:blank", &[]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn renderer_gone_clears_stale_menus_and_icon_state() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let sink = super::ViewSink::new(move |event| seen.borrow_mut().push(event));
+        let shared = super::ContentShared {
+            current_url: std::cell::RefCell::new(String::new()),
+            pending_url: std::cell::RefCell::new(String::new()),
+            frame_navigations: crate::privacy::FrameNavigations::default(),
+            filter: std::sync::Arc::default(),
+            attribution: crate::security::attribution::Attribution::new(
+                UrlFlavor::CustomScheme,
+                None,
+            ),
+            focus_requested: std::cell::Cell::new(None),
+            file_urls_enabled: std::cell::Cell::new(false),
+            rejected_messages: std::cell::Cell::new(0),
+            denied_navigations: std::cell::Cell::new(0),
+            download_dir: std::rc::Rc::new(std::cell::RefCell::new(std::path::PathBuf::new())),
+            ask_download_location: std::rc::Rc::new(std::cell::Cell::new(false)),
+            active_downloads: std::cell::Cell::new(0),
+            flavor: UrlFlavor::CustomScheme,
+        };
+        let state = super::TabState::default();
+        let target = |x| super::cef_view::MenuTarget {
+            x,
+            y: 0,
+            page_url: String::new(),
+            link_url: String::new(),
+            source_url: String::new(),
+            selection: String::new(),
+            editable: false,
+        };
+        for i in 0..=(super::MAX_PENDING_MENUS as i32 + 3) {
+            super::tab_event(
+                &shared,
+                &state,
+                &sink,
+                0,
+                super::cef_view::ViewEvent::ContextMenu(target(i)),
+            );
+        }
+        assert_eq!(state.menus.borrow().len(), super::MAX_PENDING_MENUS);
+        let req = state
+            .icon_requests
+            .borrow_mut()
+            .begin(
+                "https://a.example/",
+                &["https://a.example/favicon.ico".into()],
+            )
+            .expect("icon request active");
+        assert!(req.applies_to("https://a.example/"));
+
+        super::tab_event(
+            &shared,
+            &state,
+            &sink,
+            0,
+            super::cef_view::ViewEvent::RendererGone {
+                status: 1,
+                code: -1,
+                text: "crash".into(),
+            },
+        );
+        assert!(state.menus.borrow().is_empty());
+        assert!(!req.applies_to("https://a.example/"));
+    }
 }

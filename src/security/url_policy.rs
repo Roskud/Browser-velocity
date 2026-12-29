@@ -768,4 +768,45 @@ mod tests {
         assert!(empty_origin.allow_at("", false, now));
         assert!(!empty_origin.allow_at("", false, now));
     }
+
+    #[test]
+    fn decide_external_rejects_long_schemes_whitespace_quotes_and_oversized_urls() {
+        let long_scheme = format!("{}:payload", "a".repeat(129));
+        let exact_scheme = format!("{}:payload", "a".repeat(128));
+        let over_limit = format!("tg:{}", "a".repeat(16_384));
+        let nbsp = "\u{00a0}mailto:a@b.example";
+        for bad in [
+            "c:/Windows/System32/cmd.exe",
+            "C:\\Windows\\notepad.exe",
+            "://missing-scheme",
+            "mailto:   ",
+            "tg:resolve?domain=foo ",
+            " tg:resolve?domain=foo",
+            "tg:\"quoted\"",
+            "tg:line1\nline2",
+            "tg:tab\there",
+            long_scheme.as_str(),
+            over_limit.as_str(),
+            nbsp,
+        ] {
+            assert_eq!(
+                decide_external(bad, true),
+                ExternalDecision::Block,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            decide_external(&exact_scheme, true),
+            ExternalDecision::Prompt
+        );
+        assert_eq!(
+            decide_external("tg://resolve?domain=velocity", true),
+            ExternalDecision::Prompt
+        );
+        // `scheme_of` handles >64-byte schemes cleanly without truncation issues.
+        assert_eq!(
+            scheme_of(&format!("{}:x", "s".repeat(100))).as_deref(),
+            Some("s".repeat(100).as_str())
+        );
+    }
 }

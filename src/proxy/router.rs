@@ -2906,4 +2906,114 @@ mod tests {
         assert!([10, 20, 30].contains(&picked));
         assert_ne!(Some(picked), prev);
     }
+
+    #[test]
+    fn site_hash_and_member_score_avalanche_and_distribute_evenly() {
+        let base = site_hash(0x5eed_a11, "example.com");
+        assert_eq!(base, site_hash(0x5eed_a11, "example.com"));
+        assert_ne!(base, site_hash(0x5eed_a12, "example.com"));
+        assert_ne!(base, site_hash(0x5eed_a11, "example.org"));
+
+        // Single-bit flips in member IDs (including 0, -1, extremes) avalanche strongly.
+        let ids = [0i64, 1, 2, -1, i64::MAX, i64::MIN];
+        for id in ids {
+            let flipped = id ^ 1;
+            let diff = (member_score(base, id) ^ member_score(base, flipped)).count_ones();
+            assert!(
+                diff >= 16,
+                "weak avalanche for id={id}: {diff} bits flipped"
+            );
+        }
+
+        // Uniform distribution across 8 members over 1,000 synthetic sites.
+        let members: Vec<i64> = (101..=108).collect();
+        let mut counts = vec![0usize; members.len()];
+        let mut initial = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let site = format!("site-{i}.example");
+            let hash = site_hash(0x5eed_a11, &site);
+            let (idx, &winner) = members
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &id)| member_score(hash, id))
+                .unwrap();
+            counts[idx] += 1;
+            initial.push((site, winner));
+        }
+        for (idx, count) in counts.iter().enumerate() {
+            assert!(
+                (60..=210).contains(count),
+                "skewed bucket for member {}: {count}/1000",
+                members[idx]
+            );
+        }
+
+        // Rendezvous minimal disruption: removing one member only moves its sites.
+        let removed = members[3];
+        let remaining: Vec<i64> = members.into_iter().filter(|&id| id != removed).collect();
+        for (site, was) in initial {
+            let hash = site_hash(0x5eed_a11, &site);
+            let now = *remaining
+                .iter()
+                .max_by_key(|&&id| member_score(hash, id))
+                .unwrap();
+            if was == removed {
+                assert_ne!(now, removed);
+            } else {
+                assert_eq!(now, was, "{site} moved unexpectedly");
+            }
+        }
+    }
+
+    #[test]
+    fn ipv6_cidr_and_wildcard_rules_match_boundaries_and_precedence() {
+        let router = Router::new();
+        let mut cfg = config(ProxyMode::Fixed, &[1, 2, 3]);
+        cfg.bypass_local = true;
+        cfg.rules = compile(&[
+            rule(1, "::1", RuleAction::Block, None),
+            rule(2, "2001:db8::/32", RuleAction::Proxy, Some(2)),
+            rule(3, "fd00::/8", RuleAction::Proxy, Some(3)),
+            rule(4, "192.168.1.0/24", RuleAction::Proxy, Some(2)),
+            rule(5, "10.0.0.5", RuleAction::Proxy, Some(3)),
+            rule(6, "=exact.example.com", RuleAction::Direct, None),
+            rule(7, "*.example.com", RuleAction::Proxy, Some(2)),
+            rule(8, "*cdn*", RuleAction::Proxy, Some(3)),
+            rule(9, "<local>", RuleAction::Direct, None),
+        ]);
+        router.configure(cfg);
+
+        // Explicit IPv6 block overrides bypass_local.
+        assert!(matches!(
+            router.decide(Scope::Default, "::1"),
+            Decision::Block {
+                why: BlockWhy::Rule(1)
+            }
+        ));
+        // IPv6 CIDR inside/outside boundaries (compressed & expanded).
+        assert_eq!(via(&router, "2001:db8::1"), Some(Via::Proxy(2)));
+        assert_eq!(
+            via(&router, "2001:0db8:ffff:0000:0000:0000:0000:0001"),
+            Some(Via::Proxy(2))
+        );
+        assert_eq!(via(&router, "2001:db9::1"), Some(Via::Proxy(1)));
+        // ULA IPv6 rule beats local bypass.
+        assert_eq!(via(&router, "fd12:3456::1"), Some(Via::Proxy(3)));
+        assert_eq!(via(&router, "fe80::1"), Some(Via::Direct));
+
+        // IPv4 CIDR boundary & IPv4-mapped IPv6 equivalence.
+        assert_eq!(via(&router, "192.168.1.255"), Some(Via::Proxy(2)));
+        assert_eq!(via(&router, "::ffff:192.168.1.10"), Some(Via::Proxy(2)));
+        assert_eq!(via(&router, "192.168.2.1"), Some(Via::Direct));
+        assert_eq!(via(&router, "::ffff:10.0.0.5"), Some(Via::Proxy(3)));
+
+        // Wildcard vs exact precedence.
+        assert_eq!(via(&router, "exact.example.com"), Some(Via::Direct));
+        assert_eq!(via(&router, "sub.example.com"), Some(Via::Proxy(2)));
+        assert_eq!(via(&router, "a.b.example.com"), Some(Via::Proxy(2)));
+        assert_eq!(via(&router, "example.com"), Some(Via::Proxy(1)));
+        assert_eq!(via(&router, "evil-example.com"), Some(Via::Proxy(1)));
+        assert_eq!(via(&router, "static-cdn-1.other.net"), Some(Via::Proxy(3)));
+        assert_eq!(via(&router, "intranet"), Some(Via::Direct));
+    }
 }

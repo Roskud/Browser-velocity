@@ -477,4 +477,31 @@ mod tests {
         vault.forget(&blob);
         assert_eq!(vault.unprotect(&blob), Err(VaultError::Unavailable));
     }
+
+    #[test]
+    fn memory_vault_handles_large_unicode_secret_and_dpapi_bounds() {
+        let vault = MemoryVault::new();
+        let big = "🔐пароль-".repeat(512);
+        let blob = vault.protect(&Secret::new(big.clone())).unwrap();
+        assert!(!blob.windows(4).any(|w| w == "пароль".as_bytes()));
+        assert_eq!(vault.unprotect(&blob).unwrap().expose(), big);
+        let other = vault.protect(&Secret::new("other")).unwrap();
+        assert_ne!(blob, other);
+        vault.forget(&blob);
+        assert_eq!(vault.unprotect(&blob), Err(VaultError::Unavailable));
+        assert_eq!(vault.unprotect(&other).unwrap().expose(), "other");
+
+        #[cfg(windows)]
+        {
+            assert!(unprotect_foreign(b"").is_none());
+            assert!(unprotect_foreign(b"not-a-dpapi-blob").is_none());
+            let dpapi_vault = dpapi::DpapiVault;
+            assert_eq!(dpapi_vault.unprotect(b""), Err(VaultError::Unavailable));
+            assert_eq!(dpapi_vault.unprotect(b"VDP1"), Err(VaultError::Unavailable));
+            assert_eq!(
+                dpapi_vault.unprotect(b"BAD!12345"),
+                Err(VaultError::Unavailable)
+            );
+        }
+    }
 }

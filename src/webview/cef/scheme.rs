@@ -279,4 +279,64 @@ mod tests {
         assert_eq!(next_chunk(body.len(), &offset, 4), None);
         assert_eq!(offset.load(Ordering::SeqCst), body.len());
     }
+
+    #[test]
+    fn next_chunk_handles_empty_past_eof_and_concurrent_readers() {
+        // Empty body immediately signals EOF without mutating offset.
+        let empty = AtomicUsize::new(0);
+        assert_eq!(next_chunk(0, &empty, 4096), None);
+        assert_eq!(empty.load(Ordering::SeqCst), 0);
+
+        // Offset already past body_len returns None cleanly (no underflow).
+        let past = AtomicUsize::new(50);
+        assert_eq!(next_chunk(10, &past, 8), None);
+        assert_eq!(past.load(Ordering::SeqCst), 50);
+
+        // Concurrent readers partition [0, total) with zero overlap or gaps.
+        let total = 257;
+        let offset = AtomicUsize::new(0);
+        let chunks: Vec<(usize, usize)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        while let Some(pair) = next_chunk(total, &offset, 7) {
+                            mine.push(pair);
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let mut seen = vec![0usize; total];
+        for (start, len) in chunks {
+            assert!(len > 0 && len <= 7);
+            for slot in &mut seen[start..start + len] {
+                *slot += 1;
+            }
+        }
+        assert!(seen.iter().all(|&count| count == 1));
+        assert_eq!(offset.load(Ordering::SeqCst), total);
+    }
+
+    #[test]
+    fn split_content_type_handles_empty_and_multiple_parameters() {
+        assert_eq!(split_content_type(""), ("", None));
+        assert_eq!(
+            split_content_type("text/plain; charset=  "),
+            ("text/plain", None)
+        );
+        assert_eq!(
+            split_content_type("text/html; charset=utf-8; charset=iso-8859-1"),
+            ("text/html", Some("utf-8"))
+        );
+        assert_eq!(
+            split_content_type("application/wasm; flag"),
+            ("application/wasm", None)
+        );
+    }
 }

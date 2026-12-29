@@ -3278,4 +3278,21 @@ mod tests {
             "https://velocity.invalid/error?code=offline&theme=dark&lang=en"
         );
     }
+
+    #[test]
+    fn toolbar_wants_state_handles_missing_bookmarks_rev_and_large_stale_doc_check() {
+        assert!(toolbar_wants_state(false, true, None, 0));
+        assert!(!toolbar_wants_state(false, false, None, 5));
+        assert!(!toolbar_wants_state(false, true, Some(10), 10));
+        assert!(toolbar_wants_state(false, true, Some(9), 10));
+
+        let mut tab = Tab::new(1, "https://example.invalid/doc");
+        tab.input_check = InputCheck::Pending { since_ms: 100 };
+        assert!(!finish_document_input_check(
+            &mut tab, 0, 1, 100, 101, false
+        ));
+        assert_eq!(tab.input_check, InputCheck::Pending { since_ms: 100 });
+        assert!(finish_document_input_check(&mut tab, 1, 1, 100, 101, true));
+        assert_eq!(tab.input_check, InputCheck::Unsaved);
+    }
 }

@@ -1039,4 +1039,60 @@ mod tests {
         .unwrap();
         assert!(search(&conn, "user", 10).is_err());
     }
+
+    #[test]
+    fn search_unicode_control_chars_and_large_profile_boundaries() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        for i in 0..220usize {
+            let (site, user) = match i {
+                0 => ("https://example.org", "Пользователь_Ёжик"),
+                1 => ("https://www.example.org", "Пользователь_Ёжик"),
+                2 => ("https://meta.example", "pct%_\\'\"user"),
+                3 => ("https://ctrl.example", "u\t\nname"),
+                _ => (
+                    if i % 2 == 0 {
+                        "https://even.example"
+                    } else {
+                        "https://odd.example"
+                    },
+                    "member",
+                ),
+            };
+            let unique_user = if i >= 4 {
+                format!("{user}_{i:03}")
+            } else {
+                user.to_string()
+            };
+            save(&conn, &vault, site, &unique_user, &Secret::new("pw")).unwrap();
+        }
+
+        let all = search(&conn, "   \t\n  ", 50).unwrap();
+        assert_eq!(
+            (all.total, all.matched, all.passwords.len()),
+            (220, 220, 50)
+        );
+
+        // Duplicate Cyrillic word folds and matches both exact and www hosts.
+        let cyr = search(&conn, "  ЁЖИК  ёжик  ", 10).unwrap();
+        assert_eq!(cyr.matched, 2);
+        assert_eq!(cyr.passwords.len(), 2);
+
+        // SQL LIKE metacharacters match literally rather than acting as wildcards.
+        let meta = search(&conn, "%_\\'", 10).unwrap();
+        assert_eq!(meta.matched, 1);
+        assert_eq!(meta.passwords[0].site, "https://meta.example");
+
+        // Exact site wins over www spelling when deduplicating usernames in for_sites().
+        let offered = for_sites(
+            &conn,
+            &[
+                "https://example.org".to_string(),
+                "https://www.example.org".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].site, "https://example.org");
+    }
 }

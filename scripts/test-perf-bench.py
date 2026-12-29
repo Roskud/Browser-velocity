@@ -520,6 +520,32 @@ class RegressionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pb.close_cycle(window, ["wrong"])
 
+    def test_leak_analysis_empty_and_single_sample_and_markdown_handles_empty(self):
+        empty_analysis = pb.analyze_leaks([])
+        self.assertEqual(empty_analysis["private_bytes"]["sample_count"], 0)
+        self.assertEqual(empty_analysis["private_bytes"]["slope_per_minute"], 0.0)
+        single = [
+            {"ts": 0, "private_bytes": 100 * 1024 * 1024, "handle_count": 100, "thread_count": 10},
+        ]
+        single_analysis = pb.analyze_leaks(single)
+        self.assertEqual(single_analysis["private_bytes"]["sample_count"], 1)
+        self.assertEqual(single_analysis["private_bytes"]["duration_s"], 0.0)
+        # Non-finite values are skipped cleanly without poisoning slope.
+        bad = [
+            {"ts": 0, "private_bytes": float("nan"), "handle_count": 100},
+            {"ts": 60, "private_bytes": float("inf"), "handle_count": 100},
+        ]
+        self.assertEqual(pb.analyze_leaks(bad)["private_bytes"]["sample_count"], 0)
+        empty_report = {
+            **self.report,
+            "tab_scaling": [],
+            "cycles_and_soak": {"samples": [], "close_ms": [], "errors": ["aborted"]},
+            "regression": {"status": "INVALID", "checks": [], "errors": ["aborted"]},
+        }
+        md = pb.markdown(empty_report)
+        self.assertIn("INVALID", md)
+        self.assertIn("aborted", md)
+
 
 if __name__ == "__main__":
     unittest.main()

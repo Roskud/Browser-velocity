@@ -2058,3 +2058,151 @@ test("chunked proxy list renders 120 rows, expands deterministically, keeps bulk
   await expect(page.locator(".tools .muted")).toHaveText("150 proxies");
   expect(errors).toEqual([]);
 });
+
+test("wire v1 delta patchOnly skips missing IDs and tolerates omitted upsert", async ({ page }) => {
+  const baseState = structuredClone(defaults["proxy.state"]);
+  const initial = {
+    ...baseState,
+    wire: 1,
+    token: "t1",
+    base: null,
+    filter_rev: 1,
+    display_ids: [7, 8, 9],
+    countries: [],
+  };
+  const errors = await open(page, { "proxy.state": initial });
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+
+  await page.evaluate((base) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    const replies = [
+      // Missing ID 999 is absent from profilesById: patchOnly must fall back instead of throwing.
+      {
+        wire: 1,
+        token: "t2",
+        base: "t1",
+        upsert: [{ ...base.proxies[0], id: 999, name: "Ghost" }],
+        replacements: base.replacements,
+      },
+      // Delta without upsert: decodeManager must treat omitted upsert as empty and apply flags.
+      {
+        wire: 1,
+        token: "t3",
+        base: "t2",
+        flags: [[8, 1 | 2]],
+        replacements: base.replacements,
+      },
+    ];
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "proxy.state" && replies.length) {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = replies.shift();
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, baseState);
+
+  await page.evaluate(() => window.__mock.emit("proxy.changed", {}));
+  await expect.poll(() => count(page, "proxy.state")).toBe(2);
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+
+  await page.evaluate(() => window.__mock.emit("proxy.changed", {}));
+  await expect.poll(() => count(page, "proxy.state")).toBe(3);
+  const amsterdam = page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" });
+  await expect(amsterdam.getByLabel("Remove from favorites")).toHaveAttribute("aria-pressed", "true");
+  expect(errors).toEqual([]);
+});
+
+test("virtualized wire v1 proxy table skips stale display_ids and reloads on missing paged ID", async ({ page }) => {
+  const base = defaults["proxy.state"].proxies[1];
+  const proxies = Array.from({ length: 400 }, (_, i) => ({
+    ...base,
+    id: 100 + i,
+    name: `VNode ${i}`,
+    host: `198.51.100.${(i % 250) + 1}`,
+    group: i < 150 ? "EU" : "APAC",
+    favorite: false,
+    position: i + 1,
+  }));
+  const euIds = proxies.slice(0, 150).map((proxy) => proxy.id);
+  const snapshot = {
+    ...structuredClone(defaults["proxy.state"]),
+    wire: 1,
+    token: "v1",
+    base: null,
+    groups: ["EU", "APAC"],
+    active_id: 100,
+    current_id: 100,
+    pool: [],
+    rules: [],
+    countries: [],
+    proxies,
+    filter_rev: 1,
+    // Include one ID missing from proxies to verify unfiltered rendering skips it safely.
+    display_ids: [...proxies.map((proxy) => proxy.id), 99999],
+    traffic_ids: [],
+  };
+  const errors = await open(page, { "proxy.state": snapshot });
+  const rows = page.locator(".proxy-table tbody tr");
+  const more = page.locator(".proxy-table-more button");
+
+  await expect(rows).toHaveCount(120);
+  await expect(page.locator(".proxy-table tbody")).toHaveCount(3);
+  await expect(rows.first()).toHaveAttribute("aria-rowindex", "2");
+
+  // Expand all chunks deterministically (total > 3 * 120 enables 40-row virtual blocks).
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(240);
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(360);
+  await more.evaluate((el) => el.click());
+  await expect(rows).toHaveCount(400);
+  await expect(page.locator(".proxy-table tbody")).toHaveCount(10);
+  await expect(page.locator(".proxy-table-more")).toHaveCount(0);
+
+  // When a paged filter reply returns an ID missing locally, appendMore triggers reload().
+  await page.evaluate((firstPage) => {
+    const original = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = (text) => {
+      const msg = JSON.parse(text);
+      if (msg.cmd === "proxy.filter") {
+        window.__mock.token = msg.t;
+        window.__mock.calls.push({ cmd: msg.cmd, args: msg.args });
+        const data = msg.args.offset
+          ? { ids: [99998], total: 150, offset: msg.args.offset }
+          : { ids: firstPage, total: 150, offset: 0 };
+        setTimeout(() => window["__vb_" + msg.t]({ id: msg.id, ok: true, data }), 0);
+        return;
+      }
+      original(text);
+    };
+  }, euIds.slice(0, 120));
+
+  const stateBefore = await count(page, "proxy.state");
+  await page.locator(".tools select").selectOption("EU");
+  await expect.poll(() => count(page, "proxy.filter")).toBe(1);
+  await expect(rows).toHaveCount(120);
+  await page.locator(".proxy-table-more button").evaluate((el) => el.click());
+  await expect.poll(() => count(page, "proxy.state")).toBeGreaterThan(stateBefore);
+  expect(errors).toEqual([]);
+});
+
+test("legacy proxy.state without wire or display_ids filters locally without calling proxy.filter", async ({ page }) => {
+  const legacy = structuredClone(defaults["proxy.state"]);
+  delete legacy.wire;
+  delete legacy.display_ids;
+  delete legacy.filter_rev;
+  const errors = await open(page, { "proxy.state": legacy });
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+  await page.locator('.tools input[type="search"]').fill("Amsterdam");
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(1);
+  await expect(page.locator(".proxy-table tbody tr")).toContainText("Amsterdam SOCKS");
+  expect(await count(page, "proxy.filter")).toBe(0);
+  await page.locator(".proxy-table thead input.check").check();
+  await expect(page.locator(".bulk-bar")).toContainText("1 selected");
+  expect(errors).toEqual([]);
+});

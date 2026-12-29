@@ -827,7 +827,7 @@ impl BrowserWindow {
                 // itself is already the tab's and changes nothing here).
                 let mut site = None;
                 if let Some(tab) = self.strip.get_mut(id) {
-                    if (tab.zoom - factor).abs() > 0.001 {
+                    if should_apply_zoom(tab.zoom, factor) {
                         tab.zoom = factor;
                         if navigation::is_web_url(&tab.url) {
                             site = Some(navigation::host_of(&tab.url));
@@ -3419,6 +3419,10 @@ fn external_scheme_of(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn should_apply_zoom(current: f64, factor: f64) -> bool {
+    crate::browser::valid_site_zoom(factor) && (current - factor).abs() > 0.001
+}
+
 fn home_url_or_default(homepage: &str) -> &str {
     if homepage.is_empty() {
         crate::settings::DEFAULT_HOMEPAGE
@@ -3782,5 +3786,42 @@ mod tests {
             combined_capture_permission(Some(true), Some(true)),
             Some(true)
         );
+    }
+
+    #[test]
+    fn should_apply_zoom_rejects_non_finite_and_out_of_range_factors() {
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            0.24,
+            5.01,
+            1.0005,
+        ] {
+            assert!(!should_apply_zoom(1.0, bad), "unexpectedly accepted {bad}");
+        }
+        assert!(should_apply_zoom(1.0, 0.25));
+        assert!(should_apply_zoom(1.0, 5.0));
+        assert!(should_apply_zoom(1.0, 1.002));
+        assert!(should_apply_zoom(1.0, 1.25));
+    }
+
+    #[test]
+    fn abort_queue_handles_empty_drain_and_duplicate_earlier_reschedule() {
+        let t0 = Instant::now();
+        let mut queue = AbortQueue::new();
+        assert!(queue.take_due(t0 + Duration::from_secs(10)).is_empty());
+        assert_eq!(queue.next_deadline(), None);
+
+        queue.schedule(t0 + Duration::from_millis(500), 1u32, 7);
+        queue.schedule(t0 + Duration::from_millis(100), 1u32, 7);
+        assert_eq!(queue.next_deadline(), Some(t0 + Duration::from_millis(100)));
+        assert_eq!(
+            queue.take_due(t0 + Duration::from_millis(100)),
+            vec![(1, 7)]
+        );
+        assert!(queue.take_due(t0 + Duration::from_millis(500)).is_empty());
     }
 }

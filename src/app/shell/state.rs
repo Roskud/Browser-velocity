@@ -1445,3 +1445,38 @@ fn two_hundred_tabs_share_ten_cached_images() {
     assert!(!Arc::ptr_eq(&icons["h0.example"], &before));
     assert_eq!(icons["h0.example"].as_ref(), "data:updated");
 }
+
+#[cfg(test)]
+#[test]
+fn favicon_cache_zero_limit_and_language_resolution_edge_cases() {
+    let mut icons = HashMap::new();
+    let mut order = VecDeque::new();
+    assert!(!remember_in_favicon_cache(
+        &mut icons,
+        &mut order,
+        0,
+        "a.example",
+        "data:a"
+    ));
+    remember_in_favicon_cache_if_absent(
+        &mut icons,
+        &mut order,
+        0,
+        "a.example".into(),
+        "data:a".into(),
+    );
+    assert!(icons.is_empty());
+    assert!(order.is_empty());
+
+    assert_eq!(resolve_language_for("auto", "ru-RU"), "ru");
+    assert_eq!(resolve_language_for("auto", "uk-UA"), "uk");
+    assert_eq!(resolve_language_for("auto", "fr-FR"), "en");
+    assert_eq!(resolve_language_for("auto", ""), "en");
+    assert_eq!(resolve_language_for("uk", "en-US"), "uk");
+
+    let mut settings = crate::settings::Settings::default();
+    assert_eq!(translate_target_for(&settings, "en", "uk-UA"), "uk");
+    assert_eq!(translate_target_for(&settings, "ru", ""), "ru");
+    settings.translate_target = "de".into();
+    assert_eq!(translate_target_for(&settings, "en", "ru-RU"), "de");
+}

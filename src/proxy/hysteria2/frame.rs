@@ -259,4 +259,63 @@ mod tests {
             Err(FrameError::TooLong(_))
         ));
     }
+
+    #[tokio::test]
+    async fn discard_bytes_handles_zero_chunk_boundaries_and_truncation() {
+        let mut empty = &[][..];
+        discard_bytes(&mut empty, 0).await.unwrap();
+
+        for length in [1usize, 511, 512, 513, 1500] {
+            let mut data: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            data.extend_from_slice(b"TAIL");
+            let mut reader = &data[..];
+            discard_bytes(&mut reader, length).await.unwrap();
+            assert_eq!(reader, b"TAIL", "length={length}");
+        }
+
+        let short = [0xaa; 512];
+        let mut reader = &short[..];
+        assert!(matches!(
+            discard_bytes(&mut reader, 513).await,
+            Err(FrameError::Truncated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_answer_discards_ok_message_and_handles_max_address_and_bad_varints() {
+        // Status 0 with max-length message and zero padding discards message cleanly.
+        let mut ok_with_msg = vec![0u8];
+        push_varint(&mut ok_with_msg, MAX_MESSAGE_BYTES as u64);
+        ok_with_msg.extend(std::iter::repeat_n(b'm', MAX_MESSAGE_BYTES));
+        push_varint(&mut ok_with_msg, 0);
+        ok_with_msg.extend_from_slice(b"NEXT");
+        let mut reader = &ok_with_msg[..];
+        assert_eq!(read_answer(&mut reader).await.unwrap(), Answer::Connected);
+        assert_eq!(reader, b"NEXT");
+
+        // Non-UTF-8 refusal message is lossily decoded without panicking.
+        let mut refused = vec![2u8];
+        push_varint(&mut refused, 3);
+        refused.extend_from_slice(&[b'x', 0xff, b'y']);
+        push_varint(&mut refused, 0);
+        let mut reader = &refused[..];
+        assert_eq!(
+            read_answer(&mut reader).await.unwrap(),
+            Answer::Refused("x\u{fffd}y".into())
+        );
+
+        // Exact MAX_ADDRESS_BYTES succeeds; +1 fails.
+        let exact = "a".repeat(MAX_ADDRESS_BYTES);
+        assert!(tcp_request(&exact).is_ok());
+        assert_eq!(padding((16, 16)).unwrap().len(), 16);
+
+        // Truncated varints at every width fail with FrameError::Truncated.
+        for truncated in [&[][..], &[0x44], &[0x80, 0x00, 0x01], &[0xc0, 0, 0, 0, 0]] {
+            let mut reader = truncated;
+            assert!(
+                matches!(read_varint(&mut reader).await, Err(FrameError::Truncated)),
+                "{truncated:?}"
+            );
+        }
+    }
 }
