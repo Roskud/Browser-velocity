@@ -250,8 +250,13 @@ pub fn carry_out(
             ));
         }
     });
-    let ready = job.clone();
+    // JOBS owns the operation until completion or timeout. Never let a
+    // pending context callback keep its own context alive through the job.
+    let ready = Rc::downgrade(&job);
     context.when_ready(move |outcome| {
+        let Some(ready) = ready.upgrade() else {
+            return;
+        };
         if ready.finished.get() {
             return;
         }
@@ -490,7 +495,7 @@ impl Job {
             }
             return;
         };
-        let job = self.clone();
+        let job = Rc::downgrade(self);
         let params = json!({
             "expression": expression,
             "awaitPromise": true,
@@ -498,6 +503,7 @@ impl Job {
         })
         .to_string();
         view.devtools_call("Runtime.evaluate", &params, move |answer| {
+            let Some(job) = job.upgrade().filter(|job| !job.finished.get()) else { return; };
             let answer = outcome(answer);
             if let Err(err) = &answer {
                 tracing::debug!(job = job.number, %err, "extensions of a CEF profile: the page answered");
@@ -872,11 +878,14 @@ impl Job {
         if let Some(why) = failed {
             return self.end_removal(Err(format!("its page did not open: {why}")));
         }
-        let job = self.clone();
+        let job = Rc::downgrade(self);
         let params = json!({ "expression": REMOVE_SELF, "returnByValue": true }).to_string();
         // The page goes with the extension: an answer that the page went
         // is as good as one. Whether it is gone is read back at the end.
         view.devtools_call("Runtime.evaluate", &params, move |answer| {
+            let Some(job) = job.upgrade().filter(|job| !job.finished.get()) else {
+                return;
+            };
             let result = match answer.as_deref().map(evaluated) {
                 Ok(Err(err)) => Err(err),
                 _ => Ok(()),

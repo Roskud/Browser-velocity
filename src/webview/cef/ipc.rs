@@ -22,6 +22,18 @@ pub const EVAL: &str = "velocity.eval";
 /// The answer: `[id, json]`.
 pub const EVAL_RESULT: &str = "velocity.eval_result";
 
+// Bound both the UTF-16 input and UTF-8 output. Eval may carry a larger
+// document than a page command, but must still settle the waiting callback.
+const MAX_EVAL_BYTES: usize = 16 * 1024 * 1024;
+
+fn bounded(value: CefString, limit: usize) -> Option<String> {
+    let units = value.as_slice()?;
+    if units.len() > limit {
+        return None;
+    }
+    String::from_utf16(units).ok().filter(|s| s.len() <= limit)
+}
+
 fn cef(text: &str) -> CefString {
     CefString::from(text)
 }
@@ -67,7 +79,8 @@ fn evaluate(context: &V8Context, script: &str) -> String {
                 function.execute_function(Some(&mut json_object), Some(&[value]))
             });
         if let Some(text) = stringify.filter(|text| text.is_string() == 1) {
-            json = CefString::from(&text.string_value()).to_string();
+            json =
+                bounded(CefString::from(&text.string_value()), MAX_EVAL_BYTES).unwrap_or_default();
         }
     }
     context.exit();
@@ -90,19 +103,19 @@ wrap_v8_handler! {
                 .and_then(|args| args.first())
                 .and_then(|arg| arg.as_ref())
                 .filter(|arg| arg.is_string() == 1)
-                .map(|arg| CefString::from(&arg.string_value()).to_string());
+                .map(|arg| CefString::from(&arg.string_value()));
             let Some(body) = body else {
                 if let Some(exception) = exception {
                     *exception = cef("ipc.postMessage takes a string");
                 }
                 return 1;
             };
-            if body.len() > crate::security::ipc::MAX_MESSAGE_BYTES {
+            let Some(body) = bounded(body, crate::security::ipc::MAX_MESSAGE_BYTES) else {
                 if let Some(exception) = exception {
                     *exception = cef("ipc.postMessage payload too large");
                 }
                 return 1;
-            }
+            };
             let frame = v8_context_get_current_context().and_then(|context| context.frame());
             if let (Some(frame), Some(mut message)) = (frame, message(IPC, None, &body)) {
                 frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
@@ -234,7 +247,7 @@ wrap_render_process_handler! {
             let Some(args) = message.argument_list() else {
                 return 1;
             };
-            if args.size() < 2
+            if args.size() != 2
                 || args.get_type(0) != ValueType::INT
                 || args.get_type(1) != ValueType::STRING
             {
@@ -262,17 +275,26 @@ fn message_with_id(name: &str, id: i32, text: &str) -> Option<ProcessMessage> {
 pub(super) fn read(message: &ProcessMessage, with_id: bool) -> Option<(i32, String)> {
     let args = message.argument_list()?;
     if with_id {
-        if args.size() < 2
+        if args.size() != 2
             || args.get_type(0) != ValueType::INT
             || args.get_type(1) != ValueType::STRING
         {
             return None;
         }
-        Some((args.int(0), CefString::from(&args.string(1)).to_string()))
+        Some((
+            args.int(0),
+            bounded(CefString::from(&args.string(1)), MAX_EVAL_BYTES).unwrap_or_default(),
+        ))
     } else {
-        if args.size() == 0 || args.get_type(0) != ValueType::STRING {
+        if args.size() != 1 || args.get_type(0) != ValueType::STRING {
             return None;
         }
-        Some((0, CefString::from(&args.string(0)).to_string()))
+        Some((
+            0,
+            bounded(
+                CefString::from(&args.string(0)),
+                crate::security::ipc::MAX_MESSAGE_BYTES,
+            )?,
+        ))
     }
 }

@@ -613,6 +613,8 @@ struct Shared {
     pending: RefCell<Pending>,
     /// Whether the page is to be seen, as last asked (`apply`).
     visible: Cell<bool>,
+    placed: Cell<Option<Pixels>>,
+    shown: Cell<Option<bool>>,
     /// Whether the page is loading, as the engine last said: counted while
     /// so (`cef::page_loading`).
     loading: Cell<bool>,
@@ -641,21 +643,23 @@ impl Shared {
     /// Every eval still waiting receives an empty string (the page or renderer
     /// is gone).
     fn drain_evals(&self) {
-        let waiting: Vec<EvalDone> = self
-            .evals
-            .borrow_mut()
-            .drain()
-            .map(|(_, (done, _))| done)
-            .collect();
-        for done in waiting {
+        let calls = std::mem::take(&mut *self.evals.borrow_mut());
+        for (done, _) in calls.into_values() {
             done(String::new());
+        }
+    }
+
+    fn fail_devtools(&self, reason: &str) {
+        let calls = std::mem::take(&mut *self.devtools.borrow_mut());
+        for (done, _) in calls.into_values() {
+            done(Err(reason.into()));
         }
     }
 
     /// Every question still open is answered "no" (the page is going).
     fn refuse_all(&self) {
-        let open: Vec<Waiting> = self.waiting.borrow_mut().drain().map(|(_, w)| w).collect();
-        for waiting in open {
+        let open = std::mem::take(&mut *self.waiting.borrow_mut());
+        for waiting in open.into_values() {
             refuse(waiting);
         }
     }
@@ -851,6 +855,7 @@ wrap_load_handler! {
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
+            if self.shared.closed.get() { return; }
             let loading = is_loading == 1;
             if self.shared.loading.replace(loading) != loading {
                 super::page_loading(loading);
@@ -1094,16 +1099,7 @@ wrap_life_span_handler! {
             self.shared.refuse_all();
             revisit_manager();
             self.shared.devtools_observer.borrow_mut().take();
-            let calls: Vec<DevtoolsDone> = self
-                .shared
-                .devtools
-                .borrow_mut()
-                .drain()
-                .map(|(_, (done, _))| done)
-                .collect();
-            for done in calls {
-                done(Err("the page closed".into()));
-            }
+            self.shared.fail_devtools("the page closed");
             // Scripts and any queued commands still waiting are dropped on close.
             self.shared.drain_evals();
             *self.shared.pending.borrow_mut() = Pending::default();
@@ -1749,6 +1745,9 @@ wrap_request_handler! {
             error_code: ::std::os::raw::c_int,
             error_string: Option<&CefString>,
         ) {
+            if self.shared.closed.get() { return; }
+            self.shared.fail_devtools("renderer terminated");
+            self.shared.refuse_all();
             // Pending eval callbacks belong to the terminated renderer and
             // would otherwise wait until timeout before waking callers.
             self.shared.drain_evals();
@@ -1763,7 +1762,7 @@ wrap_request_handler! {
 
 wrap_dev_tools_message_observer! {
     struct DevtoolsAnswers {
-        shared: Rc<Shared>,
+        shared: std::rc::Weak<Shared>,
     }
 
     impl DevToolsMessageObserver {
@@ -1774,9 +1773,8 @@ wrap_dev_tools_message_observer! {
             success: ::std::os::raw::c_int,
             result: Option<&[u8]>,
         ) {
-            let done = self
-                .shared
-                .devtools
+            let Some(shared) = self.shared.upgrade() else { return; };
+            let done = shared.devtools
                 .borrow_mut()
                 .remove(&message_id)
                 .map(|(done, _)| done);
@@ -1902,7 +1900,7 @@ wrap_client! {
             source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
-            if source_process != ProcessId::RENDERER {
+            if self.shared.closed.get() || self.shared.close_source.get().is_some() || source_process != ProcessId::RENDERER {
                 return 0;
             }
             let (Some(frame), Some(message)) = (frame, message) else {
@@ -1923,6 +1921,7 @@ wrap_client! {
                     1
                 }
                 super::ipc::EVAL_RESULT => {
+                    if frame.is_main() != 1 { return 1; }
                     if let Some((id, json)) = super::ipc::read(message, true) {
                         let done = self
                             .shared
@@ -1963,12 +1962,16 @@ fn apply(shared: &Shared, pending: Pending) {
     let host = browser.host();
     if let Some(bounds) = pending.bounds {
         if let Some(host) = &host {
-            place(host, bounds);
+            shared.placed.set(Some(bounds));
+            if !place(host, bounds) {
+                shared.placed.set(None);
+            }
         }
     }
     if let Some(visible) = pending.visible {
         shared.visible.set(visible);
         if let Some(host) = &host {
+            shared.shown.set(Some(visible));
             show(host, visible);
         }
     }
@@ -2027,7 +2030,7 @@ fn run_script(browser: &Browser, script: &str) {
     }
 }
 
-fn place(host: &BrowserHost, bounds: Pixels) {
+fn place(host: &BrowserHost, bounds: Pixels) -> bool {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
@@ -2037,7 +2040,7 @@ fn place(host: &BrowserHost, bounds: Pixels) {
     let r = cef_rect(bounds);
     // SAFETY: the window is CEF's child of ours, alive while its browser is.
     unsafe {
-        let _ = SetWindowPos(
+        if SetWindowPos(
             hwnd,
             None,
             r.x,
@@ -2045,10 +2048,15 @@ fn place(host: &BrowserHost, bounds: Pixels) {
             r.width,
             r.height,
             SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        )
+        .is_err()
+        {
+            return false;
+        }
     }
     host.notify_move_or_resize_started();
     host.was_resized();
+    true
 }
 
 /// Takes `WS_EX_NOACTIVATE`, which a page made hidden is made with, off
@@ -2209,6 +2217,8 @@ impl ContentView {
             close_source: Cell::new(None),
             pending: RefCell::new(Pending::default()),
             visible: Cell::new(visible),
+            placed: Cell::new(None),
+            shown: Cell::new(None),
             loading: Cell::new(false),
         });
         // A page of Chrome's runtime is shown by CEF once it is made, however
@@ -2475,6 +2485,10 @@ impl ContentView {
                 for stale in expired {
                     stale(String::new());
                 }
+                if self.shared.closed.get() || self.shared.close_source.get().is_some() {
+                    done(String::new());
+                    return;
+                }
                 self.shared
                     .evals
                     .borrow_mut()
@@ -2486,10 +2500,16 @@ impl ContentView {
     }
 
     pub fn set_bounds(&self, bounds: Pixels) {
+        if self.shared.commands_ready.get() && self.shared.placed.get() == Some(bounds) {
+            return;
+        }
         self.ask(|pending| pending.bounds = Some(bounds));
     }
 
     pub fn set_visible(&self, visible: bool) {
+        if self.shared.commands_ready.get() && self.shared.shown.get() == Some(visible) {
+            return;
+        }
         self.ask(|pending| pending.visible = Some(visible));
     }
 
@@ -2803,9 +2823,13 @@ impl ContentView {
             self.set_visible(false);
         }
         if self.shared.devtools_observer.borrow().is_none() {
-            let mut observer = DevtoolsAnswers::new(self.shared.clone());
+            let mut observer = DevtoolsAnswers::new(Rc::downgrade(&self.shared));
             *self.shared.devtools_observer.borrow_mut() =
                 host.add_dev_tools_message_observer(Some(&mut observer));
+        }
+        if self.shared.devtools_observer.borrow().is_none() {
+            done(Err("DevTools observer unavailable".into()));
+            return;
         }
         let id = self.shared.next_devtools.get();
         self.shared.next_devtools.set(id.wrapping_add(1).max(1));
@@ -2819,6 +2843,10 @@ impl ContentView {
         );
         for stale in expired {
             stale(Err("devtools call timed out".into()));
+        }
+        if self.shared.closed.get() || self.shared.close_source.get().is_some() {
+            done(Err("the page closed".into()));
+            return;
         }
         self.shared
             .devtools

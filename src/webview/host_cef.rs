@@ -695,7 +695,7 @@ fn clear_data(
         run_calls(view, calls, Box::new(done));
         return;
     }
-    let view_for_sites = view.clone();
+    let view_for_sites = view.downgrade();
     let current_url = view.url();
     let extra_origins = indexeddb_origins(cache_dir);
     let cookies = kinds.cookies;
@@ -704,6 +704,10 @@ fn clear_data(
             Ok(answer) => answer,
             Err(err) => return done(Err(format!("Network.getAllCookies: {err}"))),
         };
+        let Some(view_for_sites) = view_for_sites.upgrade() else {
+            return done(Err("the page closed".into()));
+        };
+        let answer = zeroize::Zeroizing::new(answer);
         for origin in collect_clear_origins(&answer, &current_url, &extra_origins) {
             let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
             calls.push(("Storage.clearDataForOrigin", params));
@@ -841,27 +845,28 @@ fn dispatch_bounded<T: 'static>(
     struct Batch<T> {
         queue: VecDeque<T>,
         in_flight: usize,
+        dispatching: bool,
         error: Option<String>,
         done: Option<Cleared>,
         start: StartCall<T>,
     }
     fn pump<T: 'static>(batch_rc: &Rc<RefCell<Batch<T>>>, limit: usize) {
+        // A missing host can finish synchronously. Let the active loop
+        // drain the queue instead of recursing once per remaining origin.
+        if batch_rc.borrow().dispatching {
+            return;
+        }
+        batch_rc.borrow_mut().dispatching = true;
         loop {
-            let next = {
+            let (start, item) = {
                 let mut batch = batch_rc.borrow_mut();
-                if batch.in_flight >= limit {
+                if batch.in_flight >= limit || batch.queue.is_empty() {
+                    batch.dispatching = false;
                     return;
                 }
-                match batch.queue.pop_front() {
-                    Some(item) => {
-                        batch.in_flight += 1;
-                        Some((batch.start.clone(), item))
-                    }
-                    None => return,
-                }
-            };
-            let Some((start, item)) = next else {
-                return;
+                let item = batch.queue.pop_front().expect("nonempty batch");
+                batch.in_flight += 1;
+                (batch.start.clone(), item)
             };
             let batch_for_cb = batch_rc.clone();
             start(
@@ -891,6 +896,7 @@ fn dispatch_bounded<T: 'static>(
     let batch = Rc::new(RefCell::new(Batch {
         queue: items.into(),
         in_flight: 0,
+        dispatching: false,
         error: None,
         done: Some(done),
         start: Rc::new(start),
@@ -901,11 +907,14 @@ fn dispatch_bounded<T: 'static>(
 /// Makes the calls in bounded batches; `done` once all have answered, with
 /// the first error if any failed.
 fn run_calls(view: &cef_view::ContentView, calls: Vec<(&'static str, String)>, done: Cleared) {
-    let view = view.clone();
+    let view = view.downgrade();
     dispatch_bounded(
         calls,
         MAX_CONCURRENT_CLEAR_CALLS,
         move |(method, params), finish| {
+            let Some(view) = view.upgrade() else {
+                return finish(Err("the page closed".into()));
+            };
             view.devtools_call(method, &params, move |result| {
                 finish(result.map(|_| ()).map_err(|err| format!("{method}: {err}")));
             });
@@ -3416,6 +3425,24 @@ mod policy_tests {
             .borrow()
             .iter()
             .any(|event| matches!(event, super::ViewEvent::Audio { audible: false })));
+    }
+
+    #[test]
+    fn immediate_devtools_failures_do_not_reenter_dispatch() {
+        let depth = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished = done.clone();
+        super::dispatch_bounded(
+            (0..4096).collect(),
+            32,
+            move |_, cb| {
+                assert!(!depth.replace(true));
+                cb(Err("closed".into()));
+                depth.set(false);
+            },
+            Box::new(move |result| finished.set(result.is_err())),
+        );
+        assert!(done.get());
     }
 
     #[test]
