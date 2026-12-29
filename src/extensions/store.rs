@@ -111,6 +111,10 @@ const COLUMNS: &str =
     sites";
 
 fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
+    read_installed(row, true)
+}
+
+fn read_installed(row: &rusqlite::Row<'_>, details: bool) -> rusqlite::Result<Installed> {
     Ok(Installed {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -122,17 +126,23 @@ fn row_to_installed(row: &rusqlite::Row<'_>) -> rusqlite::Result<Installed> {
         source: row.get(7)?,
         verified: row.get::<_, i64>(8)? != 0,
         manifest_version: row.get::<_, i64>(9)?.clamp(0, 255) as u8,
-        assessment: serde_json::from_str(&row.get::<_, String>(10)?)
-            .unwrap_or(serde_json::Value::Null),
+        assessment: if details {
+            serde_json::from_str(&row.get::<_, String>(10)?).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        },
         options_page: row.get(11)?,
         popup_page: row.get(12)?,
         icon: row.get(13)?,
         installed_at: row.get(14)?,
         updated_at: row.get(15)?,
         pinned: row.get::<_, i64>(16)? != 0,
-        sites: row
-            .get::<_, Option<String>>(17)?
-            .and_then(|text| serde_json::from_str(&text).ok()),
+        sites: if details {
+            row.get::<_, Option<String>>(17)?
+                .and_then(|text| serde_json::from_str(&text).ok())
+        } else {
+            None
+        },
     })
 }
 
@@ -145,6 +155,22 @@ pub fn list(conn: &Connection) -> storage::Result<Vec<Installed>> {
         .query_map([], row_to_installed)?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
+}
+
+/// Display projection only. Engine and permission consumers always use list().
+#[cfg(shell)]
+pub(super) fn list_cards(
+    conn: &Connection,
+    expanded: &std::collections::HashSet<String>,
+) -> storage::Result<Vec<Installed>> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM extensions ORDER BY name COLLATE NOCASE,id"
+    ))?;
+    let rows = statement.query_map([], |row| {
+        let id = row.get_ref(0)?.as_str().unwrap_or_default();
+        read_installed(row, expanded.contains(id))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Keep search off the window thread and avoid loading icon blobs and

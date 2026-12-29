@@ -463,7 +463,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
     let ready = installed
         .iter()
         .any(|ext| ext.enabled && !core_state.missing.contains(&ext.id));
-    json!({
+    let mut reply = json!({
         "supported": cfg!(windows),
         "running": core_state.allowed,
         // An extension should run, and the engine was started without
@@ -476,9 +476,10 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         "sites_supported": cfg!(all(windows, feature = "cef-engine")),
         "piece_bytes": PIECE_BYTES,
         "max_bytes": MAX_PACKAGE_BYTES,
-        "extensions": extensions,
         "stats": summary(installed,core_state),
-    })
+    });
+    reply["extensions"] = Value::Array(extensions);
+    reply
 }
 
 /// Reads a JSON manifest from `path` only when it fits within `max_bytes`,
@@ -506,29 +507,35 @@ fn with_pages(list: &mut Value, installed: &[Installed], root: &std::path::Path)
     let Some(entries) = list["extensions"].as_array_mut() else {
         return;
     };
-    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     for (entry, extension) in entries.iter_mut().zip(installed) {
-        let manifest = (is_valid_id(&extension.id)
-            && super::store::is_directory_name(&extension.directory))
-        .then(|| {
-            read_manifest_bounded(
-                &root
-                    .join(&extension.id)
-                    .join(&extension.directory)
-                    .join("manifest.json"),
-                MAX_MANIFEST_BYTES,
-            )
-        })
-        .flatten();
-        let (homepage, store) = super::webstore::pages_of(
-            &extension.id,
-            &extension.source,
-            extension.verified,
-            manifest.as_ref(),
-        );
-        entry["homepage_url"] = json!(homepage);
-        entry["store_url"] = json!(store);
+        if entry["details_pending"] != true {
+            attach_pages(entry, extension, root);
+        }
     }
+}
+
+fn attach_pages(entry: &mut Value, extension: &Installed, root: &Path) {
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let manifest = (is_valid_id(&extension.id)
+        && super::store::is_directory_name(&extension.directory))
+    .then(|| {
+        read_manifest_bounded(
+            &root
+                .join(&extension.id)
+                .join(&extension.directory)
+                .join("manifest.json"),
+            MAX_MANIFEST_BYTES,
+        )
+    })
+    .flatten();
+    let (homepage, store) = super::webstore::pages_of(
+        &extension.id,
+        &extension.source,
+        extension.verified,
+        manifest.as_ref(),
+    );
+    entry["homepage_url"] = json!(homepage);
+    entry["store_url"] = json!(store);
 }
 
 struct ListState {
@@ -727,9 +734,50 @@ pub fn handle(
                 return None;
             }
             let root = store::root_of(core.profile_paths.dir());
+            if let Some(id) = raw.get("details").and_then(Value::as_str) {
+                if !is_valid_id(id) {
+                    return Some(Err(CmdError::not_found("no such extension")));
+                }
+                let id = id.to_owned();
+                core.db_reply(responder, move |conn| {
+                    let Some(ext) = store::get(conn, &id)? else {
+                        return Err(CmdError::not_found("no such extension"));
+                    };
+                    let mut details = json!({
+                        "id": ext.id, "version": ext.version,
+                        "updated_at": ext.updated_at, "revision": revision,
+                    });
+                    attach_pages(&mut details, &ext, &root);
+                    details["assessment"] = ext.assessment;
+                    details["sites"] = json!(ext.sites);
+                    Ok(details)
+                });
+                return None;
+            }
+            let expanded = raw.get("expanded").and_then(Value::as_array).map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| is_valid_id(id))
+                    .map(str::to_owned)
+                    .collect::<std::collections::HashSet<_>>()
+            });
             core.db_reply(responder, move |conn| {
-                let installed = store::list(conn)?;
+                let installed = match &expanded {
+                    Some(ids) => store::list_cards(conn, ids)?,
+                    None => store::list(conn)?,
+                };
                 let mut list = list_of(&installed, &state);
+                if let (Some(ids), Some(entries)) = (expanded, list["extensions"].as_array_mut()) {
+                    for (entry, ext) in entries.iter_mut().zip(&installed) {
+                        if !ids.contains(&ext.id) {
+                            if let Some(object) = entry.as_object_mut() {
+                                object.remove("assessment");
+                                object.remove("sites");
+                                object.insert("details_pending".into(), true.into());
+                            }
+                        }
+                    }
+                }
                 with_pages(&mut list, &installed, &root);
                 list["revision"] = revision.into();
                 Ok(list)

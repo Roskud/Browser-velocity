@@ -98,6 +98,7 @@ function acceptList(next) {
     else if (data.stats) reload();
   }
   for (const id of siteDrafts.keys()) if (!byId.has(id)) siteDrafts.delete(id);
+  for (const id of expanded) if (!byId.has(id)) expanded.delete(id);
 }
 // The versions of the store the extensions could be brought to (by id), as
 // the last check found; none until the user asks.
@@ -238,7 +239,7 @@ function askedLater(assessment) {
 function extensionIcon(extension) {
   return h(
     "div.ext-icon",
-    extension.icon ? h("img", { src: extension.icon, alt: "" }) : h("span", { text: (initial(extension.name) || "?").toUpperCase() })
+    extension.icon ? h("img", { src: extension.icon, alt: "", loading: "lazy", decoding: "async" }) : h("span", { text: (initial(extension.name) || "?").toUpperCase() })
   );
 }
 
@@ -424,23 +425,51 @@ function card(extension) {
   const usable = !extension.files_missing && data.running && !data.held && extension.enabled && !extension.problem && !inPrivate;
   const unusableWhy = inPrivate ? t("ext.private") : data.held ? t("error.extension_held") : "";
   const open = expanded.has(extension.id);
-  // What it may do and where it came from: shown on request.
-  const details = h(
-    "div.ext-details",
-    { class: open ? "" : "hidden" },
-    accessList(extension.assessment),
-    siteChoice(extension),
-    h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
-    pageLinks(extension)
-  );
+  const details = h("div.ext-details", { class: open ? "" : "hidden" });
+  let generation = 0;
+  async function populate() {
+    const request = ++generation;
+    if (extension.details_pending) {
+      mount(details, h("span.hint", { text: t("common.loading") }));
+      try {
+        const reply = await call("extensions.list", { details: extension.id });
+        if (generation !== request || !details.isConnected || byId.get(extension.id) !== extension) return;
+        if (reply.revision !== data.revision || reply.id !== extension.id ||
+            reply.version !== extension.version || reply.updated_at !== extension.updated_at) {
+          return reload();
+        }
+        Object.assign(extension, { assessment: reply.assessment, sites: reply.sites,
+          homepage_url: reply.homepage_url, store_url: reply.store_url, details_pending: false });
+      } catch (error) {
+        if (generation === request && details.isConnected) {
+          mount(details, h("button.btn.small", { text: t("widgets.retry"), onclick: populate }));
+          showError(error);
+        }
+        return;
+      }
+    }
+    mount(details,
+      accessList(extension.assessment),
+      siteChoice(extension),
+      h("div.ext-meta", h("span", { text: `${sourceText(extension)} · ` }), h("span.mono", { text: extension.id })),
+      pageLinks(extension)
+    );
+  }
+  if (open) populate();
   const more = h("button.btn.small", {
     class: open ? "active" : "",
     attrs: { "data-action": "details", "aria-expanded": String(open) },
     text: t("ext.details"),
     onclick: () => {
       const now = !expanded.has(extension.id);
-      if (now) expanded.add(extension.id);
-      else expanded.delete(extension.id);
+      if (now) {
+        expanded.add(extension.id);
+        populate();
+      } else {
+        generation++;
+        expanded.delete(extension.id);
+        details.replaceChildren();
+      }
       details.classList.toggle("hidden", !now);
       more.classList.toggle("active", now);
       more.setAttribute("aria-expanded", String(now));
@@ -718,7 +747,9 @@ function recommendedSection() {
 async function reload(conditional = false) {
   const request = ++listRevision;
   try {
-    const next = await call("extensions.list", conditional ? { if_same: data.revision } : {});
+    const next = await call("extensions.list", {
+      expanded: [...expanded], ...(conditional ? { if_same: data.revision } : {}),
+    });
     if (request !== listRevision || next.unchanged) return;
     acceptList(next);
   } catch (error) {
