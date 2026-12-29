@@ -1599,6 +1599,7 @@ pub fn handle(
                 before: Option<(i64, i64)>,
                 recent: bool,
                 filter: Option<downloads::ListFilter>,
+                known: Option<Vec<(i64, String)>>,
             }
             let list: List = parse!(raw);
             let limit = downloads_list_limit(list.limit);
@@ -1628,6 +1629,11 @@ pub fn handle(
                         &filter,
                     )?;
                     let days = history::day_boundaries(conn, items.iter().map(|d| d.started_at))?;
+                    if let Some(known) = list.known {
+                        let mut reply = json!({"days":days});
+                        reply["items"] = Value::Array(downloads::page_delta(&items, &known));
+                        return Ok(reply);
+                    }
                     return Ok(json!({"items":items,"days":days}));
                 }
                 to_value(downloads::list_before(

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::storage::{now_ms, Result};
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadState {
     InProgress,
@@ -49,7 +49,7 @@ impl DownloadState {
 }
 
 /// How risky it is to open a file of this type.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Danger {
     /// A type that is only ever displayed or played when opened.
@@ -70,7 +70,7 @@ impl Danger {
     }
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Hash)]
 pub struct Download {
     pub id: i64,
     pub url: String,
@@ -91,6 +91,39 @@ pub struct Download {
     /// `proxy:<id>` for a tab bound to a proxy): it is started again there.
     #[serde(skip)]
     pub context: String,
+}
+
+/// A process-local display cache hint. Never use this for file operations:
+/// those re-read the database and check the caller's privacy mode. Running
+/// rows are mutable in JS (byte events), so always send their current state.
+pub fn page_delta(items: &[Download], known: &[(i64, String)]) -> Vec<serde_json::Value> {
+    use std::{
+        collections::HashMap,
+        hash::{BuildHasher, RandomState},
+        sync::OnceLock,
+    };
+    static HASH: OnceLock<RandomState> = OnceLock::new();
+    let hash = HASH.get_or_init(RandomState::new);
+    let hints: HashMap<_, _> = known
+        .iter()
+        .take(512)
+        .map(|(id, token)| (*id, token.as_str()))
+        .collect();
+    items
+        .iter()
+        .map(|item| {
+            if item.state.is_active() {
+                return serde_json::json!(item);
+            }
+            let token = format!("{:016x}", hash.hash_one(item));
+            if hints.get(&item.id).copied() == Some(token.as_str()) {
+                return item.id.into();
+            }
+            let mut row = serde_json::json!(item);
+            row["cache_key"] = token.into();
+            row
+        })
+        .collect()
 }
 
 /// File types that are inert when opened: they are shown or played, and

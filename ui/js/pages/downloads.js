@@ -233,7 +233,7 @@ const rows = new Map();
 
 /** What a row is made of, apart from its progress. */
 function shapeOf(item) {
-  return [item.state, item.path, item.url, item.danger, item.total_bytes > 0, stopped(item), finalizing(item)].join("|");
+  return (item.total_bytes > 0 ? 1 : 0) | (stopped(item) ? 2 : 0) | (finalizing(item) ? 4 : 0);
 }
 
 function captureRowFocus() {
@@ -245,7 +245,8 @@ function captureRowFocus() {
 function rowFor(item, focus) {
   const shape = shapeOf(item);
   const known = rows.get(item.id);
-  if (known && known.shape === shape) {
+  if (known && known.shape === shape && known.item.state === item.state && known.item.path === item.path &&
+      known.item.url === item.url && known.item.danger === item.danger) {
     // The same row: only the bar and the line under it change.
     known.item = item;
     updateProgress(known.bar, item);
@@ -269,6 +270,7 @@ function rowFor(item, focus) {
 }
 
 const headings = new Map();
+let renderedMinute = -1;
 function render() {
   if (items.length === 0) {
     rows.clear();
@@ -283,6 +285,8 @@ function render() {
   } else {
     const focus = captureRowFocus();
     const nodes = [];
+    const minute = Math.floor(Date.now() / 60000);
+    if (minute !== renderedMinute) headings.clear();
     let lastDay;
     for (const item of items) {
       if (item.day && item.day !== lastDay) {
@@ -290,8 +294,11 @@ function render() {
         if (!headings.has(lastDay)) headings.set(lastDay, h("div.day-heading", { text: dayLabel(item.started_at) }));
         nodes.push(headings.get(lastDay));
       }
-      nodes.push(rowFor(item, focus));
+      const known = rows.get(item.id);
+      if (minute === renderedMinute && item.cache_key && known?.item === item) nodes.push(known.node);
+      else nodes.push(rowFor(item, focus));
     }
+    renderedMinute = minute;
     // Compare node identities directly. Progress updates need no second
     // serialization of the entire list of paths and URLs.
     if (nodes.length !== list.childElementCount || nodes.some((node, i) => node !== list.children[i])) {
@@ -350,13 +357,31 @@ async function load(append = false) {
     // One lookahead row avoids an empty last page. Rebuild the loaded
     // window only on structural changes, never on a byte update.
     const next = append ? items.slice() : [];
-    const pages = append || text !== query || signature !== appliedFilters ? 1 : depth;
+    const reuse = !append && text === query && signature === appliedFilters;
+    const pages = reuse ? depth : 1;
     let end = false;
     for (let i = 0; i < pages; i++) {
       const tail = next.at(-1);
-      const answer = await call("downloads.list", {
-        text, ...(direction.hidden ? {} : { filter }), limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null,
-      });
+      // Include a few neighbours so a new download at the head does
+      // not force the entire history to cross IPC again.
+      const known = [];
+      if (reuse) {
+        const start = Math.max(0, i * PAGE - 4);
+        const stop = Math.min(items.length, (i + 1) * PAGE + 4);
+        for (let k = start; k < stop; k++) {
+          const row = items[k];
+          if (row.cache_key) known.push([row.id, row.cache_key]);
+        }
+      }
+      const args = { text, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null };
+      if (!direction.hidden) Object.assign(args, { filter, known });
+      let answer = await call("downloads.list", args);
+      if (!current()) return;
+      if (answer.items?.some(row => typeof row === "number" && !rows.has(row))) {
+        // A missing local row invalidates this page only.
+        delete args.known;
+        answer = await call("downloads.list", args);
+      }
       if (!current()) return;
       direction.hidden = extension.hidden = statusFilter.hidden = Array.isArray(answer);
       const entries = Array.isArray(answer) ? answer : answer.items;
@@ -364,13 +389,16 @@ async function load(append = false) {
       let at = 0, day;
       for (let j = 0; j < Math.min(entries.length, PAGE); j++) {
         if (days[at]?.[0] === j) day = days[at++][1];
-        entries[j].day = day;
-        next.push(entries[j]);
+        const entry = entries[j];
+        const item = typeof entry === "number" ? rows.get(entry).item : entry;
+        next.push(item.day === day ? item : { ...item, day });
       }
       end = entries.length <= PAGE;
       if (end) break;
     }
-    for (const item of next) patchBytes(item, inFlightBytes.get(item.id));
+    if (inFlightBytes.size) {
+      for (const item of next) patchBytes(item, inFlightBytes.get(item.id));
+    }
     exhausted = end;
     depth = Math.max(1, Math.ceil(next.length / PAGE));
     appliedFilters = signature;
