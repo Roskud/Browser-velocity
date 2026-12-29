@@ -4,7 +4,7 @@
 // steps with the user between them: the host reads a package and says what
 // it is and what it asks for; only the user's yes installs it.
 import { call, on, send } from "../lib/bridge.js";
-import { h, icon, initial, mount } from "../lib/dom.js";
+import { debounce, h, icon, initial, mount } from "../lib/dom.js";
 import { t, has } from "../lib/i18n.js";
 import { formatBytes } from "../lib/format.js";
 import { RECOMMENDED } from "../lib/recommended.js";
@@ -40,13 +40,64 @@ let importOutcome = null;
 /** Cards whose details are open. */
 const expanded = new Set();
 const siteDrafts = new Map();
-let installedIds = new Set();
+
 let listRevision = 0;
+let filterRevision = 0;
+let matches = null;
+const byId = new Map();
+const filterLater = debounce(filterCards, 140);
+const search = h("input.input", { type: "search", placeholder: t("common.search"),
+  attrs: { "aria-label": t("common.search") }, oninput: () => { filterRevision++; filterLater(); } });
+const labels = [["all", "common.all"], ["enabled", "common.enabled"], ["disabled", "common.disabled"], ["problem", "extmenu.problem"]];
+const statusFilter = select(labels.map(([value, key]) => [value, t(key)]), "all", filterCards);
+statusFilter.setAttribute("aria-label", t("perf.col.state"));
+const sortOrder = select([["name", "A → Z"], ["recent", "📅 ↓"]], "name", filterCards);
+sortOrder.setAttribute("aria-label", t("page.extensions") + " A → Z");
+const filters = h("div.tools", { hidden: true, style: { flexWrap: "wrap" } },
+  h("div.search-box.grow", icon("search"), search), statusFilter, sortOrder);
+
+function updateCounts() {
+  filters.hidden = !data.stats || !data.stats.total;
+  labels.forEach(([value, key], index) => {
+    const n = data.stats?.[value === "all" ? "total" : value];
+    statusFilter.options[index].textContent = n == null ? t(key) : t(key) + " (" + n + ")";
+  });
+}
+function filtering() { return search.value.trim() || statusFilter.value !== "all" || sortOrder.value !== "name"; }
+async function filterCards() {
+  const request = ++filterRevision;
+  if (!filtering()) {
+    matches = null;
+    render();
+    return;
+  }
+  try {
+    const answer = await call("extensions.list", { filter: {
+      text: search.value.trim(), mode: statusFilter.value, recent: sortOrder.value === "recent",
+    } });
+    if (request !== filterRevision || !answer.ids) return;
+    if (answer.revision !== data.revision) return reload();
+    matches = answer.ids.map(id => byId.get(id)).filter(Boolean);
+    render();
+  } catch (error) {
+    if (request === filterRevision) showError(error);
+  }
+}
+
 function acceptList(next) {
   listRevision++;
   data = next;
-  installedIds = new Set((data.extensions || []).map(item => item.id));
-  for (const id of siteDrafts.keys()) if (!installedIds.has(id)) siteDrafts.delete(id);
+  filterRevision++;
+  matches = null;
+  byId.clear();
+  for (const item of data.extensions || []) byId.set(item.id, item);
+
+  updateCounts();
+  if (filtering()) {
+    if (data.revision != null) filterCards();
+    else if (data.stats) reload();
+  }
+  for (const id of siteDrafts.keys()) if (!byId.has(id)) siteDrafts.delete(id);
 }
 // The versions of the store the extensions could be brought to (by id), as
 // the last check found; none until the user asks.
@@ -76,6 +127,7 @@ mount(
         h("div.actions", checkUpdates, fromFile, fromStore)
       ),
       h("p.page-sub", { text: t("ext.intro") }),
+      filters,
       content,
       filePicker
     )
@@ -240,6 +292,43 @@ function pinBox(extension) {
   return h("label.ext-on-toolbar", input, h("span", { text: t("ext.pin.label") }));
 }
 
+let toggling = 0;
+let notified = false;
+async function switchExtension(extension, enabled) {
+  const base = data.revision;
+  if (base == null) return act(() => call("extensions.set_enabled", { id: extension.id, enabled }));
+  toggling++;
+  try {
+    const result = await call("extensions.set_enabled", { id: extension.id, enabled, base });
+    if (!result.patch || result.base !== data.revision || byId.get(extension.id) !== extension) {
+      notified = true;
+      return;
+    }
+    const { patch, ...meta } = result;
+    delete meta.base;
+    const redraw = data.restart_needed !== meta.restart_needed || data.held !== meta.held || data.running !== meta.running;
+    Object.assign(data, meta);
+    Object.assign(extension, patch);
+    updateCounts();
+    if (filtering()) return filterCards();
+    const before = content.querySelector(`.ext-card[data-id="${CSS.escape(extension.id)}"]`);
+    if (redraw || !before) return render();
+    const focused = before.contains(document.activeElement);
+    const after = card(extension);
+    before.replaceWith(after);
+    if (focused) after.querySelector('input[role="switch"]')?.focus({ preventScroll: true });
+  } catch (error) {
+    showError(error);
+    await reload();
+  } finally {
+    toggling--;
+    if (!toggling && notified) {
+      notified = false;
+      await reload(true);
+    }
+  }
+}
+
 async function act(work) {
   try {
     const answer = await work();
@@ -386,7 +475,7 @@ function card(extension) {
     ),
     h(
       "div.ext-actions",
-      toggle(extension.enabled, (enabled) => act(() => call("extensions.set_enabled", { id: extension.id, enabled })))
+      toggle(extension.enabled, enabled => switchExtension(extension, enabled))
     )
   );
 }
@@ -599,7 +688,14 @@ function render() {
             : null
         )
       : null,
-    data.extensions.length === 0 ? emptyState("puzzle", t("ext.empty.title"), t("ext.empty.text")) : h("div.ext-list", data.extensions.map(card)),
+    data.extensions.length === 0 ? emptyState("puzzle", t("ext.empty.title"), t("ext.empty.text")) :
+      matches?.length === 0 ? h("div.tools.center", h("button.btn", { text: t("common.reset_search"), onclick: () => {
+        search.value = "";
+        statusFilter.value = "all";
+        sortOrder.value = "name";
+        filterCards();
+        search.focus();
+      } })) : h("div.ext-list", (matches || data.extensions).map(card)),
     recommendedSection(),
     h("p.ext-footnote", { text: `${t("ext.note.ui")} ${t("ext.note.safety")}` })
   );
@@ -614,16 +710,16 @@ function render() {
 
 function recommendedSection() {
   if (!data.supported) return null;
-  const items = RECOMMENDED.filter((item) => !installedIds.has(item.id));
+  const items = RECOMMENDED.filter((item) => !byId.has(item.id));
   if (items.length === 0) return null;
   return h("div.ext-recommended-block", h("h2.ext-subhead", { text: t("ext.recommended.title") }), items.map(recommendedCard));
 }
 
-async function reload() {
+async function reload(conditional = false) {
   const request = ++listRevision;
   try {
-    const next = await call("extensions.list");
-    if (request !== listRevision) return;
+    const next = await call("extensions.list", conditional ? { if_same: data.revision } : {});
+    if (request !== listRevision || next.unchanged) return;
     acceptList(next);
   } catch (error) {
     if (request !== listRevision) return;
@@ -1110,7 +1206,8 @@ function importReport(outcome) {
 // A mandatory proxy began or stopped waiting for the restart: extensions are
 // held back with the pages of ordinary tabs, and let go with them.
 on("extensions.changed", async () => {
-  if (busy) changedWaiting = true;
+  if (toggling) notified = true;
+  else if (busy) changedWaiting = true;
   else await reload();
   // What another browser's import handed over waited for them.
   if (importWaiting && !busy && !offering) takeImport();

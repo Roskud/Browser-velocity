@@ -147,6 +147,52 @@ pub fn list(conn: &Connection) -> storage::Result<Vec<Installed>> {
     Ok(rows)
 }
 
+/// Keep search off the window thread and avoid loading icon blobs and
+/// permission assessments when the page already owns the cards.
+pub fn matching_ids(
+    conn: &Connection,
+    text: &str,
+    mode: &str,
+    recent: bool,
+    problem: impl Fn(&str) -> bool,
+) -> storage::Result<Vec<String>> {
+    let needle = crate::history::fold(text.trim());
+    let order = if recent {
+        "installed_at DESC,id"
+    } else {
+        "name COLLATE NOCASE,id"
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id,enabled,name,description FROM extensions ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get_ref(0)?.as_str().unwrap_or_default();
+        let enabled = row.get::<_, i64>(1)? != 0;
+        let included = match mode {
+            "enabled" => enabled,
+            "disabled" => !enabled,
+            "problem" => problem(id),
+            _ => true,
+        };
+        if !included {
+            continue;
+        }
+        if !needle.is_empty() && !id.contains(&needle) {
+            let contains = |col: usize| -> rusqlite::Result<bool> {
+                let field = row.get_ref(col)?.as_str().unwrap_or_default();
+                Ok(crate::history::fold(field).contains(&needle))
+            };
+            if !contains(2)? && !contains(3)? {
+                continue;
+            }
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
 pub fn get(conn: &Connection, id: &str) -> storage::Result<Option<Installed>> {
     Ok(conn
         .prepare_cached(&format!("SELECT {COLUMNS} FROM extensions WHERE id = ?1"))?
@@ -214,9 +260,10 @@ pub fn files_missing_problems<'a>(
     installed: &'a [Installed],
     wanted: &'a [Wanted],
 ) -> impl Iterator<Item = (String, String)> + 'a {
+    let present: std::collections::HashSet<_> = wanted.iter().map(|w| w.id.as_str()).collect();
     installed
         .iter()
-        .filter(move |extension| extension.enabled && !wanted.iter().any(|w| w.id == extension.id))
+        .filter(move |extension| extension.enabled && !present.contains(extension.id.as_str()))
         .map(|extension| (extension.id.clone(), "its files are missing".to_string()))
 }
 

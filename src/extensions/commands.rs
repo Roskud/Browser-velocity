@@ -406,6 +406,44 @@ fn offer_of(
     })
 }
 
+fn summary(installed: &[Installed], state: &ListState) -> Value {
+    let mut enabled = 0usize;
+    let mut problems = 0usize;
+    for ext in installed {
+        enabled += usize::from(ext.enabled);
+        problems +=
+            usize::from(state.missing.contains(&ext.id) || state.problems.contains_key(&ext.id));
+    }
+    json!({"total":installed.len(),"enabled":enabled,"disabled":installed.len()-enabled,"problem":problems})
+}
+
+/// A second notification can mean unrelated changes or an engine failure.
+/// In that case the page revalidates the entire list before using the patch.
+fn enabled_delta(core: &Core, id: &str, enabled: bool, base: u64) -> Value {
+    let revision = core.extension_rev;
+    if base.checked_add(1) != Some(revision) {
+        return json!({"stale":true});
+    }
+    let installed = &core.extensions_installed;
+    let Some(ext) = installed
+        .iter()
+        .find(|e| e.id == id && e.enabled == enabled)
+    else {
+        return json!({"stale":true});
+    };
+    let state = ListState::of(core);
+    let restart = !state.allowed
+        && installed
+            .iter()
+            .any(|e| e.enabled && !state.missing.contains(&e.id));
+    json!({
+        "revision":revision, "base":base, "restart_needed":restart,
+        "running":state.allowed, "held":state.held, "stats":summary(installed,&state),
+        "patch":{"id":id, "enabled":enabled, "updated_at":ext.updated_at,
+                 "files_missing":state.missing.contains(id), "problem":state.problems.get(id)}
+    })
+}
+
 /// The list of extensions as the page shows it.
 fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
     let extensions: Vec<Value> = installed
@@ -439,6 +477,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         "piece_bytes": PIECE_BYTES,
         "max_bytes": MAX_PACKAGE_BYTES,
         "extensions": extensions,
+        "stats": summary(installed,core_state),
     })
 }
 
@@ -670,12 +709,29 @@ pub fn handle(
             None
         }
         "extensions.list" => {
+            let revision = core.extension_rev;
+            if raw.get("if_same").and_then(Value::as_u64) == Some(revision) {
+                return Some(Ok(json!({"unchanged":true,"revision":revision})));
+            }
             let state = ListState::of(core);
+            if let Some(filter) = raw.get("filter").filter(|f| f.is_object()) {
+                let text = filter["text"].as_str().unwrap_or_default().to_owned();
+                let mode = filter["mode"].as_str().unwrap_or_default().to_owned();
+                let recent = filter["recent"].as_bool().unwrap_or(false);
+                core.db_reply(responder, move |conn| {
+                    let ids = store::matching_ids(conn, &text, &mode, recent, |id| {
+                        state.missing.contains(id) || state.problems.contains_key(id)
+                    })?;
+                    Ok(json!({"revision":revision,"ids":ids}))
+                });
+                return None;
+            }
             let root = store::root_of(core.profile_paths.dir());
             core.db_reply(responder, move |conn| {
                 let installed = store::list(conn)?;
                 let mut list = list_of(&installed, &state);
                 with_pages(&mut list, &installed, &root);
+                list["revision"] = revision.into();
                 Ok(list)
             });
             None
@@ -977,16 +1033,27 @@ pub fn handle(
             struct Enable {
                 id: String,
                 enabled: bool,
+                base: Option<u64>,
             }
             let enable = parse!(Enable);
             if !is_valid_id(&enable.id) {
                 return Some(Err(CmdError::not_found("no such extension")));
             }
+            let Enable { id, enabled, base } = enable;
             core.db_then(
-                move |conn| store::set_enabled(conn, &enable.id, enable.enabled),
+                move |conn| store::set_enabled(conn, &id, enabled).map(|found| (id, found)),
                 move |app, changed| match changed {
-                    Ok(true) => reply_with_list(app, responder, json!({})),
-                    Ok(false) => responder.send(Err(CmdError::not_found("no such extension"))),
+                    Ok((id, true)) => {
+                        if let Some(base) = base {
+                            app.sync_extensions(Box::new(move |app, _| {
+                                let reply = enabled_delta(&app.core, &id, enabled, base);
+                                responder.send(Ok(reply));
+                            }));
+                        } else {
+                            reply_with_list(app, responder, json!({}));
+                        }
+                    }
+                    Ok((_, false)) => responder.send(Err(CmdError::not_found("no such extension"))),
                     Err(err) => responder.send(Err(err.into())),
                 },
             );
