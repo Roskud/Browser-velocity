@@ -659,4 +659,21 @@ mod tests {
         frames.push(&head);
         assert_eq!(frames.next_frame(), Err(TooLarge));
     }
+
+    #[test]
+    fn response_header_drains_in_place_and_ignores_pong_payloads() {
+        let mut frames = Frames::default();
+        // Masked Pong (opcode 0xA) with 4-byte payload followed by binary "ok".
+        frames.push(&[
+            0x8a, 0x84, 1, 2, 3, 4, 0xaa, 0xbb, 0xcc, 0xdd, 0x82, 2, b'o', b'k',
+        ]);
+        assert_eq!(frames.next_frame(), Ok(Some(Frame::Other)));
+        assert_eq!(frames.next_frame(), Ok(Some(Frame::Data(b"ok".to_vec()))));
+
+        let mut hdr = ResponseHeader::default();
+        assert_eq!(hdr.payload(vec![0]), Ok(Vec::new()));
+        assert_eq!(hdr.payload(vec![1, 9, b'h', b'i']), Ok(b"hi".to_vec()));
+        assert!(hdr.done);
+        assert_eq!(hdr.payload(b"next".to_vec()), Ok(b"next".to_vec()));
+    }
 }

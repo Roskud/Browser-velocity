@@ -178,4 +178,34 @@ mod tests {
         let unchanged = reply(Principal::Overlay, rows.clone(), Some("first".into()));
         assert_eq!(unchanged["items"], Value::Array(rows));
     }
+
+    #[test]
+    fn reply_with_icons_dedups_large_interleaved_data_uris_without_hash_map() {
+        let icon_a = format!("data:image/png;base64,{}", "A".repeat(4096));
+        let icon_b = format!("data:image/png;base64,{}", "B".repeat(4096));
+        let icon_c = format!("data:image/png;base64,{}", "C".repeat(4096));
+        let rows: Vec<Value> = [0, 1, 0, 2, 1, 2, 0]
+            .into_iter()
+            .map(|slot| json!({ "slot": slot }))
+            .collect();
+        let result = reply_with_icons(Principal::Overlay, rows, None, |row| {
+            match row["slot"].as_u64().unwrap() {
+                0 => Some(icon_a.as_str()),
+                1 => Some(icon_b.as_str()),
+                _ => Some(icon_c.as_str()),
+            }
+        });
+        assert_eq!(result["icons"].as_object().unwrap().len(), 3);
+        let keys: Vec<&str> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["icon_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["i0", "i1", "i0", "i2", "i1", "i2", "i0"]);
+        let serialized = result.to_string();
+        assert_eq!(serialized.matches(&icon_a).count(), 1);
+        assert_eq!(serialized.matches(&icon_b).count(), 1);
+        assert_eq!(serialized.matches(&icon_c).count(), 1);
+    }
 }

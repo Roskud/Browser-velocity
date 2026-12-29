@@ -75,7 +75,7 @@ async function filterCards() {
     const answer = await call("extensions.list", { filter: {
       text: search.value.trim(), mode: statusFilter.value, recent: sortOrder.value === "recent",
     } });
-    if (request !== filterRevision || !answer.ids) return;
+    if (request !== filterRevision || !answer?.ids) return;
     if (answer.revision !== data.revision) return reload();
     matches = answer.ids.map(id => byId.get(id)).filter(Boolean);
     render();
@@ -301,7 +301,7 @@ async function switchExtension(extension, enabled) {
   toggling++;
   try {
     const result = await call("extensions.set_enabled", { id: extension.id, enabled, base });
-    if (!result.patch || result.base !== data.revision || byId.get(extension.id) !== extension) {
+    if (!result?.patch || result.base !== data.revision || byId.get(extension.id) !== extension) {
       notified = true;
       return;
     }
@@ -434,7 +434,7 @@ function card(extension) {
       try {
         const reply = await call("extensions.list", { details: extension.id });
         if (generation !== request || !details.isConnected || byId.get(extension.id) !== extension) return;
-        if (reply.revision !== data.revision || reply.id !== extension.id ||
+        if (!reply || reply.revision !== data.revision || reply.id !== extension.id ||
             reply.version !== extension.version || reply.updated_at !== extension.updated_at) {
           return reload();
         }
@@ -750,7 +750,7 @@ async function reload(conditional = false) {
     const next = await call("extensions.list", {
       expanded: [...expanded], ...(conditional ? { if_same: data.revision } : {}),
     });
-    if (request !== listRevision || next.unchanged) return;
+    if (request !== listRevision || !next || next.unchanged) return;
     acceptList(next);
   } catch (error) {
     if (request !== listRevision) return;

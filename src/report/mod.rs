@@ -553,14 +553,15 @@ fn redact_secret_fields(line: &str) -> String {
         if let Some(prefix) = scheme_prefix {
             out.push_str(prefix);
         }
-        let (val, remainder) = if cookie && after.starts_with(':') {
-            let stop = val_src.find(['\r', '\n']).unwrap_or(val_src.len());
-            val_src.split_at(stop)
-        } else if is_digest {
-            take_digest_value(val_src)
-        } else {
-            take_secret_value(val_src)
-        };
+        let (val, remainder) =
+            if cookie && after.starts_with(':') && !val_src.starts_with(['"', '\'']) {
+                let stop = val_src.find(['\r', '\n']).unwrap_or(val_src.len());
+                val_src.split_at(stop)
+            } else if is_digest {
+                take_digest_value(val_src)
+            } else {
+                take_secret_value(val_src)
+            };
         let benign = val.is_empty()
             || [
                 "<redacted>",
@@ -1189,6 +1190,24 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
         assert_eq!(
             sanitize("Authorization: ятокен", None),
             "Authorization: <redacted>"
+        );
+    }
+
+    #[test]
+    fn json_cookie_preserves_sibling_fields_while_header_cookie_redacts_line() {
+        let json = r#"{"cookie": "sid=abc; csrf=\"xyz\"", "status": 500}"#;
+        assert_eq!(
+            sanitize(json, None),
+            r#"{"cookie": <redacted>, "status": 500}"#
+        );
+        let set_cookie = r#"{"Set-Cookie":"a=1; HttpOnly", "ok":true}"#;
+        assert_eq!(
+            sanitize(set_cookie, None),
+            r#"{"Set-Cookie":<redacted>, "ok":true}"#
+        );
+        assert_eq!(
+            sanitize("Set-Cookie: a=1; Path=/; HttpOnly\nstatus=ok", None),
+            "Set-Cookie: <redacted>\nstatus=ok"
         );
     }
 }

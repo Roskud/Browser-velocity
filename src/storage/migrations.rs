@@ -1468,4 +1468,14 @@ mod tests {
             .collect();
         assert!(backups.is_empty());
     }
+
+    #[test]
+    fn create_pre_migration_backup_rejects_empty_existing_backup_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("velocity.db");
+        let existing = dir.path().join("velocity.db.bak-v2");
+        std::fs::write(&existing, b"").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(create_pre_migration_backup(&conn, &db_path, 2).is_err());
+    }
 }

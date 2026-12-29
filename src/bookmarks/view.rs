@@ -251,6 +251,7 @@ pub fn page_window(
         path = ancestors(conn, BAR_ID)?;
     }
     let current = path.last().ok_or(BookmarkError::NotFound)?.id;
+    let paged = offset.is_some() || cursor.is_some();
     let (position, anchor) = cursor.unwrap_or((i64::MIN, i64::MIN));
     let mut statement = conn.prepare_cached(
         "SELECT b.id, b.parent_id, b.title, b.is_folder, b.url,
@@ -264,7 +265,7 @@ pub fn page_window(
         .query_map(
             [
                 current,
-                if offset.is_some() { 201 } else { -1 },
+                if paged { 201 } else { -1 },
                 if cursor.is_some() {
                     0
                 } else {
@@ -291,7 +292,7 @@ pub fn page_window(
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let more = offset.is_some() && items.len() > 200;
+    let more = paged && items.len() > 200;
     if more {
         items.truncate(200);
     }
@@ -545,5 +546,64 @@ mod tests {
         let empty = SearchPage::load(&db, "does-not-exist").unwrap();
         assert!(empty.items.is_empty());
         assert!(empty.icons.is_empty());
+    }
+
+    #[test]
+    fn page_window_cursor_without_offset_still_pages_and_defers_other_root() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let data: Vec<(String, String)> = (0..205)
+            .map(|i| (format!("Item {i:03}"), format!("https://w.example/{i}")))
+            .collect();
+        let entries: Vec<NewBookmark<'_>> = data
+            .iter()
+            .map(|(t, u)| NewBookmark {
+                title: t,
+                url: Some(u),
+            })
+            .collect();
+        let ids = append(&db, BAR_ID, &entries).unwrap();
+        add(&db, OTHER_ID, "Other", Some("https://o.example/"), None).unwrap();
+
+        let (first, more1) = page_window(&db, BAR_ID, Some(0), None).unwrap();
+        assert!(more1);
+        assert_eq!(first.items.len(), 200);
+        assert!(first.items.iter().all(|r| r.id != OTHER_ID));
+
+        let (second, more2) = page_window(&db, BAR_ID, None, Some((199, ids[199]))).unwrap();
+        assert!(!more2);
+        assert_eq!(second.items.len(), 6); // 5 remaining + OTHER_ID
+        assert_eq!(second.items.last().unwrap().id, OTHER_ID);
+    }
+
+    #[test]
+    fn search_window_url_mode_dedups_and_fuzzy_mode_matches() {
+        let db = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let old = add(
+            &db,
+            BAR_ID,
+            "GitHub Old",
+            Some("https://github.com/rust"),
+            None,
+        )
+        .unwrap();
+        let new = add(
+            &db,
+            OTHER_ID,
+            "GitHub New",
+            Some("https://github.com/rust"),
+            None,
+        )
+        .unwrap();
+        db.execute("UPDATE bookmarks SET created_at = 10 WHERE id = ?1", [old])
+            .unwrap();
+        db.execute("UPDATE bookmarks SET created_at = 20 WHERE id = ?1", [new])
+            .unwrap();
+        let (deduped, more) = SearchPage::window(&db, "github", "url", None).unwrap();
+        assert!(!more);
+        assert_eq!(deduped.items.len(), 1);
+        assert_eq!(deduped.items[0].bookmark.id, new);
+
+        let (fuzzy, _) = SearchPage::window(&db, "gthb", "fuzzy", None).unwrap();
+        assert_eq!(fuzzy.items.len(), 2);
     }
 }

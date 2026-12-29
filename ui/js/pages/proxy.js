@@ -1051,7 +1051,10 @@ function proxiesView() {
     } else {
       rows = [];
       for (const id of state.display_ids) {
-        if (showServers || !groupedIds.has(id)) rows.push(proxyById(id));
+        if (showServers || !groupedIds.has(id)) {
+          const proxy = proxyById(id);
+          if (proxy) rows.push(proxy);
+        }
       }
     }
     const total = matches ?? rows.length;
@@ -1133,7 +1136,9 @@ function proxiesView() {
               const page = await getPage(rows.length, PROXY_RENDER_CHUNK);
               if (!stillCurrent()) return;
               if (page.stale || page.total !== total || page.offset !== rows.length || !page.ids.length) return reload();
-              rows.push(...page.ids.map(proxyById));
+              const batch = page.ids.map(proxyById);
+              if (batch.some(row => !row)) return reload();
+              rows.push(...batch);
               syncProxySelectAll();
             } catch (error) {
               if (stillCurrent()) showError(error);
@@ -3915,10 +3920,10 @@ function decodeManager(reply) {
       byId.set(id, { ...row, enabled: !!(bits & 1), favorite: !!(bits & 2),
         checking: !!(bits & 4), down: !!(bits & 8) });
     }
-    for (const row of upsert) byId.set(row.id, row);
+    for (const row of upsert || []) byId.set(row.id, row);
     let proxies = wireBase.proxies;
     if (order) proxies = order.map(id => byId.get(id));
-    else if (removed || flags || upsert.length) {
+    else if (removed || flags || upsert?.length) {
       proxies = [];
       for (const row of wireBase.proxies) {
         const updated = byId.get(row.id);
@@ -3959,7 +3964,9 @@ function reload() {
           // A health-only refresh cannot change membership, ordering or controls.
           const patchOnly = reply.base != null && reply.base === state?.token && current === "proxies" &&
             !rankingsDirty && !startingChecks && !batch && !groupTimer && !readingGroups &&
-            Object.keys(reply).every(key => ["wire", "token", "base", "upsert", "replacements"].includes(key));
+            Array.isArray(reply.upsert) &&
+            Object.keys(reply).every(key => ["wire", "token", "base", "upsert", "replacements"].includes(key)) &&
+            reply.upsert.every(row => row && proxyById(row.id));
           if (patchOnly) {
             state.token = next.token;
             state.replacements = next.replacements;

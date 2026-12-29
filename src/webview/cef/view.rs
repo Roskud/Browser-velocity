@@ -1112,6 +1112,8 @@ wrap_life_span_handler! {
             // Scripts and any queued commands still waiting are dropped on close.
             self.shared.drain_evals();
             *self.shared.pending.borrow_mut() = Pending::default();
+            self.shared.placed.set(None);
+            self.shared.shown.set(None);
             self.shared.send(ViewEvent::Closed);
         }
     }
@@ -2477,6 +2479,10 @@ impl ContentView {
     /// Runs a script in the page's main frame; `done` gets its value as
     /// JSON (an empty string when it threw, or when the page went away).
     pub fn eval_with_result(&self, script: &str, done: impl FnOnce(String) + 'static) {
+        if self.shared.closed.get() || self.shared.close_source.get().is_some() {
+            done(String::new());
+            return;
+        }
         let browser = self.shared.browser.borrow().clone();
         let frame = browser.and_then(|browser| browser.main_frame());
         let id = self.shared.next_eval.get();
@@ -2513,6 +2519,12 @@ impl ContentView {
             return;
         }
         self.ask(|pending| pending.bounds = Some(bounds));
+    }
+
+    /// Clears the cached placement so the next `set_bounds` repositions the
+    /// child window even at identical coordinates (e.g. after reparenting).
+    pub fn reset_placed(&self) {
+        self.shared.placed.set(None);
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -2813,6 +2825,10 @@ impl ContentView {
         params: &str,
         done: impl FnOnce(Result<String, String>) + 'static,
     ) {
+        if self.shared.closed.get() || self.shared.close_source.get().is_some() {
+            done(Err("the page closed".into()));
+            return;
+        }
         let browser = self.shared.browser.borrow().clone();
         let Some(host) = browser.and_then(|browser| browser.host()) else {
             done(Err("no page".into()));
@@ -3403,5 +3419,41 @@ mod tests {
             host_of("https://cdn.example.com/a.js"),
             Some(std::borrow::Cow::Borrowed("cdn.example.com"))
         ));
+    }
+
+    #[test]
+    fn reset_placed_and_closed_guard_on_eval_and_devtools() {
+        let view = prepared_view();
+        let bounds = Pixels {
+            x: 1,
+            y: 2,
+            width: 300,
+            height: 200,
+        };
+        view.shared.commands_ready.set(true);
+        view.shared.placed.set(Some(bounds));
+        view.set_bounds(bounds);
+        assert!(view.shared.pending.borrow().bounds.is_none());
+
+        view.reset_placed();
+        assert_eq!(view.shared.placed.get(), None);
+        view.set_bounds(bounds);
+        assert_eq!(view.shared.pending.borrow().bounds, Some(bounds));
+
+        // Closing rejects eval_with_result and devtools_call immediately
+        // without touching pending observer or visibility state.
+        view.shared.close_source.set(Some(CloseSource::Page));
+        let eval_out = Rc::new(RefCell::new(None));
+        let eval_slot = eval_out.clone();
+        view.eval_with_result("1+1", move |res| *eval_slot.borrow_mut() = Some(res));
+        assert_eq!(*eval_out.borrow(), Some(String::new()));
+
+        let dt_out = Rc::new(RefCell::new(None));
+        let dt_slot = dt_out.clone();
+        view.devtools_call("Page.freeze", "{}", move |res| {
+            *dt_slot.borrow_mut() = Some(res)
+        });
+        assert_eq!(*dt_out.borrow(), Some(Err("the page closed".into())));
+        assert!(view.shared.devtools_observer.borrow().is_none());
     }
 }

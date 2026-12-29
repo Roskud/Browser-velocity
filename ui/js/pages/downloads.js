@@ -377,20 +377,21 @@ async function load(append = false) {
       if (!direction.hidden) Object.assign(args, { filter, known });
       let answer = await call("downloads.list", args);
       if (!current()) return;
-      if (answer.items?.some(row => typeof row === "number" && !rows.has(row))) {
+      if (answer?.items?.some(row => typeof row === "number" && !rows.has(row))) {
         // A missing local row invalidates this page only.
         delete args.known;
         answer = await call("downloads.list", args);
       }
       if (!current()) return;
       direction.hidden = extension.hidden = statusFilter.hidden = Array.isArray(answer);
-      const entries = Array.isArray(answer) ? answer : answer.items;
-      const days = answer.days || [];
+      const entries = Array.isArray(answer) ? answer : answer?.items || [];
+      const days = answer?.days || [];
       let at = 0, day;
       for (let j = 0; j < Math.min(entries.length, PAGE); j++) {
         if (days[at]?.[0] === j) day = days[at++][1];
         const entry = entries[j];
-        const item = typeof entry === "number" ? rows.get(entry).item : entry;
+        const item = typeof entry === "number" ? rows.get(entry)?.item : entry;
+        if (!item) continue;
         next.push(item.day === day ? item : { ...item, day });
       }
       end = entries.length <= PAGE;

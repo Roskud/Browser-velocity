@@ -352,7 +352,7 @@ impl ProxyService {
             .collect();
         if unfiltered {
             let _ = self.manager.default_ids.set(Arc::clone(&ids));
-        } else if needle.len() + group.len() <= 4096 {
+        } else if needle.len().saturating_add(group.len()) <= 4096 {
             *cache = Some(FilterCache {
                 text: needle,
                 group: group.to_owned(),

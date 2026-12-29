@@ -303,6 +303,7 @@ function render(focusFolder = false) {
         if (shown === items.length && source.more) {
           const latestView = viewRevision, latestSearch = searchRevision;
           const tail = items.at(-1);
+          if (!tail) return load();
           moreBtn.disabled = true;
           try {
             const next = found
@@ -312,7 +313,7 @@ function render(focusFolder = false) {
             if (!found && (next.stale || next.path.at(-1)?.id !== folder)) return load();
             if (next.items.some(row => visibleRows.has(row.id))) return load();
             indexSites(next, source);
-            if (found) crumbs.firstElementChild.textContent = tn("bm.results", items.length);
+            if (found && crumbs.firstElementChild) crumbs.firstElementChild.textContent = tn("bm.results", items.length);
           } catch (error) {
             if (footer.isConnected) showError(error);
             return;
@@ -394,7 +395,7 @@ async function load(trigger = null) {
     // A keyboard move on a later page must keep its target focusable.
     const target = focusAfterLoad;
     let batch = next.items;
-    while (target != null && !search.value.trim() && loaded.more && !batch.some(row => row.id === target)) {
+    while (target != null && !search.value.trim() && loaded.more && batch.length && !batch.some(row => row.id === target)) {
       const page = await call("bookmarks.view", { id: folder, offset: loaded.items.length, after: batch.at(-1).id });
       if (revision !== viewRevision) return;
       if (page.stale || page.path.at(-1)?.id !== folder) {

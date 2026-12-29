@@ -1552,4 +1552,37 @@ mod tests {
         assert_eq!(disallowed["running"], false);
         assert_eq!(disallowed["held"], false);
     }
+
+    #[test]
+    fn summary_stats_and_with_pages_skip_details_pending_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "nngceckbapebfimnlniiiahkandclblb";
+        let ext_dir = dir.path().join(id).join("1.0");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"homepage_url":"https://bitwarden.com/"}"#,
+        )
+        .unwrap();
+
+        let mut pending = installed(id, true);
+        pending.directory = "1.0".into();
+        let disabled = installed("b", false);
+        let mut st = state(true, false, &[(id, "refused")]);
+        st.missing.insert(id.into());
+        st.missing.insert("b".into());
+
+        let list = [pending, disabled];
+        let mut value = list_of(&list, &st);
+        // Same extension both missing and errored counts once in stats.problem.
+        assert_eq!(
+            value["stats"],
+            json!({"total": 2, "enabled": 1, "disabled": 1, "problem": 2})
+        );
+
+        value["extensions"][0]["details_pending"] = Value::Bool(true);
+        with_pages(&mut value, &list, dir.path());
+        assert!(value["extensions"][0].get("homepage_url").is_none());
+        assert!(value["extensions"][0].get("store_url").is_none());
+    }
 }

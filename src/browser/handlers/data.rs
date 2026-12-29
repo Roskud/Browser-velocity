@@ -171,19 +171,21 @@ fn history_row(visit: history::Visit) -> Value {
     Value::Object(row)
 }
 
-fn history_reply(
-    core: &Core,
+fn history_reply_with<'a>(
     mut items: Vec<Value>,
     grouped: bool,
     compact: bool,
     days: Vec<(usize, String)>,
+    lookup: impl Fn(&str) -> Option<&'a str>,
 ) -> Value {
     if !grouped {
         for row in &mut items {
             let icon = row["host"]
                 .as_str()
-                .and_then(|host| core.favicon_for_host(host))
-                .map(|data| Value::from(data.as_ref()));
+                .filter(|host| !host.is_empty())
+                .and_then(&lookup)
+                .filter(|data| !data.is_empty())
+                .map(Value::from);
             row["favicon"] = icon.unwrap_or(Value::Null);
         }
         return Value::Array(items);
@@ -197,10 +199,10 @@ fn history_reply(
             let Some(host) = row["host"].as_str() else {
                 continue;
             };
-            if !seen.insert(host) {
+            if host.is_empty() || !seen.insert(host) {
                 continue;
             }
-            let Some(data) = core.favicon_for_host(host).map(|icon| icon.as_ref()) else {
+            let Some(data) = lookup(host).filter(|data| !data.is_empty()) else {
                 continue;
             };
             if compact {
@@ -213,16 +215,28 @@ fn history_reply(
             icons.insert(host.into(), data.into());
         }
     }
-    let mut reply = json!({});
-    reply["items"] = Value::Array(items);
-    reply["icons"] = Value::Object(icons);
+    let mut reply = serde_json::Map::with_capacity(4);
+    reply.insert("items".into(), Value::Array(items));
+    reply.insert("icons".into(), Value::Object(icons));
     if compact {
-        reply["days"] = json!(days);
+        reply.insert("days".into(), json!(days));
     }
     if !aliases.is_empty() {
-        reply["aliases"] = Value::Object(aliases);
+        reply.insert("aliases".into(), Value::Object(aliases));
     }
-    reply
+    Value::Object(reply)
+}
+
+fn history_reply(
+    core: &Core,
+    items: Vec<Value>,
+    grouped: bool,
+    compact: bool,
+    days: Vec<(usize, String)>,
+) -> Value {
+    history_reply_with(items, grouped, compact, days, |host| {
+        core.favicon_for_host(host).map(AsRef::as_ref)
+    })
 }
 
 /// Share one image even across aliases (www, CDN and sibling hosts).
@@ -231,10 +245,16 @@ fn compact_icons(reply: &mut Value) {
     let Some(icons) = reply.get_mut("icons").and_then(Value::as_object_mut) else {
         return;
     };
+    if icons.is_empty() {
+        return;
+    }
     let mut unique = std::collections::HashMap::<String, String>::with_capacity(icons.len());
     let mut aliases = serde_json::Map::new();
     for (host, data) in std::mem::take(icons) {
         if let Value::String(data) = data {
+            if data.is_empty() {
+                continue;
+            }
             match unique.entry(data) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(host);
@@ -253,6 +273,19 @@ fn compact_icons(reply: &mut Value) {
     if !aliases.is_empty() {
         reply["aliases"] = Value::Object(aliases);
     }
+}
+
+fn bookmark_anchor_cursor(
+    conn: &rusqlite::Connection,
+    folder_id: i64,
+    after: i64,
+) -> crate::storage::Result<Option<(i64, i64)>> {
+    use rusqlite::OptionalExtension;
+    let position = conn
+        .prepare_cached("SELECT position FROM bookmarks WHERE parent_id = ?1 AND id = ?2")?
+        .query_row([folder_id, after], |row| row.get::<_, i64>(0))
+        .optional()?;
+    Ok(position.map(|pos| (pos, after)))
 }
 
 fn newtab_reply<'a>(
@@ -1291,21 +1324,15 @@ pub fn handle(
                     let (page, more) = match if folder.offset.is_some() {
                         // Resolve the anchor on the DB worker. Earlier siblings
                         // may have been deleted or renumbered since the last page.
-                        let cursor =
-                            if let Some(after) = folder.after {
-                                use rusqlite::OptionalExtension;
-                                let position = conn.query_row(
-                                "SELECT position FROM bookmarks WHERE parent_id=?1 AND id=?2",
-                                [folder.id, after],
-                                |row| row.get::<_, i64>(0),
-                            ).optional()?;
-                                let Some(position) = position else {
-                                    return Ok(Ok(None));
-                                };
-                                Some((position, after))
-                            } else {
-                                None
+                        let cursor = if let Some(after) = folder.after {
+                            let Some(cursor) = bookmark_anchor_cursor(conn, folder.id, after)?
+                            else {
+                                return Ok(Ok(None));
                             };
+                            Some(cursor)
+                        } else {
+                            None
+                        };
                         bookmarks::view::page_window(conn, folder.id, folder.offset, cursor)
                     } else {
                         bookmarks::view::page(conn, folder.id).map(|page| (page, false))
@@ -2543,4 +2570,111 @@ fn nested_bookmarks_share_one_dictionary_and_keep_legacy_shape() {
             assert!(reply[0].get("host").is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_reply_groups_aliases_compact_and_skips_empty_icons() {
+    let rows = vec![
+        history_row(history::Visit {
+            visit_id: 1,
+            url_id: 10,
+            url: "https://a.example/1".into(),
+            title: "A1".into(),
+            host: "a.example".into(),
+            visit_time: 1000,
+        }),
+        history_row(history::Visit {
+            visit_id: 2,
+            url_id: 11,
+            url: "https://www.a.example/2".into(),
+            title: "A2".into(),
+            host: "www.a.example".into(),
+            visit_time: 900,
+        }),
+        history_row(history::Visit {
+            visit_id: 3,
+            url_id: 12,
+            url: "https://empty.example/".into(),
+            title: "Empty".into(),
+            host: "empty.example".into(),
+            visit_time: 800,
+        }),
+    ];
+    let lookup = |host: &str| match host {
+        "a.example" | "www.a.example" => Some("data:image/png;base64,SHARED"),
+        "empty.example" => Some(""),
+        _ => None,
+    };
+
+    let legacy = history_reply_with(rows.clone(), false, false, Vec::new(), lookup);
+    assert_eq!(legacy[0]["favicon"], "data:image/png;base64,SHARED");
+    assert!(legacy[2]["favicon"].is_null());
+
+    let grouped = history_reply_with(rows.clone(), true, false, Vec::new(), lookup);
+    assert_eq!(grouped["icons"].as_object().unwrap().len(), 2);
+    assert!(grouped.get("aliases").is_none());
+    assert!(grouped.get("days").is_none());
+
+    let compact = history_reply_with(rows, true, true, vec![(0, "2026-12-29".into())], lookup);
+    assert_eq!(compact["icons"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        compact["icons"]["a.example"],
+        "data:image/png;base64,SHARED"
+    );
+    assert_eq!(compact["aliases"]["www.a.example"], "a.example");
+    assert!(compact["icons"].get("empty.example").is_none());
+    assert!(compact["aliases"].get("empty.example").is_none());
+    assert_eq!(compact["days"], json!([[0, "2026-12-29"]]));
+}
+
+#[cfg(test)]
+#[test]
+fn compact_icons_dedups_shared_data_and_drops_empty_entries() {
+    let mut empty_reply = json!({ "icons": {} });
+    compact_icons(&mut empty_reply);
+    assert!(empty_reply.get("aliases").is_none());
+
+    let mut reply = json!({
+        "icons": {
+            "a.example": "data:shared",
+            "b.example": "data:shared",
+            "c.example": "",
+            "d.example": ""
+        }
+    });
+    compact_icons(&mut reply);
+    assert_eq!(reply["icons"], json!({ "a.example": "data:shared" }));
+    assert_eq!(reply["aliases"], json!({ "b.example": "a.example" }));
+}
+
+#[cfg(test)]
+#[test]
+fn bookmark_anchor_cursor_returns_position_or_none_for_missing_or_moved_id() {
+    let conn = crate::storage::open_memory_connection(&crate::storage::PROFILE_SCHEMA).unwrap();
+    let other = bookmarks::add(&conn, bookmarks::BAR_ID, "Other", None, None).unwrap();
+    let id_a = bookmarks::add(
+        &conn,
+        bookmarks::BAR_ID,
+        "A",
+        Some("https://a.example/"),
+        None,
+    )
+    .unwrap();
+    let id_b = bookmarks::add(&conn, other, "B", Some("https://b.example/"), None).unwrap();
+
+    let (pos_a, got_id) = bookmark_anchor_cursor(&conn, bookmarks::BAR_ID, id_a)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_id, id_a);
+    assert!(pos_a >= 0);
+    // Moved/wrong folder or deleted anchor returns None (triggers stale reload).
+    assert_eq!(
+        bookmark_anchor_cursor(&conn, bookmarks::BAR_ID, id_b).unwrap(),
+        None
+    );
+    assert_eq!(
+        bookmark_anchor_cursor(&conn, bookmarks::BAR_ID, 999_999).unwrap(),
+        None
+    );
 }

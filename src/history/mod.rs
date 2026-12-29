@@ -424,36 +424,46 @@ pub fn visit_window(
     };
     let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
     let limit = limit.min(500) as usize;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut args: Vec<rusqlite::types::Value> = vec![time.into(), id.into()];
     let sql = if partition.is_empty() {
         "SELECT v.id,u.id,u.url,u.title,u.host,v.visit_time,u.search_text FROM history_visits v JOIN history_urls u ON u.id=v.url_id
          WHERE (v.visit_time,v.id)<(?1,?2) ORDER BY v.visit_time DESC,v.id DESC".to_owned()
     } else {
+        use std::fmt::Write as _;
+
         let mut filter = String::new();
         for word in visit_search_patterns(text) {
             args.push(word.into());
-            filter.push_str(&format!(
+            let _ = write!(
+                filter,
                 " AND u.search_text LIKE ?{} ESCAPE '\\'",
                 args.len()
-            ));
+            );
         }
+        args.push((limit as i64).into());
+        let limit_param = args.len();
         format!("WITH ranked AS (
             SELECT v.id, v.visit_time, v.url_id, row_number() OVER (PARTITION BY {partition} ORDER BY v.visit_time DESC,v.id DESC) AS rn
             FROM history_visits v JOIN history_urls u ON u.id=v.url_id WHERE 1=1 {filter})
             SELECT r.id,u.id,u.url,u.title,u.host,r.visit_time FROM ranked r JOIN history_urls u ON u.id=r.url_id
-            WHERE rn=1 AND (r.visit_time,r.id)<(?1,?2) ORDER BY r.visit_time DESC,r.id DESC LIMIT {limit}")
+            WHERE rn=1 AND (r.visit_time,r.id)<(?1,?2) ORDER BY r.visit_time DESC,r.id DESC LIMIT ?{limit_param}")
     };
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-    let query = fold(text);
-    let matches = matches_folded(&query);
+    let query = partition.is_empty().then(|| folded(text.trim()));
+    let matches = query.as_deref().map(matches_folded);
     let mut visits = Vec::with_capacity(limit);
     while visits.len() < limit {
         let Some(row) = rows.next()? else {
             break;
         };
-        if partition.is_empty() && !matches(row.get_ref(6)?.as_str().unwrap_or_default()) {
-            continue;
+        if let Some(ref matches) = matches {
+            if !matches(row.get_ref(6)?.as_str().unwrap_or_default()) {
+                continue;
+            }
         }
         visits.push(Visit {
             visit_id: row.get(0)?,
@@ -473,15 +483,22 @@ pub fn day_boundaries(
     conn: &Connection,
     times: impl Iterator<Item = i64>,
 ) -> Result<Vec<(usize, String)>> {
-    let times = serde_json::to_string(&times.collect::<Vec<_>>())
-        .map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
+    let times: Vec<i64> = times.collect();
+    if times.is_empty() {
+        return Ok(Vec::new());
+    }
+    let times =
+        serde_json::to_string(&times).map_err(|e| crate::storage::Error::Invalid(e.to_string()))?;
     let mut stmt=conn.prepare_cached("SELECT key,coalesce(date(value / 1000.0, 'unixepoch','localtime'),'') FROM json_each(?1) ORDER BY key")?;
     let mut starts: Vec<(usize, String)> = Vec::new();
     let mut rows = stmt.query([times])?;
     while let Some(row) = rows.next()? {
         let date = row.get_ref(1)?.as_str().unwrap_or_default();
         if starts.last().is_none_or(|(_, last)| last != date) {
-            starts.push((row.get(0)?, date.to_owned()));
+            let index: i64 = row.get(0)?;
+            let index = usize::try_from(index)
+                .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+            starts.push((index, date.to_owned()));
         }
     }
     Ok(starts)
@@ -3310,5 +3327,96 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn day_boundaries_and_visit_window_modes_work_accurately() {
+        let conn = conn();
+        assert!(day_boundaries(&conn, std::iter::empty())
+            .unwrap()
+            .is_empty());
+
+        // Space visits far enough apart (> 48h) so local calendar days are guaranteed distinct
+        // regardless of timezone or DST transitions.
+        let day1 = 1_700_000_000_000_i64;
+        let day2 = day1 - 3 * 86_400_000;
+        let day3 = day2 - 3 * 86_400_000;
+        let bounds = day_boundaries(
+            &conn,
+            [day1, day1 + 1_000, day2, day3, day3 - 1_000].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(bounds.len(), 3);
+        assert_eq!(
+            bounds.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 2, 3]
+        );
+        assert!(bounds.iter().all(|(_, d)| d.len() == 10));
+
+        record_visit(
+            &conn,
+            "https://alpha.example/one",
+            "Alpha One",
+            day3,
+            Transition::Typed,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://alpha.example/one",
+            "Alpha One",
+            day2,
+            Transition::Typed,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://alpha.example/two",
+            "Alpha Two",
+            day1,
+            Transition::Typed,
+        )
+        .unwrap();
+        record_visit(
+            &conn,
+            "https://beta.example/guide",
+            "Beta Rust Guide",
+            day1 + 500,
+            Transition::Typed,
+        )
+        .unwrap();
+
+        assert!(visit_window(&conn, "", None, 0, "url").unwrap().is_empty());
+
+        let by_url = visit_window(&conn, "", None, 10, "url").unwrap();
+        assert_eq!(by_url.len(), 3);
+        assert_eq!(by_url[0].url, "https://beta.example/guide");
+        assert_eq!(by_url[1].url, "https://alpha.example/two");
+        assert_eq!(by_url[2].url, "https://alpha.example/one");
+        assert_eq!(by_url[2].visit_time, day2);
+
+        let paged = visit_window(
+            &conn,
+            "",
+            Some((by_url[1].visit_time, by_url[1].visit_id)),
+            1,
+            "url",
+        )
+        .unwrap();
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].url, "https://alpha.example/one");
+
+        let by_host = visit_window(&conn, "", None, 10, "host").unwrap();
+        assert_eq!(by_host.len(), 2);
+        assert_eq!(by_host[0].host, "beta.example");
+        assert_eq!(by_host[1].host, "alpha.example");
+        assert_eq!(by_host[1].url, "https://alpha.example/two");
+
+        let fuzzy = visit_window(&conn, "  BTR  ", None, 10, "fuzzy").unwrap();
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].url, "https://beta.example/guide");
+
+        let fuzzy_empty = visit_window(&conn, "   ", None, 10, "fuzzy").unwrap();
+        assert_eq!(fuzzy_empty.len(), 4);
     }
 }

@@ -1951,4 +1951,61 @@ mod site_tests {
             super::copy_dir(&dir.path().join("deep"), &dir.path().join("deep-out")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn matching_ids_filters_by_mode_folded_text_and_order() {
+        let conn = crate::storage::open_memory_connection(&crate::storage::PROFILE_SCHEMA).unwrap();
+        let insert = |id: &str, name: &str, desc: &str, enabled: i64, installed_at: i64| {
+            conn.execute(
+                "INSERT INTO extensions (id, name, version, description, enabled, directory,
+                     origin, source, verified, manifest_version, assessment, installed_at,
+                     updated_at, pinned, sites)
+                 VALUES (?1, ?2, '1.0', ?3, ?4, 'd1', 'zip', '', 0, 3, '{\"risk\":\"low\"}',
+                     ?5, ?5, 0, '[\"example.com\"]')",
+                rusqlite::params![id, name, desc, enabled, installed_at],
+            )
+            .unwrap();
+        };
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        insert(&a, "Alpha Blocker", "Blocks trackers", 1, 10);
+        insert(&b, "Beta Notes", "Save quick thoughts", 0, 30);
+        insert(&c, "Gamma Proxy", "ALPHA routing helper", 1, 20);
+
+        let all_alpha = super::matching_ids(&conn, "  alpha ", "", false, |_| false).unwrap();
+        assert_eq!(all_alpha, vec![a.clone(), c.clone()]);
+        assert_eq!(
+            super::matching_ids(&conn, "", "enabled", true, |_| false).unwrap(),
+            vec![c.clone(), a.clone()]
+        );
+        assert_eq!(
+            super::matching_ids(&conn, "", "disabled", false, |_| false).unwrap(),
+            vec![b.clone()]
+        );
+        assert_eq!(
+            super::matching_ids(&conn, "", "problem", false, |id| id == b).unwrap(),
+            vec![b.clone()]
+        );
+        assert_eq!(
+            super::matching_ids(&conn, &c[..8], "", false, |_| false).unwrap(),
+            vec![c.clone()]
+        );
+
+        #[cfg(shell)]
+        {
+            let expanded = std::collections::HashSet::from([a.clone()]);
+            let cards = super::list_cards(&conn, &expanded).unwrap();
+            assert_eq!(cards.len(), 3);
+            let card_a = cards.iter().find(|e| e.id == a).unwrap();
+            let card_b = cards.iter().find(|e| e.id == b).unwrap();
+            assert_eq!(card_a.assessment["risk"], "low");
+            assert_eq!(
+                card_a.sites.as_deref(),
+                Some(&["example.com".to_string()][..])
+            );
+            assert!(card_b.assessment.is_null());
+            assert!(card_b.sites.is_none());
+        }
+    }
 }

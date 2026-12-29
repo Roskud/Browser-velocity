@@ -85,7 +85,11 @@ fn show_now(path: &Path) -> io::Result<()> {
 /// [`EXTERNAL_OPEN_LIMIT`] at the latest: the process exits right after,
 /// and a shell still at work would end with it, the page never shown.
 pub fn open_external_url(url: &str) -> io::Result<()> {
-    if url.len() > 16384 || url.trim() != url || url.contains(['"', '\\']) {
+    if url.len() > 16384
+        || url.trim() != url
+        || url.chars().any(char::is_control)
+        || url.contains(['"', '\\'])
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let parsed = url::Url::parse(url).map_err(|_| {
@@ -98,7 +102,6 @@ pub fn open_external_url(url: &str) -> io::Result<()> {
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
-        || url.chars().any(char::is_control)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1255,6 +1258,24 @@ mod tests {
             "  ",
         ] {
             let err = open_external_url(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn launch_protocol_blocks_dangerous_schemes_without_launching() {
+        for bad in [
+            "ms-msdt:id",
+            "search-ms:query=foo",
+            "tg://resolve?domain=test\r\n",
+            "  tg://resolve?domain=test",
+        ] {
+            let (send, recv) = mpsc::channel();
+            launch_protocol(bad, move |res| send.send(res).unwrap());
+            let err = recv
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }
     }

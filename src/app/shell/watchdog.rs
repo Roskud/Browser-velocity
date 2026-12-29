@@ -351,6 +351,23 @@ thread_local! {
 const TALLY_BUSY: u64 = 1000;
 const TALLY_EVERY: Duration = Duration::from_secs(10);
 
+fn format_tally_summary(mut top: Vec<(std::borrow::Cow<'static, str>, u64)>) -> String {
+    if top.len() > 24 {
+        top.select_nth_unstable_by_key(24, |entry| std::cmp::Reverse(entry.1));
+        top.truncate(24);
+    }
+    top.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1));
+    let mut summary = String::with_capacity(top.len() * 24);
+    for (what, count) in top {
+        use std::fmt::Write;
+        if !summary.is_empty() {
+            summary.push_str("; ");
+        }
+        let _ = write!(summary, "{what} x{count}");
+    }
+    summary
+}
+
 /// Called once per turn of the UI thread: every [`TALLY_EVERY`], if it was
 /// busy, logs what it turned to most, with `more` (the engine's turns).
 pub fn tally_turn(more: impl FnOnce() -> String) {
@@ -367,22 +384,10 @@ pub fn tally_turn(more: impl FnOnce() -> String) {
         }
         Some((total, tally.counts.drain().collect::<Vec<_>>()))
     });
-    let Some((total, mut top)) = counts else {
+    let Some((total, top)) = counts else {
         return;
     };
-    if top.len() > 24 {
-        top.select_nth_unstable_by_key(24, |entry| std::cmp::Reverse(entry.1));
-        top.truncate(24);
-    }
-    top.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1));
-    let mut summary = String::new();
-    for (what, count) in top {
-        use std::fmt::Write;
-        if !summary.is_empty() {
-            summary.push_str("; ");
-        }
-        let _ = write!(summary, "{what} x{count}");
-    }
+    let summary = format_tally_summary(top);
     tracing::info!(
         total,
         top = %summary,
@@ -715,5 +720,26 @@ mod tests {
         let cyr64 = "я".repeat(64);
         assert_eq!(bounded_label(&cyr64), cyr64.as_str());
         assert_eq!(bounded_label(&"я".repeat(65)), cyr64.as_str());
+    }
+
+    #[test]
+    fn count_label_borrows_static_keys_and_summary_selects_top_24_descending() {
+        TALLY.with(|cell| cell.borrow_mut().counts.clear());
+        count_label("static_task", || std::borrow::Cow::Borrowed("static_task"));
+        TALLY.with(|cell| {
+            let tally = cell.borrow();
+            let (key, count) = tally.counts.get_key_value("static_task").unwrap();
+            assert!(matches!(key, std::borrow::Cow::Borrowed("static_task")));
+            assert_eq!(*count, 1);
+        });
+
+        let entries: Vec<(std::borrow::Cow<'static, str>, u64)> = (1..=30)
+            .map(|n| (std::borrow::Cow::Owned(format!("t{n}")), n))
+            .collect();
+        let summary = format_tally_summary(entries);
+        let parts: Vec<&str> = summary.split("; ").collect();
+        assert_eq!(parts.len(), 24);
+        assert_eq!(parts[0], "t30 x30");
+        assert_eq!(parts[23], "t7 x7");
     }
 }

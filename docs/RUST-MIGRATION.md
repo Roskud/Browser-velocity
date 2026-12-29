@@ -221,3 +221,5 @@ This pass builds on section 9. All new request fields are optional. No database 
 ### Deferred validation
 
 No tests, CI runs or live benchmarks were requested for this wave. After integration, run the checks in section 9 and compare IPC bytes, retained nodes and input latency against 417a989e on Windows x64. Exercise proxy scrolling at 100–200% scaling, resizing and reverse Tab traversal, download state changes across page boundaries, extension updates during panel loading, grouped history deletion and bookmark anchor deletion or reordering in another window. No performance numbers have been established for this pass.
+
+A follow-up security/reliability audit (`[wave-v052-1]` over `9ed5d92..06759be`) tightened stack buffer zeroization and explicit zero-timeout checks in `src/app/instance.rs`, fixed JSON `cookie`/`set-cookie` over-redaction in `src/report/mod.rs`, added recovery diagnostics and regression tests in `src/update/delta.rs`, and verified `src/security/{url_policy,vault}.rs`, `src/privacy/{filter,plan}.rs`, and `src/update/mod.rs`. Release binaries remain **unsigned** (`RELEASE_SIGNING_PUBLIC_KEY = None`, no Authenticode certificate).

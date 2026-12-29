@@ -4729,4 +4729,162 @@ mod tests {
         assert_eq!(status.pool.len(), 200);
         assert!(status.pool.iter().all(|id| id % 10 == 0));
     }
+
+    #[test]
+    fn manager_delta_encodes_flags_upserts_removals_reorders_and_stale_bases() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8080, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        let make = |id, name: &str, enabled, favorite| ProxyProfile {
+            id,
+            name: name.into(),
+            enabled,
+            favorite,
+            ..template.clone()
+        };
+        fx.service.replace_profiles(vec![
+            make(1, "One", true, false),
+            make(2, "Two", true, false),
+            make(3, "Three", true, false),
+        ]);
+
+        // Initial snapshot sends full `proxies` and no `base`.
+        let full = fx.service.manager_state(&fx.settings, true);
+        let d1 = fx.service.manager_delta(full, None);
+        assert_eq!(d1["wire"], 1);
+        let t1 = d1["token"].as_u64().unwrap();
+        assert!(d1.get("base").is_none());
+        assert_eq!(d1["proxies"].as_array().unwrap().len(), 3);
+
+        // Unchanged poll emits empty `upsert`, no `flags`/`removed`/`order`, drops unchanged fields.
+        let same = fx.service.manager_state(&fx.settings, true);
+        let d2 = fx.service.manager_delta(same, Some(t1));
+        let t2 = d2["token"].as_u64().unwrap();
+        assert_eq!(d2["base"], t1);
+        assert_eq!(d2["upsert"], json!([]));
+        assert!(d2.get("flags").is_none());
+        assert!(d2.get("removed").is_none());
+        assert!(d2.get("order").is_none());
+        assert!(d2.get("groups").is_none());
+
+        // Flag-only change (favorite on id=2, checking on id=3) goes via `flags` bitmask.
+        fx.service.replace_profiles(vec![
+            make(1, "One", true, false),
+            make(2, "Two", true, true),
+            make(3, "Three", false, false),
+        ]);
+        fx.service.checking.insert(3);
+        let flagged_state = fx.service.manager_state(&fx.settings, true);
+        let d3 = fx.service.manager_delta(flagged_state, Some(t2));
+        let t3 = d3["token"].as_u64().unwrap();
+        assert_eq!(d3["upsert"], json!([]));
+        assert_eq!(d3["flags"], json!([[2, 3], [3, 4]]));
+        fx.service.checking.clear();
+
+        // Content edit (name change on id=1) goes via `upsert`.
+        fx.service.replace_profiles(vec![
+            make(1, "One-Renamed", true, false),
+            make(2, "Two", true, true),
+            make(3, "Three", false, false),
+        ]);
+        let edited = fx.service.manager_state(&fx.settings, true);
+        let d4 = fx.service.manager_delta(edited, Some(t3));
+        let t4 = d4["token"].as_u64().unwrap();
+        assert_eq!(d4["upsert"].as_array().unwrap().len(), 1);
+        assert_eq!(d4["upsert"][0]["id"], 1);
+        assert_eq!(d4["upsert"][0]["name"], "One-Renamed");
+
+        // Pure removal sends `removed` without `order`.
+        fx.service.replace_profiles(vec![
+            make(1, "One-Renamed", true, false),
+            make(3, "Three", false, false),
+        ]);
+        let removed = fx.service.manager_state(&fx.settings, true);
+        let d5 = fx.service.manager_delta(removed, Some(t4));
+        let t5 = d5["token"].as_u64().unwrap();
+        assert_eq!(d5["removed"], json!([2]));
+        assert!(d5.get("order").is_none());
+
+        // Reorder sends `order` without `removed`.
+        fx.service.replace_profiles(vec![
+            make(3, "Three", false, false),
+            make(1, "One-Renamed", true, false),
+        ]);
+        let reordered = fx.service.manager_state(&fx.settings, true);
+        let d6 = fx.service.manager_delta(reordered, Some(t5));
+        assert_eq!(d6["order"], json!([3, 1]));
+        assert!(d6.get("removed").is_none());
+
+        // Evicted base token (`t1`, more than 4 tokens behind) falls back to full `proxies`.
+        let stale_state = fx.service.manager_state(&fx.settings, true);
+        let fallback = fx.service.manager_delta(stale_state, Some(t1));
+        assert!(fallback.get("base").is_none());
+        assert_eq!(fallback["proxies"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn matching_ids_group_counts_and_region_members_cache_and_invalidate() {
+        let mut fx = fixture();
+        fx.add_proxy(ProxyKind::Http, 8080, None);
+        let template = fx.db.call(|conn| store::list(conn)).unwrap().remove(0);
+        fx.service.subscriptions = vec![super::super::subscriptions::Subscription {
+            id: 1,
+            title: "Sub".into(),
+            host: "panel.example".into(),
+            group: "VPN".into(),
+            auto_update: true,
+            interval_hours: 1,
+            upload: None,
+            download: None,
+            total: None,
+            expire: None,
+            updated_at: None,
+            attempted_at: None,
+            last_error: None,
+            created_at: 42,
+            keys: 2,
+            vless_countries: None,
+            missing: 0,
+        }];
+        fx.service.replace_profiles(vec![
+            ProxyProfile {
+                id: 1,
+                name: "🇩🇪 Node 1".into(),
+                group: "EU".into(),
+                subscription_id: Some(1),
+                ..template.clone()
+            },
+            ProxyProfile {
+                id: 2,
+                name: "🇫🇮 Node 2".into(),
+                group: "EU".into(),
+                subscription_id: Some(1),
+                ..template.clone()
+            },
+        ]);
+
+        let a = fx.service.matching_ids("", "", false);
+        let b = fx.service.matching_ids("", "", false);
+        assert!(Arc::ptr_eq(&a, &b));
+        let f1 = fx.service.matching_ids("node", "EU", false);
+        let f2 = fx.service.matching_ids("  NODE  ", "EU", false);
+        assert!(Arc::ptr_eq(&f1, &f2));
+        assert_eq!(fx.service.group_counts().get("EU"), Some(&2));
+        assert_eq!(fx.service.country_ids(&(1, "DE".into(), 42)), vec![1]);
+
+        // Invalidation clears default_ids, filtered cache, group_counts, and region_members.
+        fx.service.replace_profiles(vec![ProxyProfile {
+            id: 1,
+            name: "🇳🇱 Node 1".into(),
+            group: "NL".into(),
+            subscription_id: Some(1),
+            ..template
+        }]);
+        assert_eq!(fx.service.matching_ids("", "", false).as_ref(), &[1]);
+        assert!(fx.service.matching_ids("node", "EU", false).is_empty());
+        assert_eq!(fx.service.group_counts().get("EU"), None);
+        assert_eq!(fx.service.group_counts().get("NL"), Some(&1));
+        assert!(fx.service.country_ids(&(1, "DE".into(), 42)).is_empty());
+        assert_eq!(fx.service.country_ids(&(1, "NL".into(), 42)), vec![1]);
+    }
 }

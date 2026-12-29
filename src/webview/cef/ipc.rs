@@ -26,12 +26,17 @@ pub const EVAL_RESULT: &str = "velocity.eval_result";
 // document than a page command, but must still settle the waiting callback.
 const MAX_EVAL_BYTES: usize = 16 * 1024 * 1024;
 
-fn bounded(value: CefString, limit: usize) -> Option<String> {
-    let units = value.as_slice()?;
+fn bounded_utf16(units: &[u16], limit: usize) -> Option<String> {
     if units.len() > limit {
         return None;
     }
     String::from_utf16(units).ok().filter(|s| s.len() <= limit)
+}
+
+fn bounded(value: CefString, limit: usize) -> Option<String> {
+    // `CefString::as_slice()` returns `None` for empty strings (length == 0
+    // or null pointer); treat those as empty rather than oversized.
+    bounded_utf16(value.as_slice().unwrap_or(&[]), limit)
 }
 
 fn cef(text: &str) -> CefString {
@@ -296,5 +301,25 @@ pub(super) fn read(message: &ProcessMessage, with_id: bool) -> Option<(i32, Stri
                 crate::security::ipc::MAX_MESSAGE_BYTES,
             )?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_utf16;
+
+    #[test]
+    fn bounded_utf16_accepts_empty_and_enforces_utf8_and_utf16_limits() {
+        assert_eq!(bounded_utf16(&[], 16), Some(String::new()));
+        let hello: Vec<u16> = "hello".encode_utf16().collect();
+        assert_eq!(bounded_utf16(&hello, 5), Some("hello".into()));
+        assert_eq!(bounded_utf16(&hello, 4), None);
+        // Cyrillic takes 2 UTF-8 bytes per UTF-16 code unit.
+        let cyrillic: Vec<u16> = "привет".encode_utf16().collect();
+        assert_eq!(cyrillic.len(), 6);
+        assert_eq!(bounded_utf16(&cyrillic, 6), None);
+        assert_eq!(bounded_utf16(&cyrillic, 12), Some("привет".into()));
+        // Lone surrogate is rejected.
+        assert_eq!(bounded_utf16(&[0xd800], 16), None);
     }
 }

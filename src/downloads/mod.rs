@@ -768,17 +768,14 @@ pub fn list_filtered(
             Ok(contains_folded(text, &needle))
         };
         if !extension.is_empty() {
-            let path = row.get_ref(2)?.as_str().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
+            let value = row.get_ref(2)?;
+            let path = value.as_str().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(2, value.data_type(), Box::new(e))
             })?;
             let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
             if !name
                 .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension))
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case(extension))
             {
                 continue;
             }
@@ -2333,5 +2330,53 @@ mod tests {
         conn.execute("UPDATE downloads SET url = X'FF00' WHERE id = ?1", [id])
             .unwrap();
         assert!(list_before(&conn, "file", 10, 0, false, None).is_err());
+    }
+
+    #[test]
+    fn list_filtered_and_page_delta_behave_accurately() {
+        let conn = conn();
+        let a = insert(&conn, "https://dl.example/a.pdf", "/d/a.pdf", "", 10, false).unwrap();
+        let b = insert(&conn, "https://dl.example/b.zip", "/d/b.zip", "", 20, false).unwrap();
+        let c = insert(&conn, "https://dl.example/.pdf", "/d/.pdf", "", 30, false).unwrap();
+        conn.execute("UPDATE downloads SET started_at = 100", [])
+            .unwrap();
+        finish(&conn, a, DownloadState::Completed, None, None).unwrap();
+        finish(&conn, b, DownloadState::Cancelled, None, None).unwrap();
+        finish(&conn, c, DownloadState::Completed, None, None).unwrap();
+
+        let pdf_filter = ListFilter {
+            state: "completed".into(),
+            extension: ".PDF".into(),
+            oldest: true,
+        };
+        let rows = list_filtered(&conn, "", 10, 0, false, None, &pdf_filter).unwrap();
+        // Dotfile ".pdf" has empty stem and is excluded from extension filter.
+        assert_eq!(rows.iter().map(|d| d.id).collect::<Vec<_>>(), vec![a]);
+
+        let active = insert(
+            &conn,
+            "https://dl.example/live.bin",
+            "/d/live.bin",
+            "",
+            100,
+            false,
+        )
+        .unwrap();
+        let all = list(&conn, "", 10, 0, false).unwrap();
+        let first_delta = page_delta(&all, &[]);
+        assert_eq!(first_delta.len(), all.len());
+        let a_entry = first_delta
+            .iter()
+            .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(a))
+            .unwrap();
+        let token = a_entry["cache_key"].as_str().unwrap().to_string();
+        let second_delta = page_delta(&all, &[(a, token)]);
+        // Unchanged terminal row `a` collapses to its bare numeric id; active row stays full JSON.
+        assert!(second_delta.iter().any(|v| v.as_i64() == Some(a)));
+        let active_entry = second_delta
+            .iter()
+            .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(active))
+            .unwrap();
+        assert!(active_entry.is_object());
     }
 }

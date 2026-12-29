@@ -527,11 +527,35 @@ fn require_clear_journal(dir: &Path) -> io::Result<()> {
 /// Safe to call repeatedly: missing targets or already-restored files are skipped.
 pub fn recover_interrupted(dir: &Path) -> bool {
     let journal_path = dir.join(JOURNAL_FILE);
-    if !fs::symlink_metadata(&journal_path).is_ok_and(|meta| meta.file_type().is_file()) {
-        return false;
+    match fs::symlink_metadata(&journal_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            tracing::warn!(
+                path = %journal_path.display(),
+                "delta apply journal is not a regular file; leaving it untouched"
+            );
+            return false;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            tracing::warn!(
+                path = %journal_path.display(),
+                %err,
+                "could not inspect delta apply journal"
+            );
+            return false;
+        }
     }
-    let Ok(bytes) = read_metadata_file(&journal_path) else {
-        return false;
+    let bytes = match read_metadata_file(&journal_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(
+                path = %journal_path.display(),
+                %err,
+                "could not read delta apply journal; keeping it for manual recovery"
+            );
+            return false;
+        }
     };
     let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) else {
         tracing::warn!(
@@ -543,6 +567,11 @@ pub fn recover_interrupted(dir: &Path) -> bool {
     };
     let mut rolled_back_cleanly = true;
     if journal.steps.len() > MAX_FILES * 2 {
+        tracing::warn!(
+            path = %journal_path.display(),
+            steps = journal.steps.len(),
+            "delta apply journal exceeds step limit; leaving it for manual recovery"
+        );
         return false;
     }
     let mut steps = journal.steps.into_iter().rev().peekable();
@@ -1715,5 +1744,94 @@ mod tests {
         std::os::unix::fs::symlink(&real, &staged).unwrap();
         assert!(matches!(apply_pending(&app2), Err(DeltaError::Mismatch(_))));
         assert_eq!(fs::read(&real).unwrap(), b"hello");
+
+        // A symlink at the destination target is refused without overwriting it.
+        let app3 = outer.0.join("app3");
+        fs::create_dir_all(&app3).unwrap();
+        let outside_file = outer.0.join("outside.dll");
+        fs::write(&outside_file, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&outside_file, app3.join("a.dll")).unwrap();
+        stage(
+            &app3,
+            "3.0.0",
+            &[(entry("a.dll", b"replace"), b"replace".to_vec())],
+        )
+        .unwrap();
+        assert!(apply_pending(&app3).is_err());
+        assert_eq!(fs::read(&outside_file).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn read_pending_rejects_case_duplicates_and_preserves_oversized_staging() {
+        let dir = TempDir::new("pending-extra");
+        let staging = dir.0.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
+
+        let dup = Pending {
+            version: "1.0.0".into(),
+            files: vec![entry("Foo.dll", b"a"), entry("foo.dll", b"b")],
+        };
+        fs::write(
+            staging.join(PENDING_FILE),
+            serde_json::to_vec(&dup).unwrap(),
+        )
+        .unwrap();
+        assert!(pending(&dir.0).is_none());
+
+        let bad_hash = Pending {
+            version: "1.0.0".into(),
+            files: vec![FileEntry {
+                path: "a.dll".into(),
+                size: 1,
+                sha256: "not-hex".into(),
+            }],
+        };
+        fs::write(
+            staging.join(PENDING_FILE),
+            serde_json::to_vec(&bad_hash).unwrap(),
+        )
+        .unwrap();
+        assert!(pending(&dir.0).is_none());
+
+        // Oversized pending.json is reported as an I/O error and staging is kept intact.
+        fs::write(staging.join(PENDING_FILE), vec![b' '; 1024 * 1024 + 16]).unwrap();
+        assert!(read_pending(&dir.0).is_err());
+        cleanup(&dir.0);
+        assert!(staging.exists());
+    }
+
+    #[test]
+    fn recover_interrupted_keeps_oversized_journal_and_blocks_stage() {
+        let dir = TempDir::new("oversized-journal");
+        let steps: Vec<JournalStep> = (0..=MAX_FILES * 2)
+            .map(|i| JournalStep::Placed {
+                path: format!("f{i}.dll"),
+            })
+            .collect();
+        let journal = ApplyJournal { steps };
+        let journal_path = dir.0.join(JOURNAL_FILE);
+        write_synced_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        assert!(!recover_interrupted(&dir.0));
+        assert!(journal_path.exists());
+        assert!(matches!(
+            stage(&dir.0, "1.0.0", &[]),
+            Err(DeltaError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn write_synced_atomic_leaves_no_scratch_files() {
+        let dir = TempDir::new("atomic-scratch");
+        let target = dir.0.join("meta.json");
+        write_synced_atomic(&target, br#"{"ok":true}"#).unwrap();
+        write_synced_atomic(&target, br#"{"ok":false}"#).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), br#"{"ok":false}"#);
+        let leftovers: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

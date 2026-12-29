@@ -2774,6 +2774,7 @@ impl ContentView {
             self.state.menus.borrow_mut().clear();
             self.last_bounds.set(None);
             self.layout_epoch.set(0);
+            self.view.reset_placed();
         }
         moved
     }

@@ -12,7 +12,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
@@ -116,11 +116,11 @@ pub enum Acquired {
 }
 
 fn random_token() -> io::Result<String> {
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|e| io::Error::other(e.to_string()))?;
     use std::fmt::Write as _;
     let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
+    for byte in bytes.iter() {
         let _ = write!(token, "{byte:02x}");
     }
     Ok(token)
@@ -149,21 +149,21 @@ fn handle_connection(
     // A trickle of bytes must not renew a connection slot indefinitely.
     let deadline = std::time::Instant::now() + IO_TIMEOUT;
     let mut line = zeroize::Zeroizing::new(Vec::new());
-    let mut chunk = [0; 2048];
+    let mut chunk = zeroize::Zeroizing::new([0u8; 2048]);
     loop {
         let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
             return;
         };
-        if stream.set_read_timeout(Some(left)).is_err() {
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
             return;
         }
-        let n = match stream.read(&mut chunk) {
+        let n = match stream.read(chunk.as_mut()) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
         let end = chunk[..n].iter().position(|&b| b == b'\n');
         let used = end.map_or(n, |i| i + 1);
-        if line.len() + used > MAX_MESSAGE_BYTES {
+        if used > MAX_MESSAGE_BYTES.saturating_sub(line.len()) {
             return;
         }
         line.extend_from_slice(&chunk[..used]);
@@ -181,8 +181,6 @@ fn handle_connection(
     };
     let _ = stream.write_all(reply.as_bytes());
 }
-
-use std::io::Read as _;
 
 /// Tries to become the primary instance of a profile. On success, starts a
 /// background thread that delivers requests from later launches to
@@ -573,5 +571,57 @@ mod tests {
         assert!(try_acquire_conn_slot(&counter, 2).is_some());
         drop(s2);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn handle_connection_accepts_split_request_and_drops_oversized_line() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let handler = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let sink = sink.clone();
+                handle_connection(stream, "secret-token", &move |req| {
+                    sink.lock().unwrap().push(req);
+                });
+            }
+        });
+
+        // 1. Valid request split across two TCP writes.
+        let mut ok_client = TcpStream::connect(addr).unwrap();
+        let payload = br#"{"token":"secret-token","request":{"urls":["https://example.com"],"new_window":true,"private":false}}"#;
+        let (head, tail) = payload.split_at(24);
+        ok_client.write_all(head).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        ok_client.write_all(tail).unwrap();
+        ok_client.write_all(b"\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(ok_client).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ok\n");
+
+        // 2. Wrong token gets denied.
+        let mut bad_client = TcpStream::connect(addr).unwrap();
+        bad_client
+            .write_all(
+                br#"{"token":"wrong","request":{"urls":[],"new_window":false,"private":false}}"#,
+            )
+            .unwrap();
+        bad_client.write_all(b"\n").unwrap();
+        reply.clear();
+        BufReader::new(bad_client).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "denied\n");
+
+        // 3. Oversized line without newline is dropped without panicking.
+        let mut big_client = TcpStream::connect(addr).unwrap();
+        let _ = big_client.write_all(&vec![b'a'; MAX_MESSAGE_BYTES + 4096]);
+        drop(big_client);
+
+        handler.join().unwrap();
+        let items = delivered.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].new_window);
+        assert_eq!(items[0].urls, ["https://example.com"]);
     }
 }

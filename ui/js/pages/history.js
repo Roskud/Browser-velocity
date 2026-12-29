@@ -26,7 +26,10 @@ function setRange(visit, checked, extend) {
   const start = extend ? positions.get(anchor) ?? -1 : -1;
   const from = start < 0 ? end : Math.min(start, end);
   for (let i = from; i <= Math.max(start, end); i++) {
-    if (start >= 0) visitNodes.get(visits[i]).querySelector(".check").checked = checked;
+    if (start >= 0) {
+      const box = visitNodes.get(visits[i])?.querySelector(".check");
+      if (box) box.checked = checked;
+    }
     if (checked) selected.set(visits[i].visit_id, visits[i].stamp);
     else selected.delete(visits[i].visit_id);
   }
