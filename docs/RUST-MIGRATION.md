@@ -207,3 +207,17 @@ Base revision `9ed5d924d297552d0acde1fdad1df24a96aad0e9`. This section records i
 2. With 10,000+ entries per collection, exercise tied timestamps, DST boundaries, private downloads, cancellation during pagination, repeated icons, folder moves and keyboard focus. Check rollback on a mid-import failure and stale selection after concurrent edits.
 3. With 100+ extensions verify enabled, disabled and problem filters, simultaneous toggles, missing files, restart notices and toolbar pinning. Compare tab and omnibox ranking on ASCII, Cyrillic and surrogate pairs.
 4. Run formatting, Clippy, IPC validation, Rust and Playwright suites after the parallel waves. Measure retained DOM nodes and peak allocations. Proxy comparison still builds a full Rust projection and uses process-local 64-bit fingerprints. Changed top-level arrays are sent whole. Incremental mounting does not recycle offscreen rows. Optional grouped and fuzzy searches can still scan a large profile.
+
+## 10. Large profiles — follow-up on main
+
+This pass builds on section 9. All new request fields are optional. No database or profile migration is required.
+
+- **Downloads** (`7f07b979`). Filtered lists accept `known` hints. Rust considers up to 512 ID/fingerprint pairs and can return an ID in place of an unchanged terminal row. The page retries without hints if the local row is unavailable. Active and paused rows still carry fresh data. The process-local 64-bit fingerprint is a cache hint only. This saves repeated serialization but still reads the requested database window.
+- **Proxy manager** (`cc91e3f7`). For wire 1 lists above 360 rows with IntersectionObserver, the page replaces distant groups of 40 rows with measured spacers. It keeps focused groups mounted and restores neighboring rows for keyboard navigation. Older hosts retain incremental rendering. This supersedes the proxy DOM limitation in section 9. Initial state and the Rust projection still cover the full manager.
+- **Extensions** (`53d625a1`). With `expanded`, collapsed cards defer assessment and site decoding, manifest reads and permission panel construction. A `details` request loads a single panel. The page checks the card and revision before applying asynchronous results. Omitting both fields keeps the full list contract. Installation review is unchanged.
+- **History** (`05d71213`). The database worker moves visit strings into response rows. The window still merges live icons. Ordinary deletion removes affected nodes and updates the row index in place. Grouped results can require a new query to reveal an older visit.
+- **Bookmarks** (`f9c74420`). Paged folder requests can include `after` alongside `offset` for older hosts. Rust resolves the last sibling inside its parent and seeks by (position, ID). A missing anchor returns `stale` and triggers a reload. Offset-only and unpaged requests remain supported. These pages are not a transactional snapshot across concurrent reorders.
+
+### Deferred validation
+
+No tests, CI runs or live benchmarks were requested for this wave. After integration, run the checks in section 9 and compare IPC bytes, retained nodes and input latency against 417a989e on Windows x64. Exercise proxy scrolling at 100–200% scaling, resizing and reverse Tab traversal, download state changes across page boundaries, extension updates during panel loading, grouped history deletion and bookmark anchor deletion or reordering in another window. No performance numbers have been established for this pass.
