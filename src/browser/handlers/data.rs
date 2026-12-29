@@ -156,6 +156,75 @@ impl RowIcons {
     }
 }
 
+/// Build the row on the database worker. Move the owned strings into JSON
+/// before returning to the UI thread, which owns the live favicon cache.
+fn history_row(visit: history::Visit) -> Value {
+    let stamp = visit.stamp();
+    let mut row = serde_json::Map::with_capacity(7);
+    row.insert("visit_id".into(), visit.visit_id.into());
+    row.insert("url_id".into(), visit.url_id.into());
+    row.insert("url".into(), visit.url.into());
+    row.insert("title".into(), visit.title.into());
+    row.insert("host".into(), visit.host.into());
+    row.insert("visit_time".into(), visit.visit_time.into());
+    row.insert("stamp".into(), stamp.into());
+    Value::Object(row)
+}
+
+fn history_reply(
+    core: &Core,
+    mut items: Vec<Value>,
+    grouped: bool,
+    compact: bool,
+    days: Vec<(usize, String)>,
+) -> Value {
+    if !grouped {
+        for row in &mut items {
+            let icon = row["host"]
+                .as_str()
+                .and_then(|host| core.favicon_for_host(host))
+                .map(|data| Value::from(data.as_ref()));
+            row["favicon"] = icon.unwrap_or(Value::Null);
+        }
+        return Value::Array(items);
+    }
+    let mut icons = serde_json::Map::new();
+    let mut aliases = serde_json::Map::new();
+    {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        let mut images = std::collections::HashMap::<&str, &str>::new();
+        for row in &items {
+            let Some(host) = row["host"].as_str() else {
+                continue;
+            };
+            if !seen.insert(host) {
+                continue;
+            }
+            let Some(data) = core.favicon_for_host(host).map(|icon| icon.as_ref()) else {
+                continue;
+            };
+            if compact {
+                let owner = *images.entry(data).or_insert(host);
+                if owner != host {
+                    aliases.insert(host.into(), owner.into());
+                    continue;
+                }
+            }
+            icons.insert(host.into(), data.into());
+        }
+    }
+    let mut reply = json!({});
+    reply["items"] = Value::Array(items);
+    reply["icons"] = Value::Object(icons);
+    if compact {
+        reply["days"] = json!(days);
+    }
+    if !aliases.is_empty() {
+        reply["aliases"] = Value::Object(aliases);
+    }
+    reply
+}
+
 /// Share one image even across aliases (www, CDN and sibling hosts).
 /// Only opt-in pages understand aliases. Move the original strings once.
 fn compact_icons(reply: &mut Value) {
@@ -1116,35 +1185,13 @@ pub fn handle(
                         Vec::new()
                     };
                     Ok((
-                        visits
-                            .into_iter()
-                            .map(|v| (v.stamp(), v))
-                            .collect::<Vec<_>>(),
+                        visits.into_iter().map(history_row).collect::<Vec<_>>(),
                         days,
                     ))
                 },
                 move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|(visits, days)| {
-                        let mut icons = RowIcons::new(grouped_icons);
-                        let items = visits
-                            .into_iter()
-                            .map(|(stamp, visit)| {
-                                let mut row = json!(visit);
-                                row["stamp"] = json!(stamp);
-                                icons.attach(
-                                    &mut row,
-                                    &visit.host,
-                                    app.core.favicon_for_host(&visit.host).map(AsRef::as_ref),
-                                );
-                                row
-                            })
-                            .collect();
-                        let mut reply = icons.finish(Value::Array(items));
-                        if compact {
-                            compact_icons(&mut reply);
-                            reply["days"] = json!(days);
-                        }
-                        reply
+                    responder.send(result.map_err(CmdError::from).map(|(items, days)| {
+                        history_reply(&app.core, items, grouped_icons, compact, days)
                     }))
                 },
             );

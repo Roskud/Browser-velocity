@@ -17,16 +17,16 @@ let stats = { urls: 0, visits: 0 };
 // same pattern the Proxies page uses for its own bulk actions.
 const selected = new Map();
 let anchor = null;
+const positions = new Map();
 
 // Use stable visit IDs so removing a row cannot move the range anchor.
 function setRange(visit, checked, extend) {
-  const end = visits.indexOf(visit);
-  if (end < 0) return;
-  const start = extend && anchor !== null ? visits.findIndex(v => v.visit_id === anchor) : -1;
-  const boxes = start >= 0 ? list.querySelectorAll(".check") : null;
+  const end = positions.get(visit.visit_id);
+  if (visits[end] !== visit) return;
+  const start = extend ? positions.get(anchor) ?? -1 : -1;
   const from = start < 0 ? end : Math.min(start, end);
   for (let i = from; i <= Math.max(start, end); i++) {
-    if (boxes && boxes[i]) boxes[i].checked = checked;
+    if (start >= 0) visitNodes.get(visits[i]).querySelector(".check").checked = checked;
     if (checked) selected.set(visits[i].visit_id, visits[i].stamp);
     else selected.delete(visits[i].visit_id);
   }
@@ -136,9 +136,7 @@ async function forget(command, args, keep) {
     await call(command, args);
     // "Remove all visits to this page" can take more than one visit_id -
     // every one of them, not just `id` itself, leaves the selection too.
-    for (const visit of visits) if (!keep(visit)) selected.delete(visit.visit_id);
-    visits = visits.filter(keep);
-    afterRemoval();
+    afterRemoval(keep);
   } catch (error) {
     removalFailed(error);
   }
@@ -182,10 +180,9 @@ async function deleteSelected(ids, stamps) {
   renderBulkBar();
   try {
     await call("history.delete_selected", { ids, stamps });
-    for (const id of ids) { selected.delete(id); removed.add(id); }
-    visits = visits.filter(visit => !removed.has(visit.visit_id));
-    removed.clear();
-    afterRemoval();
+    for (const id of ids) removed.add(id);
+    try { afterRemoval(visit => !removed.has(visit.visit_id)); }
+    finally { removed.clear(); }
   } catch (error) {
     removalFailed(error);
   } finally {
@@ -194,8 +191,30 @@ async function deleteSelected(ids, stamps) {
   }
 }
 
-function afterRemoval() {
-  render();
+function afterRemoval(keep) {
+  // Retain every unaffected node, including focus and any open menu.
+  let write = 0;
+  for (const visit of visits) {
+    if (keep(visit)) {
+      positions.set(visit.visit_id, write);
+      visits[write++] = visit;
+      continue;
+    }
+    selected.delete(visit.visit_id);
+    positions.delete(visit.visit_id);
+    if (anchor === visit.visit_id) anchor = null;
+    const node = visitNodes.get(visit);
+    const group = node?.parentElement;
+    node?.remove();
+    if (group && !group.childElementCount) {
+      const heading = group.previousElementSibling;
+      if (heading?.classList.contains("day-heading")) heading.remove();
+      group.remove();
+    }
+  }
+  visits.length = write;
+  if (visits.length) renderBulkBar();
+  else render();
   refreshStats();
   // An outstanding query may still contain the deleted visits. Supersede
   // its snapshot, or restart if deleting the last loaded row lost the cursor.
@@ -203,7 +222,7 @@ function afterRemoval() {
 }
 
 function render(start = 0) {
-  if (!start) renderBulkBar();
+  if (!start) { positions.clear(); renderBulkBar(); }
   if (visits.length === 0) {
     const state = query
       ? emptySearch(t("hist.no_match"), search, () => load(true))
@@ -219,6 +238,7 @@ function render(start = 0) {
     let liveBatch = null;
     for (let i = start; i < visits.length; i++) {
       const visit = visits[i];
+      positions.set(visit.visit_id, i);
       const key = visit.day || dayKey(visit.visit_time);
       if (key !== day) {
         day = key;
@@ -304,6 +324,7 @@ async function load(reset) {
       selected.clear();
       anchor = null;
       visits = [];
+      positions.clear();
       more.hidden = true;
       renderBulkBar();
       mount(list, retryList(error, () => load(true)));
