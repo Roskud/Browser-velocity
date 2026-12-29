@@ -295,8 +295,8 @@ function render(focusFolder = false) {
       let shown = initial;
       const moreBtn = h("button.btn.small", { type: "button", text: t("hist.more") });
       const appendMore = async () => {
-        if (moreBtn.disabled) return;
-        if (!footer?.isConnected || (shown >= items.length && !source.more)) {
+        if (moreBtn.disabled || !footer?.isConnected) return;
+        if (shown >= items.length && !source.more) {
           stopBookmarkMoreObserver();
           return;
         }
@@ -307,9 +307,9 @@ function render(focusFolder = false) {
           try {
             const next = found
               ? await call("bookmarks.search", { text: source.query, grouped: true, mode: source.mode, before: [tail.created_at, tail.id] })
-              : await call("bookmarks.view", { id: folder, offset: items.length });
+              : await call("bookmarks.view", { id: folder, offset: items.length, after: tail.id });
             if (!footer.isConnected || latestView !== viewRevision || latestSearch !== searchRevision) return;
-            if (!found && next.path.at(-1)?.id !== folder) return load();
+            if (!found && (next.stale || next.path.at(-1)?.id !== folder)) return load();
             if (next.items.some(row => visibleRows.has(row.id))) return load();
             indexSites(next, source);
             if (found) crumbs.firstElementChild.textContent = tn("bm.results", items.length);
@@ -335,6 +335,7 @@ function render(focusFolder = false) {
         const root = document.querySelector(".main");
         bookmarkMoreObserver = new IntersectionObserver(
           (entries) => {
+            if (!footer.isConnected) return;
             if (!list.isConnected) {
               stopBookmarkMoreObserver();
               return;
@@ -392,10 +393,16 @@ async function load(trigger = null) {
     const loaded = indexSites(next);
     // A keyboard move on a later page must keep its target focusable.
     const target = focusAfterLoad;
-    while (target != null && loaded.more && !loaded.items.some(row => row.id === target)) {
-      const page = await call("bookmarks.view", { id: folder, offset: loaded.items.length });
+    let batch = next.items;
+    while (target != null && !search.value.trim() && loaded.more && !batch.some(row => row.id === target)) {
+      const page = await call("bookmarks.view", { id: folder, offset: loaded.items.length, after: batch.at(-1).id });
       if (revision !== viewRevision) return;
-      if (!page.items.length || page.path.at(-1)?.id !== folder) break;
+      if (page.stale || page.path.at(-1)?.id !== folder) {
+        focusAfterLoad = null;
+        return load();
+      }
+      if (!page.items.length) break;
+      batch = page.items;
       indexSites(page, loaded);
     }
     view = loaded;
@@ -531,6 +538,7 @@ function indexSites(page, target = { path: page.path, items: [], sites: new Map(
   const aliases = page.aliases || {};
   const icons = page.icons || {};
   for (const row of page.items) {
+    target.items.push(row);
     if (!row.host || row.is_folder) continue;
     const site = siteKey(row.host);
     if (!sites.has(site)) sites.set(site, []);
@@ -538,7 +546,6 @@ function indexSites(page, target = { path: page.path, items: [], sites: new Map(
     const key = Object.hasOwn(aliases, row.host) ? aliases[row.host] : row.host;
     row.favicon = Object.hasOwn(icons, key) ? icons[key] : null;
   }
-  for (const row of page.items) target.items.push(row);
   target.more = !!page.more;
   return target;
 }

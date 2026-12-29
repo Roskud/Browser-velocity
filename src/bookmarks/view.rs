@@ -233,10 +233,15 @@ fn ancestors(conn: &Connection, id: i64) -> Result<Vec<Folder>> {
 }
 
 pub fn page(conn: &Connection, id: i64) -> Result<Page> {
-    page_window(conn, id, None).map(|(page, _)| page)
+    page_window(conn, id, None, None).map(|(page, _)| page)
 }
 
-pub fn page_window(conn: &Connection, id: i64, offset: Option<u32>) -> Result<(Page, bool)> {
+pub fn page_window(
+    conn: &Connection,
+    id: i64,
+    offset: Option<u32>,
+    cursor: Option<(i64, i64)>,
+) -> Result<(Page, bool)> {
     let mut path = ancestors(conn, id)?;
     // A folder may have been deleted in another window.
     if !path
@@ -246,19 +251,27 @@ pub fn page_window(conn: &Connection, id: i64, offset: Option<u32>) -> Result<(P
         path = ancestors(conn, BAR_ID)?;
     }
     let current = path.last().ok_or(BookmarkError::NotFound)?.id;
+    let (position, anchor) = cursor.unwrap_or((i64::MIN, i64::MIN));
     let mut statement = conn.prepare_cached(
         "SELECT b.id, b.parent_id, b.title, b.is_folder, b.url,
                 CASE WHEN b.is_folder = 1 THEN
                   (SELECT COUNT(*) FROM bookmarks c WHERE c.parent_id = b.id)
                 ELSE 0 END
-         FROM bookmarks b WHERE b.parent_id = ?1 ORDER BY b.position, b.id LIMIT ?2 OFFSET ?3",
+         FROM bookmarks b WHERE b.parent_id = ?1 AND (b.position,b.id) > (?4,?5)
+         ORDER BY b.position, b.id LIMIT ?2 OFFSET ?3",
     )?;
     let mut items = statement
         .query_map(
             [
                 current,
                 if offset.is_some() { 201 } else { -1 },
-                i64::from(offset.unwrap_or_default()),
+                if cursor.is_some() {
+                    0
+                } else {
+                    i64::from(offset.unwrap_or_default())
+                },
+                position,
+                anchor,
             ],
             |row| {
                 let url: Option<String> = row.get(4)?;

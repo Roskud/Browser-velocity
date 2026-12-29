@@ -1283,12 +1283,30 @@ pub fn handle(
             struct Folder {
                 id: i64,
                 offset: Option<u32>,
+                after: Option<i64>,
             }
             let folder: Folder = parse!(raw);
             core.db_then(
                 move |conn| {
                     let (page, more) = match if folder.offset.is_some() {
-                        bookmarks::view::page_window(conn, folder.id, folder.offset)
+                        // Resolve the anchor on the DB worker. Earlier siblings
+                        // may have been deleted or renumbered since the last page.
+                        let cursor =
+                            if let Some(after) = folder.after {
+                                use rusqlite::OptionalExtension;
+                                let position = conn.query_row(
+                                "SELECT position FROM bookmarks WHERE parent_id=?1 AND id=?2",
+                                [folder.id, after],
+                                |row| row.get::<_, i64>(0),
+                            ).optional()?;
+                                let Some(position) = position else {
+                                    return Ok(Ok(None));
+                                };
+                                Some((position, after))
+                            } else {
+                                None
+                            };
+                        bookmarks::view::page_window(conn, folder.id, folder.offset, cursor)
                     } else {
                         bookmarks::view::page(conn, folder.id).map(|page| (page, false))
                     } {
@@ -1297,11 +1315,12 @@ pub fn handle(
                     };
                     let hosts = page.hosts();
                     let icons = history::favicons_of(conn, &hosts)?;
-                    Ok(Ok((page, hosts, icons, more)))
+                    Ok(Ok(Some((page, hosts, icons, more))))
                 },
                 move |app, result| {
                     let reply = match result {
-                        Ok(Ok((page, hosts, mut icons, more))) => {
+                        Ok(Ok(None)) => Ok(json!({"stale":true})),
+                        Ok(Ok(Some((page, hosts, mut icons, more)))) => {
                             merge_live_favicons(hosts, &mut icons, |host| {
                                 app.core.favicon_for_host(host).map(AsRef::as_ref)
                             });
