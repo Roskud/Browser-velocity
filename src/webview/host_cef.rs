@@ -2316,36 +2316,48 @@ const MENU_INSPECT: i32 = 30;
 /// Puts text on the system clipboard (the menu's "copy ... address", the
 /// bar of a selection).
 pub fn copy_text(text: &str) {
+    if !try_copy_text(text) {
+        tracing::warn!("could not write to clipboard");
+    }
+}
+
+pub(crate) fn try_copy_text(text: &str) -> bool {
     use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
+        Foundation::{GlobalFree, HANDLE},
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
         },
+        UI::Input::KeyboardAndMouse::GetActiveWindow,
     };
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: the clipboard is opened, written and closed here; the memory
-    // is the clipboard's once it took it, freed here otherwise.
+    // SAFETY: prepare the entire block before opening or clearing the
+    // clipboard. Ownership transfers only on successful SetClipboardData.
     unsafe {
-        if OpenClipboard(None).is_err() {
-            tracing::warn!("the clipboard could not be opened");
-            return;
+        let owner = GetActiveWindow();
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(wide.as_slice())) else {
+            return false;
+        };
+        let target = GlobalLock(memory).cast::<u16>();
+        if target.is_null() {
+            let _ = GlobalFree(Some(memory));
+            return false;
         }
-        let _ = EmptyClipboard();
-        if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let target = GlobalLock(memory) as *mut u16;
-            if !target.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
-                let _ = GlobalUnlock(memory);
-                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_err() {
-                    let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-                }
-            } else {
-                let _ = GlobalFree(Some(memory));
-            }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
+        let _ = GlobalUnlock(memory);
+        let copied = if !owner.is_invalid() && OpenClipboard(Some(owner)).is_ok() {
+            let ok = EmptyClipboard().is_ok()
+                && SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_ok();
+            let _ = CloseClipboard();
+            ok
+        } else {
+            false
+        };
+        if !copied {
+            let _ = GlobalFree(Some(memory));
         }
-        let _ = CloseClipboard();
+        copied
     }
 }
 

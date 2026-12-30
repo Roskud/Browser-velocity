@@ -264,6 +264,8 @@ export default {
   "tab_search.retry": "Повторить поиск",
   "tab_search.loading": "Идёт поиск…",
   "toast.image_unavailable": "Не удалось начать сохранение изображения. Откройте меню ещё раз.",
+  "tab.copy_url": "Копировать адрес вкладки",
+  "tab.copy_markdown": "Копировать как Markdown-ссылку",
   "page_menu.image_new_tab": "Открыть изображение в новой вкладке",
   "page_menu.capture_page": "Снимок страницы",
   "page_menu.save_pdf": "Сохранить как PDF",

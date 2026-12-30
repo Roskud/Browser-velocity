@@ -2792,7 +2792,12 @@ impl BrowserWindow {
             ContextAction::SavePdf => self.save_page_pdf(core),
             ContextAction::ReaderView => self.run_command(core, super::Command::ReaderMode),
             ContextAction::CopyUrl(url) if is_web_url(&url) => {
-                crate::webview::host::copy_text(&url)
+                #[cfg(all(windows, feature = "cef-engine"))]
+                if !crate::webview::host::try_copy_text(&url) {
+                    self.toast("error", "error.clipboard_failed", json!({}));
+                }
+                #[cfg(not(all(windows, feature = "cef-engine")))]
+                crate::webview::host::copy_text(&url);
             }
             ContextAction::FindSelection(text) => self.open_find_with(Some(&text)),
             ContextAction::Search(query) => {

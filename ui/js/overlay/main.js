@@ -982,6 +982,25 @@ const views = {
       send(cmd, { id: tab.id, ...args });
       close();
     };
+    const owner = current;
+    const share = tab.share;
+    const message = h("div.menu-status.hidden", { attrs: { role: "alert" } });
+    let copying = false;
+    const copy = (text) => async () => {
+      if (copying || current !== owner) return;
+      copying = true;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else await call("selection.copy", { text });
+        if (current === owner) close();
+      } catch {
+        if (current !== owner) return;
+        copying = false;
+        message.textContent = t("error.clipboard_failed");
+        message.classList.remove("hidden");
+        reportSize();
+      }
+    };
     const proxyItems = tab.proxies.map((proxy) => ({
       label: proxy.name,
       checked: proxy.checked,
@@ -991,6 +1010,10 @@ const views = {
     return menu([
       { icon: "reload", label: t("tab.reload"), hint: mod + "R", action: act("tabs.reload") },
       { icon: "copy", label: t("tab.duplicate"), action: act("tabs.duplicate") },
+      share ? { icon: "link", label: t("tab.copy_url"), action: copy(share.url) } : null,
+      share?.clean ? { icon: "link", label: t("page_menu.clean_link"), wrapLabel: true, action: copy(share.clean) } : null,
+      share?.label ? { icon: "code", label: t("tab.copy_markdown"), action: copy("[" + share.label + "](<" + share.url + ">)") } : null,
+      share ? { node: message } : null,
       // The only tab of a window would only move the window.
       tab.can_move ? { icon: "external", label: t("tab.move_to_new_window"), action: act("tabs.move_to_new_window") } : null,
       // The browser's other windows, named by the page they show.

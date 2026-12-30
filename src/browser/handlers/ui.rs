@@ -426,18 +426,29 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                 None => json!({}),
             }
         }
-        "tab_menu" => crate::ui::tab_popup::menu(
-            &win.strip,
-            data.get("id").and_then(Value::as_u64).unwrap_or(0),
-            core.window_list
-                .iter()
-                .filter(|entry| entry.serial != win.serial && entry.private == win.private)
-                .map(|entry| (entry.serial, entry.title.as_str())),
-            core.proxy
-                .profiles()
-                .iter()
-                .map(|profile| (profile.id, profile.name.as_str())),
-        ),
+        "tab_menu" => {
+            let id = data.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let mut menu = crate::ui::tab_popup::menu(
+                &win.strip,
+                id,
+                core.window_list
+                    .iter()
+                    .filter(|entry| entry.serial != win.serial && entry.private == win.private)
+                    .map(|entry| (entry.serial, entry.title.as_str())),
+                core.proxy
+                    .profiles()
+                    .iter()
+                    .map(|profile| (profile.id, profile.name.as_str())),
+            );
+            if let Some(share) = win
+                .strip
+                .get(id)
+                .and_then(|tab| crate::browser::context_menu::tab_share_data(&tab.url, &tab.title))
+            {
+                menu["share"] = share;
+            }
+            menu
+        }
         "bookmark_menu" => {
             json!({ "id": data.get("id").and_then(Value::as_u64).unwrap_or(0) })
         }

@@ -210,6 +210,34 @@ fn clean_link(url: &str) -> Option<String> {
     })
 }
 
+/// A short Markdown label and a single canonical destination. Only the
+/// selected tab's address is sent, never a list of background URLs.
+#[cfg(any(shell, test))]
+pub(crate) fn tab_share_data(url: &str, title: &str) -> Option<serde_json::Value> {
+    if !shareable(url) || url.contains(['<', '>', '\\']) || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let (title, truncated) = single_line_capped(title, 256);
+    let mut label = String::new();
+    for ch in title.chars() {
+        if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            continue;
+        }
+        if ch.is_ascii_punctuation() {
+            label.push('\\');
+        }
+        label.push(ch);
+    }
+    if truncated {
+        label.push('…');
+    }
+    let mut data = serde_json::json!({ "url": url, "label": label });
+    if let Some(clean) = clean_link(url) {
+        data["clean"] = clean.into();
+    }
+    Some(data)
+}
+
 fn highlight_url(page: &str, text: &str) -> Option<String> {
     if !shareable(page) || text.is_empty() || text.chars().any(char::is_control) {
         return None;
@@ -799,6 +827,19 @@ mod tests {
             checked: false,
             shortcut: String::new(),
         }
+    }
+
+    #[test]
+    fn tab_share_label_escapes_markup_and_excludes_sensitive_urls() {
+        let data = tab_share_data("https://a.org/?utm_medium=q", " A]\n(x) *B* \u{202e}").unwrap();
+        assert_eq!(data["label"], r"A\] \(x\) \*B\* ");
+        assert_eq!(data["clean"], "https://a.org/");
+        assert!(tab_share_data("velocity://settings", "title").is_none());
+        assert!(tab_share_data("https://alice:pwd@a.org/", "title").is_none());
+        assert!(tab_share_data("data:text/html,hi", "title").is_none());
+        let data = tab_share_data("https://a.org/", &"я".repeat(300)).unwrap();
+        assert_eq!(data["label"].as_str().unwrap().chars().count(), 257);
+        assert!(data.get("clean").is_none());
     }
 
     #[test]

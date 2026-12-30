@@ -264,6 +264,8 @@ export default {
   "tab_search.retry": "Retry search",
   "tab_search.loading": "Searching…",
   "toast.image_unavailable": "Couldn’t start saving the image. Try opening the menu again.",
+  "tab.copy_url": "Copy tab address",
+  "tab.copy_markdown": "Copy as Markdown link",
   "page_menu.image_new_tab": "Open image in new tab",
   "page_menu.capture_page": "Screenshot of the page",
   "page_menu.save_pdf": "Save as PDF",
