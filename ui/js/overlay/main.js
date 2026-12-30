@@ -946,30 +946,39 @@ const views = {
   tab_card(data) {
     if (!data.id) return null;
     const url = data.url || "";
-    let site = url;
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") site = parsed.host;
-    } catch {
-      // Kept as it was given.
+    let site = data.site || "";
+    if (!site && url) {
+      // Compatibility with older hosts that supplied the whole address.
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") site = parsed.host;
+      } catch {
+        // Never show a malformed address in a hover card.
+      }
     }
     const facts = [];
     const fact = (name, text, kind) => facts.push(h(`div.tab-card-fact${kind ? "." + kind : ""}`, icon(name), h("span", { text })));
     if (data.state === "sleeping") fact("moon", t("tabcard.sleeping"));
     if (data.state === "unloaded") fact("moon", t("tabcard.unloaded"));
     if (data.state === "crashed") fact("alert", t("tabcard.crashed"), "warn");
+    if (data.unsaved) fact("edit", t("tabcard.unsaved"), "warn");
+    if (data.pinned) fact("pin", t("tabcard.pinned"));
     if (data.proxied) fact("proxy", t("tabcard.proxied"), "accent");
     if (data.muted) fact("volume-off", t("tabcard.muted"));
     else if (data.audible) fact("volume", t("tabcard.audible"));
     if (data.blocked > 0) fact("shield", t("tabcard.blocked", { count: data.blocked }));
+    if (data.zoom_percent > 0 && data.zoom_percent !== 100) {
+      fact("search", t("tabcard.zoom", { percent: data.zoom_percent }));
+    }
+    if (data.last_active > 0) fact("history", t("tabcard.last_active", { time: relativeTime(data.last_active) }));
     return h(
       "div.tab-card",
       h(
         "div.tab-card-head",
         favicon(data.favicon || null, site || data.title || ""),
-        h("div.tab-card-title", { text: data.title || site })
+        h("div.tab-card-title", { text: data.title || site || t("tab.untitled"), attrs: { dir: "auto" } })
       ),
-      site && site !== data.title ? h("div.tab-card-site", { text: site }) : null,
+      site && data.title && site !== data.title ? h("div.tab-card-site", { text: site, attrs: { dir: "ltr" } }) : null,
       facts.length ? h("div.tab-card-facts", facts) : null
     );
   },
@@ -1216,7 +1225,7 @@ const views = {
     let scope = "all";
     let filterIds = null;
     const groups = [
-      ["recent", "tab_search.recent"], ["audible", "tab_search.audible"], ["muted", "tab_search.muted"],
+      ["same_host", "tab_search.same_host"], ["recent", "tab_search.recent"], ["audible", "tab_search.audible"], ["muted", "tab_search.muted"],
       ["pinned", "tab_search.pinned"], ["dormant", "tab_search.dormant"], ["duplicates", "tab_search.duplicates"],
     ].filter(([key]) => filters[key]?.length);
     const filter = h("select.select.tab-search-filter", {
@@ -1560,7 +1569,11 @@ const views = {
     const row = (item) => {
       const button = h(
         "button.menu-item",
-        { title: item.url || item.title || "" },
+        {
+          title: item.url || item.title || "",
+          dataset: { bookmarkId: item.id },
+          attrs: { role: "menuitem", "aria-haspopup": item.is_folder ? "menu" : null },
+        },
         item.is_folder ? icon("folder") : favicon(item.favicon, item.title || item.url),
         h("span.label", { text: item.title || item.url || "" }),
         item.is_folder ? icon("chevron-right", "into") : null
@@ -1578,7 +1591,7 @@ const views = {
       });
       return button;
     };
-    const show = async (id, offset, nextTrail, more = null) => {
+    const show = async (id, offset, nextTrail, more = null, restoreId = null) => {
       if (loading || current !== mine) return;
       loading = true;
       box.setAttribute("aria-busy", "true");
@@ -1590,7 +1603,7 @@ const views = {
         );
         box.querySelector(".bm-navigation-error")?.remove();
         if (batch.next_offset != null) {
-          const next = h("button.menu-item.bm-next", {}, icon("more"),
+          const next = h("button.menu-item.bm-next", { attrs: { role: "menuitem" } }, icon("more"),
             h("span.label", { text: t("bookmarks.more") }));
           next.addEventListener("click", () => show(id, batch.next_offset, nextTrail, next));
           buttons.push(next);
@@ -1599,7 +1612,11 @@ const views = {
           const selected = more.classList.contains("selected");
           const focused = document.activeElement === more;
           more.replaceWith(...buttons);
-          if (selected) buttons[0]?.classList.add("selected");
+          if (selected) {
+            popup.removeAttribute("aria-activedescendant");
+            buttons[0]?.classList.add("selected");
+            buttons[0]?.focus({ preventScroll: true });
+          }
           if (focused) buttons[0]?.focus({ preventScroll: true });
           if (selected || focused) buttons[0]?.scrollIntoView({ block: "nearest" });
           reportSize();
@@ -1609,12 +1626,25 @@ const views = {
         // new path only when its folder and rows are ready together.
         trail = nextTrail;
         draw(buttons);
+        if (restoreId != null) {
+          const restored = buttons.find(button => button.dataset.bookmarkId === String(restoreId));
+          const target = restored || buttons[0] || box.querySelector(".bm-back");
+          target?.focus({ preventScroll: true });
+          target?.scrollIntoView({ block: "nearest" });
+        }
       } catch (error) {
         if (current !== mine) return;
-        if (!shown) throw error;
         box.querySelector(".bm-navigation-error")?.remove();
-        box.append(h("div.empty.bm-navigation-error", { attrs: { role: "status" }, text: errorWords(error) }));
-        reportSize();
+        const retry = h("button.menu-item", {
+          attrs: { role: "menuitem" },
+          onclick: () => show(id, offset, nextTrail, more, restoreId),
+        }, icon("reload"), h("span.label", { text: t("bookmarks.retry_folder") }));
+        box.append(h("div.bm-navigation-error", {},
+          h("div.empty", { attrs: { role: "alert" }, text: errorWords(error) }), retry));
+        if (shown) {
+          reportSize();
+          retry.scrollIntoView({ block: "nearest" });
+        }
       } finally {
         loading = false;
         box.removeAttribute("aria-busy");
@@ -1625,23 +1655,47 @@ const views = {
       if (trail.length) {
         const back = h(
           "button.menu-item.bm-back",
-          {},
+          { attrs: { role: "menuitem", "aria-label": t("bookmarks.back_folder", {
+            folder: trail[trail.length - 1].title || t("bookmark.folder"),
+          }) } },
           icon("chevron-left"),
           h("span.label", { text: trail[trail.length - 1].title || t("bookmark.folder") })
         );
-        back.addEventListener("click", () => {
-          const nextTrail = trail.slice(0, -1);
-          const parent = nextTrail[nextTrail.length - 1];
-          show(parent ? parent.id : data.id, parent ? 0 : data.skip || 0, nextTrail);
-        });
+        back.addEventListener("click", () => goBack(false));
         rows.push(back, h("div.menu-sep"));
       }
-      if (children.length === 0) rows.push(h("div.empty", { text: t("bookmarks.folder_empty") }));
+      if (children.length === 0) rows.push(h("div.empty", { text: t("bookmarks.folder_empty"), attrs: { role: "status" } }));
       else rows.push(...children);
+      if (shown) popup.removeAttribute("aria-activedescendant");
+      box.setAttribute("aria-label", trail.at(-1)?.title || t("menu.bookmarks"));
       mount(box, rows);
+      box.scrollTop = 0;
       if (shown) reportSize();
     };
+    function goBack(restore) {
+      if (!trail.length || loading) return;
+      const nextTrail = trail.slice(0, -1);
+      const parent = nextTrail.at(-1);
+      show(parent ? parent.id : data.id, parent ? 0 : data.skip || 0, nextTrail, null,
+        restore ? trail.at(-1).id : null);
+    }
+    const navigate = (event) => {
+      if (current !== mine || event.isComposing || event.defaultPrevented ||
+          event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.key === "ArrowRight") {
+        const row = box.querySelector(".menu-item.selected") || focusedControl(box);
+        if (row?.getAttribute("aria-haspopup") !== "menu") return;
+        event.preventDefault();
+        if (!event.repeat && !loading) row.click();
+      } else if (event.key === "ArrowLeft" || event.key === "Backspace") {
+        event.preventDefault();
+        if (!event.repeat) goBack(true);
+      }
+    };
     await show(data.id, data.skip || 0, []);
+    if (current !== mine) return null;
+    window.addEventListener("keydown", navigate);
+    mine.cleanup.push(() => window.removeEventListener("keydown", navigate));
     shown = true;
     return box;
   },

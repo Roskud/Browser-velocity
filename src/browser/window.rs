@@ -2583,7 +2583,25 @@ impl BrowserWindow {
         let mut audible = Vec::new();
         let mut muted = Vec::new();
         let mut dormant = Vec::new();
+        // Compare parsed host names, never titles or query strings. Parse
+        // just the authority so long paths don't slow down the popup.
+        let web = |tab: &Tab| {
+            let tail = tab
+                .url
+                .strip_prefix("https://")
+                .or_else(|| tab.url.strip_prefix("http://"))?;
+            let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+            crate::navigation::parse_web_url(&tab.url[..tab.url.len() - tail.len() + end])
+        };
+        let active = strip.active().and_then(web);
+        let mut same_host = Vec::new();
         for tab in strip.tabs() {
+            if active
+                .as_ref()
+                .is_some_and(|page| web(tab).is_some_and(|url| url.host_str() == page.host_str()))
+            {
+                same_host.push(tab.id);
+            }
             if tab.pinned {
                 pinned.push(tab.id);
             }
@@ -2608,7 +2626,10 @@ impl BrowserWindow {
             .copied()
             .filter(|&id| Some(id) != strip.active_id())
             .collect();
-        json!({ "pinned": pinned, "audible": audible, "muted": muted,
+        if same_host.len() < 2 {
+            same_host.clear();
+        }
+        json!({ "pinned": pinned, "audible": audible, "muted": muted, "same_host":same_host,
             "dormant": dormant, "duplicates": duplicates, "recent": recent })
     }
 
@@ -3195,6 +3216,31 @@ mod tests {
         privacy::FilterShared,
         tabs::{InputCheck, InsertAt, Tab, TabStrip, DEFAULT_CONTEXT},
     };
+
+    #[test]
+    fn same_host_search_ignores_path_mentions_and_subdomains() {
+        let mut strip = TabStrip::new();
+        for (id, url) in [
+            (1, "https://example.org/a"),
+            (2, "http://example.org:8080"),
+            (3, "https://evil.org/?next=https://example.org/"),
+            (4, "https://other.example.org/"),
+            (5, "https://example.org@evil.org/"),
+            (6, "velocity://history"),
+        ] {
+            strip.insert(Tab::new(id, url), InsertAt::End, false);
+        }
+        strip.activate(1);
+        assert_eq!(
+            super::BrowserWindow::tab_search_filters(&strip)["same_host"],
+            serde_json::json!([1, 2])
+        );
+        strip.activate(6);
+        assert_eq!(
+            super::BrowserWindow::tab_search_filters(&strip)["same_host"],
+            serde_json::json!([])
+        );
+    }
 
     #[test]
     fn search_filters_follow_window_audio_mru_and_duplicate_protection() {

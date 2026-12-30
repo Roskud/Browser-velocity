@@ -389,6 +389,36 @@ pub fn handle(
     }
 }
 
+// Hover cards need a site name, never a full URL, a blob token or an
+// inline document. Apply the same Unicode host policy as the address bar.
+fn tab_card(tab: &crate::tabs::Tab, active: bool) -> Value {
+    let site = if tab.url.starts_with("https://") || tab.url.starts_with("http://") {
+        crate::navigation::display_site(&tab.url)
+    } else {
+        String::new()
+    };
+    let title = if tab.title == tab.url {
+        ""
+    } else {
+        truncate_chars(&tab.title, 256)
+    };
+    json!({
+        "id": tab.id,
+        "title": title,
+        "site": site,
+        "favicon": tab.favicon,
+        "state": tab.state,
+        "proxied": tab.context != crate::tabs::DEFAULT_CONTEXT,
+        "audible": tab.audible,
+        "muted": tab.muted,
+        "blocked": tab.blocked,
+        "pinned": tab.pinned,
+        "unsaved": matches!(tab.input_check, crate::tabs::InputCheck::Unsaved),
+        "zoom_percent": (tab.zoom * 100.0).round() as i64,
+        "last_active": (!active && tab.last_active_ms > 0).then_some(tab.last_active_ms)
+    })
+}
+
 /// Data the host adds to a popup request (the popup document fetches the
 /// rest itself through its own commands).
 fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Value {
@@ -426,17 +456,7 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
         "tab_card" => {
             let id = data.get("id").and_then(Value::as_u64).unwrap_or(0);
             match win.strip.get(id) {
-                Some(tab) => json!({
-                    "id": tab.id,
-                    "title": tab.title,
-                    "url": tab.url,
-                    "favicon": tab.favicon,
-                    "state": tab.state,
-                    "proxied": tab.context != crate::tabs::DEFAULT_CONTEXT,
-                    "audible": tab.audible,
-                    "muted": tab.muted,
-                    "blocked": tab.blocked,
-                }),
+                Some(tab) => tab_card(tab, win.strip.active_id() == Some(id)),
                 None => json!({}),
             }
         }
@@ -670,6 +690,25 @@ fn infobar_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_cards_omit_private_paths_and_bound_untrusted_titles() {
+        let mut tab = crate::tabs::Tab::new(1, "https://example.org:8443/path?token=secret");
+        tab.title = "я".repeat(1_000);
+        tab.last_active_ms = 123;
+        tab.zoom = 1.25;
+        let card = tab_card(&tab, false);
+        assert_eq!(card["site"], "example.org:8443");
+        assert_eq!(card["title"].as_str().unwrap().chars().count(), 256);
+        assert_eq!(card["last_active"], 123);
+        assert_eq!(card["zoom_percent"], 125);
+        assert!(!card.to_string().contains("secret"));
+        tab.url = "data:text/html,private".into();
+        tab.title.clone_from(&tab.url);
+        let card = tab_card(&tab, true);
+        assert!(card["last_active"].is_null());
+        assert!(!card.to_string().contains("private"));
+    }
 
     #[test]
     fn truncate_chars_respects_utf8_boundaries() {
