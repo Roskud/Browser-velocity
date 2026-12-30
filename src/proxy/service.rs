@@ -338,15 +338,57 @@ impl Shared {
     }
 }
 
+// Windows echoes an opaque token. Never expose a pointer to a Rust
+// allocation: a delayed callback after failed cancellation must be harmless.
+#[cfg(any(windows, test))]
+fn watcher_registry() -> &'static Mutex<HashMap<usize, Weak<Shared>>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<usize, Weak<Shared>>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+#[cfg(any(windows, test))]
+struct WatchToken(usize);
+
+#[cfg(any(windows, test))]
+impl WatchToken {
+    fn register(shared: &Arc<Shared>) -> Option<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        // Never reuse a token, even if a cancellation failed.
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()?;
+        watcher_registry()
+            .lock()
+            .ok()?
+            .insert(id, Arc::downgrade(shared));
+        Some(Self(id))
+    }
+
+    fn lookup(id: usize) -> Option<Arc<Shared>> {
+        watcher_registry().lock().ok()?.get(&id)?.upgrade()
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for WatchToken {
+    fn drop(&mut self) {
+        watcher_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
 #[cfg(windows)]
 struct NetworkWatcher {
     handle: windows::Win32::Foundation::HANDLE,
-    context: *mut Weak<Shared>,
+    token: Option<WatchToken>,
 }
 
-// SAFETY: `NotifyIpInterfaceChange`'s handle is safe to cancel from any thread,
-// `Weak<Shared>` is `Send + Sync`, and `Drop` calls `CancelMibChangeNotify2`
-// (which waits for all in-flight callbacks to return) before freeing `context`.
+// SAFETY: the OS registration can be cancelled from another thread.
+// The callback only upgrades a weak reference under the registry lock.
 #[cfg(windows)]
 unsafe impl Send for NetworkWatcher {}
 
@@ -358,26 +400,27 @@ impl NetworkWatcher {
             NetworkManagement::IpHelper::NotifyIpInterfaceChange,
             Networking::WinSock::AF_UNSPEC,
         };
-        let context = Box::into_raw(Box::new(Arc::downgrade(shared)));
+        let token = WatchToken::register(shared)?;
         let mut handle = HANDLE::default();
-        // SAFETY: `context` stays alive until after `CancelMibChangeNotify2`
-        // completes in `Drop`, and `handle` is valid out-memory on the stack.
+        // SAFETY: Windows passes the opaque value through unchanged.
+        // The callback never dereferences it. The output handle is live.
         let status = unsafe {
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
                 Some(on_ip_interface_change),
-                Some(context.cast()),
+                Some(std::ptr::without_provenance(token.0)),
                 false,
                 &mut handle,
             )
         };
         if status.0 != NO_ERROR.0 || handle.0.is_null() {
-            // SAFETY: registration failed so no callback can run; reclaim now.
-            unsafe { drop(Box::from_raw(context)) };
             tracing::warn!(code = status.0, "cannot register OS network-change watcher");
             return None;
         }
-        Some(Self { handle, context })
+        Some(Self {
+            handle,
+            token: Some(token),
+        })
     }
 }
 
@@ -385,11 +428,13 @@ impl NetworkWatcher {
 impl Drop for NetworkWatcher {
     fn drop(&mut self) {
         use windows::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
-        // SAFETY: `CancelMibChangeNotify2` waits for any running callback to
-        // finish before returning, so freeing `self.context` afterward is safe.
-        unsafe {
-            let _ = CancelMibChangeNotify2(self.handle);
-            drop(Box::from_raw(self.context));
+        // Revoke first. Do not hold the registry lock while Windows drains
+        // callbacks. A callback already in progress owns its own Arc.
+        drop(self.token.take());
+        // SAFETY: this watcher owns the successful registration.
+        let status = unsafe { CancelMibChangeNotify2(self.handle) };
+        if status.0 != windows::Win32::Foundation::NO_ERROR.0 {
+            tracing::warn!(code = status.0, "could not cancel network watcher");
         }
     }
 }
@@ -405,10 +450,7 @@ unsafe extern "system" fn on_ip_interface_change(
         return;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: `NetworkWatcher::start` created this `Box<Weak<Shared>>` and
-        // `Drop` waits for callbacks to finish before reclaiming it.
-        let weak = unsafe { &*(caller_context as *const Weak<Shared>) };
-        let Some(shared) = weak.upgrade() else {
+        let Some(shared) = WatchToken::lookup(caller_context as usize) else {
             return;
         };
         let proceed = shared
@@ -4431,6 +4473,22 @@ mod tests {
             got.push(id);
         }
         assert_eq!(got, vec![p1]);
+    }
+
+    #[test]
+    fn revoked_network_token_cannot_target_a_new_watcher() {
+        let fx = fixture();
+        let token = WatchToken::register(&fx.service.shared).unwrap();
+        let id = token.0;
+        let running = WatchToken::lookup(id).unwrap();
+        drop(token);
+        let replacement = WatchToken::register(&fx.service.shared).unwrap();
+        assert_ne!(replacement.0, id);
+        assert!(WatchToken::lookup(id).is_none());
+        assert!(Arc::ptr_eq(
+            &running,
+            &WatchToken::lookup(replacement.0).unwrap()
+        ));
     }
 
     #[test]
