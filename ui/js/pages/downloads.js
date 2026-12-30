@@ -2,7 +2,7 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { dayLabel } from "../lib/format.js";
 import { select, initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast } from "../lib/page.js";
 
@@ -165,6 +165,29 @@ function progress(item) {
   return meter;
 }
 
+function sourceButton(url) {
+  if (!/^https?:\/\//i.test(url || "")) return null;
+  try {
+    const source = new URL(url);
+    if (source.username || source.password) return null;
+  } catch {
+    return null;
+  }
+  const label = t("dl.copy_source");
+  return h("button.icon-btn", {
+    title: label,
+    attrs: { "aria-label": label, "data-action": "copy-source" },
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast(t("common.copied"));
+      } catch {
+        toast(t("error.clipboard_failed"), "danger");
+      }
+    },
+  }, icon("link"));
+}
+
 function itemRow(item) {
   const active = item.state === "in_progress" || item.state === "paused";
   const done = item.state === "completed";
@@ -180,7 +203,8 @@ function itemRow(item) {
     h(
       "div.grow",
       name,
-      h("div.sub", { text: item.url, title: item.url }),
+      h("div.sub", { text: /^(data|blob):/i.test(item.url) ? t("dl.source_hidden") : item.url,
+        title: /^(data|blob):/i.test(item.url) ? "" : item.url }),
       // Of unknown size: a moving stripe while data arrives.
       active ? progress(item) : null,
       h(
@@ -208,6 +232,7 @@ function itemRow(item) {
             icon("reload")
           )
         : null,
+      sourceButton(item.url),
       // Only takes it off the list: the file stays where it is.
       !active
         ? h(
@@ -443,17 +468,28 @@ function flushProgress() {
   dirtyRows.clear();
 }
 
+const rates = rateExpiry(id => {
+  const item = rows.get(id)?.item;
+  if (!item?.bytes_per_second || item.state !== "in_progress") return;
+  item.bytes_per_second = 0;
+  dirtyRows.add(id);
+  if (!paint) paint = requestAnimationFrame(flushProgress);
+});
+
 on("downloads.progress", progress => {
   if (document.hidden) return;
   if (loading) inFlightBytes.set(progress.id, progress);
   const known = rows.get(progress.id);
   if (!patchBytes(known?.item, progress)) return;
+  rates.track(known.item);
   dirtyRows.add(progress.id);
   if (!paint) paint = requestAnimationFrame(flushProgress);
 });
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return requestLoad();
+  rates.clear();
+  for (const { item } of rows.values()) item.bytes_per_second = 0;
   clearTimeout(pending);
   pending = 0;
   again = false;

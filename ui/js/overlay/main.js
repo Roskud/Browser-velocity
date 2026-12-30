@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText, countryRows } from "../lib/route.js";
-import { fileBadge, finalizing, patchBytes, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 import { evaluate, convert, formatNumber } from "../lib/smart.js";
@@ -1910,7 +1910,27 @@ const views = {
   async downloads() {
     // An answer that comes once this popup is gone changes nothing.
     const mine = current;
-    const list = h("div.dl-list");
+    const list = h("div.dl-list", { attrs: { role: "list", "aria-label": t("downloads.title") } });
+    const folderError = h("div.bubble-note.hidden", { attrs: { role: "alert" } });
+    const folder = h("button.icon-btn.dl-folder", {
+      title: t("dl.open_folder"),
+      attrs: { "aria-label": t("dl.open_folder"), "data-action": "open-folder" },
+      onclick: async () => {
+        if (folder.disabled || current !== mine) return;
+        folder.disabled = true;
+        try {
+          await call("downloads.open_dir");
+          if (current === mine) close();
+        } catch (error) {
+          if (current !== mine) return;
+          folder.disabled = false;
+          folderError.textContent = errorWords(error);
+          folderError.classList.remove("hidden");
+          reportSize();
+          folder.focus({ preventScroll: true });
+        }
+      },
+    }, icon("folder"));
     const rowControl = (id, action) =>
       list.querySelector(`.dl-item[data-id="${CSS.escape(String(id))}"] [data-action="${action}"]`);
     const showAll = h("button.btn.small", { text: t("downloads.show_all"), onclick: () => openPage("velocity://downloads") });
@@ -1986,7 +2006,7 @@ const views = {
           .filter(Boolean)
           .join(" · ");
       }
-      return stateLine(item);
+      return stateLine(item, true);
     };
     const percentOf = (item) =>
       item.state === "completed"
@@ -2024,7 +2044,7 @@ const views = {
       const percent = percentOf(item);
       const node = h(
         "div.dl-item",
-        { class: item.state, dataset: { id: item.id } },
+        { class: item.state, dataset: { id: item.id }, attrs: { role: "listitem", "aria-label": name } },
         risky ? icon("alert", "risky") : fileBadge(item.path),
         h(
           "div.info",
@@ -2033,13 +2053,16 @@ const views = {
             // Failed, or stopped by the engine and waiting to be resumed.
             class: note || item.state === "interrupted" || (paused && item.error) ? "failed" : "",
             text: note || line,
-            title: note || line,
+            title: note || (item.bytes_per_second ? stateLine(item) : line),
           }),
           // Of unknown size, or before the first bytes: a moving stripe.
           running || (paused && known)
             ? h(
                 "div.dl-bar",
-                { class: running && (!known || !(item.received_bytes > 0)) ? "indeterminate" : "" },
+                {
+                  class: running && (!known || !(item.received_bytes > 0)) ? "indeterminate" : "",
+                  attrs: { role: "progressbar", "aria-label": name, "aria-valuenow": known ? String(percent) : null },
+                },
                 h("span", { style: { width: percent + "%" } })
               )
             : null
@@ -2105,15 +2128,20 @@ const views = {
       const element = Array.isArray(node) ? node[0] : node;
       const bar = element.querySelector(".dl-bar");
       if (bar) {
-        const width = percentOf(item) + "%";
-        if (bar.firstChild.style.width !== width) bar.firstChild.style.width = width;
+        const value = String(percentOf(item));
+        const width = value + "%";
+        if (bar.firstChild.style.width !== width) {
+          bar.firstChild.style.width = width;
+          if (item.total_bytes > 0) bar.setAttribute("aria-valuenow", value);
+        }
         bar.classList.toggle("indeterminate", item.state === "in_progress" && !(item.total_bytes > 0 && item.received_bytes > 0));
       }
       const sub = element.querySelector(".sub");
       const text = notes.get(item.id) || lineOf(item);
-      if (sub && sub.textContent !== text) {
-        sub.textContent = text;
-        sub.title = text;
+      if (sub) {
+        if (sub.textContent !== text) sub.textContent = text;
+        const title = item.bytes_per_second && !notes.has(item.id) ? stateLine(item) : text;
+        if (sub.title !== title) sub.title = title;
       }
     };
     let shown = "";
@@ -2225,11 +2253,20 @@ const views = {
       }
       dirtyRows.clear();
     };
+    const rates = rateExpiry(id => {
+      const item = items.find(row => row.id === id);
+      if (!item?.bytes_per_second || item.state !== "in_progress") return;
+      item.bytes_per_second = 0;
+      dirtyRows.add(id);
+      if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
+    });
+    current.cleanup.push(rates.clear);
     current.cleanup.push(on("downloads.progress", progress => {
       if (current !== mine) return;
       if (loading) inFlightBytes.set(progress.id, progress);
       const item = items.find(row => row.id === progress.id);
       if (!patchBytes(item, progress)) return;
+      rates.track(item);
       dirtyRows.add(progress.id);
       if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
     }));
@@ -2239,7 +2276,8 @@ const views = {
     await refresh(true);
     return h(
       "div.bubble.wide",
-      h("div.bubble-title", icon("download"), t("downloads.title")),
+      h("div.bubble-title", icon("download"), t("downloads.title"), folder),
+      folderError,
       list,
       h("div.bubble-actions", showAll)
     );

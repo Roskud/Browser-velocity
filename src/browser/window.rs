@@ -47,6 +47,7 @@ pub mod recovery;
 #[cfg(windows)]
 mod status_bubble;
 mod tab_move;
+mod transfer;
 
 /// The least time between two states sent to the toolbar.
 const STATE_GAP: std::time::Duration = std::time::Duration::from_millis(33);
@@ -369,6 +370,7 @@ pub struct BrowserWindow {
     /// Download rows and file names by (view, engine key). The name is
     /// kept for the notice of a download that fails.
     pub downloads: HashMap<(ViewId, u64), (i64, String)>,
+    transfer_rates: transfer::Transfers,
     /// Downloads waiting for the "Save as" dialog, one dialog at a time:
     /// (view, request, suggested path).
     pub(crate) save_queue: std::collections::VecDeque<(ViewId, u64, std::path::PathBuf)>,
@@ -580,6 +582,7 @@ impl BrowserWindow {
             dirty: true,
             session_dirty: false,
             downloads: HashMap::new(),
+            transfer_rates: Default::default(),
             save_queue: std::collections::VecDeque::new(),
             save_dialog_open: false,
             closing: false,
@@ -2188,10 +2191,20 @@ impl BrowserWindow {
     /// Download updates only concern the toolbar and the two download lists.
     pub fn download_event(&mut self, event: &str, data: &Value) {
         self.mark_dirty();
-        if self.overlay_kind() == Some("downloads") {
-            self.overlay_event(event, data);
+        let popup = self.overlay_kind() == Some("downloads");
+        if !popup && self.page_tokens.is_empty() {
+            return;
         }
-        self.send_to_internal_page(navigation::InternalPage::Downloads, event, data);
+        let enriched = if event == "downloads.progress" {
+            self.transfer_rates.estimate(data, Instant::now())
+        } else {
+            None
+        };
+        let payload = enriched.as_ref().unwrap_or(data);
+        if popup {
+            self.overlay_event(event, payload);
+        }
+        self.send_to_internal_page(navigation::InternalPage::Downloads, event, payload);
     }
 
     /// Only proxy manager pages consume check results and route changes.

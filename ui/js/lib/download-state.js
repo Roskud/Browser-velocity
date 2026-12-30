@@ -2,7 +2,7 @@
 // the downloads popup.
 
 import { t, has } from "./i18n.js";
-import { formatBytes, relativeTime } from "./format.js";
+import { formatBytes, formatDuration, relativeTime } from "./format.js";
 import { h, icon } from "./dom.js";
 
 // Why the engine stopped a download (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
@@ -68,11 +68,45 @@ export function reconcileDownloads(list, nodes) {
 export function patchBytes(item, progress) {
   if (item?.state !== "in_progress" || !progress || !Number.isFinite(progress.received_bytes)) return false;
   item.received_bytes = Math.max(0, progress.received_bytes);
+  item.bytes_per_second = progress.bytes_per_second || 0;
+  item.seconds_left = progress.seconds_left || 0;
   if (Number.isFinite(progress.total_bytes) && progress.total_bytes > 0) item.total_bytes = progress.total_bytes;
   return true;
 }
 
-export function stateLine(item) {
+// One timer per visible list. A stalled stream may stop producing events,
+// so remove its last estimate even if another transfer is still moving.
+export function rateExpiry(expire) {
+  const deadlines = new Map();
+  let timer = 0;
+  function tick() {
+    timer = 0;
+    const now = performance.now();
+    let next = Infinity;
+    for (const [id, at] of deadlines) {
+      if (at <= now) {
+        deadlines.delete(id);
+        expire(id);
+      } else next = Math.min(next, at);
+    }
+    if (Number.isFinite(next)) timer = setTimeout(tick, Math.max(1, next - now));
+  }
+  return {
+    track(item) {
+      if (item.bytes_per_second > 0) {
+        deadlines.set(item.id, performance.now() + 6000);
+        if (!timer) timer = setTimeout(tick, 6000);
+      } else deadlines.delete(item.id);
+    },
+    clear() {
+      deadlines.clear();
+      clearTimeout(timer);
+      timer = 0;
+    },
+  };
+}
+
+export function stateLine(item, compact = false) {
   if (item.state === "cancelled") return t("dl.state.cancelled");
   if (item.state === "completed") {
     const size = item.total_bytes > 0 ? formatBytes(item.total_bytes) : "";
@@ -97,7 +131,19 @@ export function stateLine(item) {
     }
     return size ? t("dl.state.paused", { done, total: size }) : t("dl.state.paused_unknown", { done });
   }
-  return size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done });
+  const parts = [size ? t("dl.state.progress", { done, total: size }) : t("dl.state.progress_unknown", { done })];
+  if (Number.isFinite(item.bytes_per_second) && item.bytes_per_second > 0) {
+    parts.push(t("dl.rate", { speed: formatBytes(item.bytes_per_second) }));
+    if (size && Number.isFinite(item.seconds_left) && item.seconds_left > 0) {
+      parts.push(t("dl.time_left", { time: formatDuration(item.seconds_left) }));
+    }
+  }
+  if (compact && parts.length > 1) {
+    // The full byte counts remain available in the tooltip.
+    if (size) parts[0] = Math.min(99, Math.floor(100 * item.received_bytes / item.total_bytes)) + "%";
+    else parts.shift();
+  }
+  return parts.join(" · ");
 }
 
 /** File kinds by the extension of the name, for the colour of a file's

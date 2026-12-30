@@ -686,7 +686,13 @@ html[data-surfaces="on"] .popup {
 }
 
 /* Downloads popup */
+.dl-folder {
+  margin-inline-start: auto;
+  flex: none;
+}
 .dl-list {
+  scroll-padding-block: 4px;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -702,7 +708,8 @@ html[data-surfaces="on"] .popup {
   padding: 8px 10px;
   border-radius: calc(8px * var(--round));
 }
-.dl-item:hover {
+.dl-item:hover,
+.dl-item:focus-within {
   background: var(--bg-3);
 }
 /* The text takes what the buttons leave; the buttons keep their size, so
@@ -729,6 +736,7 @@ html[data-surfaces="on"] .popup {
   white-space: nowrap;
 }
 .dl-item .sub {
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--font-size-xs);
@@ -761,12 +769,14 @@ html[data-surfaces="on"] .popup {
 }
 @media (prefers-reduced-motion: reduce) {
   .dl-bar.indeterminate > span {
+    animation: none;
     width: 100% !important;
     transform: none;
     opacity: 0.65;
   }
 }
 html[data-animations="off"] .dl-bar.indeterminate > span {
+  animation: none;
   width: 100% !important;
   transform: none;
   opacity: 0.65;
