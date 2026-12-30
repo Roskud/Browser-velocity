@@ -235,6 +235,25 @@ mod tests {
     }
 
     #[test]
+    fn odd_budget_keeps_both_patterns_and_removes_catch_all_last() {
+        let list = domains(12);
+        let (mut plan, first) = FilterPlan::new(refs(&list), 20);
+        assert_eq!(first, [FilterOp::Add(CATCH_ALL.to_owned())]);
+        let mut expected: Vec<_> = refs(&list)
+            .flat_map(patterns_for)
+            .map(FilterOp::Add)
+            .collect();
+        expected.push(FilterOp::Remove(CATCH_ALL.to_owned()));
+        let mut actual = Vec::new();
+        for _ in 0..list.len() * 2 {
+            actual.extend(plan.next_ops(1));
+        }
+        assert_eq!(actual, expected);
+        assert!(plan.is_settled());
+        assert!(!plan.sees_everything());
+    }
+
+    #[test]
     fn patterns_are_anchored_at_the_host() {
         let mut engine = Engine::default();
         engine.apply(

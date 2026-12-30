@@ -609,6 +609,23 @@ mod tests {
     }
 
     #[test]
+    fn outer_rollback_cannot_resurrect_a_profile_without_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path());
+        let conn = conn();
+        ensure_default(&conn).unwrap();
+        let work = create(&conn, "Work", PROFILE_COLORS[1]).unwrap();
+        let profile = paths.profile(&work.id).unwrap();
+        fs::create_dir_all(profile.dir()).unwrap();
+        fs::write(profile.db(), b"keep").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(delete(&conn, &paths, &work.id).is_err());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(fs::read(profile.db()).unwrap(), b"keep");
+        assert!(get(&conn, &work.id).is_ok());
+    }
+
+    #[test]
     fn delete_keeps_registry_and_dir_consistent_on_db_failure() {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::at(dir.path());

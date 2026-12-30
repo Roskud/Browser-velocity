@@ -1714,6 +1714,20 @@ mod tests {
         assert!(!journal_path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nested_destination_link_never_redirects_a_delta() {
+        let app = TempDir::new("nested-link");
+        let other = TempDir::new("nested-outside");
+        let victim = other.0.join("keep.dll");
+        fs::write(&victim, b"old").unwrap();
+        std::os::unix::fs::symlink(&other.0, app.0.join("sub")).unwrap();
+        let files = [(entry("sub/keep.dll", b"new"), b"new".to_vec())];
+        stage(&app.0, "2", &files).unwrap();
+        assert!(apply_pending(&app.0).is_err());
+        assert_eq!(fs::read(victim).unwrap(), b"old");
+    }
+
     #[test]
     fn cleanup_respects_depth_limit_and_skips_hidden_dirs() {
         let dir = TempDir::new("cleanup-bounds");
