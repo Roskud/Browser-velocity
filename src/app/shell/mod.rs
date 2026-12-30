@@ -1928,7 +1928,7 @@ impl App {
         // window's closed-tab history. If no normal window has been opened yet
         // (e.g. a `--private` launch), preserve persisted `closed_tabs` rows.
         let mut seen_windows = std::collections::HashSet::new();
-        let normal_windows: Vec<_> = self
+        let mut normal_windows = self
             .focus_order
             .iter()
             .rev()
@@ -1936,15 +1936,15 @@ impl App {
             .filter(|id| seen_windows.insert(**id))
             .filter_map(|id| self.windows.get(id))
             .filter(|win| !win.private)
-            .collect();
+            .peekable();
         let epoch = self.core.history_epoch.clone();
         let save_closed = should_persist_closed_tabs(
             epoch.stale(),
             !self.pending_closed_tabs.is_empty(),
-            !normal_windows.is_empty(),
+            normal_windows.peek().is_some(),
         );
         let closed: Vec<_> = if save_closed {
-            session::merge_closed_tabs(normal_windows.into_iter().map(|win| win.strip.closed()))
+            session::merge_closed_tabs(normal_windows.map(|win| win.strip.closed()))
         } else {
             Vec::new()
         };

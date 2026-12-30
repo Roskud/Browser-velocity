@@ -756,24 +756,20 @@ pub fn migrate_with_backup(
     };
     if current > 0 && current < latest {
         if let Some(path) = db_path {
-            match create_pre_migration_backup(conn, path, current) {
-                Ok(backup) => {
-                    tracing::info!(
-                        from = current,
-                        to = latest,
-                        backup = %backup.display(),
-                        "created pre-migration database backup"
-                    );
+            // A failed backup is not evidence that the source DB is corrupt.
+            // Retain lock errors for the bounded open retry, but never run a
+            // schema upgrade after a failed write or sync.
+            let backup = create_pre_migration_backup(conn, path, current).map_err(|err| {
+                if super::is_database_busy(&err) {
+                    err
+                } else {
+                    Error::Io(std::io::Error::other(format!(
+                        "pre-migration backup failed: {err}"
+                    )))
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        from = current,
-                        to = latest,
-                        %err,
-                        "could not create pre-migration database backup"
-                    );
-                }
-            }
+            })?;
+            tracing::info!(from = current, to = latest, backup = %backup.display(),
+                "pre-migration database backup available");
         }
     }
     let mut applied = 0;

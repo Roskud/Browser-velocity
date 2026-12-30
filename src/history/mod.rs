@@ -1206,6 +1206,18 @@ pub fn favicon_hosts_match(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix("www.").unwrap_or(a) == b.strip_prefix("www.").unwrap_or(b)
 }
 
+// Keep damaged cache records from aborting startup or a whole page.
+// This budget includes the encoded data URL, not just decoded image bytes.
+fn cached_icon(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(String, String)>> {
+    let (Ok(host), Ok(data)) = (row.get_ref(0)?.as_str(), row.get_ref(1)?.as_str()) else {
+        return Ok(None);
+    };
+    Ok(
+        (host.len() <= 8192 && data.len() <= 512 * 1024)
+            .then(|| (host.to_owned(), data.to_owned())),
+    )
+}
+
 /// Select the most recent keys before fetching any image data. Keeping
 /// blobs out of the top-N sort matters when the profile has thousands of
 /// icons. Order the final rows explicitly for least-recent-first insertion.
@@ -1217,8 +1229,14 @@ pub fn startup_favicons(conn: &Connection) -> Result<Vec<(String, String)>> {
          SELECT r.host, f.data FROM recent r JOIN favicons f ON r.host = f.host
          ORDER BY r.updated_at DESC, r.host",
     )?;
-    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = stmt.query([])?;
+    let mut icons = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(icon) = cached_icon(row)? {
+            icons.push(icon);
+        }
+    }
+    Ok(icons)
 }
 
 /// The stored icons of these hosts. The New Tab and Bookmarks pages ask for
@@ -1256,8 +1274,8 @@ pub fn favicons_of(
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
         while let Some(row) = rows.next()? {
-            if let Some(value) = row.get::<_, Option<String>>(1)? {
-                out.insert(row.get(0)?, value);
+            if let Some((host, data)) = cached_icon(row)? {
+                out.insert(host, data);
             }
         }
     }
@@ -1267,10 +1285,13 @@ pub fn favicons_of(
 /// Hosts of all bookmarked addresses.
 pub fn bookmarked_hosts(conn: &Connection) -> Result<std::collections::HashSet<String>> {
     let mut stmt = conn.prepare_cached("SELECT url FROM bookmarks WHERE url IS NOT NULL")?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut rows = stmt.query([])?;
     let mut hosts = std::collections::HashSet::new();
-    for url in rows {
-        let host = crate::navigation::host_of(&url?);
+    while let Some(row) = rows.next()? {
+        let Ok(url) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let host = crate::navigation::host_of(url);
         if !host.is_empty() {
             hosts.insert(host);
         }

@@ -100,7 +100,7 @@ pub fn open_connection(path: &Path, schema: &Schema) -> Result<Connection> {
         match open_connection_once(path, schema) {
             Ok(conn) => return Ok(conn),
             Err(err) if is_database_busy(&err) && Instant::now() < deadline => {
-                thread::sleep(wait);
+                thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
                 wait = (wait * 2).min(Duration::from_millis(200));
             }
             Err(err) => return Err(err),
@@ -109,6 +109,20 @@ pub fn open_connection(path: &Path, schema: &Schema) -> Result<Connection> {
 }
 
 fn open_connection_once(path: &Path, schema: &Schema) -> Result<Connection> {
+    // SQLite can follow a substituted WAL or journal even if the primary
+    // path is a normal file. Reject links and special files before opening.
+    for suffix in SQLITE_SIDE_EXTS {
+        match std::fs::symlink_metadata(path_with_suffix(path, suffix)) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(Error::Invalid(
+                    "expected a regular SQLite database or sidecar".into(),
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
     migrations::migrate_with_backup(&mut conn, schema, Some(path))?;
@@ -119,6 +133,7 @@ fn is_database_busy(err: &Error) -> bool {
     matches!(
         err,
         Error::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+        | Error::Migration {source: rusqlite::Error::SqliteFailure(e, _), ..}
             if matches!(
                 e.code,
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked

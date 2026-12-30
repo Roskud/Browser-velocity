@@ -266,7 +266,7 @@ pub(crate) fn append_saved_tabs(
         let mut tab = Tab::new(id, saved.url.clone());
         tab.favicon = favicon_for_url(&saved.url);
         if !saved.title.is_empty() {
-            tab.title = saved.title.clone();
+            tab.title.clone_from(&saved.title);
         }
         if !volumes.is_empty() {
             if let Some(parsed) = crate::navigation::parse_web_url(&saved.url) {
@@ -279,7 +279,7 @@ pub(crate) fn append_saved_tabs(
         }
         tab.pinned = saved.pinned;
         if !saved.context.is_empty() && saved.context != DEFAULT_CONTEXT {
-            tab.context = saved.context.clone();
+            tab.context.clone_from(&saved.context);
         }
         tab.zoom = if (0.25..=5.0).contains(&saved.zoom) {
             saved.zoom
@@ -464,24 +464,30 @@ fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage
         conn.prepare_cached("SELECT id, data, closed_at FROM closed_tabs ORDER BY id")?;
     let mut rows = existing.query([])?;
     let mut keep = None;
-    let mut tail = Vec::new();
-    for tab in newest_first.iter().take(CLOSED_TABS_LIMIT).rev() {
-        let data =
-            serde_json::to_string(tab).map_err(|e| storage::Error::Invalid(e.to_string()))?;
-        if tail.is_empty() {
-            if let Some(row) = rows.next()? {
-                if row.get_ref(1)?.as_str().ok() == Some(&data)
-                    && row.get_ref(2)?.as_i64().ok() == Some(tab.closed_at_ms)
-                {
-                    keep = Some(row.get::<_, i64>(0)?);
-                    continue;
-                }
+    // Keep one serialization buffer even when all entries have changed.
+    // The first mismatch is still in the buffer when we start writing.
+    let mut data = Vec::new();
+    let mut tabs = newest_first.iter().take(CLOSED_TABS_LIMIT).rev();
+    let mut first_change = None;
+    for tab in tabs.by_ref() {
+        data.clear();
+        serde_json::to_writer(&mut data, tab)
+            .map_err(|e| storage::Error::Invalid(e.to_string()))?;
+        if let Some(row) = rows.next()? {
+            if row
+                .get_ref(1)?
+                .as_str()
+                .is_ok_and(|text| text.as_bytes() == data.as_slice())
+                && row.get_ref(2)?.as_i64().ok() == Some(tab.closed_at_ms)
+            {
+                keep = Some(row.get::<_, i64>(0)?);
+                continue;
             }
         }
-        tail.push((data, tab.closed_at_ms));
+        first_change = Some(tab);
+        break;
     }
-    // No push, pop or stale rows: avoid executing DELETE on every save.
-    if tail.is_empty() && rows.next()?.is_none() {
+    if first_change.is_none() && rows.next()?.is_none() {
         return Ok(());
     }
     drop(rows);
@@ -491,11 +497,18 @@ fn replace_closed_tabs(conn: &Connection, newest_first: &[ClosedTab]) -> storage
     } else {
         conn.execute("DELETE FROM closed_tabs", [])?;
     }
-    if !tail.is_empty() {
+    if let Some(mut tab) = first_change {
         let mut stmt =
             conn.prepare_cached("INSERT INTO closed_tabs (data, closed_at) VALUES (?1, ?2)")?;
-        for (data, time) in tail {
-            stmt.execute(params![data, time])?;
+        loop {
+            let text =
+                std::str::from_utf8(&data).map_err(|e| storage::Error::Invalid(e.to_string()))?;
+            stmt.execute(params![text, tab.closed_at_ms])?;
+            let Some(next) = tabs.next() else { break };
+            tab = next;
+            data.clear();
+            serde_json::to_writer(&mut data, tab)
+                .map_err(|e| storage::Error::Invalid(e.to_string()))?;
         }
     }
     Ok(())
