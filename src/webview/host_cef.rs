@@ -1130,7 +1130,6 @@ struct TabState {
     muted: std::cell::Cell<bool>,
     /// Right clicks waiting for the browser's choice from its menu.
     menus: RefCell<HashMap<u64, cef_view::MenuTarget>>,
-    next_menu: std::cell::Cell<u64>,
     /// Downloads reported as started.
     downloads: RefCell<std::collections::HashSet<u32>>,
     /// Requests the content filter stopped (from CEF's IO thread), for the
@@ -1696,6 +1695,11 @@ fn download_decision(
     offer: &cef_view::DownloadOffer,
 ) -> cef_view::DownloadDecision {
     use super::events::DownloadEvent;
+    if offer.image_save {
+        // Explicit Save As always asks, even with automatic downloads.
+        // Never feed an image response into the extension installer.
+        return cef_view::DownloadDecision::Ask;
+    }
     let page = shared.current_url.borrow().clone();
     if let Some(package) =
         crate::extensions::webstore::store_package(&offer.url, &offer.suggested_name, &page)
@@ -1987,11 +1991,7 @@ fn tab_event(
             let dir = shared.download_dir.borrow().clone();
             sink.send(ViewEvent::Download(DownloadEvent::ChoosePath {
                 request,
-                suggested: dir.join(if suggested_name.is_empty() {
-                    "download".into()
-                } else {
-                    suggested_name
-                }),
+                suggested: dir.join(crate::downloads::sanitize_filename(&suggested_name)),
             }));
         }
         Cef::DownloadRefused { .. } => {}
@@ -2025,19 +2025,27 @@ fn tab_event(
             user_initiated: false,
         }),
         Cef::ContextMenu(target) => {
-            let request = state.next_menu.get().wrapping_add(1).max(1);
-            state.next_menu.set(request);
+            // The overlay is shared across tabs. A late choice from one
+            // tab must never match another tab's first menu.
+            static NEXT_MENU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let request = NEXT_MENU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let scale = scale_of(parent_hwnd);
             let items = menu_items(&target, state);
             let context_target = crate::browser::context_menu::ContextTarget {
                 link_url: (!target.link_url.is_empty()).then(|| target.link_url.clone()),
                 link_text: None,
                 source_url: (!target.source_url.is_empty()).then(|| target.source_url.clone()),
-                is_image: !target.source_url.is_empty(),
+                is_image: target.image_serial.is_some(),
+                image_actions: target.image_actions,
                 selection: (!target.selection.is_empty()).then(|| target.selection.clone()),
                 editable: target.editable,
             };
             let (x, y) = (f64::from(target.x) / scale, f64::from(target.y) / scale);
+            // Superseded image menus can own large inline sources.
+            state
+                .menus
+                .borrow_mut()
+                .retain(|_, menu| menu.image_serial.is_none());
             insert_menu_target(&mut state.menus.borrow_mut(), request, target);
             sink.send(ViewEvent::ContextMenu {
                 request,
@@ -2165,46 +2173,75 @@ fn menu_items(
     };
     let mut items = Vec::new();
     if target.editable {
-        items.push(item(MENU_CUT, "cut", "Cut", !target.selection.is_empty()));
+        items.push(item(
+            MENU_CUT,
+            "cut",
+            "page_menu.cut",
+            !target.selection.is_empty(),
+        ));
         items.push(item(
             MENU_COPY,
             "copy",
-            "Copy",
+            "page_menu.copy",
             !target.selection.is_empty(),
         ));
-        items.push(item(MENU_PASTE, "paste", "Paste", true));
-        items.push(item(MENU_SELECT_ALL, "selectAll", "Select all", true));
+        items.push(item(MENU_PASTE, "paste", "page_menu.paste", true));
+        items.push(item(
+            MENU_SELECT_ALL,
+            "selectAll",
+            "page_menu.select_all",
+            true,
+        ));
     } else if !target.selection.is_empty() {
-        items.push(item(MENU_COPY, "copy", "Copy", true));
+        items.push(item(MENU_COPY, "copy", "page_menu.copy", true));
     }
     if !target.link_url.is_empty() {
         items.push(item(
             MENU_COPY_LINK,
             "copyLinkLocation",
-            "Copy link address",
+            "page_menu.copy_link_address",
             true,
         ));
     }
-    if !target.source_url.is_empty() {
+    if target.image_serial.is_some() {
         items.push(item(
             MENU_COPY_IMAGE_LINK,
             "copyImageLocation",
-            "Copy image address",
+            "page_menu.copy_image_address",
+            true,
+        ));
+    }
+    if target.image_serial.is_none() && crate::browser::context_menu::is_web_url(&target.source_url)
+    {
+        items.push(item(
+            MENU_COPY_IMAGE_LINK,
+            "copyMediaLocation",
+            "page_menu.copy_media_address",
             true,
         ));
     }
     if items.is_empty() {
-        items.push(item(MENU_BACK, "back", "Back", state.can_go_back.get()));
+        items.push(item(
+            MENU_BACK,
+            "back",
+            "page_menu.back",
+            state.can_go_back.get(),
+        ));
         items.push(item(
             MENU_FORWARD,
             "forward",
-            "Forward",
+            "page_menu.forward",
             state.can_go_forward.get(),
         ));
-        items.push(item(MENU_RELOAD, "reload", "Reload", true));
-        items.push(item(MENU_PRINT, "print", "Print", true));
+        items.push(item(MENU_RELOAD, "reload", "page_menu.reload", true));
+        items.push(item(MENU_PRINT, "print", "page_menu.print", true));
     }
-    items.push(item(MENU_INSPECT, "inspectElement", "Inspect", true));
+    items.push(item(
+        MENU_INSPECT,
+        "inspectElement",
+        "page_menu.inspect",
+        true,
+    ));
     items
 }
 
@@ -2402,6 +2439,10 @@ impl ContentView {
 
     pub fn set_ask_download_location(&self, ask: bool) {
         self.shared.ask_download_location.set(ask);
+    }
+
+    pub(crate) fn is_image_save(&self, request: u64) -> bool {
+        self.view.is_image_save(request)
     }
 
     /// Settles a download that waits for the user's choice of where.
@@ -2718,7 +2759,18 @@ impl ContentView {
     /// Does what the user chose from the browser's menu for a right click.
     pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
         let target = self.state.menus.borrow_mut().remove(&request);
-        let (Some(target), Some(item)) = (target, item) else {
+        let Some(mut target) = target else {
+            return;
+        };
+        if let Some(serial) = target.image_serial {
+            let source = if item == Some(crate::browser::context_menu::SAVE_IMAGE) {
+                std::mem::take(&mut target.source_url)
+            } else {
+                String::new()
+            };
+            self.view.answer_image_menu(serial, source, item);
+        }
+        let Some(item) = item else {
             return;
         };
         use cef_view::EditCommand;
@@ -2771,6 +2823,7 @@ impl ContentView {
             unsafe { SetParent(HWND(hwnd as *mut _), Some(HWND(new_parent as *mut _))).is_ok() };
         if moved {
             self.state.parent_hwnd.set(new_parent);
+            self.view.dismiss_image_menu();
             self.state.menus.borrow_mut().clear();
             self.last_bounds.set(None);
             self.layout_epoch.set(0);
@@ -3410,6 +3463,8 @@ mod policy_tests {
                 page_url: String::new(),
                 link_url: String::new(),
                 source_url: String::new(),
+                image_serial: None,
+                image_actions: Default::default(),
                 selection: String::new(),
                 editable: false,
             },
@@ -3592,6 +3647,8 @@ mod policy_tests {
                     page_url: String::new(),
                     link_url: String::new(),
                     source_url: String::new(),
+                    image_serial: None,
+                    image_actions: Default::default(),
                     selection: String::new(),
                     editable: false,
                 },
@@ -3723,6 +3780,8 @@ mod policy_tests {
             page_url: String::new(),
             link_url: String::new(),
             source_url: String::new(),
+            image_serial: None,
+            image_actions: Default::default(),
             selection: String::new(),
             editable: false,
         };

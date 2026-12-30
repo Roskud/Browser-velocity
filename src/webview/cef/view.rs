@@ -202,6 +202,8 @@ pub struct MenuTarget {
     pub page_url: String,
     pub link_url: String,
     pub source_url: String,
+    pub image_serial: Option<u64>,
+    pub image_actions: crate::browser::context_menu::ImageActions,
     pub selection: String,
     pub editable: bool,
 }
@@ -238,7 +240,7 @@ enum Waiting {
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
     Login(AuthCallback),
-    Download(u32, BeforeDownloadCallback),
+    Download(u32, BeforeDownloadCallback, bool),
 }
 
 /// A key pressed in the page, offered to the browser before the page.
@@ -296,9 +298,54 @@ pub enum DownloadControl {
 /// A download the page started, offered to the browser.
 #[derive(Debug, Clone)]
 pub struct DownloadOffer {
+    pub image_save: bool,
     pub url: String,
     pub suggested_name: String,
     pub mime_type: String,
+}
+
+fn download_display_url(url: String) -> String {
+    if url.starts_with("data:") {
+        "data:".into()
+    } else if url.starts_with("blob:") {
+        "blob:".into()
+    } else {
+        url
+    }
+}
+
+/// Keep the suggested stem, but never let a redirect or Content-Disposition
+/// turn a Save Image operation into a suggested executable or shell shortcut.
+fn image_filename(suggested: &str, mime: &str) -> String {
+    let name = crate::downloads::sanitize_filename(suggested);
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let extension = match mime.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" | "image/apng" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/tiff" => "tif",
+        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
+        "image/jxl" => "jxl",
+        _ => "bin",
+    };
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    let stem = if stem == "download" || stem.is_empty() {
+        "image"
+    } else {
+        stem
+    };
+    crate::downloads::sanitize_filename(&format!("{stem}.{extension}"))
 }
 
 /// What becomes of a download the page started.
@@ -588,8 +635,37 @@ enum CloseSource {
     Page,
 }
 
+// Limit pending URL storage while CEF resolves the response headers.
+const MAX_PENDING_IMAGE_SAVES: usize = 4;
+
+fn blob_download_allowed(source: &str, frame_url: &str) -> bool {
+    if !source.starts_with("blob:") {
+        return true;
+    }
+    let Ok(frame) = url::Url::parse(frame_url) else {
+        return false;
+    };
+    if source.starts_with("blob:null/") {
+        return matches!(frame.origin(), url::Origin::Opaque(_));
+    }
+    url::Url::parse(source).is_ok_and(|blob| blob.origin() == frame.origin())
+}
+
+// Only one native menu can be pending per browser. The serial prevents
+// a late dismissal from cancelling the next menu in the same frame.
+struct ImageMenu {
+    serial: u64,
+    frame: Frame,
+    frame_url: String,
+    callback: Option<RunContextMenuCallback>,
+    native_save: bool,
+    actions: crate::browser::context_menu::ImageActions,
+}
+
 struct Shared {
     owner: Owner,
+    image_menu: RefCell<Option<ImageMenu>>,
+    image_saves: RefCell<Vec<(u64, String)>>,
     evals: RefCell<HashMap<i32, (EvalDone, std::time::Instant)>>,
     waiting: RefCell<HashMap<u64, Waiting>>,
     /// What controls each running download (its latest callback).
@@ -621,6 +697,34 @@ struct Shared {
 }
 
 impl Shared {
+    fn cancel_image_menu(&self) {
+        let pending = self.image_menu.borrow_mut().take();
+        if let Some(callback) = pending.and_then(|m| m.callback) {
+            callback.cancel();
+        }
+    }
+
+    fn image_save_requested(&self, item: &DownloadItem, url: &str) -> bool {
+        let mut saves = self.image_saves.borrow_mut();
+        if saves.is_empty() {
+            return false;
+        }
+        let matches = |s: &str| {
+            saves
+                .iter()
+                .position(|(_, src)| src == s.split('#').next().unwrap_or_default())
+        };
+        let found = matches(url).or_else(|| {
+            let original = CefString::from(&item.original_url()).to_string();
+            matches(&original)
+        });
+        if let Some(index) = found {
+            saves.remove(index);
+            return true;
+        }
+        false
+    }
+
     fn download_path(&self, id: u32) -> Option<PathBuf> {
         self.download_targets
             .borrow()
@@ -883,6 +987,7 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             if frame.as_deref().is_some_and(|frame| frame.is_main() == 1) {
+                self.shared.cancel_image_menu();
                 self.shared.find_serial.set(self.shared.find_serial.get().wrapping_add(1));
             }
             // What the filter lists hide of this site's pages, in every
@@ -1095,6 +1200,8 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             self.shared.closed.set(true);
+            self.shared.cancel_image_menu();
+            self.shared.image_saves.borrow_mut().clear();
             self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
@@ -1156,8 +1263,10 @@ wrap_download_handler! {
                     return 1;
                 }
             }
+            let url = CefString::from(&item.url()).to_string();
             let offer = DownloadOffer {
-                url: CefString::from(&item.url()).to_string(),
+                image_save: self.shared.image_save_requested(item, &url),
+                url,
                 suggested_name: text(suggested_name),
                 mime_type: CefString::from(&item.mime_type()).to_string(),
             };
@@ -1172,11 +1281,15 @@ wrap_download_handler! {
                 }
                 DownloadDecision::Ask => {
                     if let Some(callback) = callback {
-                        let request = self.shared.wait(Waiting::Download(item.id(), callback.clone()));
+                        let request = self.shared.wait(Waiting::Download(item.id(), callback.clone(), offer.image_save));
                         self.shared.send(ViewEvent::DownloadAsk {
                             request,
                             url: offer.url,
-                            suggested_name: offer.suggested_name,
+                            suggested_name: if offer.image_save {
+                                image_filename(&offer.suggested_name, &offer.mime_type)
+                            } else {
+                                offer.suggested_name
+                            },
                         });
                     }
                 }
@@ -1239,7 +1352,9 @@ wrap_download_handler! {
             }
             self.shared.send(ViewEvent::Download(DownloadState {
                 id,
-                url: CefString::from(&item.url()).to_string(),
+                // Never put inline image bytes or a temporary blob token in
+                // the downloads database or progress IPC.
+                url: download_display_url(CefString::from(&item.url()).to_string()),
                 path,
                 mime: CefString::from(&item.mime_type()).to_string(),
                 received: item.received_bytes(),
@@ -1418,28 +1533,76 @@ wrap_context_menu_handler! {
     impl ContextMenuHandler {
         fn run_context_menu(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             params: Option<&mut ContextMenuParams>,
-            _model: Option<&mut MenuModel>,
+            model: Option<&mut MenuModel>,
             callback: Option<&mut RunContextMenuCallback>,
         ) -> ::std::os::raw::c_int {
-            tracing::debug!("CEF asks for a page's context menu");
-            // CEF's menu is never shown: the browser draws its own.
-            if let Some(callback) = callback {
-                callback.cancel();
+            self.shared.cancel_image_menu();
+            let Some(params) = params else {
+                if let Some(callback) = callback { callback.cancel(); }
+                return 1;
+            };
+            let mut target = MenuTarget {
+                x: params.xcoord(),
+                y: params.ycoord(),
+                page_url: CefString::from(&params.page_url()).to_string(),
+                link_url: CefString::from(&params.link_url()).to_string(),
+                source_url: CefString::from(&params.source_url()).to_string(),
+                selection: CefString::from(&params.selection_text()).to_string(),
+                editable: params.is_editable() == 1,
+                image_serial: None,
+                image_actions: Default::default(),
+            };
+            let mut callback = callback;
+            if let (Some(browser), Some(frame)) = (browser, frame) {
+                if params.media_type() == ContextMenuMediaType::IMAGE && params.has_image_contents() == 1
+                    && crate::browser::context_menu::valid_image_source(&target.source_url)
+                    && !self.shared.closed.get()
+                {
+                    // CEF's model and params are borrowed only during this call.
+                    // An explicitly disabled command must not be bypassed.
+                    let available = |id| model.as_ref().and_then(|menu| {
+                        (menu.index_of(id) >= 0).then(|| menu.is_enabled(id) == 1 && menu.is_visible(id) == 1)
+                    });
+                    let save = available(sys::IDC_CONTENT_CONTEXT_SAVEIMAGEAS);
+                    let native_save = save == Some(true) && callback.is_some();
+                    let copy = available(sys::IDC_CONTENT_CONTEXT_COPYIMAGE) == Some(true) && callback.is_some();
+                    // A detached anchor must not navigate to a different
+                    // origin if Chromium ignores its download attribute.
+                    let frame_url = CefString::from(&frame.url()).to_string();
+                    let allow_fallback = blob_download_allowed(&target.source_url, &frame_url);
+                    let serial = self.shared.next_waiting.get();
+                    self.shared.next_waiting.set(serial.wrapping_add(1).max(1));
+                    target.image_serial = Some(serial);
+                    target.image_actions = crate::browser::context_menu::ImageActions {
+                        save: (native_save || (save.is_none() && allow_fallback))
+                            && self.shared.image_saves.borrow().len() < MAX_PENDING_IMAGE_SAVES,
+                        copy,
+                    };
+                    let pending = ImageMenu {
+                        serial,
+                        frame: frame.clone(),
+                        frame_url,
+                        native_save,
+                        actions: target.image_actions,
+                        callback: if native_save || copy { callback.take().map(|cb| cb.clone()) } else { None },
+                    };
+                    *self.shared.image_menu.borrow_mut() = Some(pending);
+                    let browser_id = browser.identifier();
+                    super::on_main_thread_after(std::time::Duration::from_secs(120), move || {
+                        let page = PAGES.with_borrow(|pages| pages.get(&browser_id).and_then(std::rc::Weak::upgrade));
+                        if let Some(page) = page {
+                            if page.image_menu.borrow().as_ref().is_some_and(|menu| menu.serial == serial) {
+                                page.cancel_image_menu();
+                            }
+                        }
+                    });
+                }
             }
-            if let Some(params) = params {
-                self.shared.send(ViewEvent::ContextMenu(MenuTarget {
-                    x: params.xcoord(),
-                    y: params.ycoord(),
-                    page_url: CefString::from(&params.page_url()).to_string(),
-                    link_url: CefString::from(&params.link_url()).to_string(),
-                    source_url: CefString::from(&params.source_url()).to_string(),
-                    selection: CefString::from(&params.selection_text()).to_string(),
-                    editable: params.is_editable() == 1,
-                }));
-            }
+            if let Some(callback) = callback { callback.cancel(); }
+            self.shared.send(ViewEvent::ContextMenu(target));
             1
         }
     }
@@ -1757,6 +1920,7 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             if self.shared.closed.get() { return; }
+            self.shared.cancel_image_menu();
             self.shared.fail_devtools("renderer terminated");
             self.shared.refuse_all();
             // Pending eval callbacks belong to the terminated renderer and
@@ -2212,6 +2376,8 @@ impl ContentView {
     pub(crate) fn prepare(owner: Owner, visible: bool) -> Self {
         let shared = Rc::new(Shared {
             owner,
+            image_menu: RefCell::default(),
+            image_saves: RefCell::default(),
             evals: RefCell::default(),
             next_eval: Cell::new(1),
             find_serial: Cell::new(0),
@@ -2663,12 +2829,19 @@ impl ContentView {
         }
     }
 
+    pub(crate) fn is_image_save(&self, request: u64) -> bool {
+        matches!(
+            self.shared.waiting.borrow().get(&request),
+            Some(Waiting::Download(_, _, true))
+        )
+    }
+
     /// The browser's answer to [`ViewEvent::DownloadAsk`]: saved at `path`,
     /// or dropped with `None`.
     pub fn save_download(&self, request: u64, path: Option<DownloadTarget>) {
         let waiting = self.shared.waiting.borrow_mut().remove(&request);
         match waiting {
-            Some(Waiting::Download(id, callback)) => {
+            Some(Waiting::Download(id, callback, _)) => {
                 if let Some(path) = path {
                     let target = download_target(path.path());
                     self.shared.download_targets.borrow_mut().insert(id, path);
@@ -2898,6 +3071,90 @@ impl ContentView {
         });
     }
 
+    pub(crate) fn dismiss_image_menu(&self) {
+        self.shared.cancel_image_menu();
+    }
+
+    pub(crate) fn answer_image_menu(&self, serial: u64, source: String, choice: Option<i32>) {
+        use crate::browser::context_menu::{COPY_IMAGE, SAVE_IMAGE};
+        let pending = self
+            .shared
+            .image_menu
+            .borrow_mut()
+            .take_if(|menu| menu.serial == serial);
+        let Some(menu) = pending else {
+            return;
+        };
+        let live = !self.shared.closed.get()
+            && self.shared.close_source.get().is_none()
+            && menu.frame.is_valid() == 1
+            && menu.frame_url == CefString::from(&menu.frame.url()).to_string();
+        if live && choice == Some(COPY_IMAGE) && menu.actions.copy {
+            if let Some(callback) = menu.callback {
+                callback.cont(sys::IDC_CONTENT_CONTEXT_COPYIMAGE, EventFlags::default());
+            }
+            return;
+        }
+        if !live
+            || choice != Some(SAVE_IMAGE)
+            || !menu.actions.save
+            || self.shared.image_saves.borrow().len() >= MAX_PENDING_IMAGE_SAVES
+        {
+            if let Some(callback) = menu.callback {
+                callback.cancel();
+            }
+            return;
+        }
+        let Some(browser) = self.shared.browser.borrow().clone() else {
+            if let Some(callback) = menu.callback {
+                callback.cancel();
+            }
+            return;
+        };
+        // Associate Save As with the original URL (also across redirects).
+        // Other concurrent downloads retain the user's normal preferences.
+        let browser_id = browser.identifier();
+        let blob = source.starts_with("blob:");
+        let native = menu.native_save;
+        let command = if native {
+            None
+        } else if blob {
+            let literal = serde_json::to_string(&source).expect("URL string");
+            let script = format!("(()=>{{const a=document.createElement('a');a.href={literal};a.download='';a.click()}})()");
+            Some(CefString::from(script.as_str()))
+        } else {
+            Some(CefString::from(source.as_str()))
+        };
+        let mut source = source;
+        if let Some(fragment) = source.find('#') {
+            source.truncate(fragment);
+        }
+        self.shared.image_saves.borrow_mut().push((serial, source));
+        super::on_main_thread_after(std::time::Duration::from_secs(120), move || {
+            let page =
+                PAGES.with_borrow(|pages| pages.get(&browser_id).and_then(std::rc::Weak::upgrade));
+            if let Some(page) = page {
+                page.image_saves
+                    .borrow_mut()
+                    .retain(|(id, _)| *id != serial);
+            }
+        });
+        if let Some(callback) = menu.callback {
+            if native {
+                callback.cont(sys::IDC_CONTENT_CONTEXT_SAVEIMAGEAS, EventFlags::default());
+                return;
+            }
+            callback.cancel();
+        }
+        // Alloy may omit Chrome's image actions. Network and inline downloads
+        // still run in this BrowserHost. Blob tokens belong to the source frame.
+        if blob {
+            menu.frame.execute_java_script(command.as_ref(), None, 0);
+        } else if let Some(host) = browser.host() {
+            host.start_download(command.as_ref());
+        }
+    }
+
     /// Asks the browser itself to download `url` (as the download command).
     pub fn download(&self, url: &str) {
         self.with_browser(|browser| {
@@ -2963,6 +3220,42 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_fallback_stays_in_the_originating_frame() {
+        let blob = "blob:https://example.org/id";
+        assert!(blob_download_allowed(blob, "https://example.org/path"));
+        assert!(!blob_download_allowed(
+            blob,
+            "https://other.example.org/path"
+        ));
+        assert!(!blob_download_allowed(blob, "http://example.org/"));
+        assert!(blob_download_allowed("blob:null/id", "data:text/html,test"));
+    }
+
+    #[test]
+    fn inline_downloads_do_not_record_bytes_or_blob_tokens() {
+        assert_eq!(
+            download_display_url("data:image/png;base64,AAAA".into()),
+            "data:"
+        );
+        assert_eq!(
+            download_display_url("blob:https://example.org/id".into()),
+            "blob:"
+        );
+        let url = "https://example.org/image.png";
+        assert_eq!(download_display_url(url.into()), url);
+    }
+
+    #[test]
+    fn image_names_use_response_type_and_a_safe_basename() {
+        assert_eq!(
+            image_filename("../name.exe", "Image/PNG; charset=binary"),
+            "name.png"
+        );
+        assert_eq!(image_filename("", "image/jpeg"), "image.jpg");
+        assert_eq!(image_filename("CON.cmd", "text/html"), "_CON.bin");
+    }
 
     fn prepared_view() -> ContentView {
         let owner = Owner {

@@ -2638,17 +2638,30 @@ impl BrowserWindow {
     /// Answers the page menu on screen the way the popup does: with an
     /// engine command (`id`) or one of the browser's own entries (`custom`).
     pub fn answer_page_menu(&mut self, core: &mut Core, id: Option<i32>, custom: Option<usize>) {
-        let Some(request) = self.page_menu.as_ref().map(|menu| menu.request) else {
+        use super::context_menu::{ContextAction, COPY_IMAGE, SAVE_IMAGE};
+        let Some(menu) = self.page_menu.as_ref() else {
             return;
         };
-        if self.overlay_request() != Some(request) {
+        let request = menu.request;
+        if self.overlay_request() != Some(request)
+            || self.strip.active_id() != Some(menu.tab)
+            || id.is_some() == custom.is_some()
+            || !menu
+                .rows
+                .iter()
+                .any(|row| row.enabled && row.id == id && row.custom == custom)
+        {
             return;
         }
-        // The engine's part of the request is settled either way: with its
-        // command, or with none when the choice is one of the browser's own.
-        let engine_choice = id.filter(|_| custom.is_none());
+        // Only a stored custom action can select an image operation. In
+        // particular the popup cannot supply a URL or another tab's id.
+        let (engine_choice, custom) = match custom.and_then(|index| menu.actions.get(index)) {
+            Some(ContextAction::SaveImage) => (Some(SAVE_IMAGE), None),
+            Some(ContextAction::CopyImage) => (Some(COPY_IMAGE), None),
+            _ => (id, custom),
+        };
         let anchor = self.overlay_anchor();
-        if let Some(view) = self.active_view() {
+        if let Some(view) = self.view(menu.tab) {
             view.select_context_menu_item(request, engine_choice);
         }
         self.close_overlay(core, "the page menu was answered");

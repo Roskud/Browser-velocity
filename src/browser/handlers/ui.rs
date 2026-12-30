@@ -374,7 +374,9 @@ pub fn handle(
                 Err(err) => return Some(Err(err)),
             };
             // Only the request the open popup was created for can be answered.
-            if win.overlay_request() == Some(select.request_id) {
+            if select.id.is_some() != select.custom.is_some()
+                && win.overlay_request() == Some(select.request_id)
+            {
                 win.answer_page_menu(core, select.id, select.custom);
             }
             done()

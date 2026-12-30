@@ -24,7 +24,13 @@ pub enum ContextAction {
     /// Open the address in a new private window.
     OpenInPrivateWindow(String),
     /// Open the address in a new tab bound to this proxy.
-    OpenThroughProxy { url: String, proxy: i64 },
+    OpenThroughProxy {
+        url: String,
+        proxy: i64,
+    },
+    /// The host resolves these against the original menu, never a URL from IPC.
+    SaveImage,
+    CopyImage,
     /// Copy plain text (such as a link's visible label) via the popup UI.
     CopyText(String),
     /// Search the web for this text with the configured engine.
@@ -48,8 +54,61 @@ pub struct ContextTarget {
     /// Address of the image (or other media) under the pointer.
     pub source_url: Option<String>,
     pub is_image: bool,
+    pub image_actions: ImageActions,
     pub selection: Option<String>,
     pub editable: bool,
+}
+
+/// Capabilities of the exact frame that received the right click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageActions {
+    pub save: bool,
+    pub copy: bool,
+}
+
+// Private bridge between the browser and the originating view. These are
+// never accepted as raw engine ids from the overlay.
+#[cfg(shell)]
+pub(crate) const SAVE_IMAGE: i32 = -101;
+#[cfg(shell)]
+pub(crate) const COPY_IMAGE: i32 = -102;
+
+pub(crate) fn valid_image_source(source: &str) -> bool {
+    if source.is_empty() || source.len() > 16 * 1024 * 1024 || source.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if let Some(data) = source.strip_prefix("data:") {
+        let Some((header, body)) = data.split_once(',') else {
+            return false;
+        };
+        let mime = header.split(';').next().unwrap_or_default();
+        return mime
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("image/"))
+            && mime.len() > 6
+            && mime[6..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+            && !body.trim().is_empty();
+    }
+    if source.len() > MAX_URL_LEN || source.contains([' ', '\\']) {
+        return false;
+    }
+    let web = |url: &str| {
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && crate::navigation::parse_web_url(url)
+                .is_some_and(|url| url.username().is_empty() && url.password().is_none())
+    };
+    if let Some(inner) = source.strip_prefix("blob:") {
+        // Opaque origins use blob:null/<id>. Only the source frame can
+        // resolve these, never reinterpret the inner string as a download.
+        if let Some(id) = inner.strip_prefix("null/") {
+            return !id.is_empty() && !id.contains(['/', '?', '#']);
+        }
+        return web(inner) && url::Url::parse(inner).is_ok_and(|url| url.path().len() > 1);
+    }
+    web(source)
 }
 
 /// What the menu depends on besides the target.
@@ -292,6 +351,14 @@ fn entries_with_link(
                 ContextAction::OpenInNewTab(url.into()),
             ));
         }
+        if target.source_url.as_deref().is_some_and(valid_image_source) {
+            if target.image_actions.save {
+                out.push(entry("page_menu.save_image_as", ContextAction::SaveImage));
+            }
+            if target.image_actions.copy {
+                out.push(entry("page_menu.copy_image", ContextAction::CopyImage));
+            }
+        }
     }
     if let Some(selection) = target.selection.as_deref() {
         let (query, _) = single_line_capped(selection, MAX_QUERY_CHARS);
@@ -466,7 +533,8 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::OpenInNewWindow(_) => "window",
         ContextAction::OpenInPrivateWindow(_) => "private",
         ContextAction::OpenThroughProxy { .. } => "proxy",
-        ContextAction::CopyText(_) => "copy",
+        ContextAction::CopyText(_) | ContextAction::CopyImage => "copy",
+        ContextAction::SaveImage => "download",
         ContextAction::Search(_) => "search",
         ContextAction::TranslateSelection(_) => "globe",
         ContextAction::CapturePage => "monitor",
@@ -626,6 +694,52 @@ mod tests {
             enabled: true,
             checked: false,
             shortcut: String::new(),
+        }
+    }
+
+    #[test]
+    fn image_actions_use_capabilities_and_keep_sources_out_of_ipc() {
+        for source in [
+            "https://cdn.example/a.png",
+            "http://cdn.example/i",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.org/id",
+            "blob:null/id",
+        ] {
+            let mut target = ContextTarget {
+                is_image: true,
+                link_url: Some("https://example.org/".into()),
+                source_url: Some(source.into()),
+                image_actions: ImageActions {
+                    save: true,
+                    copy: false,
+                },
+                ..Default::default()
+            };
+            let menu = build(&target, &MenuConfig::default(), &[]);
+            assert!(menu.actions.contains(&ContextAction::SaveImage));
+            assert!(!menu.actions.contains(&ContextAction::CopyImage));
+            assert!(!serde_json::to_string(&menu.rows).unwrap().contains(source));
+            target.image_actions.copy = true;
+            assert!(build(&target, &MenuConfig::default(), &[])
+                .actions
+                .contains(&ContextAction::CopyImage));
+        }
+    }
+
+    #[test]
+    fn rejects_non_image_data_and_unsafe_sources() {
+        for source in [
+            "file://server/path",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "data:image/png,",
+            "blob:file:///id",
+            "blob:null/",
+            "https://a:b@example.org/i",
+            "https://example.org/\n",
+        ] {
+            assert!(!valid_image_source(source), "{source}");
         }
     }
 

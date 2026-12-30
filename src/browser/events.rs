@@ -1920,9 +1920,8 @@ impl BrowserWindow {
 
     /// Shows the system's "Save as" dialog for the next download waiting
     /// for one, unless a dialog of the window is open, and settles that
-    /// download with the answer. When the dialog cannot be shown the file is
-    /// saved in its folder as usual, so a download is never lost to a
-    /// dialog.
+    /// download with the answer. Explicit image saves require a confirmed
+    /// destination even if the system dialog fails.
     pub(crate) fn next_save_dialog(&mut self, core: &mut Core) {
         while !self.save_dialog_open {
             let Some((view, request, suggested)) = self.save_queue.pop_front() else {
@@ -1932,6 +1931,12 @@ impl BrowserWindow {
             if self.view_by_id(view).is_none() {
                 continue;
             }
+            #[cfg(all(windows, feature = "cef-engine"))]
+            let explicit = self
+                .view_by_id(view)
+                .is_some_and(|tab| tab.is_image_save(request));
+            #[cfg(not(all(windows, feature = "cef-engine")))]
+            let explicit = false;
             #[cfg(windows)]
             let owner = {
                 use tao::platform::windows::WindowExtWindows;
@@ -1946,7 +1951,12 @@ impl BrowserWindow {
                 owner,
                 &suggested,
                 move |picked| {
+                    let failed = explicit && picked.is_err();
                     let path = match picked {
+                        Err(err) if explicit => {
+                            tracing::warn!(%err, "image save dialog failed");
+                            None
+                        }
                         Ok(path) => path.map(crate::downloads::DownloadTarget::selected),
                         Err(err) => {
                             tracing::warn!(%err, "save dialog failed; saving to the downloads folder");
@@ -1963,6 +1973,9 @@ impl BrowserWindow {
                                 view.resolve_download_path(request, path);
                             }
                             if let Some(win) = shell.windows.get_mut(&window) {
+                                if failed {
+                                    win.toast("error", "toast.download_failed_unnamed", json!({}));
+                                }
                                 win.save_dialog_open = false;
                                 win.next_save_dialog(&mut shell.core);
                             }
@@ -1972,6 +1985,13 @@ impl BrowserWindow {
             );
             match started {
                 Ok(()) => self.save_dialog_open = true,
+                Err(err) if explicit => {
+                    tracing::warn!(%err, "image save dialog unavailable");
+                    if let Some(view) = self.view_by_id(view) {
+                        view.resolve_download_path(request, None);
+                    }
+                    self.toast("error", "toast.download_failed_unnamed", json!({}));
+                }
                 Err(err) => {
                     tracing::warn!(%err, "save dialog unavailable; saving to the downloads folder");
                     if let Some(view) = self.view_by_id(view) {
