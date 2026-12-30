@@ -202,6 +202,7 @@ struct Shared {
     /// Name of the proxy that most recently went down.
     last_down: Mutex<Option<String>>,
     checks: tokio::sync::Semaphore,
+    network_changed: tokio::sync::watch::Sender<()>,
     /// Proxies to verify right away (a failover just moved onto them).
     verify: Mutex<Option<mpsc::UnboundedSender<InFlightGuard>>>,
     /// One reservation per proxy across both queues and active workers.
@@ -258,26 +259,65 @@ impl Shared {
     async fn check_proxy(self: Arc<Self>, guard: InFlightGuard) {
         let id = guard.id;
         let permit = self.checks.acquire().await;
-        let upstream = self
-            .upstreams
-            .read()
-            .ok()
-            .and_then(|upstreams| upstreams.get(&id).cloned());
-        let url = self
-            .check_url
-            .read()
-            .map(|url| url.clone())
-            .unwrap_or_default();
-        let (result, health) = match upstream.as_deref() {
-            Some(upstream) => tester::probe(Some(upstream), &url, &self.tls, CHECK_TIMEOUT).await,
-            None => (
-                CheckResult::failed(
-                    CheckStatus::SecretUnavailable,
-                    "the stored password cannot be read on this device; enter it again",
-                    0,
-                ),
-                None,
-            ),
+        let mut network = self.network_changed.subscribe();
+        let deadline = tokio::time::Instant::now() + CHECK_TIMEOUT;
+        let mut restarted = false;
+        let (upstream, result, health) = loop {
+            let upstream = self
+                .upstreams
+                .read()
+                .ok()
+                .and_then(|map| map.get(&id).cloned());
+            let Some(upstream) = upstream else {
+                break (
+                    None,
+                    CheckResult::failed(
+                        CheckStatus::SecretUnavailable,
+                        "the stored password cannot be read on this device; enter it again",
+                        0,
+                    ),
+                    None,
+                );
+            };
+            let url = self
+                .check_url
+                .read()
+                .map(|url| url.clone())
+                .unwrap_or_default();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break (
+                    None,
+                    CheckResult::failed(
+                        CheckStatus::Timeout,
+                        "network changed during the proxy check",
+                        CHECK_TIMEOUT.as_millis() as u32,
+                    ),
+                    None,
+                );
+            }
+            // Drop old sockets before retrying. Neither repeated notifications
+            // nor waking up from sleep grant another full check timeout.
+            let (result, health) = tokio::select! {
+                biased;
+                _ = network.changed() => {
+                    restarted = true;
+                    continue;
+                }
+                outcome = tester::probe(Some(&upstream), &url, &self.tls, remaining) => outcome,
+            };
+            if network.has_changed().unwrap_or(false) {
+                drop(network.borrow_and_update());
+                restarted = true;
+                continue;
+            }
+            // A shortened attempt may have had only milliseconds to connect.
+            let health = if restarted && result.status == CheckStatus::Timeout {
+                None
+            } else {
+                health
+            };
+            break (Some(upstream), result, health);
         };
         drop(permit);
         if let (Some(probed), Some(healthy)) = (upstream.as_deref(), health) {
@@ -303,6 +343,7 @@ impl Shared {
     /// (deduplicated against probes already in flight).
     fn on_network_change(&self) {
         let closed_hy2 = super::hysteria2::client::reset_all();
+        self.network_changed.send_replace(());
         let status = self.router.status();
         let traffic = self.router.traffic();
         let ids = {
@@ -691,6 +732,7 @@ impl ProxyService {
             last_network_reset: Mutex::new(None),
             last_down: Mutex::new(None),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
+            network_changed: tokio::sync::watch::channel(()).0,
             verify: Mutex::new(None),
             in_flight: Arc::default(),
         });
@@ -4484,7 +4526,10 @@ mod tests {
         *fx.service.shared.verify.lock().unwrap() = Some(tx);
         fx.service.shared.in_flight.lock().unwrap().insert(p1);
 
+        let mut network = fx.service.shared.network_changed.subscribe();
         fx.service.on_network_change();
+        assert!(network.has_changed().unwrap());
+        drop(network.borrow_and_update());
         let mut got = Vec::new();
         while let Ok(ticket) = rx.try_recv() {
             got.push(ticket.id);
@@ -4495,6 +4540,7 @@ mod tests {
         fx.service.mark_enabled(p2, false);
         fx.service.shared.in_flight.lock().unwrap().clear();
         fx.service.on_network_change();
+        assert!(network.has_changed().unwrap());
         let mut got = Vec::new();
         while let Ok(ticket) = rx.try_recv() {
             got.push(ticket.id);
