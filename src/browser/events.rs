@@ -3046,12 +3046,21 @@ impl BrowserWindow {
     // ------------------------------------------------------------------ find --
 
     pub fn open_find(&mut self) {
+        self.open_find_with(None);
+    }
+
+    pub(super) fn open_find_with(&mut self, selection: Option<&str>) {
         if !self.find.open {
             self.find.open = true;
             self.mark_dirty();
         }
         self.focus_chrome();
-        self.chrome_event("find.focus", &json!({}));
+        if let Some(text) = selection {
+            self.find_in_page(text, false);
+            self.chrome_event("find.focus", &json!({ "text": text }));
+        } else {
+            self.chrome_event("find.focus", &json!({}));
+        }
     }
 
     pub fn close_find(&mut self) {

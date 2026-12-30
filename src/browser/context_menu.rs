@@ -33,6 +33,9 @@ pub enum ContextAction {
     CopyImage,
     /// Copy plain text (such as a link's visible label) via the popup UI.
     CopyText(String),
+    /// Derived in Rust and kept out of the popup payload.
+    CopyUrl(String),
+    FindSelection(String),
     /// Search the web for this text with the configured engine.
     Search(String),
     /// Translate the selected text after an explicit menu action.
@@ -48,6 +51,8 @@ pub enum ContextAction {
 /// What was right-clicked, as the engine reports it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextTarget {
+    /// Set only for a selection in the top-level web document.
+    pub document_url: Option<String>,
     pub link_url: Option<String>,
     /// Visible label of the clicked link, when present.
     pub link_text: Option<String>,
@@ -157,6 +162,78 @@ pub struct LabelParams {
 
 /// Longest address a menu entry will act on.
 pub const MAX_URL_LEN: usize = 8192;
+fn shareable(url: &str) -> bool {
+    url.len() <= MAX_URL_LEN
+        && !url.chars().any(char::is_control)
+        && crate::navigation::parse_web_url(url)
+            .is_some_and(|parsed| parsed.username().is_empty() && parsed.password().is_none())
+}
+
+// Keep query ordering, repeated keys, percent escapes and the fragment byte
+// for byte. Never rewrite a signed request or the actual navigation target.
+fn clean_link(url: &str) -> Option<String> {
+    let (base, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let (path, query) = base.split_once('?')?;
+    if !shareable(url) {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for pair in query.split('&') {
+        let key = pair.split('=').next()?.to_ascii_lowercase();
+        match key.as_str() {
+            "signature" | "sig" | "x-amz-signature" | "x-goog-signature" | "oauth_signature" => {
+                return None
+            }
+            "utm_source"
+            | "utm_medium"
+            | "utm_campaign"
+            | "utm_id"
+            | "utm_term"
+            | "utm_content"
+            | "utm_source_platform"
+            | "utm_creative_format"
+            | "utm_marketing_tactic"
+            | "gclid"
+            | "dclid"
+            | "fbclid"
+            | "msclkid"
+            | "yclid"
+            | "mc_cid"
+            | "mc_eid" => removed = true,
+            _ => kept.push(pair),
+        }
+    }
+    removed.then(|| {
+        let separator = if kept.is_empty() { "" } else { "?" };
+        format!("{path}{separator}{}{fragment}", kept.join("&"))
+    })
+}
+
+fn highlight_url(page: &str, text: &str) -> Option<String> {
+    if !shareable(page) || text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let (base, hash) = page.split_once('#').unwrap_or((page, ""));
+    let anchor = hash.split(":~:").next()?;
+    // Text-fragment delimiters (including hyphens) must be escaped.
+    let mut url = format!("{base}#{anchor}:~:text=");
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'~') {
+            url.push(char::from(byte));
+        } else {
+            url.push('%');
+            url.push(char::from(HEX[usize::from(byte >> 4)]));
+            url.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+        if url.len() > MAX_URL_LEN {
+            return None;
+        }
+    }
+    Some(url)
+}
+
 /// Most proxies listed in the submenu.
 pub const MAX_PROXIES: usize = 12;
 /// Longest selection handed to the search engine.
@@ -343,6 +420,9 @@ fn entries_with_link(
             }
         }
     }
+    if let Some(clean) = valid_link.and_then(clean_link) {
+        out.push(entry("page_menu.clean_link", ContextAction::CopyUrl(clean)));
+    }
     if target.is_image {
         // A linked image offers its link above; the image itself as well.
         if let Some(url) = target.source_url.as_deref().filter(|url| is_web_url(url)) {
@@ -361,7 +441,7 @@ fn entries_with_link(
         }
     }
     if let Some(selection) = target.selection.as_deref() {
-        let (query, _) = single_line_capped(selection, MAX_QUERY_CHARS);
+        let (query, truncated) = single_line_capped(selection, MAX_QUERY_CHARS);
         if !query.is_empty() {
             let mut search = entry(label_key::SEARCH, ContextAction::Search(query.clone()));
             search.label_params = Some(LabelParams {
@@ -370,6 +450,29 @@ fn entries_with_link(
             });
             out.push(search);
             if !target.editable {
+                if let Some(page) = target
+                    .document_url
+                    .as_deref()
+                    .filter(|_| !truncated && query.chars().count() <= 512)
+                {
+                    out.push(entry(
+                        "page_menu.find_selection",
+                        ContextAction::FindSelection(query.clone()),
+                    ));
+                    if let Some(url) = highlight_url(page, &query) {
+                        out.push(entry("page_menu.highlight", ContextAction::CopyUrl(url)));
+                    }
+                    if valid_link.is_none()
+                        && !query.contains(char::is_whitespace)
+                        && (query.starts_with("https://") || query.starts_with("http://"))
+                        && shareable(&query)
+                    {
+                        out.push(entry(
+                            "page_menu.open_selection",
+                            ContextAction::OpenInNewTab(query),
+                        ));
+                    }
+                }
                 out.push(entry(
                     label_key::TRANSLATE_SELECTION,
                     ContextAction::TranslateSelection(truncate_chars(selection.trim(), 10_001)),
@@ -535,7 +638,8 @@ fn action_icon(action: &ContextAction) -> &'static str {
         ContextAction::OpenThroughProxy { .. } => "proxy",
         ContextAction::CopyText(_) | ContextAction::CopyImage => "copy",
         ContextAction::SaveImage => "download",
-        ContextAction::Search(_) => "search",
+        ContextAction::Search(_) | ContextAction::FindSelection(_) => "search",
+        ContextAction::CopyUrl(_) => "link",
         ContextAction::TranslateSelection(_) => "globe",
         ContextAction::CapturePage => "monitor",
         ContextAction::ReaderView => "book",
@@ -695,6 +799,63 @@ mod tests {
             checked: false,
             shortcut: String::new(),
         }
+    }
+
+    #[test]
+    fn clean_links_keep_raw_application_parameters_and_skip_signatures() {
+        assert_eq!(
+            clean_link("https://a.org/x?x=a%20b&UTM_Source=v&x=+&fbclid=1#s").as_deref(),
+            Some("https://a.org/x?x=a%20b&x=+#s")
+        );
+        assert_eq!(
+            clean_link("https://a.org/?yclid=v#s").as_deref(),
+            Some("https://a.org/#s")
+        );
+        for url in [
+            "https://a.org/?x=1",
+            "https://a.org/?gclid=x&X-Amz-Signature=y",
+            "https://a:b@a.org/?utm_medium=q",
+        ] {
+            assert_eq!(clean_link(url), None);
+        }
+    }
+
+    #[test]
+    fn text_fragment_replaces_directives_without_changing_anchor() {
+        assert_eq!(
+            highlight_url("https://a.org/p?q=1#sec:~:text=old", "A-Я, &").as_deref(),
+            Some("https://a.org/p?q=1#sec:~:text=A%2D%D0%AF%2C%20%26")
+        );
+        assert!(highlight_url("file:///p", "abc").is_none());
+        assert!(highlight_url("https://a.org/", &"я".repeat(MAX_URL_LEN)).is_none());
+    }
+
+    #[test]
+    fn selection_tools_exclude_forms_and_do_not_serialize_derived_urls() {
+        let mut target = ContextTarget {
+            document_url: Some("https://a.org/private".into()),
+            selection: Some("hello   world".into()),
+            ..Default::default()
+        };
+        let menu = build(&target, &MenuConfig::default(), &[]);
+        assert!(menu
+            .actions
+            .contains(&ContextAction::FindSelection("hello world".into())));
+        assert!(menu
+            .actions
+            .iter()
+            .any(|a| matches!(a, ContextAction::CopyUrl(_))));
+        assert!(!menu
+            .to_overlay_json(1)
+            .to_string()
+            .contains("a.org/private"));
+        target.editable = true;
+        assert!(!entries(&target, &MenuConfig::default())
+            .iter()
+            .any(|e| matches!(
+                e.action,
+                Some(ContextAction::CopyUrl(_) | ContextAction::FindSelection(_))
+            )));
     }
 
     #[test]

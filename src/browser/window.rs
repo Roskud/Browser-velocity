@@ -2728,6 +2728,10 @@ impl BrowserWindow {
             ContextAction::CapturePage => self.capture_page(core),
             ContextAction::SavePdf => self.save_page_pdf(core),
             ContextAction::ReaderView => self.run_command(core, super::Command::ReaderMode),
+            ContextAction::CopyUrl(url) if is_web_url(&url) => {
+                crate::webview::host::copy_text(&url)
+            }
+            ContextAction::FindSelection(text) => self.open_find_with(Some(&text)),
             ContextAction::Search(query) => {
                 let url = core.search_engine().search_url(&query);
                 let at = opener.map(InsertAt::AfterOpener).unwrap_or(InsertAt::End);

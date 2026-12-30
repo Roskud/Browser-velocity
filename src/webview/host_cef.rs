@@ -2032,6 +2032,10 @@ fn tab_event(
             let scale = scale_of(parent_hwnd);
             let items = menu_items(&target, state);
             let context_target = crate::browser::context_menu::ContextTarget {
+                document_url: (!target.selection.is_empty()
+                    && !target.editable
+                    && crate::browser::context_menu::is_web_url(&target.page_url))
+                .then(|| target.page_url.clone()),
                 link_url: (!target.link_url.is_empty()).then(|| target.link_url.clone()),
                 link_text: None,
                 source_url: (!target.source_url.is_empty()).then(|| target.source_url.clone()),
@@ -2173,25 +2177,73 @@ fn menu_items(
     };
     let mut items = Vec::new();
     if target.editable {
-        items.push(item(
-            MENU_CUT,
-            "cut",
-            "page_menu.cut",
-            !target.selection.is_empty(),
-        ));
-        items.push(item(
-            MENU_COPY,
-            "copy",
-            "page_menu.copy",
-            !target.selection.is_empty(),
-        ));
-        items.push(item(MENU_PASTE, "paste", "page_menu.paste", true));
-        items.push(item(
-            MENU_SELECT_ALL,
-            "selectAll",
-            "page_menu.select_all",
-            true,
-        ));
+        use ::cef::sys::cef_context_menu_edit_state_flags_t as Flags;
+        let can = |flag: Flags| target.edit_flags & flag.0 != 0;
+        for (id, name, key, flag, shortcut) in [
+            (
+                MENU_UNDO,
+                "undo",
+                "page_menu.undo",
+                Flags::CM_EDITFLAG_CAN_UNDO,
+                "Ctrl+Z",
+            ),
+            (
+                MENU_REDO,
+                "redo",
+                "page_menu.redo",
+                Flags::CM_EDITFLAG_CAN_REDO,
+                "Ctrl+Y",
+            ),
+            (
+                MENU_CUT,
+                "cut",
+                "page_menu.cut",
+                Flags::CM_EDITFLAG_CAN_CUT,
+                "Ctrl+X",
+            ),
+            (
+                MENU_COPY,
+                "copy",
+                "page_menu.copy",
+                Flags::CM_EDITFLAG_CAN_COPY,
+                "Ctrl+C",
+            ),
+            (
+                MENU_PASTE,
+                "paste",
+                "page_menu.paste",
+                Flags::CM_EDITFLAG_CAN_PASTE,
+                "Ctrl+V",
+            ),
+            (
+                MENU_PASTE_PLAIN,
+                "pasteAndMatchStyle",
+                "page_menu.paste_plain",
+                Flags::CM_EDITFLAG_CAN_PASTE,
+                "Ctrl+Shift+V",
+            ),
+            (
+                MENU_DELETE,
+                "delete",
+                "page_menu.delete",
+                Flags::CM_EDITFLAG_CAN_DELETE,
+                "Del",
+            ),
+            (
+                MENU_SELECT_ALL,
+                "selectAll",
+                "page_menu.select_all",
+                Flags::CM_EDITFLAG_CAN_SELECT_ALL,
+                "Ctrl+A",
+            ),
+        ] {
+            if id == MENU_PASTE_PLAIN && !can(Flags::CM_EDITFLAG_CAN_EDIT_RICHLY) {
+                continue;
+            }
+            let mut row = item(id, name, key, can(flag));
+            row.shortcut = shortcut.into();
+            items.push(row);
+        }
     } else if !target.selection.is_empty() {
         items.push(item(MENU_COPY, "copy", "page_menu.copy", true));
     }
@@ -2253,6 +2305,10 @@ const MENU_CUT: i32 = 10;
 const MENU_COPY: i32 = 11;
 const MENU_PASTE: i32 = 12;
 const MENU_SELECT_ALL: i32 = 13;
+const MENU_UNDO: i32 = 14;
+const MENU_REDO: i32 = 15;
+const MENU_DELETE: i32 = 16;
+const MENU_PASTE_PLAIN: i32 = 17;
 const MENU_COPY_LINK: i32 = 20;
 const MENU_COPY_IMAGE_LINK: i32 = 21;
 const MENU_INSPECT: i32 = 30;
@@ -2779,6 +2835,10 @@ impl ContentView {
             MENU_FORWARD => self.go_forward(),
             MENU_RELOAD => self.reload(false),
             MENU_PRINT => self.print(),
+            MENU_UNDO => self.view.edit(EditCommand::Undo),
+            MENU_REDO => self.view.edit(EditCommand::Redo),
+            MENU_DELETE => self.view.edit(EditCommand::Delete),
+            MENU_PASTE_PLAIN => self.view.edit(EditCommand::PastePlain),
             MENU_CUT => self.view.edit(EditCommand::Cut),
             MENU_COPY => self.view.edit(EditCommand::Copy),
             MENU_PASTE => self.view.edit(EditCommand::Paste),
@@ -3461,6 +3521,7 @@ mod policy_tests {
                 x: 1,
                 y: 2,
                 page_url: String::new(),
+                edit_flags: 0,
                 link_url: String::new(),
                 source_url: String::new(),
                 image_serial: None,
@@ -3635,6 +3696,30 @@ mod policy_tests {
     }
 
     #[test]
+    fn editable_menu_respects_cef_capabilities_and_localizes_commands() {
+        use ::cef::sys::cef_context_menu_edit_state_flags_t as Flags;
+        let mut target = super::cef_view::MenuTarget {
+            editable: true,
+            edit_flags: Flags::CM_EDITFLAG_CAN_UNDO.0 | Flags::CM_EDITFLAG_CAN_PASTE.0,
+            ..Default::default()
+        };
+        let state = super::TabState::default();
+        let rows = super::menu_items(&target, &state);
+        assert!(rows.iter().all(|row| row.label.starts_with("page_menu.")));
+        assert!(rows
+            .iter()
+            .any(|row| row.id == super::MENU_UNDO && row.enabled));
+        assert!(rows
+            .iter()
+            .any(|row| row.id == super::MENU_CUT && !row.enabled));
+        assert!(!rows.iter().any(|row| row.id == super::MENU_PASTE_PLAIN));
+        target.edit_flags |= Flags::CM_EDITFLAG_CAN_EDIT_RICHLY.0;
+        assert!(super::menu_items(&target, &state)
+            .iter()
+            .any(|row| row.id == super::MENU_PASTE_PLAIN && row.enabled));
+    }
+
+    #[test]
     fn insert_menu_target_caps_pending_menus() {
         let mut menus = std::collections::HashMap::new();
         for id in 1..=(super::MAX_PENDING_MENUS as u64 + 5) {
@@ -3645,6 +3730,7 @@ mod policy_tests {
                     x: id as i32,
                     y: 0,
                     page_url: String::new(),
+                    edit_flags: 0,
                     link_url: String::new(),
                     source_url: String::new(),
                     image_serial: None,
@@ -3778,6 +3864,7 @@ mod policy_tests {
             x,
             y: 0,
             page_url: String::new(),
+            edit_flags: 0,
             link_url: String::new(),
             source_url: String::new(),
             image_serial: None,

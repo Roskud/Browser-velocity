@@ -194,7 +194,7 @@ pub enum FileDialogKind {
 }
 
 /// What a right click was on.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct MenuTarget {
     /// In pixels of the view.
     pub x: i32,
@@ -202,6 +202,7 @@ pub struct MenuTarget {
     pub page_url: String,
     pub link_url: String,
     pub source_url: String,
+    pub edit_flags: i32,
     pub image_serial: Option<u64>,
     pub image_actions: crate::browser::context_menu::ImageActions,
     pub selection: String,
@@ -229,6 +230,7 @@ pub enum EditCommand {
     Cut,
     Copy,
     Paste,
+    PastePlain,
     Delete,
     SelectAll,
 }
@@ -1547,7 +1549,12 @@ wrap_context_menu_handler! {
             let mut target = MenuTarget {
                 x: params.xcoord(),
                 y: params.ycoord(),
-                page_url: CefString::from(&params.page_url()).to_string(),
+                page_url: if frame.as_deref().is_some_and(|frame| frame.is_main() == 1) {
+                    CefString::from(&params.page_url()).to_string()
+                } else {
+                    String::new()
+                },
+                edit_flags: params.edit_state_flags().as_ref().0,
                 link_url: CefString::from(&params.link_url()).to_string(),
                 source_url: CefString::from(&params.source_url()).to_string(),
                 selection: CefString::from(&params.selection_text()).to_string(),
@@ -2910,6 +2917,7 @@ impl ContentView {
                 EditCommand::Cut => frame.cut(),
                 EditCommand::Copy => frame.copy(),
                 EditCommand::Paste => frame.paste(),
+                EditCommand::PastePlain => frame.paste_and_match_style(),
                 EditCommand::Delete => frame.del(),
                 EditCommand::SelectAll => frame.select_all(),
             }

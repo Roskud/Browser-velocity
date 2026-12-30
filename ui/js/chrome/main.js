@@ -2142,7 +2142,11 @@ on("ui.popup", ({ kind }) => {
   const anchor = shown(button) ? button : els.menu;
   openPopup(kind, anchor, anchor === els.menu ? "end" : entry[1], data);
 });
-on("find.focus", () => {
+on("find.focus", (payload) => {
+  if (typeof payload?.text === "string") {
+    cancelFind();
+    els.findInput.value = payload.text;
+  }
   els.findInput.focus();
   els.findInput.select();
 });
