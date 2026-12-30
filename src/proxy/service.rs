@@ -1678,7 +1678,7 @@ impl ProxyService {
     fn default_label(
         &self,
         settings: &Settings,
-        status: &router::Status,
+        status: router::RouteStatus,
     ) -> (DefaultLabel, &'static str) {
         if self.restart_needed(settings) {
             // The settings were changed during this run; the engine still
@@ -1719,7 +1719,7 @@ impl ProxyService {
                     }
                 } else if sticky {
                     DefaultLabel {
-                        pool: status.pool.len(),
+                        pool: status.pool_size,
                         ..DefaultLabel::of("pool")
                     }
                 } else {
@@ -1751,7 +1751,7 @@ impl ProxyService {
         let through = |upstream: &Upstream, via: &'static str, status: &'static str| PageRoute {
             route_id: Some(upstream.id),
             label: upstream.name.clone(),
-            status: if self.shared.router.status().down.contains(&upstream.id) {
+            status: if self.shared.router.proxy_down(upstream.id) {
                 "down"
             } else {
                 status
@@ -1841,7 +1841,7 @@ impl ProxyService {
         let (label, status, proxied, country) = match tab_proxy {
             Some(id) => {
                 let profile = self.profile(id);
-                let down = self.shared.router.status().down.contains(&id);
+                let down = self.shared.router.proxy_down(id);
                 (
                     DefaultLabel {
                         name: profile.map(|p| p.name.clone()).unwrap_or_default(),
@@ -1876,8 +1876,8 @@ impl ProxyService {
                     (label, page.status, page.proxied, page.country)
                 }
                 None => {
-                    let routing = self.shared.router.status();
-                    let (label, status) = self.default_label(settings, &routing);
+                    let routing = self.shared.router.route_status();
+                    let (label, status) = self.default_label(settings, routing);
                     let current = routing.current;
                     // Until the restart nothing is proxied, whatever is
                     // selected.
@@ -2112,7 +2112,7 @@ impl ProxyService {
         let mut traffic_ids = Vec::new();
         let status = self.shared.router.status();
         let traffic = self.shared.router.traffic();
-        let (label, state) = self.default_label(settings, &status);
+        let (label, state) = self.default_label(settings, (&status).into());
         // Index subscription membership while visiting the profiles once.
         #[derive(Default)]
         struct Members {
@@ -2272,7 +2272,7 @@ impl ProxyService {
     /// connection details, user notes or full check history.
     pub fn quick_state(&self, settings: &Settings, site: Value, page: Value) -> Value {
         let status = self.shared.router.status();
-        let (label, state) = self.default_label(settings, &status);
+        let (label, state) = self.default_label(settings, (&status).into());
         let (countries, grouped) = self.country_state(settings, &status, true);
         let selected = settings.proxy_active_id.filter(|_| {
             settings.proxy_mode == ProxyMode::Fixed && settings.proxy_auto_country.is_none()

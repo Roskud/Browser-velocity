@@ -203,7 +203,10 @@ impl ProxyService {
             .flatten()
             .copied()
             .collect();
-        let status = self.shared.router.status();
+        if affected.is_empty() {
+            return json!({"updates":[]});
+        }
+        let down = self.shared.router.down_ids();
         let updates: Vec<_> = affected
             .into_iter()
             .map(|at| {
@@ -211,9 +214,9 @@ impl ProxyService {
                 let best = ids
                     .iter()
                     .filter_map(|&id| self.profile(id))
-                    .min_by_key(|p| rank(p, &status.down));
+                    .min_by_key(|p| rank(p, &down));
                 let ms = best
-                    .filter(|p| status.down.binary_search(&p.id).is_err())
+                    .filter(|p| down.binary_search(&p.id).is_err())
                     .and_then(|p| p.last_check.as_ref())
                     .filter(|c| c.ok)
                     .and_then(|c| c.latency_ms);

@@ -364,6 +364,28 @@ pub struct Status {
     pub stale_tunnels: usize,
 }
 
+/// Only the fields used for a toolbar label. No per-proxy or tunnel data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RouteStatus {
+    pub current: Option<i64>,
+    pub failed_over: bool,
+    pub blocked: bool,
+    pub direct_fallback: bool,
+    pub pool_size: usize,
+}
+
+impl From<&Status> for RouteStatus {
+    fn from(status: &Status) -> Self {
+        Self {
+            current: status.current,
+            failed_over: status.failed_over,
+            blocked: status.blocked,
+            direct_fallback: status.direct_fallback,
+            pool_size: status.pool.len(),
+        }
+    }
+}
+
 struct Compiled {
     config: Config,
     pool: Vec<i64>,
@@ -1271,12 +1293,19 @@ impl Router {
 
     /// Ranking does not need the tunnel registry or a copy of the rotation pool.
     pub(super) fn down_ids(&self) -> Vec<i64> {
-        let (_, dynamic) = self.snapshot();
-        Self::sorted_down(&dynamic)
+        Self::sorted_down(&self.dynamic())
     }
 
-    pub fn status(&self) -> Status {
+    pub(super) fn proxy_down(&self, id: i64) -> bool {
+        Self::is_down(&self.dynamic(), id)
+    }
+
+    pub(super) fn route_status(&self) -> RouteStatus {
         let (compiled, dynamic) = self.snapshot();
+        Self::route_fields(&compiled, &dynamic)
+    }
+
+    fn route_fields(compiled: &Compiled, dynamic: &Dynamic) -> RouteStatus {
         let config = &compiled.config;
         let proxied_mode = matches!(config.mode, ProxyMode::Fixed | ProxyMode::Rotation);
         let sticky = config.mode == ProxyMode::Rotation && config.rotation.sticky_per_site;
@@ -1286,7 +1315,7 @@ impl Router {
                 // the pool is exhausted once every member is down, not
                 // only once it is literally empty.
                 if config.rotation.skip_unhealthy {
-                    compiled.pool.iter().all(|id| Self::is_down(&dynamic, *id))
+                    compiled.pool.iter().all(|id| Self::is_down(dynamic, *id))
                 } else {
                     compiled.pool.is_empty()
                 }
@@ -1299,10 +1328,26 @@ impl Router {
                 // the other.
                 match dynamic.current {
                     None => true,
-                    Some(id) => !config.proxies.contains_key(&id) || Self::is_down(&dynamic, id),
+                    Some(id) => !config.proxies.contains_key(&id) || Self::is_down(dynamic, id),
                 }
             };
+        RouteStatus {
+            current: if sticky { None } else { dynamic.current },
+            failed_over: config.mode == ProxyMode::Fixed
+                && dynamic.current.is_some()
+                && dynamic.current != config.selected,
+            blocked: nothing_usable && config.kill_switch,
+            direct_fallback: nothing_usable && !config.kill_switch,
+            pool_size: compiled.pool.len(),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let (compiled, dynamic) = self.snapshot();
+        let config = &compiled.config;
+        let route = Self::route_fields(&compiled, &dynamic);
         let down = Self::sorted_down(&dynamic);
+        drop(dynamic);
         let (open_tunnels, stale_tunnels) = self
             .tunnels
             .lock()
@@ -1316,12 +1361,10 @@ impl Router {
         Status {
             mode: config.mode,
             selected: config.selected,
-            current: if sticky { None } else { dynamic.current },
-            failed_over: config.mode == ProxyMode::Fixed
-                && dynamic.current.is_some()
-                && dynamic.current != config.selected,
-            blocked: nothing_usable && config.kill_switch,
-            direct_fallback: nothing_usable && !config.kill_switch,
+            current: route.current,
+            failed_over: route.failed_over,
+            blocked: route.blocked,
+            direct_fallback: route.direct_fallback,
             down,
             pool: compiled.pool.clone(),
             open_tunnels,
@@ -1705,6 +1748,26 @@ mod tests {
                 why: Why::DirectMode
             }
         ));
+    }
+
+    #[test]
+    fn toolbar_matches_full_status_across_rotation_and_failure() {
+        let router = Router::new();
+        for mode in [ProxyMode::Direct, ProxyMode::Fixed, ProxyMode::Rotation] {
+            for sticky in [false, true] {
+                let mut cfg = config(mode, &[1, 2]);
+                cfg.rotation.sticky_per_site = sticky;
+                cfg.selected = Some(1);
+                router.configure(cfg);
+                for id in [1, 2] {
+                    router.mark_checked(id, false, "offline");
+                    let full = router.status();
+                    assert_eq!(router.route_status(), RouteStatus::from(&full));
+                    assert_eq!(router.proxy_down(id), full.down.contains(&id));
+                    router.mark_checked(id, true, "");
+                }
+            }
+        }
     }
 
     #[test]
