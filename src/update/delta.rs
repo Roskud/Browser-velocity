@@ -219,6 +219,9 @@ pub fn plan<'a>(manifest: &'a Manifest, dir: &Path) -> Vec<&'a FileEntry> {
         .files
         .iter()
         .filter(|file| {
+            if check_parents(dir, &file.path).is_err() {
+                return true;
+            }
             let path = local_path(dir, &file.path);
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() && meta.len() == file.size => {
@@ -435,7 +438,7 @@ fn write_synced_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Writes `bytes` to `path` and flushes to stable storage.
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
-    let mut file = fs::File::create(path)?;
+    let mut file = fs::File::create_new(path)?;
     file.write_all(bytes)?;
     file.flush()?;
     file.sync_all()
@@ -487,6 +490,25 @@ fn relative_slash(dir: &Path, path: &Path) -> Option<String> {
 
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+// Paths have already passed the lexical checks. A regular leaf can
+// still be reached through a junction or a symlink inside the install tree.
+fn check_parents(root: &Path, relative: &str) -> io::Result<()> {
+    let Some((parents, _)) = relative.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut path = root.to_path_buf();
+    for component in parents.split('/') {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("invalid update parent directory")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn regular_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -572,6 +594,16 @@ pub fn recover_interrupted(dir: &Path) -> bool {
             steps = journal.steps.len(),
             "delta apply journal exceeds step limit; leaving it for manual recovery"
         );
+        return false;
+    }
+    // Validate all paths before replaying even the first destructive step.
+    // Lexically invalid entries are already ignored by the replay loop.
+    let safe = |path: &str| !safe_relative_in_dir(path) || check_parents(dir, path).is_ok();
+    if journal.steps.iter().any(|step| match step {
+        JournalStep::Placed { path } => !safe(path),
+        JournalStep::MovedAside { from, to } => !safe(from) || !safe(to),
+    }) {
+        tracing::warn!("unsafe update journal path, retaining journal");
         return false;
     }
     let mut steps = journal.steps.into_iter().rev().peekable();
@@ -664,15 +696,15 @@ pub fn stage(
         return Err(DeltaError::Manifest("invalid version".into()));
     }
     let staging = dir.join(STAGING_DIR);
-    if let Ok(meta) = fs::symlink_metadata(&staging) {
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(&staging)?;
-        } else {
-            return Err(DeltaError::Io("staging path is not a directory".into()));
-        }
+    match fs::symlink_metadata(&staging) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&staging)?,
+        Ok(_) => return Err(DeltaError::Io("staging path is not a directory".into())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     let staging_files = staging.join("files");
-    fs::create_dir_all(&staging_files)?;
+    fs::create_dir(&staging)?;
+    fs::create_dir(&staging_files)?;
     let written = (|| -> Result<(), DeltaError> {
         for (entry, bytes) in files {
             if !safe_path(&entry.path) {
@@ -681,6 +713,10 @@ pub fn stage(
                     entry.path
                 )));
             }
+            if entry.size > MAX_FILE_BYTES || entry.size != bytes.len() as u64 {
+                return Err(DeltaError::Mismatch(entry.path.clone()));
+            }
+            check_parents(&staging_files, &entry.path)?;
             let path = local_path(&staging_files, &entry.path);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -843,7 +879,12 @@ fn persist_journal(journal_path: &Path, journal: &ApplyJournal) -> io::Result<()
 fn apply_files(dir: &Path, staging: &Path, pending: &Pending) -> Result<(), DeltaError> {
     // Everything is checked before anything is touched.
     let staging_files = staging.join("files");
+    if !is_real_dir(&staging_files) {
+        return Err(DeltaError::Io("expected staged files directory".into()));
+    }
     for file in &pending.files {
+        check_parents(&staging_files, &file.path)?;
+        check_parents(dir, &file.path)?;
         let staged = local_path(&staging_files, &file.path);
         let meta = fs::symlink_metadata(&staged)?;
         if !meta.file_type().is_file()

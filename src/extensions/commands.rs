@@ -485,18 +485,10 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
 /// Reads a JSON manifest from `path` only when it fits within `max_bytes`,
 /// preventing a corrupt or oversized file from allocating unbounded memory.
 fn read_manifest_bounded(path: &std::path::Path, max_bytes: u64) -> Option<Value> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > max_bytes {
+    if !path.parent()?.symlink_metadata().ok()?.is_dir() {
         return None;
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > max_bytes {
-        return None;
-    }
+    let bytes = super::package::read_limited(path, max_bytes).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
 }

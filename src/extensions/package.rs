@@ -18,7 +18,7 @@ use base64::Engine;
 use super::{
     crx::{self, CrxError},
     id::id_of_key,
-    manifest::{message_from, Manifest, ManifestError},
+    manifest::{message_from, Manifest, ManifestError, MAX_MANIFEST_BYTES},
     permissions::{assess, Assessment},
     zip::{Archive, Limits, ZipError},
 };
@@ -189,7 +189,10 @@ pub fn safe_path(name: &str) -> Option<String> {
     // Windows counts path length in UTF-16 code units, not Rust chars: a
     // codepoint outside the Basic Multilingual Plane (many emoji, CJK
     // Extension-B and beyond) is 1 char but a surrogate pair, 2 units.
-    if name.is_empty() || name.encode_utf16().count() > MAX_PATH_CHARS {
+    if name.is_empty()
+        || name.encode_utf16().count() > MAX_PATH_CHARS
+        || name.bytes().filter(|&b| b == b'/').count() > MAX_FOLDER_DEPTH
+    {
         return None;
     }
     let valid = name.split('/').all(|component| {
@@ -305,6 +308,9 @@ impl Package {
             if !seen.insert(path.to_lowercase()) {
                 return Err(PackageError::DuplicateName(clip(&path)));
             }
+            if path == "manifest.json" && entry.size > MAX_MANIFEST_BYTES as u64 {
+                return Err(ManifestError::TooLarge.into());
+            }
             files.push((path, archive.read(entry)?));
         }
         let origin = if proven.is_some() {
@@ -317,6 +323,9 @@ impl Package {
 
     /// Reads an unpacked extension from a folder. Links are not followed.
     pub fn from_folder(folder: &Path, languages: &[&str]) -> Result<Package, PackageError> {
+        if !fs::symlink_metadata(folder)?.is_dir() {
+            return Err(PackageError::Unreadable(io::ErrorKind::InvalidInput));
+        }
         if !fs::symlink_metadata(folder.join("manifest.json"))
             .is_ok_and(|meta| meta.file_type().is_file())
         {
@@ -327,9 +336,20 @@ impl Package {
         let mut total = 0u64;
         let mut pending: Vec<(PathBuf, String, usize)> =
             vec![(folder.to_path_buf(), String::new(), 0)];
+        // Bound directory enumeration too, including ignored entries and
+        // empty directories. Count actual files separately as before.
+        let mut budget = LIMITS.max_entries * 2;
         while let Some((dir, prefix, depth)) = pending.pop() {
-            let mut entries: Vec<_> = fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
-            entries.sort_by_key(|entry| entry.file_name());
+            if !fs::symlink_metadata(&dir)?.is_dir() {
+                return Err(PackageError::Unreadable(io::ErrorKind::InvalidInput));
+            }
+            let mut entries: Vec<_> = fs::read_dir(&dir)?
+                .take(budget + 1)
+                .collect::<Result<_, _>>()?;
+            budget = budget
+                .checked_sub(entries.len())
+                .ok_or(ZipError::TooManyEntries(LIMITS.max_entries * 2))?;
+            entries.sort_by_cached_key(|entry| entry.file_name());
             for entry in entries {
                 let kind = entry.file_type()?;
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -364,7 +384,19 @@ impl Package {
                 // reading up to max_file_bytes only to notice afterwards
                 // that it pushed the package's total over budget.
                 let remaining = LIMITS.max_total_bytes.saturating_sub(total);
-                let content = read_limited(&entry.path(), LIMITS.max_file_bytes.min(remaining))?;
+                let limit = if path == "manifest.json" {
+                    MAX_MANIFEST_BYTES as u64
+                } else {
+                    LIMITS.max_file_bytes
+                };
+                let content = match read_limited(&entry.path(), limit.min(remaining)) {
+                    Err(PackageError::TooLarge)
+                        if path == "manifest.json" && remaining >= limit =>
+                    {
+                        return Err(ManifestError::TooLarge.into())
+                    }
+                    result => result?,
+                };
                 let len = u64::try_from(content.len()).map_err(|_| PackageError::TooLarge)?;
                 total = total.saturating_add(len);
                 files.push((path, content));
@@ -541,11 +573,15 @@ fn clip(name: &str) -> String {
 
 /// Reads a whole file of at most `limit` bytes.
 pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, PackageError> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(PackageError::Unreadable(io::ErrorKind::InvalidInput));
+    }
     let mut file = fs::File::open(path)?;
-    if file.metadata()?.len() > limit {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
         return Err(PackageError::TooLarge);
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize + 1);
     Read::by_ref(&mut file)
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
