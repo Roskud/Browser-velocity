@@ -39,7 +39,11 @@ const COLUMNS: &str = "id, name, scheme, host, port, username, secret IS NOT NUL
 
 fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
     let scheme: String = row.get(2)?;
-    let last_check: Option<String> = row.get(13)?;
+    let last_check = row
+        .get_ref(13)?
+        .as_str()
+        .ok()
+        .and_then(|text| serde_json::from_str(text).ok());
     Ok(ProxyProfile {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -56,7 +60,7 @@ fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
         position: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
-        last_check: last_check.and_then(|text| serde_json::from_str(&text).ok()),
+        last_check,
         reliability: Reliability::default(),
         detail: String::new(),
         enabled: row.get(14)?,
@@ -65,37 +69,35 @@ fn profile_from(row: &Row<'_>) -> rusqlite::Result<ProxyProfile> {
     })
 }
 
+// Keep the window by (time, ID), even for malformed rows. An unreadable
+// observation counts as neither success nor failure. CASE short-circuits
+// before json_type so one invalid document cannot abort the entire list.
+const CHECK_SCORE: &str = "CASE WHEN typeof(data) = 'text' AND json_valid(data)
+    THEN CASE json_type(data, '$.ok') WHEN 'true' THEN 1 WHEN 'false' THEN 0 END END";
+
 fn fill_reliability(conn: &Connection, profiles: &mut [ProxyProfile]) -> Result<()> {
     if profiles.is_empty() {
         return Ok(());
     }
-    // One pass over the recent checks of every proxy.
-    let mut stmt = conn.prepare_cached(
-        "SELECT proxy_id, SUM(ok), COUNT(*) FROM (
-             SELECT proxy_id,
-                    json_extract(data, '$.ok') AS ok,
-                    ROW_NUMBER() OVER (PARTITION BY proxy_id ORDER BY checked_at DESC, id DESC) AS n
-             FROM proxy_checks
-         ) WHERE n <= ?1 GROUP BY proxy_id",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT proxy_id, COALESCE(SUM(score), 0), COUNT(score) FROM (
+             SELECT proxy_id, {CHECK_SCORE} AS score FROM (
+                 SELECT proxy_id, data,
+                        ROW_NUMBER() OVER (PARTITION BY proxy_id ORDER BY checked_at DESC, id DESC) AS n
+                 FROM proxy_checks
+             ) WHERE n <= ?1
+         ) GROUP BY proxy_id"
+    ))?;
     let rows = stmt.query_map([RELIABILITY_WINDOW], |row| {
         Ok((
             row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
+            Reliability {
+                ok: row.get(1)?,
+                total: row.get(2)?,
+            },
         ))
     })?;
-    let mut by_id = std::collections::HashMap::new();
-    for row in rows {
-        let (id, ok, total) = row?;
-        by_id.insert(
-            id,
-            Reliability {
-                ok: ok.max(0) as u32,
-                total: total.max(0) as u32,
-            },
-        );
-    }
+    let by_id = rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
     for profile in profiles {
         if let Some(reliability) = by_id.get(&profile.id) {
             profile.reliability = *reliability;
@@ -117,14 +119,29 @@ pub fn list(conn: &Connection) -> Result<Vec<ProxyProfile>> {
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Option<ProxyProfile>> {
-    let mut found = conn
+    let Some(mut profile) = conn
         .prepare_cached(&format!("SELECT {COLUMNS} FROM proxies WHERE id = ?1"))?
         .query_row([id], profile_from)
         .optional()?
-        .into_iter()
-        .collect::<Vec<_>>();
-    fill_reliability(conn, &mut found)?;
-    Ok(found.pop())
+    else {
+        return Ok(None);
+    };
+    // Use proxy_checks_proxy for the selected row instead of ranking all
+    // checks of all subscriptions on each single-profile operation.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CHECK_SCORE} FROM (
+             SELECT data FROM proxy_checks WHERE proxy_id = ?1
+             ORDER BY checked_at DESC, id DESC LIMIT ?2
+         )"
+    ))?;
+    let mut rows = stmt.query(params![id, RELIABILITY_WINDOW])?;
+    while let Some(row) = rows.next()? {
+        if let Some(ok) = row.get::<_, Option<bool>>(0)? {
+            profile.reliability.total += 1;
+            profile.reliability.ok += u32::from(ok);
+        }
+    }
+    Ok(Some(profile))
 }
 
 pub fn count(conn: &Connection) -> Result<i64> {
@@ -898,6 +915,20 @@ pub fn upstreams(
 /// Stores the result of a check and trims the history.
 pub fn record_check(conn: &Connection, id: i64, result: &CheckResult) -> Result<()> {
     let data = serde_json::to_string(result).map_err(|err| Error::Invalid(err.to_string()))?;
+    // Works both on the DB worker and inside an existing transaction.
+    conn.execute_batch("SAVEPOINT velocity_record_check")?;
+    let outcome = write_check(conn, id, result.checked_at, &data).and_then(|()| {
+        conn.execute_batch("RELEASE velocity_record_check")?;
+        Ok(())
+    });
+    if outcome.is_err() {
+        let _ =
+            conn.execute_batch("ROLLBACK TO velocity_record_check; RELEASE velocity_record_check");
+    }
+    outcome
+}
+
+fn write_check(conn: &Connection, id: i64, checked_at: i64, data: &str) -> Result<()> {
     let updated = conn
         .prepare_cached("UPDATE proxies SET last_check = ?2 WHERE id = ?1")?
         .execute(params![id, data])?;
@@ -908,7 +939,7 @@ pub fn record_check(conn: &Connection, id: i64, result: &CheckResult) -> Result<
     conn.prepare_cached(
         "INSERT INTO proxy_checks (proxy_id, checked_at, data) VALUES (?1, ?2, ?3)",
     )?
-    .execute(params![id, result.checked_at, data])?;
+    .execute(params![id, checked_at, data])?;
     conn.prepare_cached(
         "DELETE FROM proxy_checks WHERE proxy_id = ?1 AND id IN (
              SELECT id FROM proxy_checks WHERE proxy_id = ?1
@@ -924,12 +955,13 @@ pub fn checks(conn: &Connection, id: i64, limit: i64) -> Result<Vec<CheckResult>
         "SELECT data FROM proxy_checks WHERE proxy_id = ?1
          ORDER BY checked_at DESC, id DESC LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![id, limit.clamp(1, CHECK_HISTORY)], |row| {
-        row.get::<_, String>(0)
-    })?;
+    let mut rows = stmt.query(params![id, limit.clamp(1, CHECK_HISTORY)])?;
     let mut results = Vec::new();
-    for row in rows {
-        if let Ok(result) = serde_json::from_str(&row?) {
+    while let Some(row) = rows.next()? {
+        let Ok(text) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        if let Ok(result) = serde_json::from_str(text) {
             results.push(result);
         }
     }
@@ -1702,6 +1734,36 @@ mod tests {
         // Importing the same list again adds nothing.
         let again = import(&mut conn, &vault, &drafts).unwrap();
         assert_eq!((again.added, again.existing), (0, 3));
+    }
+
+    #[test]
+    fn malformed_checks_are_isolated_and_failed_history_inserts_roll_back() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = insert(&conn, &vault, &draft("a.example", 1080, "", None)).unwrap();
+        record_check(&conn, id, &check(true, 1)).unwrap();
+        conn.execute(
+            "INSERT INTO proxy_checks(proxy_id, checked_at, data) VALUES (?1, 2, '{')",
+            [id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO proxy_checks(proxy_id, checked_at, data) VALUES (?1, 3, x'ff')",
+            [id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_history BEFORE INSERT ON proxy_checks
+                            BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+        assert!(record_check(&conn, id, &check(false, 4)).is_err());
+        assert!(conn.is_autocommit());
+        let profile = get(&conn, id).unwrap().unwrap();
+        assert_eq!(profile.last_check.unwrap().checked_at, 1);
+        assert_eq!(profile.reliability, Reliability { ok: 1, total: 1 });
+        assert_eq!(list(&conn).unwrap()[0].reliability, profile.reliability);
+        assert_eq!(checks(&conn, id, 10).unwrap().len(), 1);
     }
 
     #[test]
