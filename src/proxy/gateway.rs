@@ -178,9 +178,14 @@ pub fn spawn_reaper(router: Arc<Router>, idle: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_quic_sweep = std::time::Instant::now();
         loop {
             tick.tick().await;
             router.reap_idle_stale(idle);
+            if last_quic_sweep.elapsed() >= Duration::from_secs(30) {
+                super::hysteria2::client::reap_idle();
+                last_quic_sweep = std::time::Instant::now();
+            }
         }
     })
 }
@@ -190,8 +195,8 @@ pub fn spawn_reaper(router: Arc<Router>, idle: Duration) -> JoinHandle<()> {
 struct RequestHead<'a> {
     method: &'a str,
     target: &'a str,
-    /// `(lower-case name, whole line without CRLF)`
-    headers: Vec<(String, &'a [u8])>,
+    /// `(borrowed name, whole line without CRLF)`
+    headers: Vec<(&'a str, &'a [u8])>,
 }
 
 /// Splits a head (without its final blank line) into lines. Every line must
@@ -230,7 +235,7 @@ fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
     {
         return None;
     }
-    let mut headers = Vec::new();
+    let mut headers = Vec::with_capacity(lines.len());
     for line in lines {
         // No folded lines and no nameless lines: anything a server might
         // read differently from us is refused rather than forwarded.
@@ -246,7 +251,7 @@ fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
         {
             return None;
         }
-        headers.push((std::str::from_utf8(name).ok()?.to_ascii_lowercase(), line));
+        headers.push((std::str::from_utf8(name).ok()?, line));
     }
     Some(RequestHead {
         method,
@@ -258,11 +263,8 @@ fn parse_request_head(head: &[u8]) -> Option<RequestHead<'_>> {
 fn header_value<'a>(head: &'a RequestHead<'_>, name: &str) -> Option<&'a [u8]> {
     head.headers
         .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, line)| {
-            let colon = line.iter().position(|b| *b == b':').unwrap_or(0);
-            line[colon + 1..].trim_ascii()
-        })
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(key, line)| line[key.len() + 1..].trim_ascii())
 }
 
 /// Splits the authority of a `CONNECT` request.
@@ -725,31 +727,31 @@ fn check_forwardable(head: &RequestHead<'_>) -> Result<(), (u16, &'static str)> 
     if head.method.eq_ignore_ascii_case("TRACE") || head.method.eq_ignore_ascii_case("TRACK") {
         return Err((405, "method_not_allowed"));
     }
-    let count = |name: &str| head.headers.iter().filter(|(key, _)| key == name).count();
-    // One way to tell where the request ends, and one host.
-    if count("content-length") > 1
-        || count("transfer-encoding") > 1
-        || count("host") > 1
-        || (count("content-length") == 1 && count("transfer-encoding") == 1)
-    {
-        return Err((400, "bad_request"));
-    }
-    if let Some(value) = header_value(head, "transfer-encoding") {
-        if !value.eq_ignore_ascii_case(b"chunked") {
-            return Err((400, "bad_request"));
+    // A single framing header (of either kind) and at most one Host.
+    let mut framed = false;
+    let mut host = false;
+    for &(key, line) in &head.headers {
+        let value = line[key.len() + 1..].trim_ascii();
+        if key.eq_ignore_ascii_case("host") {
+            if host {
+                return Err((400, "bad_request"));
+            }
+            host = true;
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if framed || !value.eq_ignore_ascii_case(b"chunked") {
+                return Err((400, "bad_request"));
+            }
+            framed = true;
+        } else if key.eq_ignore_ascii_case("content-length") {
+            if framed || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return Err((400, "bad_request"));
+            }
+            framed = true;
         }
-    }
-    if let Some(value) = header_value(head, "content-length") {
-        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-            return Err((400, "bad_request"));
-        }
-    }
-    for (key, line) in &head.headers {
-        if key != "connection" {
+        if !key.eq_ignore_ascii_case("connection") {
             continue;
         }
-        let colon = line.iter().position(|b| *b == b':').unwrap_or(0);
-        for token in line[colon + 1..].split(|&b| b == b',') {
+        for token in value.split(|&b| b == b',') {
             let token = token.trim_ascii();
             if STRUCTURAL_HEADERS
                 .iter()
@@ -816,15 +818,20 @@ fn forwarded_request(
     proxy_authorization: Option<&crate::security::Secret>,
 ) -> Vec<u8> {
     let upgrade = header_value(head, "upgrade").is_some();
-    let connection = header_value(head, "connection");
+    let connections: Vec<_> = head
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("connection"))
+        .map(|(key, line)| &line[key.len() + 1..])
+        .collect();
     let is_dropped = |name: &str| {
-        if upgrade && name == "upgrade" {
+        if upgrade && name.eq_ignore_ascii_case("upgrade") {
             return false;
         }
         if HOP_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) {
             return true;
         }
-        connection.is_some_and(|value| {
+        connections.iter().any(|value| {
             value.split(|&b| b == b',').any(|token| {
                 let token = token.trim_ascii();
                 !token.is_empty() && token.eq_ignore_ascii_case(name.as_bytes())
@@ -841,7 +848,7 @@ fn forwarded_request(
         if is_dropped(name) {
             continue;
         }
-        has_host |= name == "host";
+        has_host |= name.eq_ignore_ascii_case("host");
         out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
     }

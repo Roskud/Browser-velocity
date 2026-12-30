@@ -53,17 +53,68 @@ struct Session {
     /// The HTTP/3 side of the connection. Kept so that the HTTP/3 layer does
     /// not close the connection once the authentication request is answered.
     _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    last_used: Instant,
+    activity: Arc<StdMutex<Instant>>,
+    network: watch::Receiver<()>,
+}
+
+fn network_changes() -> &'static watch::Sender<()> {
+    static CHANGES: OnceLock<watch::Sender<()>> = OnceLock::new();
+    CHANGES.get_or_init(|| watch::channel(()).0)
 }
 
 impl Session {
+    fn reusable(&self, now: Instant) -> bool {
+        self.connection.close_reason().is_none()
+            && !self.network.has_changed().unwrap_or(true)
+            && (Arc::strong_count(&self.activity) > 1
+                || now.saturating_duration_since(
+                    *self.activity.lock().unwrap_or_else(|e| e.into_inner()),
+                ) < SESSION_IDLE_EVICT)
+    }
+
+    fn lease(&self) -> StreamLease {
+        StreamLease {
+            connection: self.connection.clone(),
+            activity: self.activity.clone(),
+        }
+    }
+
     fn close(&self, reason: &[u8]) {
         self.connection.close(0u32.into(), reason);
         self._endpoint.close(0u32.into(), reason);
     }
 }
 
-type DialOutcome = Result<quinn::Connection, ConnectError>;
+// Quic streams outlive the dial future. Keep a lease until the joined
+// reader/writer is dropped, including cancellation during the handshake.
+#[derive(Clone)]
+struct StreamLease {
+    connection: quinn::Connection,
+    activity: Arc<StdMutex<Instant>>,
+}
+
+impl Drop for StreamLease {
+    fn drop(&mut self) {
+        *self.activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+}
+
+struct LeasedReader {
+    recv: quinn::RecvStream,
+    _lease: StreamLease,
+}
+
+impl tokio::io::AsyncRead for LeasedReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.get_mut().recv), cx, buf)
+    }
+}
+
+type DialOutcome = Result<StreamLease, ConnectError>;
 
 struct Dialing {
     id: u64,
@@ -115,10 +166,10 @@ fn prune_idle_slots(slots: &mut HashMap<Hysteria2Config, Slot>) {
         if state.dialing.is_some() {
             return true;
         }
-        let keep = state.session.as_ref().is_some_and(|session| {
-            session.connection.close_reason().is_none()
-                && now.duration_since(session.last_used) < SESSION_IDLE_EVICT
-        });
+        let keep = state
+            .session
+            .as_ref()
+            .is_some_and(|session| session.reusable(now));
         if !keep {
             if let Some(session) = state.session.take() {
                 session.close(b"idle");
@@ -138,6 +189,12 @@ fn slot_key(config: &Hysteria2Config) -> Hysteria2Config {
 fn slots_table() -> &'static StdMutex<HashMap<Hysteria2Config, Slot>> {
     static SLOTS: OnceLock<StdMutex<HashMap<Hysteria2Config, Slot>>> = OnceLock::new();
     SLOTS.get_or_init(Default::default)
+}
+
+pub(crate) fn reap_idle() {
+    if let Ok(mut slots) = slots_table().try_lock() {
+        prune_idle_slots(&mut slots);
+    }
 }
 
 /// Closes and removes cached QUIC sessions whose configs are no longer active
@@ -185,7 +242,9 @@ pub fn reset_all() -> usize {
     let mut slots = slots_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    reset_all_from(&mut slots)
+    let closed = reset_all_from(&mut slots);
+    network_changes().send_replace(());
+    closed
 }
 
 fn reset_all_from(slots: &mut HashMap<Hysteria2Config, Slot>) -> usize {
@@ -246,29 +305,36 @@ pub async fn connect(
     // drop observed during `read_answer` on a reused session also retries once.
     let mut attempt = 0;
     let (connect, send, recv) = loop {
-        let (connection, connect) = live_connection(config, tls, options).await?;
+        let (lease, connect) = live_connection(config, tls, options).await?;
+        let connection = &lease.connection;
         let reused = connect.is_zero();
-        let opened = tokio::time::timeout(
-            options.handshake_timeout,
-            open_stream(&connection, &request),
-        )
-        .await
-        .map_err(|_| {
-            ConnectError::proxy(
-                FailureKind::Timeout,
-                "opening a stream through the server took too long",
-            )
-        })
-        .and_then(|res| res);
+        // One cached owner plus this stream. A target timeout must not
+        // close a multiplexed connection still carrying other streams.
+        let shared = || Arc::strong_count(&lease.activity) > 2;
+        let opened =
+            tokio::time::timeout(options.handshake_timeout, open_stream(connection, &request))
+                .await
+                .map_err(|_| {
+                    ConnectError::proxy(
+                        FailureKind::Timeout,
+                        "opening a stream through the server took too long",
+                    )
+                })
+                .and_then(|res| res);
         let (send, mut recv) = match opened {
             Ok(pair) => pair,
-            Err(_) if attempt == 0 && reused => {
+            Err(_)
+                if attempt == 0 && reused && (!shared() || connection.close_reason().is_some()) =>
+            {
                 connection.close(0u32.into(), b"the stream could not be opened");
                 attempt += 1;
                 continue;
             }
             Err(err) => {
-                if connection.close_reason().is_none() && err.kind == FailureKind::Timeout {
+                if connection.close_reason().is_none()
+                    && err.kind == FailureKind::Timeout
+                    && !shared()
+                {
                     connection.close(0u32.into(), b"stream open timed out");
                 }
                 return Err(err);
@@ -289,7 +355,16 @@ pub async fn connect(
                 })
             });
         match answer {
-            Ok(Answer::Connected) => break (connect, send, recv),
+            Ok(Answer::Connected) => {
+                break (
+                    connect,
+                    send,
+                    LeasedReader {
+                        recv,
+                        _lease: lease,
+                    },
+                )
+            }
             Ok(Answer::Refused(message)) => {
                 let message: String = message.chars().take(200).collect();
                 return Err(ConnectError::target(
@@ -301,7 +376,7 @@ pub async fn connect(
                 if attempt == 0
                     && reused
                     && (connection.close_reason().is_some()
-                        || err.kind == FailureKind::Timeout) =>
+                        || (err.kind == FailureKind::Timeout && !shared())) =>
             {
                 if connection.close_reason().is_none() {
                     connection.close(0u32.into(), b"answer timed out");
@@ -310,7 +385,10 @@ pub async fn connect(
                 continue;
             }
             Err(err) => {
-                if err.kind == FailureKind::Timeout && connection.close_reason().is_none() {
+                if err.kind == FailureKind::Timeout
+                    && connection.close_reason().is_none()
+                    && !shared()
+                {
                     connection.close(0u32.into(), b"answer timed out");
                     return Err(ConnectError::proxy(FailureKind::Timeout, err.detail));
                 }
@@ -346,17 +424,17 @@ async fn live_connection(
     config: &Hysteria2Config,
     tls: &TlsSettings,
     options: &ConnectOptions,
-) -> Result<(quinn::Connection, Duration), ConnectError> {
+) -> Result<(StreamLease, Duration), ConnectError> {
     let slot = slot(config);
     loop {
         let action = {
             let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(live) = state.session.as_mut().filter(|live| {
-                live.connection.close_reason().is_none()
-                    && live.last_used.elapsed() < SESSION_IDLE_EVICT
-            }) {
-                live.last_used = Instant::now();
-                return Ok((live.connection.clone(), Duration::ZERO));
+            if let Some(live) = state
+                .session
+                .as_ref()
+                .filter(|live| live.reusable(Instant::now()))
+            {
+                return Ok((live.lease(), Duration::ZERO));
             }
             // Whatever was there has closed or expired: close and replace it.
             if let Some(old) = state.session.take() {
@@ -391,7 +469,12 @@ async fn live_connection(
                     armed: true,
                 };
                 let started = Instant::now();
-                let outcome = dial(config, tls, options).await;
+                let mut network = network_changes().subscribe();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = network.changed() => continue,
+                    result = dial(config, tls, options) => result,
+                };
                 let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.armed = false;
                 if state.dialing.as_ref().is_none_or(|d| d.id != id) {
@@ -405,7 +488,7 @@ async fn live_connection(
                 state.dialing = None;
                 return match outcome {
                     Ok(fresh) => {
-                        let connection = fresh.connection.clone();
+                        let connection = fresh.lease();
                         state.session = Some(fresh);
                         let _ = tx.send(Some(Ok(connection.clone())));
                         Ok((connection, started.elapsed()))
@@ -596,7 +679,8 @@ async fn dial(
                 _driver: tasks,
                 connection,
                 _requests: requests,
-                last_used: Instant::now(),
+                activity: Arc::new(StdMutex::new(Instant::now())),
+                network: network_changes().subscribe(),
             })
         }
         Ok(Err(err)) => {
