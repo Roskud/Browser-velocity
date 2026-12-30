@@ -46,24 +46,21 @@ pub fn export_csv(conn: &Connection, vault: &dyn SecretVault) -> Result<Exported
     let mut text = Zeroizing::new(String::from("name,url,username,password\r\n"));
     let mut count = 0;
     let mut unreadable = 0;
-    store::visit_secrets(conn, |(site, username, blob)| {
-        let password = match vault.unprotect(&blob) {
+    store::visit_secrets(conn, |site, username, blob| {
+        let password = match vault.unprotect(blob) {
             Ok(password) => password,
             Err(_) => {
                 unreadable += 1;
                 return;
             }
         };
-        let parsed = url::Url::parse(&site).ok();
-        let name = parsed
-            .as_ref()
-            .and_then(url::Url::host_str)
-            .unwrap_or(&site);
+        let parsed = url::Url::parse(site).ok();
+        let name = parsed.as_ref().and_then(url::Url::host_str).unwrap_or(site);
         field(&mut text, name);
         text.push(',');
-        field(&mut text, &site);
+        field(&mut text, site);
         text.push(',');
-        field(&mut text, &username);
+        field(&mut text, username);
         text.push(',');
         field(&mut text, password.expose());
         text.push_str("\r\n");

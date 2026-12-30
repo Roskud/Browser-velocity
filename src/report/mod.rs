@@ -269,33 +269,35 @@ fn worth(line: &str) -> bool {
 /// The panic and the lines of the log a report carries. For a crash, the
 /// run that crashed: the one before the run that is making the report.
 fn excerpt(log: &str, kind: Kind, home: Option<&str>) -> (Option<String>, Vec<String>) {
-    let lines: Vec<&str> = log.lines().collect();
-    let runs: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| starts_run(line))
-        .map(|(at, _)| at)
-        .collect();
-    let range = match kind {
-        // From the start of the run before this one to the start of this.
-        Kind::Crash if runs.len() >= 2 => runs[runs.len() - 2]..runs[runs.len() - 1],
-        Kind::Crash => 0..runs.last().copied().unwrap_or(lines.len()),
-        Kind::Manual => 0..lines.len(),
-    };
-    let chosen = &lines[range];
-    let crash = chosen
-        .iter()
-        .rev()
-        .find(|line| line.starts_with("PANIC "))
-        .map(|line| clip(&sanitize(line, home)));
-    let mut kept: Vec<String> = chosen
-        .iter()
-        .filter(|line| worth(line))
-        .map(|line| clip(&sanitize(line, home)))
-        .collect();
-    if kept.len() > LOG_LINES {
-        kept.drain(..kept.len() - LOG_LINES);
+    // Scan backwards so a busy log never materializes every line or
+    // sanitizes warnings that cannot fit into the report.
+    let mut lines = log.lines().rev();
+    let crash_run = matches!(kind, Kind::Crash);
+    if crash_run {
+        // No startup marker: preserve the entire orphaned log.
+        if !lines.any(starts_run) {
+            lines = log.lines().rev();
+        }
     }
+    let mut crash = None;
+    let mut kept = Vec::new();
+    for line in lines {
+        let panic = crash.is_none() && line.starts_with("PANIC ");
+        let keep = kept.len() < LOG_LINES && worth(line);
+        if panic || keep {
+            let text = clip(&sanitize(line, home));
+            if panic {
+                crash = Some(text.clone());
+            }
+            if keep {
+                kept.push(text);
+            }
+        }
+        if (crash_run && starts_run(line)) || (crash.is_some() && kept.len() == LOG_LINES) {
+            break;
+        }
+    }
+    kept.reverse();
     (crash, kept)
 }
 
@@ -378,36 +380,27 @@ fn find_range_ignoring_case(haystack: &str, needle: &str) -> Option<(usize, usiz
         return Some((0, 0));
     }
     if haystack.is_ascii() && needle.is_ascii() {
-        let lower_hay = haystack.to_ascii_lowercase();
-        let lower_needle = needle.to_ascii_lowercase();
-        let start = lower_hay.find(&lower_needle)?;
+        let start = haystack
+            .as_bytes()
+            .windows(needle.len())
+            .position(|part| part.eq_ignore_ascii_case(needle.as_bytes()))?;
         return Some((start, start + needle.len()));
     }
     let needle_folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
     if needle_folded.is_empty() {
         return None;
     }
-    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    for start_idx in 0..hay_chars.len() {
-        let mut matched = 0usize;
-        for (offset, (_, ch)) in hay_chars[start_idx..].iter().enumerate() {
-            let mut ok = true;
-            for folded in ch.to_lowercase() {
-                if needle_folded.get(matched) != Some(&folded) {
-                    ok = false;
-                    break;
-                }
-                matched += 1;
-            }
-            if !ok {
+    for (start, _) in haystack.char_indices() {
+        let mut expected = needle_folded.iter();
+        for (offset, ch) in haystack[start..].char_indices() {
+            if !ch
+                .to_lowercase()
+                .all(|folded| expected.next() == Some(&folded))
+            {
                 break;
             }
-            if matched == needle_folded.len() {
-                let start_byte = hay_chars[start_idx].0;
-                let end_byte = hay_chars
-                    .get(start_idx + offset + 1)
-                    .map_or(haystack.len(), |(byte, _)| *byte);
-                return Some((start_byte, end_byte));
+            if expected.as_slice().is_empty() {
+                return Some((start, start + offset + ch.len_utf8()));
             }
         }
     }
@@ -470,6 +463,25 @@ fn redact_bearer_tokens(line: &str) -> String {
 
 const SECRET_KEYS: &[&str] = &[
     "proxy-authorization",
+    "proxy_password",
+    "proxy-password",
+    "proxypassword",
+    "x-hwid",
+    "hwid",
+    "device_id",
+    "device-id",
+    "deviceid",
+    "subscription_url",
+    "subscriptionurl",
+    "subscription-url",
+    "x-access-token",
+    "x-csrf-token",
+    "csrf_token",
+    "x-refresh-token",
+    "presharedkey",
+    "pre_shared_key",
+    "private-key",
+    "client-secret",
     "access_token",
     "access-token",
     "accesstoken",

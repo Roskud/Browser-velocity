@@ -117,16 +117,16 @@ const MEMORY_MAGIC: &[u8; 4] = b"VMEM";
 pub struct MemoryVault {
     /// Random per-process id so blobs from another run are recognized as
     /// unavailable rather than resolving to the wrong secret.
-    run_id: u64,
+    run_id: Option<u64>,
     secrets: Mutex<HashMap<u64, Secret>>,
 }
 
 impl MemoryVault {
     pub fn new() -> MemoryVault {
         let mut bytes = [0u8; 8];
-        let _ = getrandom::fill(&mut bytes);
+        let random = getrandom::fill(&mut bytes).is_ok();
         MemoryVault {
-            run_id: u64::from_le_bytes(bytes),
+            run_id: random.then(|| u64::from_le_bytes(bytes)),
             secrets: Mutex::new(HashMap::new()),
         }
     }
@@ -139,7 +139,7 @@ impl MemoryVault {
         }
         let run_id = u64::from_le_bytes(blob[4..12].try_into().map_err(|_| VaultError::Corrupt)?);
         let handle = u64::from_le_bytes(blob[12..20].try_into().map_err(|_| VaultError::Corrupt)?);
-        if run_id != self.run_id {
+        if Some(run_id) != self.run_id {
             return Err(VaultError::Unavailable);
         }
         Ok(handle)
@@ -154,16 +154,19 @@ impl Default for MemoryVault {
 
 impl SecretVault for MemoryVault {
     fn protect(&self, secret: &Secret) -> Result<Vec<u8>, VaultError> {
+        let run_id = self.run_id.ok_or(VaultError::Unavailable)?;
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes).map_err(|e| VaultError::Os(e.to_string()))?;
         let handle = u64::from_le_bytes(bytes);
-        self.secrets
-            .lock()
-            .map_err(|_| VaultError::Corrupt)?
-            .insert(handle, secret.clone());
+        let mut secrets = self.secrets.lock().map_err(|_| VaultError::Corrupt)?;
+        let std::collections::hash_map::Entry::Vacant(slot) = secrets.entry(handle) else {
+            return Err(VaultError::Unavailable);
+        };
+        slot.insert(secret.clone());
+        drop(secrets);
         let mut blob = Vec::with_capacity(20);
         blob.extend_from_slice(MEMORY_MAGIC);
-        blob.extend_from_slice(&self.run_id.to_le_bytes());
+        blob.extend_from_slice(&run_id.to_le_bytes());
         blob.extend_from_slice(&handle.to_le_bytes());
         Ok(blob)
     }
@@ -291,7 +294,8 @@ mod dpapi {
                 &mut output,
             )
             .ok()?;
-            Some(take(output))
+            let bytes = take(output);
+            (!bytes.is_empty()).then_some(bytes)
         }
     }
 
@@ -313,7 +317,11 @@ mod dpapi {
                     &mut output,
                 )
                 .map_err(|e| VaultError::Os(e.message()))?;
-                Ok(take_with_prefix(output, DPAPI_MAGIC))
+                let protected = take_with_prefix(output, DPAPI_MAGIC);
+                if protected.len() <= DPAPI_MAGIC.len() {
+                    return Err(VaultError::Corrupt);
+                }
+                Ok(protected)
             }
         }
 

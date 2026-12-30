@@ -96,37 +96,40 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<SearchPage
     Ok(page)
 }
 
-/// A saved password row `(site, username, protected_blob)` returned in
-/// display order by [`visit_secrets`].
-pub(crate) type StoredSecretRow = (String, String, Zeroizing<Vec<u8>>);
-
-/// Every saved password along with its protected vault blob, in display order,
-/// read in one SQL query for consistent-snapshot exports.
+/// Borrow only during the callback. SQLite owns the protected blob, so
+/// export does not create another copy of it, the username or the site.
 pub(crate) fn visit_secrets(
     conn: &Connection,
-    mut visit: impl FnMut(StoredSecretRow),
+    mut visit: impl FnMut(&str, &str, &[u8]),
 ) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "SELECT site, username, secret FROM saved_passwords
          ORDER BY site, username COLLATE NOCASE, id",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            Zeroizing::new(row.get::<_, Vec<u8>>(2)?),
-        ))
-    })?;
-    for row in rows {
-        visit(row?);
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let value = row.get_ref(2)?;
+        let blob = value.as_blob().map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(2, value.data_type(), Box::new(err))
+        })?;
+        visit(row_str(row, 0)?, row_str(row, 1)?, blob);
     }
     Ok(())
 }
 
 #[cfg(test)]
+type StoredSecretRow = (String, String, Zeroizing<Vec<u8>>);
+
+#[cfg(test)]
 fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow>> {
     let mut rows = Vec::new();
-    visit_secrets(conn, |row| rows.push(row))?;
+    visit_secrets(conn, |site, username, blob| {
+        rows.push((
+            site.to_owned(),
+            username.to_owned(),
+            Zeroizing::new(blob.to_vec()),
+        ));
+    })?;
     Ok(rows)
 }
 
