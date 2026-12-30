@@ -1158,7 +1158,7 @@ const views = {
   // Delete closes the selected open tab.
   async tab_search() {
     const mine = current;
-    const { tabs, active, closed = [], private: isPrivate, search_generation: generation } = await call("tabs.list", { for_search: true });
+    const { tabs, active, closed = [], private: isPrivate, search_generation: generation, filters = {} } = await call("tabs.list", { for_search: true });
     if (current !== mine) return null;
     const label = t(isPrivate ? "tab_search.private" : "tab_search.placeholder");
     const box = h("div.menu.tab-search");
@@ -1191,23 +1191,51 @@ const views = {
     let shown = false;
     let querying = false;
     let scope = "all";
+    let filterIds = null;
+    const groups = [
+      ["recent", "tab_search.recent"], ["audible", "tab_search.audible"], ["muted", "tab_search.muted"],
+      ["pinned", "tab_search.pinned"], ["dormant", "tab_search.dormant"], ["duplicates", "tab_search.duplicates"],
+    ].filter(([key]) => filters[key]?.length);
+    const filter = h("select.select.tab-search-filter", {
+      title: t("tab_search.filter"), attrs: { "aria-label": t("tab_search.filter") },
+      onchange: () => changeScope("tabs", filter.value),
+    }, h("option", { value: "", text: t("tab_search.any") }),
+      groups.map(([key, label]) => h("option", { value: key, text: t(label) })));
+    const failure = h("div.tab-search-error.hidden", {},
+      h("span", { text: t("tab_search.saved_failed"), attrs: { role: "status" } }),
+      h("button.search-scope", { text: t("tab_search.retry"), onclick: () => {
+        input.focus();
+        failure.classList.add("hidden");
+        refreshSaved();
+        reportSize();
+      } }));
     const scopes = h("div.search-scopes", { attrs: { role: "group", "aria-label": t("tab_search.scope") } });
     if (!isPrivate) {
       for (const [value, key] of [["all", "tab_search.all"], ["tabs", "set.tabs"], ["bookmarks", "menu.bookmarks"], ["history", "menu.history"]]) {
         scopes.append(h("button.search-scope", {
           text: t(key), dataset: { scope: value }, attrs: { "aria-pressed": String(value === scope) },
-          onclick: () => {
-            input.focus();
-            if (value === scope) return;
-            scope = value;
-            for (const button of scopes.children) button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
-            resetResults();
-          },
+          onclick: () => changeScope(value, ""),
         }));
       }
     }
+    function changeScope(value, key) {
+      input.focus();
+      if (value === scope && !filterIds && !key) return;
+      scope = value;
+      filter.value = key;
+      filterIds = key ? new Set(filters[key]) : null;
+      for (const button of scopes.children) button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
+      resetResults();
+    }
+    function closeResult(entry) {
+      if (current !== mine || ranking || !openById.delete(entry.tab.id)) return;
+      send("tabs.close", { id: entry.tab.id });
+      openEntries = openEntries.filter((other) => other !== entry);
+      draw();
+      input.focus({ preventScroll: true });
+    }
     const pick = (entry, event) => {
-      if (!entry) return;
+      if (!entry || current !== mine || ranking) return;
       if (entry.kind === "open") {
         send("tabs.activate", { id: entry.tab.id });
         close();
@@ -1253,9 +1281,12 @@ const views = {
         hintText ? h("span.hint", { text: hintText }) : null
       );
       button.addEventListener("click", (event) => pick(entry, event));
-      if (entry.item) {
+      if (entry.item || entry.kind === "open") {
         button.addEventListener("auxclick", (event) => {
-          if (event.button === 1) openPage(entry.item.url, "background");
+          if (event.button !== 1 || current !== mine || ranking) return;
+          event.preventDefault();
+          if (entry.kind === "open") closeResult(entry);
+          else openPage(entry.item.url, "background");
         });
       }
       buttons.set(entry, button);
@@ -1273,6 +1304,22 @@ const views = {
       input.setAttribute("aria-activedescendant", next.id);
       next.scrollIntoView({ block: "nearest" });
     };
+    let loadingTimer;
+    mine.cleanup.push(() => clearTimeout(loadingTimer));
+    function reflectBusy() {
+      const busy = ranking || (querying && scope !== "tabs");
+      list.setAttribute("aria-busy", String(busy));
+      clearTimeout(loadingTimer);
+      const empty = list.querySelector(".empty");
+      if (!empty) return;
+      if (!busy) {
+        empty.textContent = t("tab_search.none");
+        return;
+      }
+      loadingTimer = setTimeout(() => {
+        if (current === mine && empty.isConnected) empty.textContent = t("tab_search.loading");
+      }, 180);
+    }
     const draw = (appendSaved = false) => {
       if (ranking) return;
       const words = ranked ? [] : searchWords(input.value);
@@ -1285,8 +1332,22 @@ const views = {
         found.push(...savedEntries);
       } else {
         const local = scope === "all" || scope === "tabs";
-        const openMatches = !local ? [] : ranked ? ranked.open.map(id => openById.get(id)).filter(Boolean) : rankEntries(openEntries, words, fields);
-        const closedMatches = !local ? [] : ranked ? ranked.closed.map(id => closedById.get(id)).filter(Boolean) : rankEntries(closedEntries, words, fields);
+        // Filter IDs are in host order (including most-recent-first).
+        // With a text query the host's relevance order takes priority.
+        let openMatches = [];
+        if (local && ranked) {
+          for (const id of ranked.open) {
+            if (filterIds && !filterIds.has(id)) continue;
+            const entry = openById.get(id);
+            if (entry) openMatches.push(entry);
+          }
+        } else if (local) {
+          const candidates = filterIds ? Array.from(filterIds, id => openById.get(id)).filter(Boolean) : openEntries;
+          openMatches = rankEntries(candidates, words, fields);
+        }
+        const closedMatches = !local || filterIds ? [] : ranked
+          ? ranked.closed.map(id => closedById.get(id)).filter(Boolean)
+          : rankEntries(closedEntries, words, fields);
         found = [...openMatches, ...closedMatches, ...savedEntries];
       }
       selected = Math.min(selected, Math.max(0, found.length - 1));
@@ -1305,7 +1366,7 @@ const views = {
       });
       if (!found.length) {
         input.removeAttribute("aria-activedescendant");
-        mount(list, h("div.empty", { text: t("tab_search.none") }));
+        mount(list, h("div.empty", { text: t("tab_search.none"), attrs: { role: "status" } }));
       } else if (!unchanged) {
         const rows = [];
         next.forEach((button, offset) => {
@@ -1328,6 +1389,7 @@ const views = {
         input.setAttribute("aria-activedescendant", `tab-search-opt-${selected}`);
         options[selected].scrollIntoView({ block: "nearest" });
       }
+      if (!found.length) reflectBusy();
       if (shown && current === mine && !unchanged) reportSize();
     };
     const refreshSaved = async () => {
@@ -1336,6 +1398,8 @@ const views = {
       const source = scope;
       if (!q && source === "all") return;
       querying = true;
+      reflectBusy();
+      let failed = false;
       let visits = [];
       try {
         const reply = await call("history.query", { text: q, limit: 30, scope: source, grouped_icons: true });
@@ -1344,13 +1408,20 @@ const views = {
           for (const item of visits) item.favicon = Object.hasOwn(reply.icons, item.host) ? reply.icons[item.host] : null;
         }
       } catch (error) {
+        failed = true;
         console.warn("History search failed", error?.code);
       } finally {
         querying = false;
       }
-      if (current !== mine) return;
+      if (current !== mine || composing) return;
       // Only the latest text needs another database query after a burst.
+      reflectBusy();
       if (source !== scope || q !== input.value.trim()) return refreshSaved();
+      if (failed) {
+        failure.classList.remove("hidden");
+        reportSize();
+        return;
+      }
       if (!visits.length) return;
       savedEntries = visits.map(item => ({ kind: item.bookmark ? "bookmark" : "history", item }));
       draw(true);
@@ -1369,8 +1440,9 @@ const views = {
       }
       if (current !== mine) return;
       if (request !== rankRequest) return refreshRank();
-      ranked = reply;
+      ranked = Array.isArray(reply?.open) && Array.isArray(reply?.closed) ? reply : null;
       list.inert = ranking = false;
+      reflectBusy();
       draw();
     }
     function resetResults() {
@@ -1379,18 +1451,43 @@ const views = {
       ranked = null;
       ++rankRequest;
       list.inert = ranking = generation != null && !!input.value.trim() && (scope === "all" || scope === "tabs");
-      if (ranking) refreshRank();
-      else draw();
+      failure.classList.add("hidden");
+      reflectBusy();
+      if (ranking) {
+        input.removeAttribute("aria-activedescendant");
+        refreshRank();
+      } else draw();
       refreshSaved();
     }
-    input.addEventListener("input", resetResults);
+    let composing = false;
+    let committed = null;
+    input.addEventListener("compositionstart", () => {
+      composing = true;
+      ++rankRequest;
+      list.inert = true;
+      ranking = false;
+      input.removeAttribute("aria-activedescendant");
+    });
+    input.addEventListener("compositionend", () => {
+      composing = false;
+      committed = input.value;
+      resetResults();
+    });
+    input.addEventListener("input", (event) => {
+      if (composing || event.isComposing) return;
+      // Some IMEs emit a final input with the same committed value.
+      const duplicate = input.value === committed;
+      committed = null;
+      if (!duplicate) resetResults();
+    });
     input.addEventListener("keydown", (event) => {
-      if (event.isComposing) return;
+      if (event.isComposing || composing) return;
       // Immediate keyboard actions must use the current text even if a
       // worker reply has not arrived yet.
       if (ranking && ["ArrowDown", "ArrowUp", "Home", "End", "Enter", "Delete"].includes(event.key)) {
         ++rankRequest;
         list.inert = ranking = false;
+        reflectBusy();
         draw();
       }
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1414,14 +1511,12 @@ const views = {
         if (entry && entry.kind === "open") {
           event.preventDefault();
           if (event.repeat) return;
-          send("tabs.close", { id: entry.tab.id });
-          openById.delete(entry.tab.id);
-          openEntries = openEntries.filter((e) => e.tab.id !== entry.tab.id);
-          draw();
+          closeResult(entry);
         }
       }
     });
-    mount(box, [input, isPrivate ? null : scopes, list]);
+    const searchBar = groups.length ? h("div.tab-search-bar", {}, input, filter) : input;
+    mount(box, [searchBar, isPrivate ? null : scopes, failure, list]);
     draw();
     shown = true;
     requestAnimationFrame(() => {

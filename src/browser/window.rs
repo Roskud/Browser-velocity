@@ -2546,6 +2546,42 @@ impl BrowserWindow {
         }
     }
 
+    // Send only IDs alongside the existing snapshot. Never group across
+    // windows or include closed tabs in the live filters.
+    fn tab_search_filters(strip: &TabStrip) -> Value {
+        let mut pinned = Vec::new();
+        let mut audible = Vec::new();
+        let mut muted = Vec::new();
+        let mut dormant = Vec::new();
+        for tab in strip.tabs() {
+            if tab.pinned {
+                pinned.push(tab.id);
+            }
+            if tab.muted {
+                muted.push(tab.id);
+            }
+            if tab.audible && !tab.muted {
+                audible.push(tab.id);
+            }
+            if matches!(tab.state, TabState::Sleeping | TabState::Unloaded) {
+                dormant.push(tab.id);
+            }
+        }
+        let duplicates = strip
+            .active()
+            .map(|tab| strip.duplicate_ids(tab).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let recent: Vec<_> = strip
+            .mru()
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&id| Some(id) != strip.active_id())
+            .collect();
+        json!({ "pinned": pinned, "audible": audible, "muted": muted,
+            "dormant": dormant, "duplicates": duplicates, "recent": recent })
+    }
+
     pub(crate) fn tab_search_snapshot(&mut self) -> Value {
         let mut data = crate::ui::tab_popup::search(&self.strip, self.private);
         if let Some(open) = self
@@ -2558,6 +2594,7 @@ impl BrowserWindow {
                 self.private,
             )));
             data["search_generation"] = open.generation.into();
+            data["filters"] = Self::tab_search_filters(&self.strip);
         }
         data
     }
@@ -3097,6 +3134,33 @@ mod tests {
         privacy::FilterShared,
         tabs::{InputCheck, InsertAt, Tab, TabStrip, DEFAULT_CONTEXT},
     };
+
+    #[test]
+    fn search_filters_follow_window_audio_mru_and_duplicate_protection() {
+        let mut strip = TabStrip::new();
+        for id in 1..=6 {
+            let mut tab = Tab::new(id, "https://example.org/shared");
+            tab.state = crate::tabs::TabState::Live;
+            tab.audible = matches!(id, 2 | 3);
+            tab.muted = id == 3;
+            if id == 4 {
+                tab.context = "other".into();
+            }
+            if id == 5 {
+                tab.input_check = InputCheck::Unsaved;
+            }
+            strip.insert(tab, InsertAt::End, true);
+        }
+        strip.set_pinned(1, true);
+        strip.activate(1);
+        let filters = super::BrowserWindow::tab_search_filters(&strip);
+        assert_eq!(filters["pinned"], serde_json::json!([1]));
+        assert_eq!(filters["audible"], serde_json::json!([2]));
+        assert_eq!(filters["muted"], serde_json::json!([3]));
+        assert_eq!(filters["duplicates"], serde_json::json!([6]));
+        assert_eq!(filters["recent"][0], 6);
+        assert!(!filters.to_string().contains("example.org"));
+    }
 
     #[test]
     fn old_document_reply_cannot_unload_one_of_many_background_tabs() {

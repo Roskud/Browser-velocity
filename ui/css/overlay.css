@@ -171,6 +171,31 @@ html[data-surfaces="on"] .popup {
 }
 /* Only the results scroll when there is little room below the toolbar. */
 .tab-search > .tab-search-list { flex: 0 1 auto; }
+.tab-search-bar, .tab-search-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tab-search-bar .tab-search-input {
+  flex: 1;
+  min-width: 0;
+}
+.tab-search-filter {
+  max-width: 42%;
+  min-width: 0;
+  height: 34px;
+  text-overflow: ellipsis;
+}
+.tab-search-error {
+  color: var(--text-2);
+  font-size: var(--font-size-xs);
+  padding-inline: 8px;
+}
+.tab-search-error .search-scope {
+  color: var(--text-1);
+  text-decoration: underline;
+}
 .tab-search-input {
   flex: none;
   height: 34px;
