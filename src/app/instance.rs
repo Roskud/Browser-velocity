@@ -359,16 +359,19 @@ pub fn forward(paths: &ProfilePaths, request: &InstanceRequest) -> io::Result<()
     }
 }
 
-/// Is some process currently running with this profile?
+/// Treat an inaccessible lock as busy. Only a missing lock or an
+/// exclusive lock acquired here proves the profile is not in use.
 pub fn is_running(paths: &ProfilePaths) -> bool {
-    let Ok(lock) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(paths.lock_file())
-    else {
-        return false; // never started
-    };
-    matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock))
+    let path = paths.lock_file();
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return true,
+        Err(err) => return err.kind() != std::io::ErrorKind::NotFound,
+    }
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(lock) => lock.try_lock().is_err(),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 #[cfg(test)]

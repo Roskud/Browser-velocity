@@ -389,13 +389,17 @@ pub fn open_decision(download: &Download) -> OpenDecision {
 
 fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
     let path: String = row.get(2)?;
+    let state = row.get_ref(6)?;
+    let state = state.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, state.data_type(), Box::new(error))
+    })?;
     Ok(Download {
         id: row.get(0)?,
         url: row.get(1)?,
         mime: row.get(3)?,
         total_bytes: row.get(4)?,
         received_bytes: row.get(5)?,
-        state: DownloadState::parse(&row.get::<_, String>(6)?),
+        state: DownloadState::parse(state),
         danger: classify_danger(&path),
         error: row.get(7)?,
         started_at: row.get(8)?,
@@ -576,7 +580,9 @@ pub fn update_progress(
         "UPDATE downloads SET received_bytes = MAX(0, ?2),
              total_bytes = CASE WHEN ?3 > 0 THEN ?3 ELSE total_bytes END,
              state = ?4, error = ?5
-         WHERE id = ?1 AND state IN ('in_progress', 'paused')",
+         WHERE id = ?1 AND state IN ('in_progress', 'paused')
+           AND (received_bytes IS NOT MAX(0, ?2) OR (?3 > 0 AND total_bytes IS NOT ?3)
+                OR state IS NOT ?4 OR error IS NOT ?5)",
     )?
     .execute(params![
         id,
