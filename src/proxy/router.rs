@@ -748,8 +748,9 @@ impl Router {
         excluded: &[i64],
     ) -> Decision {
         let config = &compiled.config;
+        let ip = rules::destination_ip(host);
         let matched = (scope == Scope::Default)
-            .then(|| rules::first_match(&config.rules, host))
+            .then(|| rules::first_match_with_ip(&config.rules, host, ip))
             .flatten();
         if let Some(rule) = matched {
             // An explicit Block rule takes precedence over the loopback bypass
@@ -760,7 +761,7 @@ impl Router {
                 };
             }
         }
-        if config.bypass_local && rules::is_loopback_destination(host) {
+        if config.bypass_local && rules::is_loopback_with_ip(host, ip) {
             return Decision::Direct { why: Why::Local };
         }
         if let Scope::Pinned(id) = scope {
@@ -810,7 +811,7 @@ impl Router {
                 },
             };
         }
-        if config.bypass_local && rules::is_local_destination(host) {
+        if config.bypass_local && rules::is_local_destination_with_ip(host, ip) {
             return Decision::Direct { why: Why::Local };
         }
         let (chosen, why) = match config.mode {

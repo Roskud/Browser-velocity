@@ -262,7 +262,7 @@ impl Pattern {
     /// Does the pattern match this destination host (a lower-case DNS name
     /// or an IP literal without brackets)?
     pub fn matches(&self, host: &str) -> bool {
-        self.matches_with_ip(host, host.parse::<IpAddr>().ok())
+        self.matches_with_ip(host, destination_ip(host))
     }
 
     fn matches_with_ip(&self, host: &str, ip: Option<IpAddr>) -> bool {
@@ -411,34 +411,46 @@ pub fn is_private_address(ip: IpAddr) -> bool {
     }
 }
 
+// A bracketed public IPv6 literal has no dots. Treating a parse miss
+// as a short LAN hostname would incorrectly bypass the configured proxy.
+pub(super) fn destination_ip(host: &str) -> Option<IpAddr> {
+    let host = super::model::unbracket_host(host.trim().trim_end_matches('.'));
+    if !host.as_bytes().first().is_some_and(u8::is_ascii_digit) && !host.contains(':') {
+        return None;
+    }
+    host.parse().ok()
+}
+
 /// A destination that is local by its text alone: an address in a private
 /// range, `localhost`, or a single-label name. Names are never resolved to
 /// decide this, so a public name pointing at a private address is *not*
 /// local - resolving it here would be exactly the DNS query a proxy user
 /// does not want to make.
-fn is_local_destination_with_ip(host: &str, ip: Option<IpAddr>) -> bool {
+pub(super) fn is_local_destination_with_ip(host: &str, ip: Option<IpAddr>) -> bool {
     if let Some(ip) = ip {
         return is_private_address(ip);
     }
-    host == "localhost" || host.ends_with(".localhost") || !host.contains('.')
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || (!host.is_empty() && !host.contains(['.', ':', '[', ']']))
 }
 
 pub fn is_local_destination(host: &str) -> bool {
-    is_local_destination_with_ip(host, host.parse::<IpAddr>().ok())
+    is_local_destination_with_ip(host, destination_ip(host))
 }
 
 /// A loopback destination (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`).
 /// A remote proxy can never reach this machine's loopback interface (such as
 /// local OAuth callback servers).
 pub fn is_loopback_destination(host: &str) -> bool {
-    let trimmed = host.trim().trim_end_matches('.');
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+    is_loopback_with_ip(host, destination_ip(host))
+}
+
+pub(super) fn is_loopback_with_ip(host: &str, ip: Option<IpAddr>) -> bool {
+    if let Some(ip) = ip {
         return unmap(ip).is_loopback();
     }
+    let unbracketed = super::model::unbracket_host(host.trim().trim_end_matches('.'));
     unbracketed.eq_ignore_ascii_case("localhost")
         || unbracketed
             .len()
@@ -533,7 +545,14 @@ pub fn quick_rule_site(host: &str) -> &str {
 
 /// First matching rule, in list order.
 pub fn first_match<'a>(rules: &'a [CompiledRule], host: &str) -> Option<&'a CompiledRule> {
-    let ip = host.parse::<IpAddr>().ok();
+    first_match_with_ip(rules, host, destination_ip(host))
+}
+
+pub(super) fn first_match_with_ip<'a>(
+    rules: &'a [CompiledRule],
+    host: &str,
+    ip: Option<IpAddr>,
+) -> Option<&'a CompiledRule> {
     rules
         .iter()
         .find(|rule| rule.pattern.matches_with_ip(host, ip))
@@ -675,6 +694,17 @@ mod tests {
         assert!(p("10.0.0.0/8").matches("::ffff:10.1.2.3"));
         // A domain rule never matches an address.
         assert!(!p("example.com").matches("93.184.216.34"));
+    }
+
+    #[test]
+    fn public_ipv6_literals_do_not_become_short_lan_names() {
+        let v6 = "[2001:db8::42]";
+        assert!(!is_local_destination(v6));
+        assert!(!p("<local>").matches(v6));
+        assert!(p("2001:db8::/32").matches(v6));
+        assert!(p("192.0.2.0/24").matches("[::ffff:192.0.2.1]"));
+        assert!(!is_local_destination("[2001:db8::oops]"));
+        assert!(is_local_destination("[fd00::1]"));
     }
 
     #[test]

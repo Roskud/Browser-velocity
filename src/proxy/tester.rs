@@ -119,7 +119,9 @@ fn decode_chunked(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 struct ChunkedDecoder {
     /// How far into the body the chunks taken so far reach.
     pos: usize,
-    out: Vec<u8>,
+    scanned: usize,
+    payload: Option<(usize, usize)>,
+    out: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl ChunkedDecoder {
@@ -128,29 +130,41 @@ impl ChunkedDecoder {
     /// that is malformed or over `limit`.
     fn feed(&mut self, body: &[u8], limit: usize) -> Option<Vec<u8>> {
         loop {
-            let data = body.get(self.pos..)?;
-            let line_end = data.windows(2).position(|w| w == b"\r\n")?;
-            let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
-            let size_part = size_text.split(';').next()?.trim();
-            if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Resume at the last possible CRLF boundary. Once a size line
+            // has arrived, partial TCP reads need only a length check.
+            let (start, end) = if let Some(bounds) = self.payload {
+                bounds
+            } else {
+                let scan = self.scanned.max(self.pos);
+                let Some(at) = body.get(scan..)?.windows(2).position(|w| w == b"\r\n") else {
+                    self.scanned = body.len().saturating_sub(1);
+                    return None;
+                };
+                let line_end = scan + at;
+                let size_text = std::str::from_utf8(body.get(self.pos..line_end)?).ok()?;
+                let size_part = size_text.split(';').next()?.trim();
+                if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let size = usize::from_str_radix(size_part, 16).ok()?;
+                if size == 0 {
+                    return Some(std::mem::take(&mut *self.out));
+                }
+                if size > limit.saturating_sub(self.out.len()) {
+                    return None;
+                }
+                let start = line_end + 2;
+                let end = start.checked_add(size)?;
+                self.payload = Some((start, end));
+                (start, end)
+            };
+            let next = end.checked_add(2)?;
+            if body.get(end..next)? != b"\r\n" {
                 return None;
             }
-            let size = usize::from_str_radix(size_part, 16).ok()?;
-            if size == 0 {
-                return Some(std::mem::take(&mut self.out));
-            }
-            if size > limit || self.out.len() > limit - size {
-                return None;
-            }
-            // The chunk and the line end after it.
-            let rest = &data[line_end + 2..];
-            let chunk = rest.get(..size)?;
-            let end = size.checked_add(2)?;
-            if rest.get(size..end)? != b"\r\n" {
-                return None;
-            }
-            self.out.extend_from_slice(chunk);
-            self.pos += line_end + 2 + end;
+            self.out.extend_from_slice(&body[start..end]);
+            self.payload = None;
+            self.pos = next;
         }
     }
 }
@@ -162,6 +176,7 @@ struct AnswerReader {
     /// Where the body starts, the status, and the declared length (`None`:
     /// chunked or not declared).
     head: Option<(usize, u16, Option<usize>, bool)>,
+    scanned: usize,
     chunked: ChunkedDecoder,
 }
 
@@ -184,11 +199,18 @@ fn parse_content_length(head: &str) -> Option<usize> {
 impl AnswerReader {
     fn poll(&mut self, data: &[u8], limit: usize) -> Option<(u16, Vec<u8>)> {
         if self.head.is_none() {
-            let head_end = find_head_end(data).filter(|&n| n <= super::upstream::MAX_HEAD_BYTES)?;
-            let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
+            let start = self.scanned;
+            self.scanned = data.len().saturating_sub(3);
+            let head_end = start + find_head_end(data.get(start..)?)?;
+            if head_end > super::upstream::MAX_HEAD_BYTES {
+                return None;
+            }
+            let head = String::from_utf8_lossy(&data[..head_end]);
             let status = parse_status_line(data)?;
             let te = header_values(&head, "transfer-encoding");
-            let chunked = te.len() == 1 && te[0].eq_ignore_ascii_case("chunked");
+            let chunked = te.len() == 1
+                && te[0].eq_ignore_ascii_case("chunked")
+                && header(&head, "content-length").is_none();
             let length = if te.is_empty() {
                 parse_content_length(&head)
             } else {
@@ -422,7 +444,10 @@ async fn fetch_tracked(
                 "a request header has a control character, or a colon in its name".into(),
             ));
         }
-        request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        request.extend_from_slice(name.as_bytes());
+        request.extend_from_slice(b": ");
+        request.extend_from_slice(value.as_bytes());
+        request.extend_from_slice(b"\r\n");
     }
     if forward {
         if let Some(value) = upstream.and_then(|u| u.proxy_authorization()) {
@@ -443,8 +468,8 @@ async fn fetch_tracked(
     written.map_err(exchange)?;
     stream.flush().await.map_err(exchange)?;
 
-    let mut data = Vec::with_capacity(2048);
-    let mut chunk = vec![0u8; 64 * 1024];
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(2048));
+    let mut chunk = zeroize::Zeroizing::new(vec![0u8; 16 * 1024]);
     let mut latency = None;
     let mut reader = AnswerReader::default();
     let (status, body) = loop {
@@ -461,7 +486,12 @@ async fn fetch_tracked(
         if let Some(done) = reader.poll(&data, client.limit) {
             break done;
         }
-        if data.len() > client.limit + super::upstream::MAX_HEAD_BYTES {
+        if reader.head.is_none() && data.len() >= super::upstream::MAX_HEAD_BYTES {
+            return Err(FetchError::Exchange(
+                "invalid or oversized response headers".into(),
+            ));
+        }
+        if data.len() > client.limit.saturating_add(super::upstream::MAX_HEAD_BYTES) {
             return Err(FetchError::Exchange("the answer is too large".into()));
         }
     };
@@ -776,6 +806,19 @@ mod tests {
         // Over the limit, it never completes.
         let mut small = AnswerReader::default();
         assert_eq!(small.poll(&answer, 100), None);
+    }
+
+    #[test]
+    fn every_byte_split_preserves_framing_and_conflicting_headers_fail_closed() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;tag=a\r\ntest\r\n0\r\n";
+        let mut reader = AnswerReader::default();
+        for end in 1..wire.len() {
+            assert!(reader.poll(&wire[..end], 4).is_none());
+        }
+        assert_eq!(reader.poll(wire, 4), Some((200, b"test".to_vec())));
+        let ambiguous = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n";
+        assert!(complete_body(ambiguous, 10).is_none());
+        assert!(body_at_eof(ambiguous, 10).is_none());
     }
 
     #[test]
