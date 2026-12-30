@@ -2699,6 +2699,32 @@ impl BrowserWindow {
         };
         let anchor = self.overlay_anchor();
         if let Some(view) = self.view(menu.tab) {
+            #[cfg(all(windows, feature = "cef-engine"))]
+            if engine_choice == Some(SAVE_IMAGE) {
+                let events = core.events.clone();
+                let id = view.id;
+                view.answer_context_menu(
+                    request,
+                    engine_choice,
+                    Box::new(move || {
+                        let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
+                            if let Some(win) = app
+                                .core
+                                .view_windows
+                                .get(&id)
+                                .and_then(|owner| app.windows.get(owner))
+                            {
+                                if win.view_by_id(id).is_some() {
+                                    win.toast("error", "toast.image_unavailable", json!({}));
+                                }
+                            }
+                        })));
+                    }),
+                );
+            } else {
+                view.select_context_menu_item(request, engine_choice);
+            }
+            #[cfg(not(all(windows, feature = "cef-engine")))]
             view.select_context_menu_item(request, engine_choice);
         }
         self.close_overlay(core, "the page menu was answered");

@@ -261,6 +261,7 @@ export default {
   "tab_search.saved_failed": "Не вдалося завантажити збережені результати",
   "tab_search.retry": "Повторити пошук",
   "tab_search.loading": "Пошук…",
+  "toast.image_unavailable": "Не вдалося почати збереження зображення. Відкрийте меню ще раз.",
   "page_menu.image_new_tab": "Відкрити зображення в новій вкладці",
   "page_menu.capture_page": "Знімок сторінки",
   "page_menu.save_pdf": "Зберегти як PDF",

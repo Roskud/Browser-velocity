@@ -2814,8 +2814,18 @@ impl ContentView {
 
     /// Does what the user chose from the browser's menu for a right click.
     pub fn select_context_menu_item(&self, request: u64, item: Option<i32>) {
+        self.answer_context_menu(request, item, Box::new(|| {}));
+    }
+
+    pub(crate) fn answer_context_menu(
+        &self,
+        request: u64,
+        item: Option<i32>,
+        failed: Box<dyn FnOnce()>,
+    ) {
         let target = self.state.menus.borrow_mut().remove(&request);
         let Some(mut target) = target else {
+            failed();
             return;
         };
         if let Some(serial) = target.image_serial {
@@ -2824,7 +2834,7 @@ impl ContentView {
             } else {
                 String::new()
             };
-            self.view.answer_image_menu(serial, source, item);
+            self.view.answer_image_menu(serial, source, item, failed);
         }
         let Some(item) = item else {
             return;

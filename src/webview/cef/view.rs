@@ -664,10 +664,26 @@ struct ImageMenu {
     actions: crate::browser::context_menu::ImageActions,
 }
 
+struct ImageSave {
+    serial: u64,
+    source: String,
+    failed: Box<dyn FnOnce()>,
+}
+
+fn take_image_save(saves: &mut Vec<ImageSave>, original: &str, url: &str) -> bool {
+    let source = if original.is_empty() { url } else { original };
+    let source = source.split('#').next().unwrap_or_default();
+    if let Some(index) = saves.iter().position(|save| save.source == source) {
+        saves.remove(index);
+        return true;
+    }
+    false
+}
+
 struct Shared {
     owner: Owner,
     image_menu: RefCell<Option<ImageMenu>>,
-    image_saves: RefCell<Vec<(u64, String)>>,
+    image_saves: RefCell<Vec<ImageSave>>,
     evals: RefCell<HashMap<i32, (EvalDone, std::time::Instant)>>,
     waiting: RefCell<HashMap<u64, Waiting>>,
     /// What controls each running download (its latest callback).
@@ -711,20 +727,21 @@ impl Shared {
         if saves.is_empty() {
             return false;
         }
-        let matches = |s: &str| {
-            saves
-                .iter()
-                .position(|(_, src)| src == s.split('#').next().unwrap_or_default())
+        let original = CefString::from(&item.original_url()).to_string();
+        // Prefer the initiating URL. A redirect to a second pending image
+        // must not consume that image's Save As request.
+        take_image_save(&mut saves, &original, url)
+    }
+
+    fn fail_image_save(&self, serial: u64) {
+        let pending = {
+            let mut saves = self.image_saves.borrow_mut();
+            let Some(index) = saves.iter().position(|save| save.serial == serial) else {
+                return;
+            };
+            saves.remove(index)
         };
-        let found = matches(url).or_else(|| {
-            let original = CefString::from(&item.original_url()).to_string();
-            matches(&original)
-        });
-        if let Some(index) = found {
-            saves.remove(index);
-            return true;
-        }
-        false
+        (pending.failed)();
     }
 
     fn download_path(&self, id: u32) -> Option<PathBuf> {
@@ -3083,7 +3100,13 @@ impl ContentView {
         self.shared.cancel_image_menu();
     }
 
-    pub(crate) fn answer_image_menu(&self, serial: u64, source: String, choice: Option<i32>) {
+    pub(crate) fn answer_image_menu(
+        &self,
+        serial: u64,
+        source: String,
+        choice: Option<i32>,
+        failed: Box<dyn FnOnce()>,
+    ) {
         use crate::browser::context_menu::{COPY_IMAGE, SAVE_IMAGE};
         let pending = self
             .shared
@@ -3091,6 +3114,7 @@ impl ContentView {
             .borrow_mut()
             .take_if(|menu| menu.serial == serial);
         let Some(menu) = pending else {
+            failed();
             return;
         };
         let live = !self.shared.closed.get()
@@ -3111,12 +3135,14 @@ impl ContentView {
             if let Some(callback) = menu.callback {
                 callback.cancel();
             }
+            failed();
             return;
         }
         let Some(browser) = self.shared.browser.borrow().clone() else {
             if let Some(callback) = menu.callback {
                 callback.cancel();
             }
+            failed();
             return;
         };
         // Associate Save As with the original URL (also across redirects).
@@ -3137,14 +3163,16 @@ impl ContentView {
         if let Some(fragment) = source.find('#') {
             source.truncate(fragment);
         }
-        self.shared.image_saves.borrow_mut().push((serial, source));
+        self.shared.image_saves.borrow_mut().push(ImageSave {
+            serial,
+            source,
+            failed,
+        });
         super::on_main_thread_after(std::time::Duration::from_secs(120), move || {
             let page =
                 PAGES.with_borrow(|pages| pages.get(&browser_id).and_then(std::rc::Weak::upgrade));
             if let Some(page) = page {
-                page.image_saves
-                    .borrow_mut()
-                    .retain(|(id, _)| *id != serial);
+                page.fail_image_save(serial);
             }
         });
         if let Some(callback) = menu.callback {
@@ -3160,6 +3188,8 @@ impl ContentView {
             menu.frame.execute_java_script(command.as_ref(), None, 0);
         } else if let Some(host) = browser.host() {
             host.start_download(command.as_ref());
+        } else {
+            self.shared.fail_image_save(serial);
         }
     }
 
@@ -3228,6 +3258,39 @@ fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_requests_match_the_redirect_source_once_and_release_on_timeout() {
+        let view = prepared_view();
+        let failures = Rc::new(Cell::new(0));
+        for (serial, url) in [(1, "https://a.org/a"), (2, "https://a.org/b")] {
+            let count = failures.clone();
+            view.shared.image_saves.borrow_mut().push(ImageSave {
+                serial,
+                source: url.into(),
+                failed: Box::new(move || count.set(count.get() + 1)),
+            });
+        }
+        {
+            let mut saves = view.shared.image_saves.borrow_mut();
+            assert!(take_image_save(
+                &mut saves,
+                "https://a.org/a#thumb",
+                "https://a.org/b"
+            ));
+            assert!(!take_image_save(
+                &mut saves,
+                "https://a.org/a",
+                "https://a.org/b"
+            ));
+            assert_eq!(saves[0].serial, 2);
+        }
+        view.shared.fail_image_save(1);
+        assert_eq!(failures.get(), 0);
+        view.shared.fail_image_save(2);
+        view.shared.fail_image_save(2);
+        assert_eq!(failures.get(), 1);
+    }
 
     #[test]
     fn blob_fallback_stays_in_the_originating_frame() {

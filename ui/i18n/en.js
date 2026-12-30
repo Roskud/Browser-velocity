@@ -263,6 +263,7 @@ export default {
   "tab_search.saved_failed": "Couldn’t load saved results",
   "tab_search.retry": "Retry search",
   "tab_search.loading": "Searching…",
+  "toast.image_unavailable": "Couldn’t start saving the image. Try opening the menu again.",
   "page_menu.image_new_tab": "Open image in new tab",
   "page_menu.capture_page": "Screenshot of the page",
   "page_menu.save_pdf": "Save as PDF",
