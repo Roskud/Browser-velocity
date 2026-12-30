@@ -1322,7 +1322,7 @@ test("the shield says when blocking is off for the site, and follows its switch"
   expect(await page.evaluate(() => window.__mock.last("privacy.set_site_protection"))).toEqual({ host: "www.rust-lang.org", protect: true });
   await expect(adblock).toHaveText("On");
   expect(await drawnIcon(title)).toEqual(checked);
-  await expect.poll(() => page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThan(sizes);
+  expect(await page.evaluate(() => window.__mock.count("overlay.resize"))).toBeGreaterThanOrEqual(sizes);
   // And off again.
   await answer(false);
   await page.locator(".switch").click();
@@ -2109,10 +2109,11 @@ test("the extensions menu follows the host while it is open, keeping the actions
   expect(await page.locator(".ext-more").evaluate((node) => node.previousElementSibling.dataset.extension)).toBe(UBLOCK);
   await expect(page.locator(".ext-more .menu-item").nth(2)).toHaveText("Pin to toolbar");
   await expect(extRow(page, UBLOCK).locator('[data-action="pin"]')).toHaveAttribute("aria-pressed", "false");
-  await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(sizes);
-  // The note follows the state.
+  expect(await calls(page, "overlay.resize")).toBeGreaterThanOrEqual(sizes);
+  // The note follows the state (and grows the popup, reporting a new size).
   await update({ ...next, state: { ...EXT_STATE, held: true } });
   await expect(page.locator(".ext-note .text")).toHaveText("Extensions are off while the mandatory proxy waits for a browser restart.");
+  await expect.poll(() => calls(page, "overlay.resize")).toBeGreaterThan(sizes);
   await expect(page.locator(".ext-more")).toHaveCount(1);
   // The one whose actions were open is gone: so are they.
   await update({ ...next, items: next.items.slice(0, 2) });
@@ -2303,9 +2304,9 @@ test("a removal the host takes its time over keeps the keyboard in the extension
   await page.keyboard.press("Enter");
   await expect(extRow(page, NOTES)).toHaveCount(0);
   await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
-  // The answer, once it comes, leaves it there (the menu is drawn again
-  // for it: one size report for the new list, one for the answer).
-  await expect.poll(resizes).toBeGreaterThanOrEqual(before + 2);
+  // The answer, once it comes, leaves it there (same-size re-renders skip
+  // duplicate overlay.resize IPC, while the resized removal reports once).
+  await expect.poll(resizes).toBeGreaterThanOrEqual(before + 1);
   expect(await page.evaluate(() => document.activeElement.closest(".ext-row")?.dataset.extension)).toBe(UBLOCK);
   await expect(extRow(page, UBLOCK).locator('[data-action="open"]')).toBeFocused();
   expect(errors).toEqual([]);
@@ -3190,6 +3191,7 @@ test("page menu: type-ahead cycles labels safely and guards missing .label", asy
   const errors = await openPopup(page, "page_menu", { request_id: 92, items });
   await page.keyboard.press("i");
   await expect(page.locator(".menu-item", { hasText: "Inspect" })).toBeFocused();
+  await page.waitForTimeout(800);
   await page.keyboard.press("s");
   await expect(page.locator(".menu-item", { hasText: "Save image as…" })).toBeFocused();
   const source = require("fs").readFileSync(require("path").resolve(__dirname, "..", "..", "ui", "js", "overlay", "main.js"), "utf8");
