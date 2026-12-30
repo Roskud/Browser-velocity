@@ -15,12 +15,12 @@ pub use crate::proxy::service::RouteSummary;
 /// thread does not wait on three extra worker round-trips before opening the
 /// first window.
 pub(super) struct StartupServices {
-    permissions: HashMap<(String, String), bool>,
+    permissions: HashMap<String, HashMap<String, bool>>,
     filter: Option<(String, Vec<String>, Option<String>)>,
     site_prefs: Option<(HashMap<String, f64>, HashMap<String, u16>)>,
 }
 
-fn read_permissions(conn: &rusqlite::Connection) -> HashMap<(String, String), bool> {
+fn read_permissions(conn: &rusqlite::Connection) -> HashMap<String, HashMap<String, bool>> {
     let items = match permissions::list(conn) {
         Ok(items) => items,
         Err(err) => {
@@ -28,10 +28,14 @@ fn read_permissions(conn: &rusqlite::Connection) -> HashMap<(String, String), bo
             return HashMap::new();
         }
     };
-    items
-        .into_iter()
-        .map(|p| ((p.origin, p.kind), p.allow))
-        .collect()
+    let mut decisions = HashMap::new();
+    for p in items {
+        decisions
+            .entry(p.kind)
+            .or_insert_with(HashMap::new)
+            .insert(p.origin, p.allow);
+    }
+    decisions
 }
 
 fn read_filter(
@@ -66,22 +70,27 @@ fn read_site_preferences(
     let mut zoom = HashMap::new();
     let mut volume = HashMap::new();
     while let Some(row) = rows.next()? {
-        let key: String = row.get(1)?;
-        let value: String = row.get(2)?;
+        let (Ok(host), Ok(key), Ok(value)) = (
+            row.get_ref(0)?.as_str(),
+            row.get_ref(1)?.as_str(),
+            row.get_ref(2)?.as_str(),
+        ) else {
+            continue;
+        };
         if key == SITE_VOLUME_KEY {
             if let Some(percent) = value
                 .parse::<u16>()
                 .ok()
                 .filter(|v| crate::browser::volume::valid_site_volume(*v))
             {
-                volume.insert(row.get::<_, String>(0)?, percent);
+                volume.insert(host.to_owned(), percent);
             }
         } else if let Some(level) = value
             .parse::<f64>()
             .ok()
             .filter(|v| crate::browser::valid_site_zoom(*v))
         {
-            zoom.insert(row.get::<_, String>(0)?, level);
+            zoom.insert(host.to_owned(), level);
         }
     }
     Ok((zoom, volume))
@@ -297,9 +306,7 @@ impl Core {
 
     /// Stored decision for a site permission, if any.
     pub fn permission_for(&self, origin: &str, kind: &str) -> Option<bool> {
-        self.permissions
-            .get(&(origin.to_string(), kind.to_string()))
-            .copied()
+        self.permissions.get(kind)?.get(origin).copied()
     }
 
     pub fn remember_permission(&mut self, origin: &str, kind: &str, allow: bool) {
@@ -307,7 +314,9 @@ impl Core {
             return;
         }
         self.permissions
-            .insert((origin.to_string(), kind.to_string()), allow);
+            .entry(kind.to_owned())
+            .or_default()
+            .insert(origin.to_owned(), allow);
         let (origin, kind) = (origin.to_string(), kind.to_string());
         self.db.execute("store permission", move |conn| {
             permissions::set(conn, &origin, &kind, allow).map(|_| ())
@@ -317,10 +326,15 @@ impl Core {
     pub fn forget_permission(&mut self, origin: &str, kind: Option<&str>) {
         match kind {
             Some(kind) => {
-                self.permissions
-                    .remove(&(origin.to_string(), kind.to_string()));
+                if let Some(decisions) = self.permissions.get_mut(kind) {
+                    decisions.remove(origin);
+                }
             }
-            None => self.permissions.retain(|(o, _), _| o != origin),
+            None => {
+                for decisions in self.permissions.values_mut() {
+                    decisions.remove(origin);
+                }
+            }
         }
     }
 
@@ -382,7 +396,8 @@ mod tests {
         assert_eq!(
             loaded
                 .permissions
-                .get(&("https://example.org".into(), "camera".into())),
+                .get("camera")
+                .and_then(|sites| sites.get("https://example.org")),
             Some(&false)
         );
         assert_eq!(

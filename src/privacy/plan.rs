@@ -40,8 +40,9 @@ pub fn patterns_for(domain: &str) -> [String; 2] {
 /// The registration state of one view.
 #[derive(Debug, Default)]
 pub struct FilterPlan {
-    /// Patterns still to be registered.
+    /// One domain per pair. Only an odd batch can leave a half-finished pair.
     pending: VecDeque<String>,
+    second: Option<String>,
     /// The catch-all pattern is registered.
     catch_all: bool,
     /// The list is too long for a pattern per host: the catch-all pattern
@@ -93,17 +94,18 @@ impl FilterPlan {
             // Too many for a pattern each.
             self.catch_all_for_good = true;
             self.pending = Default::default();
+            self.second = None;
             if !self.catch_all {
                 self.catch_all = true;
                 ops.push(FilterOp::Add(CATCH_ALL.to_string()));
             }
             return ops;
         }
-        let patterns = domains.flat_map(patterns_for);
+
         if !self.catch_all && self.pending.is_empty() && added <= Self::AT_ONCE {
             ops.reserve(added * 2);
             // A few hosts and nothing in progress: no need for the detour.
-            for pattern in patterns {
+            for pattern in domains.flat_map(patterns_for) {
                 self.registered += 1;
                 ops.push(FilterOp::Add(pattern));
             }
@@ -113,8 +115,8 @@ impl FilterPlan {
             self.catch_all = true;
             ops.push(FilterOp::Add(CATCH_ALL.to_string()));
         }
-        self.pending.reserve(added.saturating_mul(2));
-        self.pending.extend(patterns);
+        self.pending.reserve(added);
+        self.pending.extend(domains.map(str::to_owned));
         ops
     }
 
@@ -122,17 +124,31 @@ impl FilterPlan {
     /// one removes the catch-all pattern.
     pub fn next_ops(&mut self, budget: usize) -> Vec<FilterOp> {
         let extra = usize::from(self.catch_all && !self.catch_all_for_good);
-        let mut ops = Vec::with_capacity(budget.min(self.pending.len()).saturating_add(extra));
+        let remaining = self
+            .pending
+            .len()
+            .saturating_mul(2)
+            .saturating_add(usize::from(self.second.is_some()));
+        let mut ops = Vec::with_capacity(budget.min(remaining).saturating_add(extra));
         while ops.len() < budget {
-            match self.pending.pop_front() {
-                Some(pattern) => {
-                    self.registered += 1;
-                    ops.push(FilterOp::Add(pattern));
-                }
-                None => break,
-            }
+            let pattern = if let Some(second) = self.second.take() {
+                second
+            } else if let Some(domain) = self.pending.pop_front() {
+                let [first, second] = patterns_for(&domain);
+                self.second = Some(second);
+                first
+            } else {
+                break;
+            };
+            self.registered += 1;
+            ops.push(FilterOp::Add(pattern));
         }
-        if self.pending.is_empty() && self.catch_all && !self.catch_all_for_good {
+        if self.pending.is_empty()
+            && self.second.is_none()
+            && self.catch_all
+            && !self.catch_all_for_good
+        {
+            self.pending = VecDeque::new();
             self.catch_all = false;
             ops.push(FilterOp::Remove(CATCH_ALL.to_string()));
         }
@@ -141,7 +157,9 @@ impl FilterPlan {
 
     /// Nothing is left to do.
     pub fn is_settled(&self) -> bool {
-        self.pending.is_empty() && (!self.catch_all || self.catch_all_for_good)
+        self.pending.is_empty()
+            && self.second.is_none()
+            && (!self.catch_all || self.catch_all_for_good)
     }
 
     /// Does the browser currently see every request of the view?

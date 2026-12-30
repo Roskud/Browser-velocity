@@ -387,15 +387,18 @@ impl FilterSet {
     /// of Adblock syntax).
     pub fn add_list(&mut self, text: &str) -> ListStats {
         let mut stats = ListStats::default();
-        let cut = text.len().min(MAX_LIST_BYTES);
-        // `cut` can land inside a multi-byte character of a huge pasted or
-        // fetched list; move back to the nearest real character boundary
-        // instead of slicing through one, which panics.
-        let cut = (0..=cut)
-            .rev()
-            .find(|&i| text.is_char_boundary(i))
-            .unwrap_or(0);
-        let text = &text[..cut];
+        // A cut inside a rule (especially an exception) can turn a long
+        // hostname into a valid but unrelated shorter one. Only parse
+        // complete lines. Newlines are also UTF-8 boundaries.
+        let text = if text.len() > MAX_LIST_BYTES {
+            let end = text.as_bytes()[..=MAX_LIST_BYTES]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .unwrap_or(0);
+            &text[..end]
+        } else {
+            text
+        };
         for line in text.lines() {
             let parsed = parse_line(line, |domain, exception| {
                 // The allow list is held to the same bound as the block list:

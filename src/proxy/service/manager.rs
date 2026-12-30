@@ -57,7 +57,7 @@ pub(super) fn profile_row(p: &ProxyProfile) -> Value {
 #[derive(Default)]
 pub(super) struct Manager {
     revision: u64,
-    search: OnceLock<Vec<SearchRow>>,
+    search: OnceLock<Vec<String>>,
     next_batch: u64,
     pub(super) regions: OnceLock<RegionMembers>,
     counts: OnceLock<BTreeMap<String, usize>>,
@@ -70,26 +70,23 @@ pub(super) struct Manager {
     batches: HashMap<u64, Batch>,
 }
 
-struct SearchRow {
-    index: usize,
-    text: String,
-}
-
-impl SearchRow {
-    fn new(index: usize, profile: &ProxyProfile) -> Self {
-        // Keep field boundaries so a query cannot straddle the name and host.
-        let text = format!(
-            "{}\0{}\0{}\0{}\0{}\0{}\0{}",
-            profile.name,
-            profile.host,
-            profile.port,
-            profile.group,
-            profile.username,
-            profile.kind.as_str(),
-            profile.notes
-        )
-        .to_lowercase();
-        Self { index, text }
+fn search_text(profile: &ProxyProfile) -> String {
+    // Preserve field boundaries and Unicode lowercase semantics.
+    let mut text = format!(
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        profile.name,
+        profile.host,
+        profile.port,
+        profile.group,
+        profile.username,
+        profile.kind.as_str(),
+        profile.notes
+    );
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+        text
+    } else {
+        text.to_lowercase()
     }
 }
 
@@ -326,30 +323,28 @@ impl ProxyService {
         {
             return Arc::clone(&hit.ids);
         }
-        let rows = self.manager.search.get_or_init(|| {
-            let mut rows = Vec::with_capacity(self.profiles.len());
-            let mut others = Vec::new();
-            for (i, p) in self.profiles.iter().enumerate() {
-                let row = SearchRow::new(i, p);
-                if p.favorite {
-                    rows.push(row);
-                } else {
-                    others.push(row);
+        // A group selection, favorite filter or the default list never
+        // needs a lowercased copy of every username, note and endpoint.
+        let search = (!needle.is_empty()).then(|| {
+            self.manager
+                .search
+                .get_or_init(|| self.profiles.iter().map(search_text).collect())
+        });
+        let mut ids = Vec::with_capacity(if unfiltered { self.profiles.len() } else { 0 });
+        for favorite in [true, false] {
+            if !favorite && favorites {
+                break;
+            }
+            for (index, p) in self.profiles.iter().enumerate() {
+                if p.favorite == favorite
+                    && (group.is_empty() || p.group == group)
+                    && search.is_none_or(|rows| rows[index].contains(&needle))
+                {
+                    ids.push(p.id);
                 }
             }
-            rows.extend(others);
-            rows
-        });
-        let ids: Arc<[i64]> = rows
-            .iter()
-            .map(|row| (&self.profiles[row.index], &row.text))
-            .take_while(|(p, _)| !favorites || p.favorite)
-            .filter(|(p, haystack)| {
-                (group.is_empty() || p.group == group)
-                    && (needle.is_empty() || haystack.contains(&needle))
-            })
-            .map(|(p, _)| p.id)
-            .collect();
+        }
+        let ids: Arc<[i64]> = ids.into();
         if unfiltered {
             let _ = self.manager.default_ids.set(Arc::clone(&ids));
         } else if needle.len().saturating_add(group.len()) <= 4096 {

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    config::{ProxyEngine, ProxyMode, RotationSettings},
+    config::{ProxyEngine, ProxyMode},
     gateway::{self, Gateway, GatewayOptions, PeerCheck},
     model::{hysteria2_notes, security_notes, vless_notes, CheckResult, CheckStatus, ProxyProfile},
     router::{self, Decision, HostProblem, Router, RouterEvent, Scope, SwitchReason, Via, Why},
@@ -190,7 +190,7 @@ struct Shared {
     tls: TlsSettings,
     db: Mutex<Option<Db>>,
     notifier: RwLock<Option<Notifier>>,
-    rotation: RwLock<(ProxyMode, RotationSettings)>,
+    rotation: RwLock<Option<RotationTimer>>,
     check_url: RwLock<String>,
     names: RwLock<HashMap<i64, String>>,
     upstreams: RwLock<HashMap<i64, Arc<Upstream>>>,
@@ -448,6 +448,13 @@ fn local_minute_of_day() -> u32 {
     }
 }
 
+// Keep the full rotation pool in the router. The timer only needs
+// the interval and a set of pre-parsed local minutes.
+struct RotationTimer {
+    interval: Duration,
+    minutes: HashSet<u32>,
+}
+
 /// Drives everything time-based: scheduled rotation and re-checks.
 async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -480,31 +487,30 @@ async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>
             continue;
         }
         next_tick = tokio::time::Instant::now() + Duration::from_secs(1);
-        let (mode, rotation) = shared
-            .rotation
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        if mode == ProxyMode::Rotation {
-            if rotation.interval_secs > 0
-                && shared.router.since_last_switch()
-                    >= Duration::from_secs(u64::from(rotation.interval_secs))
-            {
+        let timers = shared.rotation.read().ok().and_then(|guard| {
+            let timer = guard.as_ref()?;
+            let scheduled = if timer.minutes.is_empty() {
+                None
+            } else {
+                let minute = local_minute_of_day();
+                Some((minute, timer.minutes.contains(&minute)))
+            };
+            Some((timer.interval, scheduled))
+        });
+        if let Some((interval, scheduled)) = timers {
+            if !interval.is_zero() && shared.router.since_last_switch() >= interval {
                 shared.router.rotate(SwitchReason::Interval);
             }
-            let minute = local_minute_of_day();
-            if fired_minute != Some(minute) {
-                fired_minute = None;
-                let scheduled = rotation
-                    .schedule
-                    .iter()
-                    .filter_map(|entry| super::config::parse_schedule_time(entry))
-                    .any(|at| at == minute);
-                if scheduled {
-                    fired_minute = Some(minute);
+            if let Some((minute, due)) = scheduled {
+                if due && fired_minute != Some(minute) {
                     shared.router.rotate(SwitchReason::Schedule);
                 }
+                fired_minute = due.then_some(minute);
+            } else {
+                fired_minute = None;
             }
+        } else {
+            fired_minute = None;
         }
         for id in shared.router.due_for_retest() {
             tokio::spawn(shared.clone().check_proxy(id));
@@ -621,7 +627,7 @@ impl ProxyService {
             tls,
             db: Mutex::new(None),
             notifier: RwLock::new(None),
-            rotation: RwLock::new((ProxyMode::Direct, RotationSettings::default())),
+            rotation: RwLock::new(None),
             check_url: RwLock::new(crate::settings::DEFAULT_CHECK_URL.to_string()),
             names: RwLock::new(HashMap::new()),
             upstreams: RwLock::new(HashMap::new()),
@@ -849,7 +855,15 @@ impl ProxyService {
     /// failover). Takes effect for new connections at once.
     pub fn apply_settings(&mut self, settings: &Settings) {
         if let Ok(mut rotation) = self.shared.rotation.write() {
-            *rotation = (settings.proxy_mode, settings.proxy_rotation.clone());
+            *rotation = (settings.proxy_mode == ProxyMode::Rotation).then(|| RotationTimer {
+                interval: Duration::from_secs(u64::from(settings.proxy_rotation.interval_secs)),
+                minutes: settings
+                    .proxy_rotation
+                    .schedule
+                    .iter()
+                    .filter_map(|entry| super::config::parse_schedule_time(entry))
+                    .collect(),
+            });
         }
         if let Ok(mut url) = self.shared.check_url.write() {
             *url = settings.proxy_check_url.clone();

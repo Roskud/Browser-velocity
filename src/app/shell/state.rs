@@ -256,7 +256,7 @@ pub struct Core {
     /// private window made it.
     pub downloads_live: HashMap<i64, LiveDownload>,
     /// Stored site permission decisions: (origin, kind) -> allow.
-    pub permissions: HashMap<(String, String), bool>,
+    pub permissions: HashMap<String, HashMap<String, bool>>,
     /// The content filter shared by every web view of the profile.
     pub filter: Arc<crate::privacy::FilterShared>,
     /// The user's own filter rules, as typed.
