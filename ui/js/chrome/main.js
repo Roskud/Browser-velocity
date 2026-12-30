@@ -1321,6 +1321,51 @@ function fitBookmarks() {
 
 let findOpen = false;
 let findTimer;
+let recentQueries = [];
+let recallIndex = -1;
+let recallDraft = "";
+const findClear = h("button.icon-btn.find-clear", {
+  title: t("find.clear"), attrs: { "aria-label": t("find.clear") },
+  onclick: () => replaceFind(""),
+}, icon("close"));
+const findHistory = h("select", {
+  title: t("find.recent"), attrs: { "aria-label": t("find.recent") },
+  onchange: () => {
+    const value = findHistory.value;
+    findHistory.selectedIndex = 0;
+    if (value === "forget") {
+      setFindHistory([]);
+      replaceFind("", "find.clear_recent");
+    } else if (value !== "") {
+      replaceFind(recentQueries[Number(value)]);
+    }
+  },
+});
+const findPicker = h("label.icon-btn.find-history.hidden", { title: t("find.recent") }, icon("history"), findHistory);
+const findStatus = h("span.find-status", { attrs: { role: "status", "aria-atomic": "true" } });
+
+function setFindHistory(queries) {
+  recallIndex = -1;
+  recallDraft = "";
+  recentQueries = queries;
+  findPicker.classList.toggle("hidden", !queries.length);
+  mount(findHistory, queries.length ? [
+    h("option", { value: "", disabled: true, selected: true, text: t("find.recent") }),
+    ...queries.map((text, index) => h("option", { value: String(index), text })),
+    h("option", { value: "forget", text: t("find.forget") }),
+  ] : []);
+}
+
+function replaceFind(text, command = "find.start") {
+  if (!findOpen || typeof text !== "string") return;
+  cancelFind();
+  els.findInput.value = text;
+  els.findInput.focus();
+  els.findInput.select();
+  renderFind();
+  if (command === "find.clear_recent") send(command);
+  else send(command, { text });
+}
 
 function cancelFind() {
   clearTimeout(findTimer);
@@ -1329,6 +1374,11 @@ function cancelFind() {
 
 function queueFind(event) {
   cancelFind();
+  recallIndex = -1;
+  recallDraft = "";
+  findStatus.textContent = "";
+  els.findCount.title = "";
+  findClear.classList.toggle("hidden", !els.findInput.value);
   els.findCount.textContent = "";
   els.findCount.classList.remove("none");
   if (event?.isComposing) return;
@@ -1354,18 +1404,37 @@ function renderFind() {
     if (open) {
       els.findInput.value = find.text || "";
       requestAnimationFrame(() => {
+        if (!findOpen) return;
         els.findInput.focus();
         els.findInput.select();
       });
+    } else {
+      setFindHistory([]);
+      els.findInput.value = "";
+      findStatus.textContent = "";
+      els.findCount.title = "";
+      els.findCount.textContent = "";
     }
   }
   if (!open) {
     cancelFind();
     return;
   }
+  findClear.classList.toggle("hidden", !els.findInput.value);
   const hasText = els.findInput.value.length > 0 && els.findInput.value === find.text;
-  els.findCount.classList.toggle("none", hasText && find.matches === 0 && find.counted);
-  els.findCount.textContent = !hasText || !find.counted ? "" : `${find.active}/${find.matches}`;
+  const counted = hasText && find.counted;
+  const limited = counted && find.matches >= 10000;
+  const none = counted && find.matches === 0;
+  els.findCount.classList.toggle("none", !!none);
+  const summary = !counted ? "" : none ? t("find.none") : limited
+    ? t("find.more", { total: find.matches })
+    : t("find.position", { active: find.active, total: find.matches });
+  if (findStatus.textContent !== summary) {
+    findStatus.textContent = summary;
+    els.findCount.title = summary;
+  }
+  const display = counted ? find.active + "/" + find.matches + (limited ? "+" : "") : "";
+  if (els.findCount.textContent !== display) els.findCount.textContent = display;
 }
 
 // -------------------------------------------------------------- info bars --
@@ -1893,11 +1962,30 @@ function wire() {
   });
 
   // Find bar.
+  els.findInput.before(findPicker);
+  els.findCount.after(findClear, findStatus);
+  els.findCount.setAttribute("aria-hidden", "true");
+  for (const [id, key] of [["prev", "find.previous"], ["next", "find.next"], ["close", "find.close"]]) {
+    document.getElementById("find-" + id).setAttribute("aria-label", t(key));
+  }
   els.findInput.addEventListener("input", queueFind);
   els.findInput.addEventListener("compositionstart", cancelFind);
   els.findInput.addEventListener("compositionend", queueFind);
   els.findInput.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && recentQueries.length &&
+        (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (recallIndex < 0) recallDraft = els.findInput.value;
+      const delta = event.key === "ArrowUp" ? 1 : -1;
+      const index = Math.min(recentQueries.length - 1, Math.max(-1, recallIndex + delta));
+      if (index !== recallIndex) {
+        recallIndex = index;
+        replaceFind(index < 0 ? recallDraft : recentQueries[index]);
+      }
+      return;
+    }
     if (event.key === "Enter") {
       event.preventDefault();
       findCommand(event.shiftKey ? "find.prev" : "find.next");
@@ -2143,6 +2231,7 @@ on("ui.popup", ({ kind }) => {
   openPopup(kind, anchor, anchor === els.menu ? "end" : entry[1], data);
 });
 on("find.focus", (payload) => {
+  setFindHistory(Array.isArray(payload?.recent) ? payload.recent : []);
   if (typeof payload?.text === "string") {
     cancelFind();
     els.findInput.value = payload.text;

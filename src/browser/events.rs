@@ -2165,7 +2165,11 @@ impl BrowserWindow {
             Command::Find => self.open_find(),
             Command::FindNext | Command::FindPrev => {
                 if !self.find.open {
-                    self.open_find();
+                    let last = self
+                        .recent_find_queries()
+                        .first()
+                        .map(|text| text.to_string());
+                    self.begin_find(last.as_deref(), command == Command::FindPrev);
                 } else {
                     let text = self.find.text.clone();
                     self.find_in_page(&text, command == Command::FindPrev);
@@ -3050,23 +3054,31 @@ impl BrowserWindow {
     }
 
     pub(super) fn open_find_with(&mut self, selection: Option<&str>) {
+        self.begin_find(selection, false);
+    }
+
+    fn begin_find(&mut self, selection: Option<&str>, backwards: bool) {
         if !self.find.open {
             self.find.open = true;
             self.mark_dirty();
         }
         self.focus_chrome();
         if let Some(text) = selection {
-            self.find_in_page(text, false);
-            self.chrome_event("find.focus", &json!({ "text": text }));
-        } else {
-            self.chrome_event("find.focus", &json!({}));
+            self.find_in_page(text, backwards);
         }
+        self.chrome_event(
+            "find.focus",
+            &json!({
+                "text": selection, "recent": self.recent_find_queries()
+            }),
+        );
     }
 
     pub fn close_find(&mut self) {
         if !self.find.open {
             return;
         }
+        self.remember_find();
         self.find = Default::default();
         if let Some(view) = self.active_view() {
             view.find_stop();

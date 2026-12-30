@@ -335,6 +335,10 @@ pub fn handle(
             win.find_in_page(text, command == "find.prev");
             done()
         }
+        "find.clear_recent" => {
+            win.clear_recent_find();
+            done()
+        }
         "find.stop" => {
             win.close_find();
             done()

@@ -41,6 +41,7 @@ use crate::{
 };
 
 pub(crate) mod extension_popup;
+mod find;
 mod passwords;
 pub(crate) mod peek;
 pub mod recovery;
@@ -362,6 +363,7 @@ pub struct BrowserWindow {
     pub fullscreen: bool,
     pub page_fullscreen: bool,
     pub find: FindState,
+    recent_find: find::Recent,
     pub infobars: Infobars,
     /// The toolbar needs a fresh state snapshot.
     dirty: bool,
@@ -578,6 +580,7 @@ impl BrowserWindow {
             fullscreen: false,
             page_fullscreen: false,
             find: FindState::default(),
+            recent_find: Default::default(),
             infobars: Infobars::default(),
             dirty: true,
             session_dirty: false,
@@ -1192,6 +1195,16 @@ impl BrowserWindow {
     }
 
     fn forget_requests(&mut self, id: TabId, keep_external: bool) {
+        self.recent_find.remove(id);
+        if self.strip.active_id() == Some(id) && self.find.open {
+            if !keep_external {
+                if let Some(view) = self.view(id) {
+                    view.find_stop();
+                }
+            }
+            self.find = FindState::default();
+            self.mark_dirty();
+        }
         let (pending, changed) = self.infobars.forget_tab_keeping(id, keep_external);
         if let Some(view) = self.views.get(&id) {
             for request in pending {
@@ -1471,6 +1484,10 @@ impl BrowserWindow {
             self.close_overlay(core, "another tab was activated");
             self.close_extension_popup("another tab was activated", false);
             if self.find.open {
+                self.remember_find();
+                if let Some(view) = self.active_view() {
+                    view.find_stop();
+                }
                 self.find = FindState::default();
             }
             // The tab being left may still report its page-fullscreen

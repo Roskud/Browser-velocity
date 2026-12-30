@@ -854,6 +854,8 @@ html[data-animations="off"] .progress.loading::after {
 }
 .find-box {
   display: flex;
+  min-width: 0;
+  gap: 5px;
   align-items: center;
   width: 320px;
   height: 30px;
@@ -884,6 +886,44 @@ html[data-animations="off"] .progress.loading::after {
 }
 .find-count.none {
   color: var(--danger);
+}
+.find-box .icon-btn {
+  flex: none;
+  width: 23px;
+  height: 23px;
+}
+.find-history {
+  position: relative;
+}
+.find-history select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.find-history:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.find-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.findbar > .icon-btn {
+  flex-shrink: 0;
+}
+@media (max-width: 430px) {
+  .find-box {
+    padding-inline: 4px;
+    gap: 2px;
+  }
+  .findbar { padding-inline: 4px; gap: 2px; }
 }
 
 /* ---- Info bars ---------------------------------------------------------- */
