@@ -1222,7 +1222,7 @@ fn cached_icon(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(String, Stri
 /// blobs out of the top-N sort matters when the profile has thousands of
 /// icons. Order the final rows explicitly for least-recent-first insertion.
 pub fn startup_favicons(conn: &Connection) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "WITH recent AS MATERIALIZED (
             SELECT host, updated_at FROM favicons ORDER BY updated_at DESC, host LIMIT 400
          )

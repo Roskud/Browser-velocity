@@ -300,7 +300,8 @@ pub fn save(conn: &Connection, kind: &str, session: &Session) -> storage::Result
         serde_json::to_string(session).map_err(|e| storage::Error::Invalid(e.to_string()))?;
     conn.prepare_cached(
         "INSERT INTO sessions (kind, data, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+         ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+         WHERE sessions.data IS NOT excluded.data",
     )?
     .execute(params![kind, data, now_ms()])?;
     Ok(())
@@ -364,7 +365,8 @@ fn rotate_session(conn: &Connection, keep_current: bool) -> storage::Result<Opti
             conn.prepare_cached(
                 "INSERT INTO sessions(kind, data, updated_at)
                  SELECT 'previous', data, ?1 FROM sessions WHERE kind = 'current'
-                 ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                 ON CONFLICT(kind) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
+                 WHERE sessions.data IS NOT excluded.data",
             )?.execute([now_ms()])?;
         }
         if !keep_current {
@@ -1667,6 +1669,29 @@ mod tests {
             merged.iter().map(|t| t.closed_at_ms).collect::<Vec<_>>(),
             vec![i64::MAX, 0, i64::MIN]
         );
+    }
+
+    #[test]
+    fn save_skips_rewriting_identical_session_row() {
+        let conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let strip = sample_strip();
+        let session = Session {
+            windows: vec![snapshot_window(&strip, None)],
+            ..Session::default()
+        };
+        save(&conn, "current", &session).unwrap();
+        let after_first = conn.total_changes();
+        assert_eq!(after_first, 1);
+
+        // Repeating an identical snapshot must not dirty a WAL page.
+        save(&conn, "current", &session).unwrap();
+        assert_eq!(conn.total_changes(), after_first);
+
+        // Changing the session writes exactly once.
+        let mut changed = session.clone();
+        changed.windows[0].active = 1;
+        save(&conn, "current", &changed).unwrap();
+        assert_eq!(conn.total_changes(), after_first + 1);
     }
 }
 

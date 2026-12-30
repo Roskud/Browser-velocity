@@ -210,23 +210,27 @@
     `stale_error_page_for()`, атомарные пакеты настроек, карантин `-journal` и
     потоковый SHA-256 в `prepare-release.py`/`sign-release.py`. Сборки остаются
     **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
-  - В работе (`[wave-v052-1..4]`, `main` @ `bccb046`, подготовка **`v0.5.2`**;
-    выпуск ещё **не опубликован**): аудит и доработка 25 коммитов Codex
+  - **Официальный выпуск `v0.5.2`** (`44729a2e8356cae9dc7aea0c509aab1e4c43ba1c`,
+    опубликован `2026-12-29T20:35:49Z`): вошли 25 коммитов Codex
     (`9ed5d92..06759be` — дельты `proxy.state` `wire: 1`, виртуализация `proxy.js`,
-    фильтрация `downloads`/`history`/`bookmarks` и отложенные панели `extensions`)
-    + намеренное удаление владельцем предпросмотра ссылки и открытия через
-    прокси из контекстного меню (`5fbb2ee`). В волнах 1–3 исправлены
-    `history/mod.rs` (`usize: FromSql`), `cef/ipc.rs` (`bounded_utf16()`),
-    `cef/view.rs` (`reset_placed()` и ранние `closed`-гарды), `bookmarks/view.rs`
-    (курсор без `offset`), `app/instance.rs` (`Zeroizing` буферы), `report/mod.rs`
-    (JSON `"cookie"`), `update/delta.rs` (логи заблокированного журнала),
-    `compact_icons()`, `should_apply_zoom()`, `ui/js/pages/*` null-гарды,
-    symlink/stream проверки в `prepare-release.py`/`sign-release.py` и
-    расширены модульные/Playwright-тесты (`test-release-packaging.py` `31 OK`,
-    `test-perf-bench.py` `25 OK`, `check-ipc-args.py` `173/0`). Полный Windows
-    CEF CI, Playwright и живые замеры ещё не запущены; сборки **не подписаны**
-    (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См. `CHANGELOG.md`
-    и `docs/RUST-MIGRATION.md` (разделы 9–10).
+    фильтрация `downloads`/`history`/`bookmarks` и отложенные панели `extensions`),
+    намеренное удаление владельцем предпросмотра ссылки и открытия через прокси
+    из контекстного меню (`5fbb2ee`), и волны `[wave-v052-1..4]` (`history/mod.rs`,
+    `cef/ipc.rs`, `cef/view.rs`, `bookmarks/view.rs`, `app/instance.rs`,
+    `report/mod.rs`, `update/delta.rs`, `compact_icons()`, `should_apply_zoom()`,
+    `prepare-release.py`/`sign-release.py` и `9` новых Playwright-тестов). Сборки
+    остаются **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
+  - В работе (`[wave-v053-1..2]`, `main` @ `9302beb`, подготовка **`v0.5.3`**;
+    выпуск ещё **не опубликован**): аудит и оптимизация 27 коммитов Codex
+    (`44729a2..3201e17`), включая case-insensitive проверки `data:`/`blob:`/`http(s):`
+    в `cef/view.rs` и `context_menu.rs`, `OpenClipboard(owner)` fallback,
+    `json_each(?1)` в `proxy/subscriptions.rs`, защиту от NTFS-junction
+    (`FILE_ATTRIBUTE_REPARSE_POINT`) в `update/delta.rs`, zero-alloc `scheme_of()`
+    (`url_policy.rs`), однопроходный `clip()` (`report/mod.rs`) и очистку
+    `seconds_left` / `START_ALIGNED` / `REDUCED_MOTION` в `ui/js/`.
+    Полный Windows CEF CI и живые замеры ещё предстоят; сборки **не подписаны**
+    (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См.
+    `docs/RUST-MIGRATION.md` (разделы 11–12).
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что

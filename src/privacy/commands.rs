@@ -424,9 +424,8 @@ pub fn handle(
             rebuild_filter(core);
             // Open tabs only watch the hosts that were listed when they were
             // created; show them the new ones.
-            let added: Vec<String> = core
-                .filter
-                .current()
+            let after = core.filter.current();
+            let added: Vec<String> = after
                 .blocked_domains()
                 .filter(|domain| !before.is_listed(domain))
                 .map(str::to_string)
@@ -448,7 +447,7 @@ pub fn handle(
                 "blocked": stats.blocked,
                 "allowed": stats.allowed,
                 "ignored": stats.ignored,
-                "total": core.filter.current().len(),
+                "total": after.len(),
             })))
         }
         "privacy.permission_remove" => {

@@ -660,10 +660,14 @@ pub fn record_file_size(conn: &Connection, id: i64, path: &str, size: i64) -> Re
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Download>> {
-    conn.prepare_cached(&format!("SELECT {COLUMNS} FROM downloads WHERE id = ?1"))?
-        .query_row([id], row_to_download)
-        .optional()
-        .map_err(Into::into)
+    conn.prepare_cached(
+        "SELECT id, url, path, mime, total_bytes, received_bytes, state, error,
+                started_at, ended_at, private, context
+         FROM downloads WHERE id = ?1",
+    )?
+    .query_row([id], row_to_download)
+    .optional()
+    .map_err(Into::into)
 }
 
 /// Downloads, newest first, optionally filtered by URL/path substring.

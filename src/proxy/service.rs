@@ -223,6 +223,15 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Error text used when repeated network changes exhaust a probe's budget.
+const NETWORK_CHANGE_ABORT_DETAIL: &str = "network changed during the proxy check";
+
+fn is_network_change_abort(result: &CheckResult) -> bool {
+    !result.ok
+        && result.status == CheckStatus::Timeout
+        && result.error.as_deref() == Some(NETWORK_CHANGE_ABORT_DETAIL)
+}
+
 impl Shared {
     /// Join an existing check or enqueue a small reservation. Dropping the
     /// receiver also releases queued IDs without a reference cycle to Shared.
@@ -262,7 +271,7 @@ impl Shared {
         let mut network = self.network_changed.subscribe();
         let deadline = tokio::time::Instant::now() + CHECK_TIMEOUT;
         let mut restarted = false;
-        let (upstream, result, health) = loop {
+        let (upstream, result, health, persist) = loop {
             let upstream = self
                 .upstreams
                 .read()
@@ -277,6 +286,7 @@ impl Shared {
                         0,
                     ),
                     None,
+                    true,
                 );
             };
             let url = self
@@ -290,10 +300,11 @@ impl Shared {
                     None,
                     CheckResult::failed(
                         CheckStatus::Timeout,
-                        "network changed during the proxy check",
+                        NETWORK_CHANGE_ABORT_DETAIL,
                         CHECK_TIMEOUT.as_millis() as u32,
                     ),
                     None,
+                    false,
                 );
             }
             // Drop old sockets before retrying. Neither repeated notifications
@@ -317,19 +328,21 @@ impl Shared {
             } else {
                 health
             };
-            break (Some(upstream), result, health);
+            break (Some(upstream), result, health, true);
         };
         drop(permit);
         if let (Some(probed), Some(healthy)) = (upstream.as_deref(), health) {
             self.router
                 .mark_probed(probed, healthy, result.error.as_deref().unwrap_or(""));
         }
-        let db = self.db.lock().ok().and_then(|db| db.clone());
-        if let Some(db) = db {
-            let stored = result.clone();
-            db.execute("store proxy check", move |conn| {
-                store::record_check(conn, id, &stored)
-            });
+        if persist {
+            let db = self.db.lock().ok().and_then(|db| db.clone());
+            if let Some(db) = db {
+                let stored = result.clone();
+                db.execute("store proxy check", move |conn| {
+                    store::record_check(conn, id, &stored)
+                });
+            }
         }
         drop(guard);
         self.notify(ProxyEvent::Checked {
@@ -931,22 +944,24 @@ impl ProxyService {
             .map(|p| p.id)
             .collect();
         // Close cached Hysteria 2 QUIC sessions for deleted/disabled/rotated keys.
-        let active_hy2: Vec<_> = self
-            .shared
-            .upstreams
-            .read()
-            .map(|upstreams| {
-                upstreams
-                    .iter()
-                    .filter(|(id, _)| enabled_ids.contains(*id))
-                    .filter_map(|(_, u)| u.hysteria2.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        if super::hysteria2::client::has_slots() {
+            let active_hy2: Vec<_> = self
+                .shared
+                .upstreams
+                .read()
+                .map(|upstreams| {
+                    upstreams
+                        .iter()
+                        .filter(|(id, _)| enabled_ids.contains(*id))
+                        .filter_map(|(_, u)| u.hysteria2.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            super::hysteria2::client::evict_unused(&active_hy2);
+        }
         if let Ok(mut enabled) = self.shared.enabled.write() {
             *enabled = enabled_ids;
         }
-        super::hysteria2::client::evict_unused(&active_hy2);
         if !self.checking.is_empty() {
             self.checking
                 .retain(|id| self.profile_index.contains_key(id));
@@ -1459,6 +1474,9 @@ impl ProxyService {
     /// Records a finished check in the cached list.
     pub fn on_checked(&mut self, id: i64, result: &CheckResult) {
         self.checking.remove(&id);
+        if is_network_change_abort(result) {
+            return;
+        }
         if let Some(&index) = self.profile_index.get(&id) {
             let profile = &mut self.profiles[index];
             let window = store::RELIABILITY_WINDOW as u32;
@@ -5064,5 +5082,40 @@ mod tests {
         assert_eq!(fx.service.group_counts().get("NL"), Some(&1));
         assert!(fx.service.country_ids(&(1, "DE".into(), 42)).is_empty());
         assert_eq!(fx.service.country_ids(&(1, "NL".into(), 42)), vec![1]);
+    }
+
+    #[test]
+    fn network_change_abort_clears_checking_without_polluting_last_check_or_reliability() {
+        let mut fx = fixture();
+        let id = fx.add_proxy(ProxyKind::Http, 8080, None);
+        fx.reload();
+        let mut ok = CheckResult::failed(CheckStatus::Ok, "", 12);
+        ok.ok = true;
+        ok.error = None;
+        ok.latency_ms = Some(12);
+        fx.service.on_checked(id, &ok);
+        fx.service.checking.insert(id);
+
+        let abort = CheckResult::failed(
+            CheckStatus::Timeout,
+            NETWORK_CHANGE_ABORT_DETAIL,
+            CHECK_TIMEOUT.as_millis() as u32,
+        );
+        assert!(is_network_change_abort(&abort));
+        assert!(!is_network_change_abort(&CheckResult::failed(
+            CheckStatus::Timeout,
+            "the proxy did not answer in time",
+            15_000,
+        )));
+        fx.service.on_checked(id, &abort);
+
+        assert!(!fx.service.checking.contains(&id));
+        let profile = fx.service.profile(id).unwrap();
+        assert_eq!(profile.reliability.ok, 1);
+        assert_eq!(profile.reliability.total, 1);
+        assert_eq!(
+            profile.last_check.as_ref().map(|c| c.status),
+            Some(CheckStatus::Ok)
+        );
     }
 }

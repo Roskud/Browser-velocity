@@ -197,10 +197,20 @@ pub(crate) fn reap_idle() {
     }
 }
 
+pub(crate) fn has_slots() -> bool {
+    !slots_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty()
+}
+
 /// Closes and removes cached QUIC sessions whose configs are no longer active
 /// (deleted, disabled, or replaced by subscription update), plus any stale
 /// idle sessions.
 pub fn evict_unused(active: &[Arc<Hysteria2Config>]) {
+    if !has_slots() {
+        return;
+    }
     let active: std::collections::HashSet<Hysteria2Config> =
         active.iter().map(|config| slot_key(config)).collect();
     let mut slots = slots_table()

@@ -3161,7 +3161,9 @@ impl ContentView {
             if let Some(callback) = menu.callback {
                 callback.cancel();
             }
-            failed();
+            if choice == Some(SAVE_IMAGE) {
+                failed();
+            }
             return;
         }
         let Some(browser) = self.shared.browser.borrow().clone() else {

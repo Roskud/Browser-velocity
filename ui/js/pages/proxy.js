@@ -4045,5 +4045,14 @@ on("proxy.checked", ({ id, result, patch, progress }) => {
   if (checkRefresh === null) checkRefresh = setTimeout(reload, 120);
 });
 
+window.addEventListener("pagehide", () => {
+  stopProxyMoreObserver();
+  stopProxyBlocks();
+  clearTimeout(checkRefresh);
+  checkRefresh = null;
+  clearTimeout(groupTimer);
+  groupTimer = null;
+});
+
 if (queryParam("section")) nav.select(current);
 await reload();

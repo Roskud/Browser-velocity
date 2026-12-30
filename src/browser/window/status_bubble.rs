@@ -45,6 +45,7 @@ struct Painted {
     font: HFONT,
     font_dpi: u32,
     last_area: (i32, i32, i32, i32),
+    last_rect: (i32, i32, i32, i32),
     last_dpi: u32,
 }
 
@@ -92,6 +93,7 @@ impl StatusBubble {
                 font: HFONT::default(),
                 font_dpi: 0,
                 last_area: (0, 0, 0, 0),
+                last_rect: (0, 0, 0, 0),
                 last_dpi: 0,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(painted) as isize);
@@ -145,27 +147,36 @@ impl StatusBubble {
                 .max(px(40));
             let left = x + px(4);
             let top = y + height - line_height - px(4);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOP),
-                left,
-                top,
-                line_width,
-                line_height,
-                SWP_NOACTIVATE,
-            );
-            let region = CreateRoundRectRgn(
-                0,
-                0,
-                line_width + 1,
-                line_height + 1,
-                px(RADIUS_DIP) * 2,
-                px(RADIUS_DIP) * 2,
-            );
-            if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(HGDIOBJ(region.0));
+            let rect = (left, top, line_width, line_height);
+            let size_changed = rect.2 != painted.last_rect.2 || rect.3 != painted.last_rect.3;
+            let pos_changed = rect != painted.last_rect;
+            painted.last_rect = rect;
+            if pos_changed || !self.shown {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOP),
+                    left,
+                    top,
+                    line_width,
+                    line_height,
+                    SWP_NOACTIVATE,
+                );
             }
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
+            if size_changed || !self.shown {
+                let region = CreateRoundRectRgn(
+                    0,
+                    0,
+                    line_width + 1,
+                    line_height + 1,
+                    px(RADIUS_DIP) * 2,
+                    px(RADIUS_DIP) * 2,
+                );
+                if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                    let _ = DeleteObject(HGDIOBJ(region.0));
+                }
+            }
+            // WM_PAINT fills the full client rect; skip background erase to avoid flicker.
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
             if !self.shown {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
                 self.shown = true;

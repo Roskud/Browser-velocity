@@ -89,6 +89,7 @@ const scroller = h("div.main", main);
 mount(document.getElementById("app"), nav.node, scroller);
 
 const narrowLayout = window.matchMedia("(max-width: 760px)");
+const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
 function placeSearch() {
   const focused = document.activeElement === searchInput;
   (narrowLayout.matches ? narrowSlot : sideSlot).append(searchBox);
@@ -3232,7 +3233,7 @@ function render() {
     pane.classList.remove("section-enter");
     if (
       document.documentElement.dataset.animations === "on" &&
-      !matchMedia("(prefers-reduced-motion: reduce)").matches
+      !REDUCED_MOTION.matches
     ) {
       void pane.offsetWidth;
       pane.classList.add("section-enter");

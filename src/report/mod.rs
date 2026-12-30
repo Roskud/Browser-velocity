@@ -302,12 +302,15 @@ fn excerpt(log: &str, kind: Kind, home: Option<&str>) -> (Option<String>, Vec<St
 }
 
 fn clip(line: &str) -> String {
-    if line.chars().count() <= LINE_CHARS {
-        return line.to_string();
+    match line.char_indices().nth(LINE_CHARS) {
+        Some((cut, _)) => {
+            let mut out = String::with_capacity(cut + '…'.len_utf8());
+            out.push_str(&line[..cut]);
+            out.push('…');
+            out
+        }
+        None => line.to_string(),
     }
-    let mut cut: String = line.chars().take(LINE_CHARS).collect();
-    cut.push('…');
-    cut
 }
 
 /// A line of the log without what could tell who or where the user is.

@@ -13,6 +13,7 @@ import { routeName } from "../lib/route.js";
 import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 
 const root = document.documentElement;
+const REDUCED_MOTION = matchMedia("(prefers-reduced-motion: reduce)");
 const els = {
   chrome: $("#chrome"),
   tabs: $("#tabs"),
@@ -431,17 +432,28 @@ function fitTabScroll() {
   updateTabScroll();
 }
 
+let tabScrollFrame = 0;
+function scheduleUpdateTabScroll() {
+  if (tabScrollFrame) return;
+  tabScrollFrame = requestAnimationFrame(() => {
+    tabScrollFrame = 0;
+    updateTabScroll();
+  });
+}
+
 function updateTabScroll() {
   const end = els.tabs.scrollWidth - els.tabs.clientWidth;
-  els.tabsLeft.disabled = els.tabs.scrollLeft <= 0;
-  els.tabsRight.disabled = els.tabs.scrollLeft >= end - 1;
+  const atStart = els.tabs.scrollLeft <= 0;
+  const atEnd = els.tabs.scrollLeft >= end - 1;
+  if (els.tabsLeft.disabled !== atStart) els.tabsLeft.disabled = atStart;
+  if (els.tabsRight.disabled !== atEnd) els.tabsRight.disabled = atEnd;
 }
 
 // A button pages through the tabs: the strip's width less one narrow tab,
 // so the tab at the edge stays in view.
 function pageTabs(direction) {
   const step = Math.max(els.tabs.clientWidth - 48, 48);
-  const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const smooth = !REDUCED_MOTION.matches;
   els.tabs.scrollBy({ left: direction * step, behavior: smooth ? "smooth" : "auto" });
 }
 
@@ -647,7 +659,7 @@ function dragTabTo(clientX) {
 
 function tabMotionOn() {
   const motion = document.documentElement.dataset;
-  return motion.animations === "on" && motion.tabMotion === "on" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return motion.animations === "on" && motion.tabMotion === "on" && !REDUCED_MOTION.matches;
 }
 
 // Where each tab was shown when the order was last changed by a drop, for
@@ -953,7 +965,7 @@ function renderToolbar() {
     starred &&
     els.star.dataset.icon === "star" &&
     document.documentElement.dataset.animations === "on" &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches
+    !REDUCED_MOTION.matches
   ) {
     els.star.classList.remove("pop");
     void els.star.offsetWidth;
@@ -1597,7 +1609,7 @@ function hideToast(event) {
   const fade =
     !event &&
     document.documentElement.dataset.animations === "on" &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    !REDUCED_MOTION.matches;
   if (!fade) {
     els.toast.classList.remove("leaving");
     els.toast.classList.add("hidden");
@@ -1939,7 +1951,7 @@ function wire() {
     },
     { passive: false }
   );
-  els.tabs.addEventListener("scroll", updateTabScroll, { passive: true });
+  els.tabs.addEventListener("scroll", scheduleUpdateTabScroll, { passive: true });
   els.tabsLeft.addEventListener("click", () => pageTabs(-1));
   els.tabsRight.addEventListener("click", () => pageTabs(1));
   // Roving-tabindex navigation of the strip, like segmented() in lib/page.js.

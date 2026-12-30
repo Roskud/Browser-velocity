@@ -571,4 +571,5 @@ on("favicons.changed", (payload) => {
   applyFavicon(view, site, data, !found);
   applyFavicon(found, site, data, !!found);
 });
+window.addEventListener("pagehide", stopBookmarkMoreObserver);
 await load();

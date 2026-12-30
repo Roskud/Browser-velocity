@@ -561,5 +561,21 @@ python scripts/perf-bench.py --binary target/release/velocity.exe --output dist/
   `migration/{cookies,firefox,mod}.rs`, `profiles/mod.rs`, `browser/infobars.rs`,
   `ui/js/lib/{dom,smart,appearance,format,page,download-state}.js` и `settings.js`.
 
-Выпуск **`v0.5.2`** ещё не опубликован; сборки остаются **не подписаны**
+Выпуск **`v0.5.2`** официально опубликован (`44729a2`, `2026-12-29T20:35:49Z`);
+сборки остаются **не подписаны** (`RELEASE_SIGNING_PUBLIC_KEY = None`, нет Authenticode).
+
+## Подготовка v0.5.3 (`[wave-v053-1..2]`)
+
+Новые замеры на реальном Windows x64 с CEF 158 **ещё не выполнялись** (числа
+выше относятся к предыдущим версиям; см. `docs/RUST-MIGRATION.md`, разделы 11–12):
+
+- `44729a2..3201e17`: отложенная сборка текстового индекса прокси, общий
+  снимок здоровья для пулов, отложенная генерация пар wildcard-шаблонов в
+  `privacy/plan.rs`, обратное сканирование логов в `report/mod.rs` и единый
+  `json_each(?1)` в `proxy/subscriptions.rs` (`[wave-v053-1]`).
+- `[wave-v053-2]`: zero-alloc `Cow` fast path в `security/url_policy.rs::scheme_of()`,
+  однопроходный `report/mod.rs::clip()` и единый снимок `core.filter.current()`
+  в `privacy/commands.rs::set_rules`.
+
+Выпуск **`v0.5.3`** ещё не опубликован; сборки остаются **не подписаны**
 (`RELEASE_SIGNING_PUBLIC_KEY = None`, нет Authenticode).

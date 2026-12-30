@@ -450,6 +450,9 @@ pub struct UiView {
     cache_dir: Option<std::path::PathBuf>,
     /// Clipped to `POPUP_RADIUS_DIP`'s rounded corners (a floating popup).
     rounded: bool,
+    /// Last `(width, height, scale_bits)` clipped with `SetWindowRgn`, avoiding
+    /// redundant GDI allocations and full-popup redraws when only moving/relayouting.
+    last_region: std::cell::Cell<Option<(i32, i32, u64)>>,
 }
 
 pub fn create_ui_view(
@@ -509,6 +512,7 @@ pub fn create_ui_view(
         parent_hwnd: hwnd_of(parent.window),
         cache_dir,
         rounded: spec.rounded,
+        last_region: std::cell::Cell::new(None),
     })
 }
 
@@ -624,12 +628,18 @@ impl UiView {
     pub fn set_appearance(&self, _appearance: Appearance) {}
 
     pub fn set_bounds(&self, bounds: Rect) {
-        self.view
-            .set_bounds(Pixels::from_layout(bounds, scale_of(self.parent_hwnd)));
-        // A region fits one size: clipped again at every new size.
+        let scale = scale_of(self.parent_hwnd);
+        let px = Pixels::from_layout(bounds, scale);
+        self.view.set_bounds(px);
+        // A region fits one `(width, height, dpi)`: skip redundant GDI work
+        // when the overlay merely moves or relayouts at the same size.
         if self.rounded {
-            if let Some(hwnd) = self.view.hwnd() {
-                round_corners(hwnd, super::common::POPUP_RADIUS_DIP);
+            let key = (px.width, px.height, scale.to_bits());
+            if self.last_region.get() != Some(key) {
+                if let Some(hwnd) = self.view.hwnd() {
+                    round_corners(hwnd, super::common::POPUP_RADIUS_DIP);
+                    self.last_region.set(Some(key));
+                }
             }
         }
     }
@@ -2487,7 +2497,12 @@ impl ContentView {
     }
 
     pub fn zoom(&self, factor: f64) {
-        self.view.set_zoom(factor.clamp(0.25, 5.0));
+        let factor = if factor.is_finite() {
+            factor.clamp(0.25, 5.0)
+        } else {
+            1.0
+        };
+        self.view.set_zoom(factor);
     }
 
     pub fn print(&self) {
@@ -2532,8 +2547,9 @@ impl ContentView {
     }
 
     pub fn set_muted(&self, muted: bool) -> bool {
-        self.state.muted.set(muted);
-        self.view.set_muted(muted);
+        if self.state.muted.replace(muted) != muted {
+            self.view.set_muted(muted);
+        }
         true
     }
 

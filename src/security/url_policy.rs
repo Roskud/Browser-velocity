@@ -49,11 +49,23 @@ fn trim_whatwg(url: &str) -> &str {
     url.trim_matches(|c: char| c <= ' ')
 }
 
-fn scheme_of(url: &str) -> Option<String> {
+fn scheme_of(url: &str) -> Option<std::borrow::Cow<'_, str>> {
     let url = trim_whatwg(url);
     let colon = url.find(':')?;
+    let raw = &url[..colon];
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')
+        })
+    {
+        return Some(std::borrow::Cow::Borrowed(raw));
+    }
     let mut scheme = String::with_capacity(colon.min(64));
-    for c in url[..colon].chars() {
+    for c in raw.chars() {
         // WHATWG URL parsing ignores ASCII tab/LF/CR anywhere in the scheme.
         if matches!(c, '\t' | '\n' | '\r') {
             continue;
@@ -67,7 +79,7 @@ fn scheme_of(url: &str) -> Option<String> {
         }
         scheme.push(c.to_ascii_lowercase());
     }
-    (!scheme.is_empty()).then_some(scheme)
+    (!scheme.is_empty()).then_some(std::borrow::Cow::Owned(scheme))
 }
 
 /// Decides whether a tab may navigate its top-level document to `target`.
@@ -101,7 +113,7 @@ pub fn decide_navigation(target: &str, ctx: &NavContext<'_>) -> NavDecision {
         // Not an absolute URL; the engine will not navigate anywhere useful.
         return NavDecision::Allow;
     };
-    match scheme.as_str() {
+    match scheme.as_ref() {
         "http" | "https" | "blob" => NavDecision::Allow,
         "about" => NavDecision::Allow,
         "javascript" | "vbscript" => NavDecision::Deny(DenyReason::ScriptUrl),
@@ -231,7 +243,7 @@ pub fn decide_external(url: &str, _user_initiated: bool) -> ExternalDecision {
     let Some(scheme) = scheme_of(url) else {
         return ExternalDecision::Block;
     };
-    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_str()) {
+    if BLOCKED_EXTERNAL_SCHEMES.contains(&scheme.as_ref()) {
         return ExternalDecision::Block;
     }
     ExternalDecision::Prompt

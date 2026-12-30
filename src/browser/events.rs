@@ -585,9 +585,11 @@ impl BrowserWindow {
                 can_go_forward,
             } => {
                 if let Some(tab) = self.strip.get_mut(id) {
-                    tab.can_go_back = can_go_back;
-                    tab.can_go_forward = can_go_forward;
-                    self.mark_dirty();
+                    if tab.can_go_back != can_go_back || tab.can_go_forward != can_go_forward {
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                        self.mark_dirty();
+                    }
                 }
             }
             ViewEvent::NavResult {
@@ -810,15 +812,22 @@ impl BrowserWindow {
                     self.wake_for_work(id);
                 }
                 if let Some(tab) = self.strip.get_mut(id) {
+                    let changed = tab.audible != audible;
                     tab.audible = audible;
-                    tab.last_audible_ms = now_ms();
-                    self.mark_dirty();
+                    if changed || audible {
+                        tab.last_audible_ms = now_ms();
+                    }
+                    if changed {
+                        self.mark_dirty();
+                    }
                 }
             }
             ViewEvent::Muted { muted } => {
                 if let Some(tab) = self.strip.get_mut(id) {
-                    tab.muted = muted;
-                    self.mark_dirty();
+                    if tab.muted != muted {
+                        tab.muted = muted;
+                        self.mark_dirty();
+                    }
                 }
             }
             ViewEvent::Zoom { factor } => {
@@ -944,9 +953,13 @@ impl BrowserWindow {
             // Only the tab in front has a pointer over it.
             ViewEvent::StatusText { text } => {
                 if is_active {
-                    let text = core.to_display_url(&text);
-                    let dark = core.appearance().dark;
-                    self.show_status(&text, dark);
+                    if text.is_empty() {
+                        self.show_status("", false);
+                    } else {
+                        let text = core.to_display_url(&text);
+                        let dark = core.appearance().dark;
+                        self.show_status(&text, dark);
+                    }
                 }
             }
             ViewEvent::LoginRequired {
@@ -2152,9 +2165,11 @@ impl BrowserWindow {
                     view.stop();
                 }
                 if let Some(tab) = self.strip.active_mut() {
-                    tab.loading = false;
+                    if tab.loading {
+                        tab.loading = false;
+                        self.mark_dirty();
+                    }
                 }
-                self.mark_dirty();
             }
             Command::Home => {
                 if let Some(id) = active {
@@ -2900,15 +2915,19 @@ impl BrowserWindow {
         if let Some(view) = self.view(id) {
             if view.set_muted(muted) {
                 if let Some(tab) = self.strip.get_mut(id) {
-                    tab.muted = muted;
+                    if tab.muted != muted {
+                        tab.muted = muted;
+                        self.mark_dirty();
+                    }
                 }
-                self.mark_dirty();
             }
         } else if let Some(tab) = self.strip.get_mut(id) {
             // Unloaded or crashed tab: remember the state and apply it when
             // its WebView is created.
-            tab.muted = muted;
-            self.mark_dirty();
+            if tab.muted != muted {
+                tab.muted = muted;
+                self.mark_dirty();
+            }
         }
     }
 

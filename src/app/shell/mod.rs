@@ -2308,11 +2308,11 @@ impl App {
             self.refresh_due_subscriptions(false);
         }
 
-        watchdog::note_static("extension popups");
         let mut dirty = false;
         for win in self.windows.values_mut() {
             dirty |= !win.private && win.session_dirty;
             if win.extension_popup_due().is_some_and(|due| due <= now) {
+                watchdog::note_static("extension popups");
                 win.extension_popup_tick(&self.core, now);
             }
         }
