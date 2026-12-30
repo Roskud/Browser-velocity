@@ -64,17 +64,89 @@ function reportSize() {
   if (!current) return;
   const limits = current.limits;
   const maxWidth = Math.max(1, Math.floor(limits.max_width));
-  popup.style.setProperty("--max-w", maxWidth + "px");
-  popup.style.maxHeight = limits.max_height + "px";
-  popup.style.width = current.fill ? Math.min(Math.ceil(limits.anchor_width), maxWidth) + "px" : "";
+  // Limits are fixed for a generation. Apply them before the first layout.
+  if (!current.measured || current.measured.fill !== current.fill) {
+    popup.style.setProperty("--max-w", maxWidth + "px");
+    popup.style.maxHeight = limits.max_height + "px";
+    popup.style.width = current.fill ? Math.min(Math.ceil(limits.anchor_width), maxWidth) + "px" : "";
+  }
   const rect = popup.getBoundingClientRect();
-  // What was measured, for popups that report again only on a change.
-  current.measured = `${Math.ceil(rect.width)}x${Math.ceil(rect.height)}`;
-  send("overlay.resize", {
-    width: Math.max(1, Math.min(Math.ceil(rect.width), maxWidth)),
-    height: Math.max(1, Math.min(Math.ceil(rect.height), limits.max_height)),
-    generation: current.generation,
-  });
+  const width = Math.max(1, Math.min(Math.ceil(rect.width), maxWidth));
+  const height = Math.max(1, Math.min(Math.ceil(rect.height), limits.max_height));
+  const previous = current.measured;
+  current.measured = { width, height, fill: current.fill };
+  if (previous?.width === width && previous.height === height) return;
+  send("overlay.resize", { width, height, generation: current.generation });
+}
+
+// The CEF host sends translation keys. Older hosts may still supply a
+// native caption. Only match complete engine labels, never user text.
+const nativeLabels = new Map([
+  ["save image as", "save_image_as"],
+  ["copy image", "copy_image"],
+  ["copy image address", "copy_image_address"],
+  ["copy link address", "copy_link_address"],
+  ["copy media address", "copy_media_address"],
+  ["inspect", "inspect"],
+  ["cut", "cut"],
+  ["copy", "copy"],
+  ["paste", "paste"],
+  ["select all", "select_all"],
+  ["paste as plain text", "paste_plain"],
+  ["undo", "undo"],
+  ["redo", "redo"],
+  ["delete", "delete"],
+  ["back", "back"],
+  ["forward", "forward"],
+  ["reload", "reload"],
+  ["stop", "stop"],
+  ["print", "print"],
+  ["save as", "save_as"],
+  ["save link as", "save_link_as"],
+  ["save audio as", "save_audio_as"],
+  ["save video as", "save_video_as"],
+  ["open audio in new tab", "audio_new_tab"],
+  ["open video in new tab", "video_new_tab"],
+  ["copy audio address", "copy_audio_address"],
+  ["copy video address", "copy_video_address"],
+  ["copy video frame", "copy_video_frame"],
+  ["view page source", "view_source"],
+  ["view frame source", "view_frame_source"],
+  ["reload frame", "reload_frame"],
+  ["play", "play"],
+  ["pause", "pause"],
+  ["mute", "mute"],
+  ["unmute", "unmute"],
+  ["loop", "loop"],
+  ["show controls", "controls"],
+  ["picture in picture", "picture_in_picture"],
+  ["copy link", "copy_link_address"],
+  ["copy link location", "copy_link_address"],
+  ["copy image location", "copy_image_address"],
+  ["inspect element", "inspect"],
+  ["paste and match style", "paste_plain"],
+  ["open image in new tab", "image_new_tab"],
+  ["open link in new tab", "new_tab"],
+  ["open link in new window", "new_window"],
+  ["open link in private window", "private_window"],
+  ["open link in incognito window", "private_window"],
+  ["open link", "open_link"],
+  ["view source", "view_source"],
+  ["save page as", "save_as"],
+  ["check spelling", "check_spelling"],
+  ["add to dictionary", "add_to_dictionary"],
+  ["no spelling suggestions", "no_suggestions"],
+]);
+
+function pageLabel(item) {
+  const label = item.label || "";
+  if (item.id != null && lang !== "en" && !label.startsWith("page_menu.")) {
+    const normalized = label.replaceAll("&", "").trim().toLowerCase()
+      .replace(/(?:…|\.{3})$/, "").replace(/ in a new tab$/, " in new tab");
+    const key = nativeLabels.get(normalized);
+    if (key) return t("page_menu." + key);
+  }
+  return t(label, item.label_params);
 }
 
 // ------------------------------------------------------------------ notes --
@@ -259,18 +331,34 @@ function focusedControl(container) {
  */
 function enableRowKeys(container, selector, { focusRows = false } = {}) {
   let rowSeq = 0;
+  // A page menu is immutable for its request. Dynamic lists still refresh
+  // on every keystroke, including after a folder or editor replaces them.
+  const enabled = () => Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
+  const rows = focusRows ? enabled() : null;
+  const labels = rows?.map((row) => row.querySelector(".label").textContent.trim().toLocaleLowerCase(lang));
+  let prefix = "";
+  let typedAt = 0;
+  let selected = null;
   const unselect = () => {
+    if (focusRows) {
+      selected?.classList.remove("selected");
+      selected = null;
+      return;
+    }
     for (const row of container.querySelectorAll(`${selector}.selected`)) row.classList.remove("selected");
     if (!focusRows) container.removeAttribute("aria-activedescendant");
   };
   const handler = (event) => {
-    if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
+    if (event.defaultPrevented || event.isComposing) return;
+    const typeAhead = focusRows && !event.altKey && !event.ctrlKey && !event.metaKey
+      && event.key.length === 1 && event.key !== " ";
+    if (!typeAhead && !["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
     // The volume slider uses arrows, Home and End as native range controls.
     // Leave those keys to it instead of scrolling to an unrelated menu row.
     if (event.target instanceof HTMLInputElement && event.target.type === "range") return;
-    const list = Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
+    const list = rows || enabled();
     if (list.length === 0) return;
-    const lit = list.findIndex((row) => row.classList.contains("selected"));
+    const lit = rows ? list.indexOf(selected) : list.findIndex((row) => row.classList.contains("selected"));
     const control = focusedControl(container);
     if (event.key === "Enter") {
       if (focusRows || lit < 0 || (control && control !== list[lit])) return;
@@ -280,16 +368,33 @@ function enableRowKeys(container, selector, { focusRows = false } = {}) {
     }
     event.preventDefault();
     const index = lit >= 0 ? lit : control ? list.indexOf(control) : -1;
-    const next =
-      event.key === "Home"
-        ? 0
-        : event.key === "End"
-          ? list.length - 1
-          : event.key === "ArrowDown"
-            ? (index + 1) % list.length
-            : index <= 0
-              ? list.length - 1
-              : index - 1;
+    let next;
+    if (typeAhead) {
+      const key = event.key.toLocaleLowerCase(lang);
+      const now = performance.now();
+      // Repeating a letter cycles through all commands starting with it.
+      prefix = now - typedAt > 700 || prefix === key ? key : prefix + key;
+      typedAt = now;
+      const start = index < 0 ? 0 : index + (prefix === key ? 1 : 0);
+      for (let offset = 0; offset < list.length; offset++) {
+        const candidate = (start + offset) % list.length;
+        if (labels[candidate].startsWith(prefix)) {
+          next = candidate;
+          break;
+        }
+      }
+      if (next === undefined) {
+        prefix = "";
+        return;
+      }
+    } else {
+      prefix = "";
+      if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = list.length - 1;
+      else if (event.key === "ArrowDown") next = (index + 1) % list.length;
+      else next = index <= 0 ? list.length - 1 : index - 1;
+    }
+    if (focusRows && next === lit && control === list[next]) return;
     // Dynamic menus can keep focus on a field while rows change. The
     // static page menu has only actions: focus the selected button so
     // assistive technology announces it and Tab continues from it.
@@ -298,6 +403,7 @@ function enableRowKeys(container, selector, { focusRows = false } = {}) {
     const target = list[next];
     target.classList.add("selected");
     if (focusRows) {
+      selected = target;
       target.focus({ preventScroll: true });
     } else {
       if (!target.id) target.id = `menu-opt-${++rowSeq}`;
@@ -1010,39 +1116,39 @@ const views = {
   // entries first, then the web engine's); a row answers either with one of
   // the host's entries (`custom`, an index) or with an engine command (`id`).
   async page_menu(data) {
+    const owner = current;
+    let answered = false;
     const choose = (item) => () => {
-      if (item.copy_text) {
-        navigator.clipboard?.writeText(item.copy_text).catch(() => {});
-      }
-      const own = item.custom !== null && item.custom !== undefined;
-      send("contextmenu.select", own ? { request_id: data.request_id, custom: item.custom } : { request_id: data.request_id, id: item.id });
-      // Selection may already have replaced this menu with a link preview.
+      if (answered || owner !== current) return;
+      answered = true;
+      if (item.copy_text) navigator.clipboard?.writeText(item.copy_text).catch(() => {});
+      const choice = item.custom != null ? { custom: item.custom } : { id: item.id };
+      send("contextmenu.select", { request_id: data.request_id, ...choice });
       send("overlay.close", { reason: "done", kind: "page_menu" });
     };
     const items = (data.items || []).map((item) => {
       if (item.kind === "separator") return "-";
-      // item.label is an ui/i18n/*.js key for one of the host's own rows,
-      // or already-translated text straight from the engine for one of
-      // its own (t() falls back to its argument unchanged for a key with
-      // no translation, which is exactly what an engine row's text is).
       if (item.kind === "title") return { title: t(item.label, item.label_params) };
       return {
-        label: t(item.label, item.label_params),
+        label: pageLabel(item),
         hint: item.hint || "",
         icon: item.icon || null,
-        checked: item.checked === null || item.checked === undefined ? undefined : !!item.checked,
-        disabled: item.enabled === false,
+        checked: item.checked == null ? undefined : !!item.checked,
+        disabled: item.enabled === false || (item.custom == null && item.id == null),
+        wrapLabel: true,
         action: choose(item),
       };
     });
-    if (data.proxies_more > 0) {
-      items.push("-", {
-        icon: "proxy",
-        label: t("proxy.more_in_manager", { n: data.proxies_more }),
-        action: () => openPage("velocity://proxy"),
-      });
+    if (!items.some((item) => item.action && !item.disabled)) {
+      items.push(
+        { node: h("div.menu-status", { text: t("page_menu.empty"), attrs: { role: "status" } }) },
+        { label: t("common.close"), action: () => close() }
+      );
     }
-    return menu(items);
+    const root = menu(items);
+    root.classList.add("page-actions");
+    root.setAttribute("aria-label", t("page_menu.menu"));
+    return root;
   },
 
   // The window's tabs, searched by their titles and addresses
@@ -1222,10 +1328,7 @@ const views = {
         input.setAttribute("aria-activedescendant", `tab-search-opt-${selected}`);
         options[selected].scrollIntoView({ block: "nearest" });
       }
-      if (shown && current === mine && !unchanged) {
-        const rect = popup.getBoundingClientRect();
-        if (`${Math.ceil(rect.width)}x${Math.ceil(rect.height)}` !== current.measured) reportSize();
-      }
+      if (shown && current === mine && !unchanged) reportSize();
     };
     const refreshSaved = async () => {
       if (isPrivate || scope === "tabs" || querying || current !== mine) return;
@@ -1700,14 +1803,9 @@ const views = {
     const notes = new Map();
     // The popup's size is told to the host only when it changes: progress
     // alone changes no size, and every report moves the popup's window.
-    const reportIfChanged = () => {
-      if (!current) return;
-      const rect = popup.getBoundingClientRect();
-      if (`${Math.ceil(rect.width)}x${Math.ceil(rect.height)}` !== current.measured) reportSize();
-    };
     const redraw = () => {
       draw();
-      reportIfChanged();
+      reportSize();
     };
     const failed = (item) => (error) => {
       if (current !== mine) return;
@@ -1972,7 +2070,7 @@ const views = {
         // the most recent good rows and their controls in place.
         if (!loaded && !loadFailure.isConnected) {
           mount(list, loadFailure);
-          if (!initial) reportIfChanged();
+          if (!initial) reportSize();
         } else if (loaded) {
           console.warn("Could not refresh downloads", error?.code);
         }
@@ -2679,6 +2777,12 @@ on("overlay.show", async (payload) => {
     node = view ? await view(payload.data || {}) : null;
   } catch (error) {
     console.error("popup failed", payload.kind, error);
+    if (payload.kind === "page_menu") {
+      node = menu([
+        { node: h("div.menu-status", { text: t("error.generic"), attrs: { role: "alert" } }) },
+        { label: t("common.close"), action: () => close() },
+      ]);
+    }
   }
   if (!current || mine !== generation) return; // superseded, or hidden, while loading
   if (!node) {
@@ -2695,10 +2799,13 @@ on("overlay.show", async (payload) => {
   const START_ALIGNED = new Set(["page_menu", "site_info", "tab_menu", "bookmark_menu", "omnibox_menu", "tab_search"]);
   const origin = current.fill ? "top center" : START_ALIGNED.has(payload.kind) ? "top left" : "top right";
   popup.style.setProperty("--popup-origin", origin);
-  popup.classList.add("entering");
+  const animate = document.documentElement.dataset.animations === "on"
+    && document.documentElement.dataset.popupMotion === "on"
+    && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  popup.classList.toggle("entering", animate);
   // Only await entrance animations. Progress indicators can run indefinitely.
-  const entrance = popup.getAnimations({ subtree: true })
-    .filter(({ animationName }) => animationName === "popup-in" || animationName === "row-in");
+  const entrance = animate ? popup.getAnimations({ subtree: true })
+    .filter(({ animationName }) => animationName === "popup-in" || animationName === "row-in") : [];
   Promise.allSettled(entrance.map((animation) => animation.finished)).then(() => {
     if (mine === generation) popup.classList.remove("entering");
   });

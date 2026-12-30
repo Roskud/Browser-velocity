@@ -51,6 +51,34 @@ html[data-surfaces="on"] .popup {
 .menu > * {
   flex: none;
 }
+.page-actions {
+  min-width: min(250px, calc(var(--max-w, 800px) - 2px));
+  max-width: min(440px, calc(var(--max-w, 800px) - 2px));
+  scroll-padding-block: 6px;
+  overscroll-behavior: contain;
+}
+.page-actions .menu-item {
+  min-width: 0;
+  scroll-margin-block: 1px;
+}
+.page-actions .menu-item:focus-visible {
+  outline: 2px solid var(--menu-focus);
+  outline-offset: -2px;
+}
+.page-actions .hint {
+  flex-shrink: 0;
+}
+.menu-status {
+  padding: 8px 10px;
+  color: var(--text-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (forced-colors: active) {
+  .page-actions .menu-item:focus-visible {
+    outline-color: Highlight;
+  }
+}
 .menu-item {
   display: flex;
   align-items: center;
