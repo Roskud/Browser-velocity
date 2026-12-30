@@ -238,6 +238,39 @@ pub(crate) fn tab_share_data(url: &str, title: &str) -> Option<serde_json::Value
     Some(data)
 }
 
+/// Only the host's current URL is authoritative. Slice the parsed path
+/// without decoding escaped slashes or rebuilding an origin from display text.
+#[cfg(any(shell, test))]
+pub(crate) fn address_actions(raw: &str) -> Option<serde_json::Value> {
+    if !shareable(raw) {
+        return None;
+    }
+    let url = crate::navigation::parse_web_url(raw)?;
+    let origin = &url[..url::Position::BeforePath];
+    let path = url.path();
+    let mut actions = serde_json::json!({ "host": url.host_str()? });
+    if path != "/" || url.query().is_some() || url.fragment().is_some() {
+        let home = format!("{origin}/");
+        if home.len() <= MAX_URL_LEN {
+            actions["home"] = home.into();
+        }
+    }
+    let stripped = path.trim_end_matches('/');
+    if let Some((parent, _)) = stripped.rsplit_once('/') {
+        let parent = parent.trim_end_matches('/');
+        if !parent.is_empty() {
+            let up = format!("{origin}{parent}/");
+            if up.len() <= MAX_URL_LEN {
+                actions["parent"] = up.into();
+            }
+        }
+    }
+    if let Some(clean) = clean_link(raw) {
+        actions["clean"] = clean.into();
+    }
+    Some(actions)
+}
+
 fn highlight_url(page: &str, text: &str) -> Option<String> {
     if !shareable(page) || text.is_empty() || text.chars().any(char::is_control) {
         return None;
@@ -827,6 +860,34 @@ mod tests {
             checked: false,
             shortcut: String::new(),
         }
+    }
+
+    #[test]
+    fn address_actions_keep_port_and_escaped_path_components() {
+        let data = address_actions("https://a.org:8443/doc%2Fapi/v2/?utm_source=x&q=1#h").unwrap();
+        assert_eq!(data["host"], "a.org");
+        assert_eq!(data["home"], "https://a.org:8443/");
+        assert_eq!(data["parent"], "https://a.org:8443/doc%2Fapi/");
+        assert_eq!(data["clean"], "https://a.org:8443/doc%2Fapi/v2/?q=1#h");
+        let ip = address_actions("http://[::1]:8080/a/b").unwrap();
+        assert_eq!(ip["parent"], "http://[::1]:8080/a/");
+    }
+
+    #[test]
+    fn address_actions_skip_credentials_and_duplicate_destinations() {
+        for raw in [
+            "data:image/png,abc",
+            "file:///tmp/x",
+            "velocity://history",
+            "https://a:b@example.org/path",
+        ] {
+            assert!(address_actions(raw).is_none());
+        }
+        let root = address_actions("https://example.org/").unwrap();
+        assert!(root.get("home").is_none());
+        let child = address_actions("https://example.org/one").unwrap();
+        assert!(child.get("parent").is_none());
+        assert_eq!(child["home"], "https://example.org/");
     }
 
     #[test]

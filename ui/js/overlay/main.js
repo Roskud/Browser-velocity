@@ -2683,6 +2683,8 @@ const views = {
     const list = h("div.palette-list", { id: "omnibox-list", attrs: { role: "listbox", "aria-label": t("omnibox.placeholder") } });
     let items = [];
     let selected = 0;
+    const notice = h("div.menu-status.hidden", { attrs: { role: "alert" } });
+    let clipboardRequest = 0;
     let typed = data.text || "";
     let running = false;
     let pending = null;
@@ -2778,10 +2780,16 @@ const views = {
     };
 
     input.addEventListener("input", (event) => {
+      ++clipboardRequest;
+      if (!notice.classList.contains("hidden")) {
+        notice.classList.add("hidden");
+        reportSize();
+      }
       typed = input.value;
       query(event.inputType && event.inputType.startsWith("insert"));
     });
     const updateSelection = (nextIndex) => {
+      ++clipboardRequest;
       const options = list.children;
       const prev = options[selected];
       if (prev) {
@@ -2827,18 +2835,22 @@ const views = {
       } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.code === "KeyL") {
         event.preventDefault();
         event.stopPropagation();
-        navigator.clipboard
-          ?.readText()
-          .then((clip) => {
-            // A delayed clipboard response must not navigate or close a
-            // different popup that has since replaced this address bar.
-            if (current !== owner) return;
-            const pasted = (clip || "").trim();
-            if (!pasted) return;
-            send("nav.go", { input: pasted, disposition: "current", typed: true });
-            close();
-          })
-          .catch(() => {});
+        if (event.repeat) return;
+        const request = ++clipboardRequest;
+        const finishPaste = (clip, error) => {
+          if (current !== owner || request !== clipboardRequest) return;
+          const pasted = (clip || "").trim();
+          if (!pasted) {
+            notice.textContent = t(error ? "omnibox.clipboard_denied" : "omnibox.empty_clipboard");
+            notice.classList.remove("hidden");
+            reportSize();
+            return;
+          }
+          send("nav.go", { input: pasted, disposition: "current", typed: true });
+          close();
+        };
+        Promise.resolve().then(() => navigator.clipboard.readText())
+          .then(clip => finishPaste(clip, false), () => finishPaste("", true));
       } else if (event.key === "Escape") {
         event.preventDefault();
         close();
@@ -2851,46 +2863,70 @@ const views = {
       input.select();
     }, 0);
     query(false);
-    return h("div.palette", h("div.palette-input-row", icon("search"), input), list);
+    return h("div.palette", h("div.palette-input-row", icon("search"), input), notice, list);
   },
 
   async omnibox_menu(data) {
     const owner = current;
-    const text = data.text || "";
+    const actions = data.actions || {};
+    const message = h("div.menu-status.hidden", { attrs: { role: "alert" } });
+    let busy = false;
+    const fail = (key) => {
+      if (current !== owner) return;
+      busy = false;
+      message.textContent = t(key);
+      message.classList.remove("hidden");
+      reportSize();
+    };
+    const copy = text => async () => {
+      if (!text || busy || current !== owner) return;
+      busy = true;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else await call("selection.copy", { text });
+        if (current === owner) close();
+      } catch {
+        fail("error.clipboard_failed");
+      }
+    };
+    const go = (input, typed = false) => {
+      if (current !== owner || !input) return;
+      send("nav.go", { input, disposition: "current", typed });
+      close();
+    };
+    const paste = async () => {
+      if (busy || current !== owner) return;
+      busy = true;
+      try {
+        const input = (await navigator.clipboard.readText()).trim();
+        if (input) go(input, true);
+        else fail("omnibox.empty_clipboard");
+      } catch {
+        fail("omnibox.clipboard_denied");
+      }
+    };
+    const copyAddress = copy(data.text);
+    const shortcuts = (event) => {
+      if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+      const action = event.code === "KeyC" && !event.shiftKey ? copyAddress
+        : event.code === "KeyL" && event.shiftKey ? paste : null;
+      if (!action) return;
+      event.preventDefault();
+      if (!event.repeat) action();
+    };
+    window.addEventListener("keydown", shortcuts);
+    owner.cleanup.push(() => window.removeEventListener("keydown", shortcuts));
     return menu([
-      {
-        icon: "copy",
-        label: t("page_menu.copy_address"),
-        hint: mod + "C",
-        disabled: !text,
-        action: () => {
-          navigator.clipboard?.writeText(text).catch(() => {});
-          close();
-        },
-      },
-      {
-        icon: "external",
-        label: t("omnibox.paste_and_go"),
-        action: () => {
-          navigator.clipboard
-            ?.readText()
-            .then((clip) => {
-              if (current !== owner) return;
-              const target = (clip || "").trim();
-              if (target) send("nav.go", { input: target, disposition: "current", typed: true });
-            })
-            .catch(() => {})
-            .finally(() => {
-              if (current === owner) close();
-            });
-        },
-      },
+      { icon: "copy", label: t("page_menu.copy_address"), hint: mod + "C", disabled: !data.text, action: copyAddress },
+      actions.clean ? { icon: "link", label: t("page_menu.clean_link"), wrapLabel: true, action: copy(actions.clean) } : null,
+      actions.host ? { icon: "globe", label: t("omnibox.copy_host"), action: copy(actions.host) } : null,
+      { icon: "external", label: t("omnibox.paste_and_go"), hint: mod + "Shift+L", action: paste },
+      { node: message },
+      actions.parent || actions.home ? "-" : null,
+      actions.parent ? { icon: "folder", label: t("omnibox.parent"), action: () => go(actions.parent) } : null,
+      actions.home ? { icon: "home", label: t("omnibox.site_root"), action: () => go(actions.home) } : null,
       "-",
-      {
-        icon: "edit",
-        label: t("omnibox.edit_address"),
-        action: () => send("command.run", { name: "focus_address_bar" }),
-      },
+      { icon: "edit", label: t("omnibox.edit_address"), action: () => send("command.run", { name: "focus_address_bar" }) },
     ]);
   },
 };

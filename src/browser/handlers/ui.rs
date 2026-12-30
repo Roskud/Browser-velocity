@@ -409,7 +409,17 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
         "omnibox" | "omnibox_menu" => {
             // Never trust text supplied for the address bar beyond its size.
             let text = truncate_chars(data.get("text").and_then(Value::as_str).unwrap_or(""), 4096);
-            json!({ "text": text })
+            let mut payload = json!({ "text": text });
+            if kind == "omnibox_menu" {
+                if let Some(actions) = win
+                    .strip
+                    .active()
+                    .and_then(|tab| crate::browser::context_menu::address_actions(&tab.url))
+                {
+                    payload["actions"] = actions;
+                }
+            }
+            payload
         }
         // What the card under the pointer says of a tab: the host's own
         // facts of it, never what the toolbar said.
