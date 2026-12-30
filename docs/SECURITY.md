@@ -985,7 +985,7 @@ WebView2 — сообщения веб-страницы отброшены, пе
   ссылки и открытия ссылки через прокси убраны из `menu_config()` (закреплено
   регрессионным тестом в `src/browser/context_menu.rs`).
 
-### Аудит подготовки v0.5.3 (`44729a2..3201e17` и `[wave-v053-1..3]`)
+### Аудит подготовки v0.5.3 (`44729a2..3201e17` и `[wave-v053-1..5]`)
 
 Статус: `v0.5.2` опубликован (`44729a2`, `2026-12-29T20:35:49Z`); **`v0.5.3`**
 ещё не выпущен (полный прогон Windows CEF CI, Playwright и живые замеры
@@ -1013,3 +1013,11 @@ Authenticode отсутствует):
   обратное сканирование `excerpt()` и изоляцию упавшего запуска.
 - **`src/browser/{window,handlers/ui}.rs`**: добавлена отсечка `'\\'` в
   `tab_search_filters()` и проверка `is_finite()` для `tab.zoom`.
+- **Волны 4–5 (`2bb5e0d`, финальные исправления CI `357379f`)**:
+  ограниченное чтение заголовка и `symlink_metadata` в `extensions/{windows,store}.rs`,
+  пропуск симлинков/не-каталогов в `cef/widevine.rs`, восстановление
+  `ManifestError::Missing` в `extensions/package.rs`, блокировка инъекции
+  `Host:` в `proxy/vless/ws.rs`, `end > MAX_HEAD` и 5-с таймаут в
+  `proxy/front.rs`, защита пользовательского ввода в `browser/infobars.rs`,
+  зажим якоря за нижним краем окна в `browser/layout.rs` и `safe_scale()` в
+  `extension_windows.rs`.

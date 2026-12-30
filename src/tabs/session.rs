@@ -1679,9 +1679,10 @@ mod tests {
             windows: vec![snapshot_window(&strip, None)],
             ..Session::default()
         };
+        let before = conn.total_changes();
         save(&conn, "current", &session).unwrap();
         let after_first = conn.total_changes();
-        assert_eq!(after_first, 1);
+        assert_eq!(after_first, before + 1);
 
         // Repeating an identical snapshot must not dirty a WAL page.
         save(&conn, "current", &session).unwrap();

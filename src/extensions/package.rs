@@ -323,7 +323,14 @@ impl Package {
 
     /// Reads an unpacked extension from a folder. Links are not followed.
     pub fn from_folder(folder: &Path, languages: &[&str]) -> Result<Package, PackageError> {
-        if !fs::symlink_metadata(folder)?.is_dir() {
+        let meta = match fs::symlink_metadata(folder) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ManifestError::Missing.into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.file_type().is_dir() {
             return Err(PackageError::Unreadable(io::ErrorKind::InvalidInput));
         }
         if !fs::symlink_metadata(folder.join("manifest.json"))

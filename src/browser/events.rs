@@ -467,23 +467,25 @@ impl BrowserWindow {
                     title
                 };
                 if tab.title != title {
-                    tab.title = title.clone();
                     let is_error = tab.error.is_some();
                     let record_url =
                         (!self.private && !is_error && history::should_record(&tab.url))
                             .then(|| tab.url.clone());
+                    tab.title = title;
+                    let updates = record_url.map(|url| {
+                        let now = Instant::now();
+                        TITLE_DEBOUNCER.with(|d| {
+                            let mut debouncer = d.borrow_mut();
+                            let mut batch = debouncer.record(id, &url, &tab.title, now);
+                            batch.extend(debouncer.take_due(now));
+                            batch
+                        })
+                    });
                     self.mark_dirty();
                     if is_active {
                         self.set_title_for_active();
                     }
-                    if let Some(url) = record_url {
-                        let now = Instant::now();
-                        let updates = TITLE_DEBOUNCER.with(|d| {
-                            let mut debouncer = d.borrow_mut();
-                            let mut batch = debouncer.record(id, &url, &title, now);
-                            batch.extend(debouncer.take_due(now));
-                            batch
-                        });
+                    if let Some(updates) = updates {
                         if !updates.is_empty() {
                             self.session_dirty = true;
                             for (u, t) in updates {
@@ -561,7 +563,9 @@ impl BrowserWindow {
             ViewEvent::LoadFinished { url } => {
                 self.apply_url(core, id, &url);
                 let mut louder = None;
+                let mut was_loading = false;
                 if let Some(tab) = self.strip.get_mut(id) {
+                    was_loading = tab.loading;
                     tab.loading = false;
                     louder = (tab.volume != 100).then_some(tab.volume);
                 }
@@ -578,7 +582,9 @@ impl BrowserWindow {
                 if !cfg!(windows) {
                     self.finish_navigation(core, id, true);
                 }
-                self.mark_dirty();
+                if was_loading {
+                    self.mark_dirty();
+                }
             }
             ViewEvent::HistoryChanged {
                 can_go_back,
@@ -606,9 +612,11 @@ impl BrowserWindow {
                     return;
                 }
                 if let Some(tab) = self.strip.get_mut(id) {
-                    tab.loading = false;
+                    if tab.loading {
+                        tab.loading = false;
+                        self.mark_dirty();
+                    }
                 }
-                self.mark_dirty();
                 if success {
                     self.apply_url(core, id, &url);
                     if let Some(code) = self.gateway_refusal(core, id, &url, http_status) {
