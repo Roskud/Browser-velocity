@@ -148,10 +148,9 @@ impl StatusBubble {
             let left = x + px(4);
             let top = y + height - line_height - px(4);
             let rect = (left, top, line_width, line_height);
-            let size_changed = rect.2 != painted.last_rect.2 || rect.3 != painted.last_rect.3;
-            let pos_changed = rect != painted.last_rect;
+            let (move_pos, update_rgn) = bubble_rect_update(painted.last_rect, self.shown, rect);
             painted.last_rect = rect;
-            if pos_changed || !self.shown {
+            if move_pos {
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOP),
@@ -162,7 +161,7 @@ impl StatusBubble {
                     SWP_NOACTIVATE,
                 );
             }
-            if size_changed || !self.shown {
+            if update_rgn {
                 let region = CreateRoundRectRgn(
                     0,
                     0,
@@ -240,6 +239,20 @@ unsafe fn ensure_font(painted: &mut Painted, dpi: u32) {
         w!("Segoe UI"),
     );
     painted.font_dpi = dpi;
+}
+
+/// Returns `(update_pos, update_region)` for the status bubble.
+fn bubble_rect_update(
+    last_rect: (i32, i32, i32, i32),
+    shown: bool,
+    next_rect: (i32, i32, i32, i32),
+) -> (bool, bool) {
+    if !shown {
+        return (true, true);
+    }
+    let size_changed = next_rect.2 != last_rect.2 || next_rect.3 != last_rect.3;
+    let pos_changed = next_rect != last_rect;
+    (pos_changed, size_changed)
 }
 
 /// Compares a cached UTF-16 buffer with a UTF-8 string without allocating.
@@ -350,5 +363,20 @@ mod tests {
             assert!(utf16_matches(&encoded, sample), "{sample}");
             assert!(!utf16_matches(&encoded, &format!("{sample}!")), "{sample}");
         }
+    }
+
+    #[test]
+    fn bubble_rect_update_skips_redundant_pos_and_region_changes() {
+        let base = (4, 500, 240, 24);
+        assert_eq!(bubble_rect_update(base, false, base), (true, true));
+        assert_eq!(bubble_rect_update(base, true, base), (false, false));
+        assert_eq!(
+            bubble_rect_update(base, true, (4, 520, 240, 24)),
+            (true, false)
+        );
+        assert_eq!(
+            bubble_rect_update(base, true, (4, 500, 300, 24)),
+            (true, true)
+        );
     }
 }

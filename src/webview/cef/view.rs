@@ -3140,7 +3140,9 @@ impl ContentView {
             .borrow_mut()
             .take_if(|menu| menu.serial == serial);
         let Some(menu) = pending else {
-            failed();
+            if choice == Some(SAVE_IMAGE) {
+                failed();
+            }
             return;
         };
         let live = !self.shared.closed.get()
@@ -3318,6 +3320,49 @@ mod tests {
         view.shared.fail_image_save(2);
         view.shared.fail_image_save(2);
         assert_eq!(failures.get(), 1);
+    }
+
+    #[test]
+    fn fail_all_image_saves_and_cancel_guard_notify_only_save_image() {
+        let view = prepared_view();
+        let failures = Rc::new(Cell::new(0));
+        for serial in [10, 11, 12] {
+            let count = failures.clone();
+            view.shared.image_saves.borrow_mut().push(ImageSave {
+                serial,
+                source: format!("https://a.org/{serial}.png"),
+                failed: Box::new(move || count.set(count.get() + 1)),
+            });
+        }
+        view.shared.fail_all_image_saves();
+        view.shared.fail_all_image_saves();
+        assert_eq!(failures.get(), 3);
+        assert!(view.shared.image_saves.borrow().is_empty());
+
+        // Missing/stale image menu notifies failed() only for SAVE_IMAGE.
+        let count = failures.clone();
+        view.answer_image_menu(
+            99,
+            String::new(),
+            None,
+            Box::new(move || count.set(count.get() + 1)),
+        );
+        let count = failures.clone();
+        view.answer_image_menu(
+            99,
+            String::new(),
+            Some(crate::browser::context_menu::COPY_IMAGE),
+            Box::new(move || count.set(count.get() + 1)),
+        );
+        assert_eq!(failures.get(), 3);
+        let count = failures.clone();
+        view.answer_image_menu(
+            99,
+            String::new(),
+            Some(crate::browser::context_menu::SAVE_IMAGE),
+            Box::new(move || count.set(count.get() + 1)),
+        );
+        assert_eq!(failures.get(), 4);
     }
 
     #[test]

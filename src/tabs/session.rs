@@ -1692,6 +1692,13 @@ mod tests {
         changed.windows[0].active = 1;
         save(&conn, "current", &changed).unwrap();
         assert_eq!(conn.total_changes(), after_first + 1);
+
+        // Rotating an identical current session into previous also skips the second write.
+        rotate_session(&conn, true).unwrap();
+        let after_rotate = conn.total_changes();
+        assert_eq!(after_rotate, after_first + 2);
+        rotate_session(&conn, true).unwrap();
+        assert_eq!(conn.total_changes(), after_rotate);
     }
 }
 

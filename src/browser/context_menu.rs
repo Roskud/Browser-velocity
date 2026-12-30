@@ -976,9 +976,12 @@ mod tests {
     fn image_actions_use_capabilities_and_keep_sources_out_of_ipc() {
         for source in [
             "https://cdn.example/a.png",
+            "HTTPS://cdn.example/a.png",
             "http://cdn.example/i",
             "data:image/png;base64,AAAA",
+            "DATA:IMAGE/WEBP;base64,AAAA",
             "blob:https://example.org/id",
+            "BLOB:HTTPS://example.org/id",
             "blob:null/id",
         ] {
             let mut target = ContextTarget {
@@ -1008,11 +1011,17 @@ mod tests {
             "file://server/path",
             "javascript:alert(1)",
             "data:text/html,x",
+            "DATA:text/html,x",
             "data:image/png,",
             "blob:file:///id",
+            "BLOB:file:///id",
             "blob:null/",
+            "BLOB:null/a/b",
             "https://a:b@example.org/i",
+            "https://example.org/a b.png",
+            "https://example.org/a\\b.png",
             "https://example.org/\n",
+            "https://example.org/\x00.png",
         ] {
             assert!(!valid_image_source(source), "{source}");
         }

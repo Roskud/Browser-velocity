@@ -1588,4 +1588,69 @@ mod tests {
             (s_empty, 0, 0)
         );
     }
+
+    #[test]
+    fn json_each_bulk_updates_and_remember_dropped_across_varied_sizes() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        remember_dropped(&conn, &[]).unwrap();
+
+        // Varied batch sizes (1, 7, SQL_CHUNK + 15) reuse the same cached SQL cleanly.
+        let total = SQL_CHUNK + 15;
+        let text: String = (0..total)
+            .map(|i| vless(&format!("j{i}.example"), 443, UUID_A, &format!("J{i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let keys = read(&text);
+        for size in [1usize, 7, total] {
+            let applied = apply_with_pools(
+                &mut conn,
+                &vault,
+                id,
+                &keys[..size],
+                0,
+                &meta(100),
+                "VPN",
+                size as i64,
+                Feed::Complete(Some(&[])),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(applied.missing, 0);
+        }
+
+        // Shrink to 3 keys, then restore all keys (clearing subscription_missing via json_each).
+        let shrunk = apply(&mut conn, &vault, id, &keys[..3], 0, &meta(200), "VPN", 600)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shrunk.missing, (total - 3) as u32);
+        let restored = apply(&mut conn, &vault, id, &keys, 0, &meta(300), "VPN", 700)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.missing, 0);
+
+        // remember_dropped handles >SQL_CHUNK IDs in a single bound json_each statement
+        // and prevents those keys from returning on the next apply.
+        let all_ids: Vec<i64> = store::list(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(all_ids.len(), total);
+        remember_dropped(&conn, &all_ids[..total - 2]).unwrap();
+        let json_ids = id_list(&all_ids[..total - 2]).unwrap();
+        conn.execute(
+            "DELETE FROM proxies WHERE id IN (SELECT value FROM json_each(?1))",
+            [json_ids],
+        )
+        .unwrap();
+        assert_eq!(store::count(&conn).unwrap(), 2);
+        let reapplied = apply(&mut conn, &vault, id, &keys, 0, &meta(400), "VPN", 800)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reapplied.added, 0);
+        assert_eq!(store::count(&conn).unwrap(), 2);
+        assert_eq!(dropped(&conn, id).unwrap().len(), total - 2);
+    }
 }

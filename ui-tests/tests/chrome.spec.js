@@ -2729,3 +2729,18 @@ test("find hides obsolete counts and ignores IME confirmation keys", async ({ pa
   expect(await page.evaluate(() => window.__mock.count("find.next") + window.__mock.count("find.stop"))).toBe(0);
   expect(await page.locator("#find-count").textContent()).toBe("");
 });
+
+test("find.focus with non-empty text immediately shows the clear button", async ({ page }) => {
+  const errors = await open(page);
+  await page.evaluate(state => window.__mock.emit("state", state), {
+    ...snapshot,
+    find: { open: true, text: "", matches: 0, active: 0, counted: false },
+  });
+  const input = page.locator("#find-input");
+  const clear = page.locator(".find-clear");
+  await expect(clear).toHaveClass(/hidden/);
+  await page.evaluate(() => window.__mock.emit("find.focus", { text: "hello", recent: ["hello"] }));
+  await expect(input).toHaveValue("hello");
+  await expect(clear).not.toHaveClass(/hidden/);
+  expect(errors).toEqual([]);
+});

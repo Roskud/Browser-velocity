@@ -98,4 +98,23 @@ mod tests {
         assert_eq!(history.0.len(), PER_WINDOW);
         assert_eq!(history.queries(1).count(), 0);
     }
+
+    #[test]
+    fn rerecording_promotes_query_and_enforces_exact_512_char_boundary() {
+        let mut history = Recent::default();
+        let exact = "я".repeat(512);
+        let over = format!("{exact}!");
+        history.record(3, "alpha", false);
+        history.record(3, "beta", false);
+        history.record(3, "alpha", false);
+        assert_eq!(history.queries(3).collect::<Vec<_>>(), ["alpha", "beta"]);
+
+        history.record(3, &exact, false);
+        history.record(3, &over, false);
+        assert_eq!(history.queries(3).next(), Some(exact.as_str()));
+        assert_eq!(history.queries(3).count(), 3);
+
+        history.remove(999);
+        assert_eq!(history.queries(3).count(), 3);
+    }
 }

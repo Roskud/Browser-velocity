@@ -3155,3 +3155,44 @@ test("omnibox clears aria-activedescendant when suggestions disappear", async ({
   await expect(input).not.toHaveAttribute("aria-activedescendant");
   expect(errors).toEqual([]);
 });
+
+test("page menu: translates legacy English image and link labels in ru and uk", async ({ page }) => {
+  const cases = [
+    ["ru", ["Сохранить изображение как…", "Копировать изображение", "Копировать адрес изображения", "Копировать адрес ссылки", "Просмотреть код"]],
+    ["uk", ["Зберегти зображення як…", "Копіювати зображення", "Копіювати адресу зображення", "Копіювати адресу посилання", "Переглянути код"]],
+  ];
+  const raw = ["Save image as…", "Copy image", "Copy image address", "Copy link address", "Inspect"];
+  for (const [locale, expected] of cases) {
+    const items = raw.map((label, index) => ({
+      kind: "item",
+      label,
+      icon: null,
+      hint: "",
+      enabled: true,
+      checked: null,
+      id: 50000 + index,
+      custom: null,
+    }));
+    const errors = await openPopup(page, "page_menu", { request_id: 91, items }, {}, locale);
+    await expect(page.locator(".menu-item .label"), locale).toHaveText(expected);
+    for (const leaked of raw) {
+      await expect(page.locator(".page-actions"), `${locale} leaked ${leaked}`).not.toContainText(leaked);
+    }
+    expect(errors).toEqual([]);
+  }
+});
+
+test("page menu: type-ahead cycles labels safely and guards missing .label", async ({ page }) => {
+  const items = [
+    { kind: "item", label: "page_menu.save_image_as", icon: null, hint: "", enabled: true, checked: null, id: 1, custom: null },
+    { kind: "item", label: "page_menu.inspect", icon: null, hint: "", enabled: true, checked: null, id: 2, custom: null },
+  ];
+  const errors = await openPopup(page, "page_menu", { request_id: 92, items });
+  await page.keyboard.press("i");
+  await expect(page.locator(".menu-item", { hasText: "Inspect" })).toBeFocused();
+  await page.keyboard.press("s");
+  await expect(page.locator(".menu-item", { hasText: "Save image as…" })).toBeFocused();
+  const source = require("fs").readFileSync(require("path").resolve(__dirname, "..", "..", "ui", "js", "overlay", "main.js"), "utf8");
+  expect(source).toContain('row.querySelector(".label")?.textContent');
+  expect(errors).toEqual([]);
+});

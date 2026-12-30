@@ -1080,4 +1080,33 @@ mod tests {
         );
         assert_eq!(address(&Target::new("example.com", 443)), "example.com:443");
     }
+
+    #[test]
+    fn has_slots_detects_live_slot_without_racing_other_tests() {
+        let cfg = Hysteria2Config {
+            host: "has-slots-test.invalid".into(),
+            port: 65001,
+            auth: "pw".into(),
+            server_name: "has-slots-test.invalid".into(),
+            verification: Verification::Unverified,
+            name: "test".into(),
+        };
+        let key = slot_key(&cfg);
+        struct RemoveKey(Hysteria2Config);
+        impl Drop for RemoveKey {
+            fn drop(&mut self) {
+                slots_table()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.0);
+            }
+        }
+        let _cleanup = RemoveKey(key.clone());
+        let _held = slot(&cfg);
+        assert!(has_slots());
+        assert!(slots_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key));
+    }
 }

@@ -984,3 +984,32 @@ WebView2 — сообщения веб-страницы отброшены, пе
 - **Контекстное меню (`5fbb2ee`)**: по решению владельца пункты предпросмотра
   ссылки и открытия ссылки через прокси убраны из `menu_config()` (закреплено
   регрессионным тестом в `src/browser/context_menu.rs`).
+
+### Аудит подготовки v0.5.3 (`44729a2..3201e17` и `[wave-v053-1..3]`)
+
+Статус: `v0.5.2` опубликован (`44729a2`, `2026-12-29T20:35:49Z`); **`v0.5.3`**
+ещё не выпущен (полный прогон Windows CEF CI, Playwright и живые замеры
+предстоят). Сборки остаются **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`,
+Authenticode отсутствует):
+
+- **`src/webview/cef/view.rs` и `src/browser/context_menu.rs`**: проверки
+  `data:`/`blob:`/`http(s):` переведены на регистронезависимые (`starts_ascii_ci`),
+  закрыта утечка верхнего регистра `DATA:`/`BLOB:` в хранилище загрузок и
+  проверке origin; сохранение картинок (`http`/`https`, `data:`, `blob:`)
+  остаётся внутри исходного `RequestContext` без обхода прокси, безопасные
+  расширения изображений сохраняются при пустом/`application/octet-stream` MIME,
+  исполняемые получают `.bin`, отмена меню не вызывает ложную ошибку, закрытие
+  вкладки вызывает `fail_all_image_saves()`.
+- **`src/update/delta.rs`**: добавлена проверка `is_dir_not_reparse()`
+  (`FILE_ATTRIBUTE_REPARSE_POINT` на Windows) в `is_real_dir()` и
+  `check_parents()` для защиты от NTFS-junction при планировании, подготовке,
+  применении и откате дельта-обновлений.
+- **`src/privacy/{filter,plan}.rs` и `src/security/vault.rs`**: обрезка списков
+  фильтров выполняется строго по границе строки; `MemoryVault` закрывается при
+  сбое `getrandom` и отклоняет коллизии handle; `DpapiVault::protect` и
+  `unprotect_foreign` отклоняют пустой вывод DPAPI.
+- **`src/report/mod.rs`**: расширен `SECRET_KEYS` (`proxy_password`, `x-hwid`,
+  `subscription_url`, `csrf_token`, `presharedkey` и др.), добавлены тесты на
+  обратное сканирование `excerpt()` и изоляцию упавшего запуска.
+- **`src/browser/{window,handlers/ui}.rs`**: добавлена отсечка `'\\'` в
+  `tab_search_filters()` и проверка `is_finite()` для `tab.zoom`.

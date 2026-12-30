@@ -130,4 +130,28 @@ mod tests {
         meter.observe(201, 2, now + GAP);
         assert_eq!(meter.0.len(), 1);
     }
+
+    #[test]
+    fn backwards_clock_and_malformed_or_extreme_payloads_stay_safe() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let mut meter = Transfers::default();
+        assert!(meter.estimate(&json!({}), now).is_none());
+        assert!(meter
+            .estimate(&json!({"id": 1, "received_bytes": -5}), now)
+            .is_none());
+        assert!(meter
+            .estimate(
+                &json!({"id": 1, "received_bytes": 0, "total_bytes": 0}),
+                now
+            )
+            .is_none());
+        assert_eq!(meter.observe(1, 0, now), None);
+        // Backwards clock saturates elapsed to 0 without overwriting or panicking.
+        assert_eq!(meter.observe(1, 500, now - Duration::from_secs(5)), None);
+        // Extreme jump stays bounded and never overflows u128 arithmetic.
+        assert_eq!(
+            meter.observe(1, u64::MAX, now + Duration::from_secs(1)),
+            Some(u64::MAX)
+        );
+    }
 }

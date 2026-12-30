@@ -2048,3 +2048,41 @@ test("extensions: deferred details load on expand and stats.problem deduplicates
   expect(await last(page, "extensions.list")).toEqual({ filter: { text: "", mode: "problem", recent: false } });
   expect(errors).toEqual([]);
 });
+
+test("download-state: patchBytes rejects non-finite rates/ETAs and clamps compact percent", async ({ page }) => {
+  const errors = await open(page, "downloads");
+  const result = await page.evaluate(async () => {
+    const lib = await import("/js/lib/download-state.js");
+    const bad = { id: 1, state: "in_progress", received_bytes: 50, total_bytes: 100 };
+    lib.patchBytes(bad, { received_bytes: 50, total_bytes: 100, bytes_per_second: Infinity, seconds_left: -10 });
+    const badLine = lib.stateLine(bad, true);
+    const neg = { id: 2, state: "in_progress", received_bytes: 10, total_bytes: 100 };
+    lib.patchBytes(neg, { received_bytes: -20, total_bytes: 100, bytes_per_second: NaN, seconds_left: Infinity });
+    const good = { id: 3, state: "in_progress", received_bytes: 999, total_bytes: 1000 };
+    lib.patchBytes(good, { received_bytes: 999, total_bytes: 1000, bytes_per_second: 1024, seconds_left: 5 });
+    const goodLine = lib.stateLine(good, true);
+    let expired = false;
+    const expiry = lib.rateExpiry(() => { expired = true; });
+    expiry.track(good);
+    expiry.clear();
+    return {
+      badRate: bad.bytes_per_second,
+      badEta: bad.seconds_left,
+      badLine,
+      negRate: neg.bytes_per_second,
+      negEta: neg.seconds_left,
+      negReceived: neg.received_bytes,
+      goodLine,
+      expired,
+    };
+  });
+  expect(result.badRate).toBe(0);
+  expect(result.badEta).toBe(0);
+  expect(result.badLine).not.toMatch(/Infinity|NaN|-10/);
+  expect(result.negRate).toBe(0);
+  expect(result.negEta).toBe(0);
+  expect(result.negReceived).toBe(0);
+  expect(result.goodLine).toMatch(/^99% · /);
+  expect(result.expired).toBe(false);
+  expect(errors).toEqual([]);
+});
