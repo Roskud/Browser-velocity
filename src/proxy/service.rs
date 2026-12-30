@@ -203,36 +203,44 @@ struct Shared {
     last_down: Mutex<Option<String>>,
     checks: tokio::sync::Semaphore,
     /// Proxies to verify right away (a failover just moved onto them).
-    verify: Mutex<Option<mpsc::UnboundedSender<i64>>>,
-    /// Proxies with a background probe already in flight (deduplicates bursts).
-    in_flight: Mutex<HashSet<i64>>,
+    verify: Mutex<Option<mpsc::UnboundedSender<InFlightGuard>>>,
+    /// One reservation per proxy across both queues and active workers.
+    in_flight: Arc<Mutex<HashSet<i64>>>,
 }
 
 struct InFlightGuard {
-    shared: Arc<Shared>,
+    in_flight: Arc<Mutex<HashSet<i64>>>,
     id: i64,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.shared.in_flight.lock() {
-            set.remove(&self.id);
-        }
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
 impl Shared {
-    fn try_begin_probe(self: &Arc<Self>, id: i64) -> Option<InFlightGuard> {
-        let mut set = self.in_flight.lock().ok()?;
-        if set.insert(id) {
-            Some(InFlightGuard {
-                shared: self.clone(),
-                id,
-            })
-        } else {
-            None
+    /// Join an existing check or enqueue a small reservation. Dropping the
+    /// receiver also releases queued IDs without a reference cycle to Shared.
+    fn request_probe(&self, tx: &mpsc::UnboundedSender<InFlightGuard>, id: i64) -> bool {
+        if !self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id)
+        {
+            return !tx.is_closed();
         }
+        tx.send(InFlightGuard {
+            in_flight: self.in_flight.clone(),
+            id,
+        })
+        .is_ok()
     }
+
     fn notify(&self, event: ProxyEvent) {
         let notifier = self.notifier.read().ok().and_then(|slot| slot.clone());
         if let Some(notifier) = notifier {
@@ -247,10 +255,9 @@ impl Shared {
 
     /// Checks one proxy, records the result everywhere it matters and
     /// reports it.
-    async fn check_proxy(self: Arc<Self>, id: i64) {
-        let Some(_in_flight) = self.try_begin_probe(id) else {
-            return;
-        };
+    async fn check_proxy(self: Arc<Self>, guard: InFlightGuard) {
+        let id = guard.id;
+        let permit = self.checks.acquire().await;
         let upstream = self
             .upstreams
             .read()
@@ -262,10 +269,7 @@ impl Shared {
             .map(|url| url.clone())
             .unwrap_or_default();
         let (result, health) = match upstream.as_deref() {
-            Some(upstream) => {
-                let _permit = self.checks.acquire().await;
-                tester::probe(Some(upstream), &url, &self.tls, CHECK_TIMEOUT).await
-            }
+            Some(upstream) => tester::probe(Some(upstream), &url, &self.tls, CHECK_TIMEOUT).await,
             None => (
                 CheckResult::failed(
                     CheckStatus::SecretUnavailable,
@@ -275,6 +279,7 @@ impl Shared {
                 None,
             ),
         };
+        drop(permit);
         if let (Some(probed), Some(healthy)) = (upstream.as_deref(), health) {
             self.router
                 .mark_probed(probed, healthy, result.error.as_deref().unwrap_or(""));
@@ -286,6 +291,7 @@ impl Shared {
                 store::record_check(conn, id, &stored)
             });
         }
+        drop(guard);
         self.notify(ProxyEvent::Checked {
             proxy_id: id,
             result: Box::new(result),
@@ -317,7 +323,7 @@ impl Shared {
             if let Some(tx) = verify.as_ref() {
                 let mut count = 0usize;
                 for id in ids {
-                    if tx.send(id).is_ok() {
+                    if self.request_probe(tx, id) {
                         count += 1;
                     }
                 }
@@ -498,37 +504,36 @@ struct RotationTimer {
 }
 
 /// Drives everything time-based: scheduled rotation and re-checks.
-async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>) {
+async fn supervise(
+    shared: Arc<Shared>,
+    mut verify: mpsc::UnboundedReceiver<InFlightGuard>,
+    mut manual: mpsc::UnboundedReceiver<InFlightGuard>,
+) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut fired_minute: Option<u32> = None;
-    let mut next_tick = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut workers = tokio::task::JoinSet::new();
     loop {
-        let run_tick = tokio::select! {
-            _ = tick.tick() => true,
-            Some(id) = verify.recv() => {
-                // Drain queued demand checks together without starving the 1s tick.
-                let mut batch = vec![id];
-                while batch.len() < PARALLEL_CHECKS {
-                    match verify.try_recv() {
-                        Ok(more) => {
-                            if !batch.contains(&more) {
-                                batch.push(more);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                for proxy_id in batch {
-                    tokio::spawn(shared.clone().check_proxy(proxy_id));
-                }
-                tokio::time::Instant::now() >= next_tick
+        // Keep failover probes eligible during a bulk manual scan. Only
+        // admitted jobs allocate a probe future and read the current route.
+        let available = workers.len() < PARALLEL_CHECKS;
+        tokio::select! {
+            _ = tick.tick() => {}
+            Some(ticket) = verify.recv(), if available => {
+                workers.spawn(shared.clone().check_proxy(ticket));
+                continue;
             }
-        };
-        if !run_tick {
-            continue;
+            Some(ticket) = manual.recv(), if available => {
+                workers.spawn(shared.clone().check_proxy(ticket));
+                continue;
+            }
+            Some(result) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "proxy probe task failed");
+                }
+                continue;
+            }
         }
-        next_tick = tokio::time::Instant::now() + Duration::from_secs(1);
         let timers = shared.rotation.read().ok().and_then(|guard| {
             let timer = guard.as_ref()?;
             let scheduled = if timer.minutes.is_empty() {
@@ -554,8 +559,15 @@ async fn supervise(shared: Arc<Shared>, mut verify: mpsc::UnboundedReceiver<i64>
         } else {
             fired_minute = None;
         }
-        for id in shared.router.due_for_retest() {
-            tokio::spawn(shared.clone().check_proxy(id));
+        let due = shared.router.due_for_retest();
+        if !due.is_empty() {
+            if let Ok(verify) = shared.verify.lock() {
+                if let Some(tx) = verify.as_ref() {
+                    for id in due {
+                        shared.request_probe(tx, id);
+                    }
+                }
+            }
         }
     }
 }
@@ -610,6 +622,7 @@ fn fnv(text: &str) -> u64 {
 pub struct ProxyService {
     shared: Arc<Shared>,
     runtime: Option<tokio::runtime::Runtime>,
+    manual_checks: Option<mpsc::UnboundedSender<InFlightGuard>>,
     background: Vec<JoinHandle<()>>,
     #[cfg(windows)]
     network_watcher: Option<NetworkWatcher>,
@@ -679,7 +692,7 @@ impl ProxyService {
             last_down: Mutex::new(None),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             verify: Mutex::new(None),
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Arc::default(),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         shared.router.set_listener(Arc::new(move |event| {
@@ -693,7 +706,7 @@ impl ProxyService {
                         // moved onto instead of trusting it blindly.
                         if let (Some(to), Ok(verify)) = (to, shared.verify.lock()) {
                             if let Some(verify) = verify.as_ref() {
-                                let _ = verify.send(to);
+                                shared.request_probe(verify, to);
                             }
                         }
                     }
@@ -727,7 +740,7 @@ impl ProxyService {
                     if let Ok(verify) = shared.verify.lock() {
                         if let Some(verify) = verify.as_ref() {
                             for proxy in proxies {
-                                let _ = verify.send(proxy);
+                                shared.request_probe(verify, proxy);
                             }
                         }
                     }
@@ -737,6 +750,7 @@ impl ProxyService {
         ProxyService {
             shared,
             runtime: None,
+            manual_checks: None,
             background: Vec::new(),
             #[cfg(windows)]
             network_watcher: None,
@@ -1101,9 +1115,14 @@ impl ProxyService {
                     if let Ok(mut verify) = self.shared.verify.lock() {
                         *verify = Some(tx);
                     }
+                    let (manual, requests) = mpsc::unbounded_channel();
+                    self.manual_checks = Some(manual);
                     let _enter = runtime.enter();
-                    self.background
-                        .push(tokio::spawn(supervise(self.shared.clone(), rx)));
+                    self.background.push(tokio::spawn(supervise(
+                        self.shared.clone(),
+                        rx,
+                        requests,
+                    )));
                     self.background.push(gateway::spawn_reaper(
                         self.shared.router.clone(),
                         gateway::STALE_IDLE,
@@ -1275,6 +1294,8 @@ impl ProxyService {
         if let Ok(mut verify) = self.shared.verify.lock() {
             *verify = None;
         }
+        self.manual_checks = None;
+        self.checking.clear();
         self.shared.router.close_all_tunnels();
         for task in self.background.drain(..) {
             task.abort();
@@ -1369,14 +1390,20 @@ impl ProxyService {
     /// Starts checks of the given proxies. Results arrive as
     /// [`ProxyEvent::Checked`]. Returns the ids actually started.
     pub fn check(&mut self, ids: &[i64]) -> Vec<i64> {
-        let Some(handle) = self.runtime_handle() else {
+        if self.runtime().is_none() {
+            return Vec::new();
+        }
+        let Some(tx) = &self.manual_checks else {
             return Vec::new();
         };
         let mut wanted = Vec::new();
         for &id in ids {
             if self.profile_index.contains_key(&id) && self.checking.insert(id) {
-                wanted.push(id);
-                handle.spawn(self.shared.clone().check_proxy(id));
+                if self.shared.request_probe(tx, id) {
+                    wanted.push(id);
+                } else {
+                    self.checking.remove(&id);
+                }
             }
         }
         wanted
@@ -4459,8 +4486,8 @@ mod tests {
 
         fx.service.on_network_change();
         let mut got = Vec::new();
-        while let Ok(id) = rx.try_recv() {
-            got.push(id);
+        while let Ok(ticket) = rx.try_recv() {
+            got.push(ticket.id);
         }
         assert_eq!(got, vec![p2]);
 
@@ -4469,10 +4496,30 @@ mod tests {
         fx.service.shared.in_flight.lock().unwrap().clear();
         fx.service.on_network_change();
         let mut got = Vec::new();
-        while let Ok(id) = rx.try_recv() {
-            got.push(id);
+        while let Ok(ticket) = rx.try_recv() {
+            got.push(ticket.id);
         }
         assert_eq!(got, vec![p1]);
+    }
+
+    #[test]
+    fn bulk_probes_share_reservations_and_release_on_cancel() {
+        let fx = fixture();
+        let shared = &fx.service.shared;
+        let (manual, mut requests) = mpsc::unbounded_channel();
+        let (auto, background) = mpsc::unbounded_channel();
+        for id in 1..=2_000 {
+            assert!(shared.request_probe(&manual, id));
+            assert!(shared.request_probe(&auto, id));
+        }
+        assert_eq!(requests.len(), 2_000);
+        assert!(background.is_empty());
+        let running = requests.try_recv().unwrap();
+        drop(requests);
+        assert_eq!(shared.in_flight.lock().unwrap().len(), 1);
+        drop(running);
+        assert!(!shared.request_probe(&manual, 1));
+        assert!(shared.in_flight.lock().unwrap().is_empty());
     }
 
     #[test]
