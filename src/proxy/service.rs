@@ -821,9 +821,6 @@ impl ProxyService {
             .filter(|p| p.enabled)
             .map(|p| p.id)
             .collect();
-        if let Ok(mut enabled) = self.shared.enabled.write() {
-            *enabled = enabled_ids.clone();
-        }
         // Close cached Hysteria 2 QUIC sessions for deleted/disabled/rotated keys.
         let active_hy2: Vec<_> = self
             .shared
@@ -833,10 +830,13 @@ impl ProxyService {
                 upstreams
                     .iter()
                     .filter(|(id, _)| enabled_ids.contains(*id))
-                    .filter_map(|(_, u)| u.hysteria2.as_deref().cloned())
+                    .filter_map(|(_, u)| u.hysteria2.clone())
                     .collect()
             })
             .unwrap_or_default();
+        if let Ok(mut enabled) = self.shared.enabled.write() {
+            *enabled = enabled_ids;
+        }
         super::hysteria2::client::evict_unused(&active_hy2);
         if !self.checking.is_empty() {
             self.checking
@@ -888,6 +888,12 @@ impl ProxyService {
                 }
             }
         }
+        let health = std::cell::OnceCell::new();
+        let down = || {
+            health
+                .get_or_init(|| self.shared.router.down_ids())
+                .as_slice()
+        };
         let mut cached_pools = HashMap::<_, Arc<[i64]>>::new();
         let rule_pools = self
             .rules
@@ -897,7 +903,7 @@ impl ProxyService {
                 let pool = rule.proxy_pool.as_ref()?;
                 let members = cached_pools
                     .entry(pool)
-                    .or_insert_with(|| self.rule_pool_ids(pool).into());
+                    .or_insert_with(|| self.rule_pool_ids(pool, down()).into());
                 Some((rule.id, Arc::clone(members)))
             })
             .collect();
@@ -919,7 +925,7 @@ impl ProxyService {
         };
         if settings.proxy_mode == ProxyMode::Fixed {
             if let Some(key) = &settings.proxy_auto_country {
-                let ids = self.country_ids(key);
+                let ids = self.ranked_ids(key, down());
                 config.auto_country = Some(key.clone());
                 config.selected = ids.first().copied();
                 config.failover.enabled = true;

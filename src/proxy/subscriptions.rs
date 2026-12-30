@@ -50,6 +50,12 @@ const MAX_INTERVAL_HOURS: u32 = 24 * 31;
 /// SQLite expression limits on large subscriptions.
 const SQL_CHUNK: usize = 500;
 
+fn id_parameters(count: usize) -> String {
+    let mut list = "?,".repeat(count);
+    list.pop();
+    list
+}
+
 /// A subscription as the UI sees it: everything but its address.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Subscription {
@@ -449,14 +455,9 @@ pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
         return Ok(());
     }
     for chunk in proxy_ids.chunks(SQL_CHUNK) {
-        let list = chunk
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        conn.execute(
-            &format!(
-                "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
+        let list = id_parameters(chunk.len());
+        conn.prepare_cached(&format!(
+            "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
                  SELECT p.subscription_id,
                    CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
                      WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
@@ -464,9 +465,8 @@ pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
                    THEN p.scheme || ':' || p.name ELSE p.scheme END,
                    p.host, p.port FROM proxies p
                  WHERE p.id IN ({list}) AND p.subscription_id IS NOT NULL"
-            ),
-            [],
-        )?;
+        ))?
+        .execute(rusqlite::params_from_iter(chunk))?;
     }
     Ok(())
 }
@@ -556,7 +556,7 @@ pub fn apply_with_pools(
     let countries = selection
         .as_ref()
         .map(|list| list.split(',').collect::<HashSet<_>>());
-    let matching: Vec<_> = keys
+    let mut wanted: Vec<_> = keys
         .iter()
         .filter(|key| {
             countries.as_ref().is_none_or(|codes| {
@@ -566,30 +566,26 @@ pub fn apply_with_pools(
             })
         })
         .collect();
-    if matching.is_empty() {
+    if wanted.is_empty() {
         record_failure(&tx, id, "no_countries", now)?;
         tx.commit()?;
         return Ok(Err("no_countries"));
     }
-    let count = matching.len();
+    let count = wanted.len();
     let dropped = dropped(&tx, id)?;
-    let wanted: Vec<_> = matching
-        .into_iter()
-        .filter(|key| {
-            if dropped.is_empty() {
-                return true;
-            }
+    if !dropped.is_empty() {
+        wanted.retain(|key| {
             let scheme = key.kind().as_str();
-            // Old exclusions cover a whole endpoint. New exclusions on
-            // shared endpoints identify the particular named profile.
-            !dropped.contains(&(scheme.to_string(), key.host().to_string(), key.port()))
-                && !dropped.contains(&(
-                    format!("{scheme}:{}", store::key_name(key)),
-                    key.host().to_string(),
-                    key.port(),
-                ))
-        })
-        .collect();
+            let mut endpoint = (scheme.to_owned(), key.host().to_owned(), key.port());
+            if dropped.contains(&endpoint) {
+                return false;
+            }
+            // Shared endpoints can have exclusions scoped to a named profile.
+            endpoint.0.push(':');
+            endpoint.0.push_str(&store::key_name(key));
+            !dropped.contains(&endpoint)
+        });
+    }
     let truncated = matches!(feed, Feed::Truncated);
     let pools = match feed {
         Feed::Complete(pools) => pools,
@@ -604,46 +600,47 @@ pub fn apply_with_pools(
         Some(id),
         pools.map(|_| &mut pool_routes),
     )?;
-    let kept: HashSet<i64> = outcome.all_ids.iter().copied().collect();
     for chunk in outcome.all_ids.chunks(SQL_CHUNK) {
-        let list = chunk
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        tx.execute(
-            &format!(
-                "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0 WHERE id IN ({list})"
-            ),
-            [id],
-        )?;
+        let list = id_parameters(chunk.len());
+        tx.prepare_cached(&format!(
+            "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0
+             WHERE (subscription_id IS NOT ?1 OR subscription_missing IS NOT 0)
+             AND id IN ({list})"
+        ))?
+        .execute(rusqlite::params_from_iter(
+            std::iter::once(id).chain(chunk.iter().copied()),
+        ))?;
     }
     let missing = if truncated {
         0
     } else {
-        let existing_ids: Vec<i64> = {
-            let mut stmt =
-                tx.prepare_cached("SELECT id FROM proxies WHERE subscription_id = ?1")?;
-            let rows = stmt.query_map([id], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let to_mark: Vec<i64> = existing_ids
-            .into_iter()
-            .filter(|pid| !kept.contains(pid))
-            .collect();
-        let mut marked = 0u32;
-        for chunk in to_mark.chunks(SQL_CHUNK) {
-            let list = chunk
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            marked += tx.execute(
-                &format!("UPDATE proxies SET subscription_missing = 1 WHERE id IN ({list})"),
-                [],
-            )? as u32;
+        let kept: HashSet<i64> = outcome.all_ids.iter().copied().collect();
+        let mut to_mark = Vec::new();
+        let mut missing = 0u32;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, subscription_missing FROM proxies WHERE subscription_id = ?1",
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
+                let pid: i64 = row.get(0)?;
+                if !kept.contains(&pid) {
+                    // Report every missing key, but only write transitions.
+                    missing = missing.saturating_add(1);
+                    if row.get::<_, i64>(1)? != 1 {
+                        to_mark.push(pid);
+                    }
+                }
+            }
         }
-        marked
+        for chunk in to_mark.chunks(SQL_CHUNK) {
+            let list = id_parameters(chunk.len());
+            tx.prepare_cached(&format!(
+                "UPDATE proxies SET subscription_missing = 1 WHERE id IN ({list})"
+            ))?
+            .execute(rusqlite::params_from_iter(chunk))?;
+        }
+        missing
     };
     if let Some(pools) = pools {
         // Provider pools may include endpoints outside a country selection.

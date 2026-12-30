@@ -1257,6 +1257,23 @@ impl Router {
         due
     }
 
+    fn sorted_down(dynamic: &Dynamic) -> Vec<i64> {
+        let mut down: Vec<i64> = dynamic
+            .health
+            .iter()
+            .filter(|(_, health)| health.down)
+            .map(|(id, _)| *id)
+            .collect();
+        down.sort_unstable();
+        down
+    }
+
+    /// Ranking does not need the tunnel registry or a copy of the rotation pool.
+    pub(super) fn down_ids(&self) -> Vec<i64> {
+        let (_, dynamic) = self.snapshot();
+        Self::sorted_down(&dynamic)
+    }
+
     pub fn status(&self) -> Status {
         let (compiled, dynamic) = self.snapshot();
         let config = &compiled.config;
@@ -1284,13 +1301,7 @@ impl Router {
                     Some(id) => !config.proxies.contains_key(&id) || Self::is_down(&dynamic, id),
                 }
             };
-        let mut down: Vec<i64> = dynamic
-            .health
-            .iter()
-            .filter(|(_, health)| health.down)
-            .map(|(id, _)| *id)
-            .collect();
-        down.sort_unstable();
+        let down = Self::sorted_down(&dynamic);
         let (open_tunnels, stale_tunnels) = self
             .tunnels
             .lock()

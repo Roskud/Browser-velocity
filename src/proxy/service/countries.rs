@@ -155,6 +155,14 @@ fn rank(p: &ProxyProfile, down: &[i64]) -> (u8, u32) {
     (health, check.and_then(|c| c.latency_ms).unwrap_or(u32::MAX))
 }
 
+fn sort_members(members: &mut [&ProxyProfile], down: &[i64]) {
+    if down.is_empty() {
+        members.sort_by_key(|p| rank(p, down));
+    } else {
+        members.sort_by_cached_key(|p| rank(p, down));
+    }
+}
+
 /// Membership follows the full manager snapshot's group order. Members
 /// retain configuration order so equal latencies keep the same winner.
 #[derive(Default)]
@@ -254,7 +262,11 @@ impl ProxyService {
             .find(|pool| pool.subscription == subscription && pool.key == key)
     }
 
-    pub(super) fn rule_pool_ids(&self, pool: &crate::proxy::rules::RulePool) -> Vec<i64> {
+    pub(super) fn rule_pool_ids(
+        &self,
+        pool: &crate::proxy::rules::RulePool,
+        down: &[i64],
+    ) -> Vec<i64> {
         if pool.subscription_id <= 0 || !pool.code.starts_with("pool:") {
             return Vec::new();
         }
@@ -265,15 +277,21 @@ impl ProxyService {
         else {
             return Vec::new();
         };
-        self.country_ids(&(subscription.id, pool.code.clone(), subscription.created_at))
+        self.ranked_ids(
+            &(subscription.id, pool.code.clone(), subscription.created_at),
+            down,
+        )
     }
 
     /// Applying one route needs neither labels nor rankings from other subscriptions.
     pub fn country_ids(&self, key: &CountryKey) -> Vec<i64> {
+        self.ranked_ids(key, &self.shared.router.down_ids())
+    }
+
+    pub(super) fn ranked_ids(&self, key: &CountryKey, down: &[i64]) -> Vec<i64> {
         if !self.subscription_matches_key(key) {
             return Vec::new();
         }
-        let down = self.shared.router.status().down;
         let mut members: Vec<_> = if key.1.starts_with("pool:") {
             let Some(pool) = self.find_pool(key.0, &key.1) else {
                 return Vec::new();
@@ -282,7 +300,7 @@ impl ProxyService {
                 .iter()
                 .filter_map(|&id| self.profile(id))
                 .filter(|p| p.subscription_id == Some(key.0) && self.country_candidate(p))
-                .map(|p| (rank(p, &down), p.id))
+                .map(|p| (rank(p, down), p.id))
                 .collect()
         } else {
             self.region_members()
@@ -291,7 +309,7 @@ impl ProxyService {
                 .flatten()
                 .map(|&at| &self.profiles[at])
                 .filter(|p| self.country_candidate(p))
-                .map(|p| (rank(p, &down), p.id))
+                .map(|p| (rank(p, down), p.id))
                 .collect()
         };
         members.sort_by_key(|item| item.0);
@@ -337,7 +355,7 @@ impl ProxyService {
                 if let Some(index) = &mut index {
                     index.push(members);
                 }
-                members.sort_by_key(|p| rank(p, &status.down));
+                sort_members(members, &status.down);
             }
         }
 
@@ -418,7 +436,7 @@ impl ProxyService {
                     .copied()
                     .min_by_key(|p| rank(p, &status.down))
             } else {
-                members.sort_by_key(|p| rank(p, &status.down));
+                sort_members(&mut members, &status.down);
                 members.first().copied()
             };
             let selected = settings.proxy_mode == ProxyMode::Fixed
