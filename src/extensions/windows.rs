@@ -249,17 +249,40 @@ pub fn is_equipped(dir: &Path) -> bool {
 fn is_wrapped(dir: &Path, manifest: &Value) -> bool {
     let background = &manifest["background"];
     if let Some(worker) = background["service_worker"].as_str() {
-        return is_plain_path(worker)
-            && fs::read_to_string(dir.join(worker.trim_start_matches('/')))
-                .is_ok_and(|text| text.starts_with(WRAPPER_HEADER));
+        if !is_plain_path(worker) {
+            return false;
+        }
+        let path = dir.join(strip_leading_root(worker));
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            return false;
+        }
+        // Only inspect the header bytes rather than loading a multi-MB worker bundle.
+        use io::Read;
+        let Ok(file) = fs::File::open(&path) else {
+            return false;
+        };
+        let mut head = Vec::with_capacity(WRAPPER_HEADER.len());
+        return file
+            .take(WRAPPER_HEADER.len() as u64)
+            .read_to_end(&mut head)
+            .is_ok()
+            && head == WRAPPER_HEADER.as_bytes();
     }
     background["scripts"].get(0).and_then(Value::as_str) == Some(SHIM_FILE)
+}
+
+fn strip_leading_root(mut path: &str) -> &str {
+    path = path.strip_prefix('/').unwrap_or(path);
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
 }
 
 /// A path of a file of the extension, under its folder: no part of it
 /// leads out of it or anywhere else.
 fn is_plain_path(path: &str) -> bool {
-    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = strip_leading_root(path);
     !path.is_empty()
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -284,7 +307,7 @@ const WRAPPER_NAME: &str = "velocity-background";
 /// shim goes: beside it, under a name of Velocity's no file of the
 /// extension has.
 fn wrapper_path(dir: &Path, original: &str) -> String {
-    let original = original.trim_start_matches('/');
+    let original = strip_leading_root(original);
     let folder = original.rfind('/').map_or("", |at| &original[..=at]);
     (0..1000)
         .map(|n| match n {
@@ -297,7 +320,7 @@ fn wrapper_path(dir: &Path, original: &str) -> String {
 
 /// The script that starts the extension's background after the shim.
 fn worker_script(original: &str, module: bool) -> String {
-    let original = format!("/{}", original.trim_start_matches('/'));
+    let original = format!("/{}", strip_leading_root(original));
     let original = serde_json::to_string(&original).unwrap_or_default();
     if module {
         format!("{WRAPPER_HEADER}\nimport \"/{SHIM_FILE}\";\nimport {original};\n")
@@ -1402,6 +1425,11 @@ mod tests {
         assert!(!is_plain_path("sw\n.js"));
         assert!(!is_plain_path("dir/sw\t.js"));
         assert!(is_plain_path("dir/sw.mjs"));
+        assert!(is_plain_path("./sw.js"));
+        assert!(is_plain_path("././dir/sw.js"));
+        assert!(!is_plain_path("dir/./sw.js"));
+        assert!(!is_plain_path("./../sw.js"));
+        assert!(worker_script("./dir/sw.js", true).contains("import \"/dir/sw.js\";"));
     }
 
     #[test]

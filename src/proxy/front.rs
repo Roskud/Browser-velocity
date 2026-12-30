@@ -304,6 +304,9 @@ async fn open_gateway(
     let end = tokio::time::timeout(HEAD_TIMEOUT, read)
         .await
         .map_err(|_| std::io::Error::other("no request head in time"))??;
+    if end > MAX_HEAD {
+        return Err(std::io::Error::other("request head too large"));
+    }
     // The head, and what came after it in the same reads (a body's start).
     let (head_part, rest) = head.split_at(end);
     // Keep only the selected port and release the routing lock before I/O.
@@ -338,7 +341,12 @@ async fn open_gateway(
             Ok(None)
         }
         Door::Through { port, head, .. } => {
-            let mut gateway = TcpStream::connect(("127.0.0.1", port)).await?;
+            let mut gateway = tokio::time::timeout(
+                Duration::from_secs(5),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .map_err(|_| std::io::Error::other("gateway connect timed out"))??;
             let _ = gateway.set_nodelay(true);
             gateway.write_all(&head).await?;
             if !rest.is_empty() {
@@ -505,5 +513,24 @@ mod tests {
             }
             other => panic!("expected request line preserved, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn open_gateway_rejects_head_ending_past_max_head() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut payload = vec![b'A'; MAX_HEAD + 10];
+            payload.extend_from_slice(b"\r\n\r\n");
+            let _ = client.write_all(&payload).await;
+        });
+        let (mut server, _) = listener.accept().await.unwrap();
+        let routes: Routes = Arc::default();
+        let err = open_gateway(&mut server, "secret", &routes)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        writer.await.unwrap();
     }
 }

@@ -428,8 +428,9 @@ const samples = pollWhileVisible(async () => {
       built = true;
     }
     update(snapshot);
-    timelineRevision = snapshot.timeline.revision;
+    timelineRevision = snapshot.timeline?.revision ?? timelineRevision;
   } catch (error) {
     showError(error);
   }
 }, 3000);
+window.addEventListener("pagehide", samples.stop);

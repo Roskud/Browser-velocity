@@ -214,9 +214,17 @@ fn state_of(window: &Window) -> &'static str {
     }
 }
 
+fn safe_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 /// Where a window of the system is, outer frame and all, in logical pixels.
 fn bounds_of(window: &Window) -> Bounds {
-    let scale = window.scale_factor();
+    let scale = safe_scale(window.scale_factor());
     let position = window
         .outer_position()
         .map(|position| position.to_logical::<f64>(scale))
@@ -806,7 +814,7 @@ impl App {
         let screens: Vec<Bounds> = target
             .available_monitors()
             .map(|monitor| {
-                let scale = monitor.scale_factor();
+                let scale = safe_scale(monitor.scale_factor());
                 let position = monitor.position().to_logical::<f64>(scale);
                 let size = monitor.size().to_logical::<f64>(scale);
                 Bounds {
@@ -817,9 +825,9 @@ impl App {
                 }
             })
             .collect();
-        let around = self
-            .browser_window_for_extensions()
-            .map(|win| bounds_of(&win.window));
+        let browser = self.browser_window_for_extensions();
+        let around = browser.map(|win| bounds_of(&win.window));
+        let owner = browser.map(|win| win.window.id());
         let bounds = rules::place(asked.placement, around, &screens);
         let title = self
             .core
@@ -829,9 +837,6 @@ impl App {
             .map(|extension| extension.name.clone())
             .unwrap_or_else(|| crate::PRODUCT_NAME.to_string());
         let appearance = self.core.appearance();
-        let owner = self
-            .browser_window_for_extensions()
-            .map(|win| win.window.id());
         let builder = WindowBuilder::new()
             .with_title(&title)
             .with_inner_size(LogicalSize::new(bounds.width, bounds.height))
@@ -1419,22 +1424,25 @@ impl App {
                 state,
             } => match own(id) {
                 Some(own) => {
-                    if !placement.is_empty() {
+                    if placement.left.is_some() || placement.top.is_some() {
                         let now = bounds_of(&own.window);
-                        let inner = own
-                            .window
-                            .inner_size()
-                            .to_logical::<f64>(own.window.scale_factor());
-                        own.window.set_outer_position(LogicalPosition::new(
-                            placement.left.unwrap_or(now.left),
-                            placement.top.unwrap_or(now.top),
-                        ));
-                        if placement.width.is_some() || placement.height.is_some() {
-                            own.window.set_inner_size(LogicalSize::new(
-                                placement.width.unwrap_or(inner.width),
-                                placement.height.unwrap_or(inner.height),
-                            ));
-                        }
+                        let left = placement.left.filter(|v| v.is_finite()).unwrap_or(now.left);
+                        let top = placement.top.filter(|v| v.is_finite()).unwrap_or(now.top);
+                        own.window
+                            .set_outer_position(LogicalPosition::new(left, top));
+                    }
+                    if placement.width.is_some() || placement.height.is_some() {
+                        let scale = safe_scale(own.window.scale_factor());
+                        let inner = own.window.inner_size().to_logical::<f64>(scale);
+                        let width = placement
+                            .width
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(inner.width);
+                        let height = placement
+                            .height
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(inner.height);
+                        own.window.set_inner_size(LogicalSize::new(width, height));
                     }
                     match state.as_deref() {
                         Some("minimized") => own.window.set_minimized(true),
@@ -1684,5 +1692,14 @@ mod tests {
         );
         let ew = ExtensionWindows::default();
         assert!(ew.view_by_id(1).is_none());
+    }
+
+    #[test]
+    fn safe_scale_falls_back_to_one_for_degenerate_dpi_values() {
+        for bad in [0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(safe_scale(bad), 1.0, "{bad}");
+        }
+        assert_eq!(safe_scale(1.5), 1.5);
+        assert_eq!(safe_scale(2.0), 2.0);
     }
 }

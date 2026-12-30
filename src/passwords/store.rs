@@ -3,6 +3,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 use super::{Error, Result};
@@ -136,12 +137,14 @@ fn list_with_secrets(conn: &Connection) -> Result<Vec<StoredSecretRow>> {
 /// The password of one entry, as the vault gives it back. The caller shows
 /// or copies it and lets it go; nothing here keeps or logs it.
 pub fn reveal(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<Secret> {
-    let blob: Vec<u8> = conn
-        .prepare_cached("SELECT secret FROM saved_passwords WHERE id = ?1")?
-        .query_row([id], |row| row.get(0))
-        .optional()?
-        .ok_or(Error::NotFound)?;
-    vault.unprotect(&Zeroizing::new(blob)).map_err(read_error)
+    let mut stmt = conn.prepare_cached("SELECT secret FROM saved_passwords WHERE id = ?1")?;
+    let mut rows = stmt.query([id])?;
+    let row = rows.next()?.ok_or(Error::NotFound)?;
+    let value = row.get_ref(0)?;
+    let blob = value.as_blob().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(err))
+    })?;
+    vault.unprotect(blob).map_err(read_error)
 }
 
 /// Stores a password, unless the site and user name already have one that the
@@ -323,7 +326,8 @@ pub fn update(
         }
         None => {
             conn.prepare_cached(
-                "UPDATE saved_passwords SET site = ?2, username = ?3 WHERE id = ?1",
+                "UPDATE saved_passwords SET site = ?2, username = ?3
+                 WHERE id = ?1 AND (site IS NOT ?2 OR username IS NOT ?3)",
             )?
             .execute(params![id, site, username])?;
         }
@@ -1097,5 +1101,33 @@ mod tests {
         .unwrap();
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].site, "https://example.org");
+    }
+
+    #[test]
+    fn reveal_rejects_non_blob_and_update_skips_noop_metadata_write() {
+        let conn = db();
+        let vault = MemoryVault::new();
+        let id = save(
+            &conn,
+            &vault,
+            "https://keep.example",
+            "alice",
+            &Secret::new("pw"),
+        )
+        .unwrap();
+        let before = conn.total_changes();
+        update(&conn, &vault, id, "https://keep.example", "alice", None).unwrap();
+        assert_eq!(conn.total_changes(), before);
+
+        update(&conn, &vault, id, "https://moved.example", "alice", None).unwrap();
+        assert_eq!(conn.total_changes(), before + 1);
+        assert_eq!(reveal(&conn, &vault, id).unwrap().expose(), "pw");
+
+        conn.execute(
+            "UPDATE saved_passwords SET secret = 'not-a-blob' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        assert!(reveal(&conn, &vault, id).is_err());
     }
 }

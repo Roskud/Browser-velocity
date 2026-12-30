@@ -1250,6 +1250,13 @@ mount(
 );
 
 document.addEventListener("visibilitychange", tick);
+window.addEventListener("pagehide", () => {
+  clearTimeout(clockTimer);
+  if (sitesFrame) {
+    cancelAnimationFrame(sitesFrame);
+    sitesFrame = 0;
+  }
+});
 on("ui.config", (ui) => {
   if (typeof ui?.newtab_clock === "boolean") tick();
 });

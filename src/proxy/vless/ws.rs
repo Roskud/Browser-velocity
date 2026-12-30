@@ -96,9 +96,14 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let header = zeroize::Zeroizing::new(header);
-    if host.chars().any(char::is_control) || path.chars().any(char::is_control) {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+        || path.chars().any(char::is_control)
+    {
         return Err(failed(
-            "the WebSocket host or path contains a disallowed control character",
+            "the WebSocket host or path contains a disallowed character or empty host",
         ));
     }
     let mut nonce = [0u8; 16];
@@ -675,5 +680,25 @@ mod tests {
         assert_eq!(hdr.payload(vec![1, 9, b'h', b'i']), Ok(b"hi".to_vec()));
         assert!(hdr.done);
         assert_eq!(hdr.payload(b"next".to_vec()), Ok(b"next".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_empty_or_malformed_hosts_before_io() {
+        for bad_host in [
+            "",
+            "cdn.example\r\nX: 1",
+            "cdn.example ",
+            "cdn.example/path",
+            "cdn.example?x=1",
+            "cdn.example#frag",
+            "user@cdn.example",
+        ] {
+            let (client, _server) = tokio::io::duplex(64);
+            let err = connect(client, bad_host, "/ws", Mode::Framed, b"REQ".to_vec())
+                .await
+                .err()
+                .expect("malformed host must be rejected");
+            assert_eq!(err.kind, FailureKind::Protocol, "{bad_host:?}");
+        }
     }
 }

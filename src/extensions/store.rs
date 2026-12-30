@@ -262,15 +262,17 @@ fn wanted_of(installed: &[Installed], root: &Path) -> Vec<Wanted> {
         .filter(|extension| is_valid_id(&extension.id) && is_directory_name(&extension.directory))
         .filter_map(|extension| {
             let path = root.join(&extension.id).join(&extension.directory);
-            path.join("manifest.json").is_file().then(|| Wanted {
-                path,
-                options_page: extension.options_page.clone(),
-                popup_page: extension.popup_page.clone(),
-                id: extension.id.clone(),
-                directory: extension.directory.clone(),
-                enabled: extension.enabled,
-                sites: extension.sites.clone(),
-            })
+            fs::symlink_metadata(path.join("manifest.json"))
+                .is_ok_and(|meta| meta.file_type().is_file())
+                .then(|| Wanted {
+                    path,
+                    options_page: extension.options_page.clone(),
+                    popup_page: extension.popup_page.clone(),
+                    id: extension.id.clone(),
+                    directory: extension.directory.clone(),
+                    enabled: extension.enabled,
+                    sites: extension.sites.clone(),
+                })
         })
         .collect()
 }

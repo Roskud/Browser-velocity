@@ -128,12 +128,13 @@ fn room_below(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
     (window_height.max(0.0) - popup_top(anchor, align) - POPUP_MARGIN).max(0.0)
 }
 
-/// The room above the anchor. A palette that covers its anchor never moves
-/// above it.
-fn room_above(anchor: Rect, align: PopupAlign) -> f64 {
+/// The room above the anchor, clamped to the visible window height so an
+/// off-screen bottom anchor never inflates popup room. A palette that covers
+/// its anchor never moves above it.
+fn room_above(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
     match align {
         PopupAlign::Cover => 0.0,
-        _ => (anchor.y - POPUP_GAP - POPUP_MARGIN).max(0.0),
+        _ => (anchor.y.min(window_height.max(0.0)) - POPUP_GAP - POPUP_MARGIN).max(0.0),
     }
 }
 
@@ -147,7 +148,7 @@ fn room_above(anchor: Rect, align: PopupAlign) -> f64 {
 pub fn popup_room(window_height: f64, anchor: Rect, align: PopupAlign) -> f64 {
     let window_height = finite_or_zero(window_height).max(0.0);
     let anchor = sanitize_rect(anchor);
-    room_below(window_height, anchor, align).max(room_above(anchor, align))
+    room_below(window_height, anchor, align).max(room_above(window_height, anchor, align))
 }
 
 fn sanitize_rect(rect: Rect) -> Rect {
@@ -185,16 +186,17 @@ pub fn popup_rect(window: (f64, f64), anchor: Rect, size: (f64, f64), align: Pop
     let margin = MARGIN.min(window_width);
     x = x.clamp(margin, (window_width - width - MARGIN).max(margin));
     let below = room_below(window_height, anchor, align);
-    let above = room_above(anchor, align);
+    let above = room_above(window_height, anchor, align);
+    let above_bottom = anchor.y.min(window_height) - GAP;
     let mut height = size.1.max(1.0);
     if height > below {
         if height <= above {
             // Whole, above the anchor.
-            y = anchor.y - GAP - height;
+            y = above_bottom - height;
         } else if above > below {
             // Too tall for either side: the side with more room.
             height = above.max(1.0);
-            y = anchor.y - GAP - height;
+            y = above_bottom - height;
         } else {
             height = below.max(1.0);
         }
@@ -486,5 +488,19 @@ mod tests {
         assert_eq!(rect.width, 1.0);
         assert_eq!(rect.height, 1.0);
         assert_eq!(rect.x, POPUP_MARGIN);
+    }
+
+    #[test]
+    fn offscreen_bottom_anchor_clamps_room_and_popup_inside_window() {
+        let anchor = Rect::new(200.0, 5000.0, 100.0, 24.0);
+        assert_eq!(popup_room(768.0, anchor, PopupAlign::Start), 758.0);
+        let tall = popup_rect((1280.0, 768.0), anchor, (300.0, 2000.0), PopupAlign::Start);
+        assert_eq!(tall.y, POPUP_MARGIN);
+        assert_eq!(tall.height, 758.0);
+        assert!(tall.bottom() <= 768.0);
+
+        let small = popup_rect((1280.0, 768.0), anchor, (300.0, 200.0), PopupAlign::Start);
+        assert_eq!(small.y, 564.0);
+        assert_eq!(small.bottom(), 764.0);
     }
 }

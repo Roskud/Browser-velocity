@@ -435,7 +435,7 @@ impl Infobars {
             json!({ "site": site, "message": text }),
             actions,
         );
-        if kind == "prompt" {
+        if added && kind == "prompt" {
             if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
                 let value = truncate_chars(default_text, MAX_DIALOG_TEXT, false);
                 bar.inputs = vec![field("text", &value, "dialog.answer", false)];
@@ -484,11 +484,13 @@ impl Infobars {
                 action("cancel", "dialog.cancel", false),
             ],
         );
-        if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
-            bar.inputs = vec![
-                field("user", "", "login.user", false),
-                field("password", "", "login.password", true),
-            ];
+        if added {
+            if let Some(bar) = self.bars.iter_mut().find(|bar| bar.id == id) {
+                bar.inputs = vec![
+                    field("user", "", "login.user", false),
+                    field("password", "", "login.password", true),
+                ];
+            }
         }
         added
     }
@@ -1021,5 +1023,19 @@ mod tests {
         let empty_answer = external_answer(&empty_url, "open", true).unwrap();
         assert!(!empty_answer.allow);
         assert_eq!(empty_answer.remember, None);
+    }
+
+    #[test]
+    fn duplicate_prompt_and_login_requests_do_not_clobber_existing_inputs() {
+        let mut bars = Infobars::default();
+        assert!(bars.ask_dialog(1, 10, "https://a.example", "prompt", "Name?", "alice"));
+        bars.bars[0].inputs[0].value = "typed-by-user".into();
+        assert!(!bars.ask_dialog(1, 10, "https://a.example", "prompt", "Name?", "bob"));
+        assert_eq!(bars.bars[0].inputs[0].value, "typed-by-user");
+
+        assert!(bars.ask_login(1, 11, "https://a.example", "Realm"));
+        bars.bars[1].inputs[0].value = "me@example.com".into();
+        assert!(!bars.ask_login(1, 11, "https://a.example", "Realm"));
+        assert_eq!(bars.bars[1].inputs[0].value, "me@example.com");
     }
 }

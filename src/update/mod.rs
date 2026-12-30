@@ -337,17 +337,18 @@ pub async fn fetch_delta(
         delta::central_directory(&tail, archive.size).map_err(|_| UpdateError::NoDelta)?;
     let tail_start = archive.size - tail_len;
     let mut fetched_bytes = tail.len() as u64;
-    let directory = if offset >= tail_start {
+    let owned_directory;
+    let directory: &[u8] = if offset >= tail_start {
         let from = usize::try_from(offset - tail_start).map_err(|_| UpdateError::NoDelta)?;
         let size = usize::try_from(size).map_err(|_| UpdateError::NoDelta)?;
         let end = from.checked_add(size).ok_or(UpdateError::NoDelta)?;
-        tail.get(from..end).ok_or(UpdateError::NoDelta)?.to_vec()
+        tail.get(from..end).ok_or(UpdateError::NoDelta)?
     } else {
-        let dir_bytes = range(offset, size).await?;
-        fetched_bytes = fetched_bytes.saturating_add(dir_bytes.len() as u64);
-        dir_bytes
+        owned_directory = range(offset, size).await?;
+        fetched_bytes = fetched_bytes.saturating_add(owned_directory.len() as u64);
+        &owned_directory
     };
-    let items = delta::central_items(&directory).map_err(|_| UpdateError::NoDelta)?;
+    let items = delta::central_items(directory).map_err(|_| UpdateError::NoDelta)?;
     let mut wanted = Vec::new();
     for file in &planned {
         let item = items

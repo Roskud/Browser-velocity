@@ -179,6 +179,9 @@ fn newest_in_app_dir(app_dir: &Path) -> Option<Candidate> {
     let entries = fs::read_dir(app_dir).ok()?;
     let mut best: Option<Candidate> = None;
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let widevine_dir = entry.path().join("WidevineCdm");
         if let Some(candidate) = inspect_package(&widevine_dir) {
             if best
@@ -196,6 +199,9 @@ fn newest_in_version_dir(versions_dir: &Path) -> Option<Candidate> {
     let entries = fs::read_dir(versions_dir).ok()?;
     let mut best: Option<Candidate> = None;
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {

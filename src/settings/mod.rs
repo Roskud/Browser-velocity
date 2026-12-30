@@ -702,7 +702,8 @@ impl Settings {
             .ok_or_else(|| SettingsError::UnknownKey(key.to_string()))?;
         conn.prepare_cached(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE settings.value IS NOT excluded.value",
         )
         .and_then(|mut stmt| stmt.execute(params![key, value.to_string()]))
         .map_err(storage::Error::from)?;
@@ -718,7 +719,8 @@ impl Settings {
             let mut stmt = conn
                 .prepare_cached(
                     "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                     WHERE settings.value IS NOT excluded.value",
                 )
                 .map_err(storage::Error::from)?;
             for (key, value) in &map {
@@ -1512,5 +1514,27 @@ mod tests {
         };
         assert!(!direct.effective_kill_switch());
         assert!(!direct.proxy_is_mandatory());
+    }
+
+    #[test]
+    fn save_key_and_save_all_skip_unchanged_rows() {
+        let db = conn();
+        let initial = Settings::default();
+        initial.save_all(&db).unwrap();
+        let after_first = db.total_changes();
+        assert!(after_first > 0);
+
+        // Repeating save_all() with identical settings must not write any row.
+        initial.save_all(&db).unwrap();
+        assert_eq!(db.total_changes(), after_first);
+
+        // Repeating save_key() with an unchanged value must not write.
+        initial.save_key(&db, "theme").unwrap();
+        assert_eq!(db.total_changes(), after_first);
+
+        // Changing a single key writes exactly that one row even via save_all().
+        let updated = initial.with("theme", json!("dark")).unwrap();
+        updated.save_all(&db).unwrap();
+        assert_eq!(db.total_changes(), after_first + 1);
     }
 }

@@ -878,7 +878,7 @@ fn pick_save_path_now(owner: isize, suggested: &Path) -> io::Result<Option<std::
         dialog
             .SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT)
             .map_err(failed)?;
-        if let Some(folder) = suggested.parent() {
+        if let Some(folder) = suggested.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(folder);
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
                 &HSTRING::from(folder.as_os_str()),
