@@ -247,3 +247,16 @@ Base: `44729a2e8356cae9dc7aea0c509aab1e4c43ba1c` (tag `v0.5.2`). The release sta
 ### Deferred verification
 
 Six regression cases were added across `ce2be933`, `aea77124` and `0b678c9b`. No builds, tests, CI or live performance measurements were run for this wave. After SWARM integration run formatting checks, Clippy, Rust and UI suites and Windows x64 CEF CI. Compare CPU, private bytes, thread and handle counts against the base using 50–200 tabs and 500–2,000 proxy profiles. Test repeated sleep/wake and network changes, long multiplexed streams, cancellations, provider refreshes and partial responses. Use disposable profiles for disk-full and locked migrations, permissions, rollback, Windows junctions, CRX/ZIP limits, DPAPI, report redaction and interrupted updates. The nested update-link regression uses Unix symlinks and does not establish Windows behavior.
+
+## 12. Proxy checks and Windows network changes
+
+Follow-up to `622f8696` on main. These are Rust runtime changes. The UI event format, database schema, routing rules and concurrency setting are unchanged.
+
+- `6f884ec7` scopes reliability reads for one profile to its latest 20 records. Only JSON boolean results count in the window. Malformed results no longer abort the list. A SQLite savepoint covers the cached result, history insert and pruning.
+- `1517d472` replaces raw Windows callback storage with revocable, non-reused tokens. Late callbacks cannot recover a revoked registration. Failed OS cancellation is logged and may still leave an OS registration until exit.
+- `9cb4ed69` reserves each saved proxy ID before queuing. Manual and automatic requests share reservations and use separate queues. The supervisor admits up to eight saved probe tasks. Queued entries hold no upstream or URL. Cancellation drops reservations. Memory for pending IDs still scales with distinct profiles. A background request joining a queued manual check retains its queue position.
+- `ec65b04d` restarts active saved checks on network notifications, reading the route again within the original 15-second probe budget (excluding queue time). A timeout after a restart is inconclusive for router health but remains a failed check in history.
+
+### Deferred verification
+
+Regression cases cover malformed records and rollback, revoked tokens, cancellation of queued checks and network notifications. No builds, tests, CI or live measurements were run in this wave. After SWARM, run Rust and Windows x64 checks. Compare peak private bytes, CPU, task and handle counts at 500 and 2,000 profiles. Overlap manual scans with failover, editing, deletion, sleep/wake, adapter changes and shutdown. Check completion events, queue latency, repeated timeouts, SQLite rollback and history consistency. A notification test does not exercise a live Windows callback or a real tunnel.
