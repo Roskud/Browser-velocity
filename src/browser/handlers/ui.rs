@@ -414,7 +414,11 @@ fn tab_card(tab: &crate::tabs::Tab, active: bool) -> Value {
         "blocked": tab.blocked,
         "pinned": tab.pinned,
         "unsaved": matches!(tab.input_check, crate::tabs::InputCheck::Unsaved),
-        "zoom_percent": (tab.zoom * 100.0).round() as i64,
+        "zoom_percent": if tab.zoom.is_finite() {
+            (tab.zoom * 100.0).round() as i64
+        } else {
+            100
+        },
         "last_active": (!active && tab.last_active_ms > 0).then_some(tab.last_active_ms)
     })
 }
@@ -705,7 +709,9 @@ mod tests {
         assert!(!card.to_string().contains("secret"));
         tab.url = "data:text/html,private".into();
         tab.title.clone_from(&tab.url);
+        tab.zoom = f64::NAN;
         let card = tab_card(&tab, true);
+        assert_eq!(card["zoom_percent"], 100);
         assert!(card["last_active"].is_null());
         assert!(!card.to_string().contains("private"));
     }

@@ -23,6 +23,8 @@ function shorten(text, limit) {
 }
 
 const popup = document.getElementById("popup");
+const START_ALIGNED = new Set(["page_menu", "site_info", "tab_menu", "bookmark_menu", "omnibox_menu", "tab_search"]);
+const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
 let current = null; // { kind, data, limits, cleanup[] }
 let generation = 0;
 
@@ -335,7 +337,7 @@ function enableRowKeys(container, selector, { focusRows = false } = {}) {
   // on every keystroke, including after a folder or editor replaces them.
   const enabled = () => Array.from(container.querySelectorAll(selector)).filter((row) => !row.disabled);
   const rows = focusRows ? enabled() : null;
-  const labels = rows?.map((row) => row.querySelector(".label").textContent.trim().toLocaleLowerCase(lang));
+  const labels = rows?.map((row) => (row.querySelector(".label")?.textContent || "").trim().toLocaleLowerCase(lang));
   let prefix = "";
   let typedAt = 0;
   let selected = null;
@@ -2311,6 +2313,7 @@ const views = {
       const item = items.find(row => row.id === id);
       if (!item?.bytes_per_second || item.state !== "in_progress") return;
       item.bytes_per_second = 0;
+      item.seconds_left = 0;
       dirtyRows.add(id);
       if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
     });
@@ -3042,12 +3045,11 @@ on("overlay.show", async (payload) => {
   // Played once per popup shown (see .popup.entering in overlay.css), and
   // over then: rows made again while it is open (a search typed into it)
   // just appear.
-  const START_ALIGNED = new Set(["page_menu", "site_info", "tab_menu", "bookmark_menu", "omnibox_menu", "tab_search"]);
   const origin = current.fill ? "top center" : START_ALIGNED.has(payload.kind) ? "top left" : "top right";
   popup.style.setProperty("--popup-origin", origin);
   const animate = document.documentElement.dataset.animations === "on"
     && document.documentElement.dataset.popupMotion === "on"
-    && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    && !REDUCED_MOTION.matches;
   popup.classList.toggle("entering", animate);
   // Only await entrance animations. Progress indicators can run indefinitely.
   const entrance = animate ? popup.getAnimations({ subtree: true })

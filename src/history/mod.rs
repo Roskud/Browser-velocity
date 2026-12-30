@@ -3440,4 +3440,55 @@ mod tests {
         let fuzzy_empty = visit_window(&conn, "   ", None, 10, "fuzzy").unwrap();
         assert_eq!(fuzzy_empty.len(), 4);
     }
+
+    #[test]
+    fn cached_icon_skips_non_text_and_oversized_entries() {
+        let conn = conn();
+        let oversized = format!("data:image/png;base64,{}", "A".repeat(512 * 1024));
+        conn.execute(
+            "INSERT INTO favicons (host, data, updated_at) VALUES (?1, ?2, 10)",
+            ["good.example", "data:image/png;base64,OK"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO favicons (host, data, updated_at) VALUES (?1, X'FFFE', 11)",
+            ["blob.example"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO favicons (host, data, updated_at) VALUES (?1, ?2, 12)",
+            ["huge.example", oversized.as_str()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, created_at)
+             VALUES (1, 0, 0, 'Bad', X'FFFE', 1),
+                    (1, 1, 0, 'Good', 'https://bm.example/page', 2);",
+        )
+        .unwrap();
+
+        let startup = startup_favicons(&conn).unwrap();
+        assert_eq!(
+            startup,
+            vec![(
+                "good.example".to_string(),
+                "data:image/png;base64,OK".to_string()
+            )]
+        );
+        let found = favicons_of(
+            &conn,
+            &[
+                "good.example".into(),
+                "blob.example".into(),
+                "huge.example".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found.contains_key("good.example"));
+
+        let hosts = bookmarked_hosts(&conn).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert!(hosts.contains("bm.example"));
+    }
 }

@@ -1474,4 +1474,21 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         assert!(create_pre_migration_backup(&conn, &db_path, 2).is_err());
     }
+
+    #[test]
+    fn migrate_with_backup_aborts_upgrade_when_backup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA application_id = {}; PRAGMA user_version = 1;",
+            PROFILE_SCHEMA.application_id
+        ))
+        .unwrap();
+        // Empty pre-existing backup forces create_pre_migration_backup() to fail.
+        std::fs::write(dir.path().join("velocity.db.bak-v1"), b"").unwrap();
+        let err = migrate_with_backup(&mut conn, &PROFILE_SCHEMA, Some(&path)).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+    }
 }

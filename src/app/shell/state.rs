@@ -255,7 +255,7 @@ pub struct Core {
     /// Running downloads: row id -> bytes so far and in all, and whether a
     /// private window made it.
     pub downloads_live: HashMap<i64, LiveDownload>,
-    /// Stored site permission decisions: (origin, kind) -> allow.
+    /// Stored site permission decisions: kind -> (origin -> allow).
     pub permissions: HashMap<String, HashMap<String, bool>>,
     /// The content filter shared by every web view of the profile.
     pub filter: Arc<crate::privacy::FilterShared>,

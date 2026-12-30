@@ -1356,4 +1356,21 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
     }
+
+    #[test]
+    fn open_with_recovery_refuses_non_regular_sidecar_without_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("velocity.db");
+        let _ = Connection::open(&path).unwrap();
+        let wal_dir = path_with_suffix(&path, "-wal");
+        std::fs::create_dir(&wal_dir).unwrap();
+
+        let err = Db::open_with_recovery(&path, &PROFILE_SCHEMA).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(wal_dir.is_dir());
+        assert!(path.is_file());
+    }
 }

@@ -1967,15 +1967,22 @@ impl BrowserWindow {
                         move |shell| {
                             // The dialog belongs to the original window, but
                             // the callback follows its tab across moves.
-                            let owner = shell.core.view_windows.get(&view).unwrap_or(&window);
-                            let tab = shell.windows.get(owner).and_then(|w| w.view_by_id(view));
+                            let owner = *shell.core.view_windows.get(&view).unwrap_or(&window);
+                            let owner_win = shell.windows.get(&owner);
+                            let tab = owner_win.and_then(|w| w.view_by_id(view));
                             if let Some(view) = tab {
                                 view.resolve_download_path(request, path);
                             }
-                            if let Some(win) = shell.windows.get_mut(&window) {
-                                if failed {
-                                    win.toast("error", "toast.download_failed_unnamed", json!({}));
+                            if failed {
+                                if let Some(target) = owner_win {
+                                    target.toast(
+                                        "error",
+                                        "toast.download_failed_unnamed",
+                                        json!({}),
+                                    );
                                 }
+                            }
+                            if let Some(win) = shell.windows.get_mut(&window) {
                                 win.save_dialog_open = false;
                                 win.next_save_dialog(&mut shell.core);
                             }
@@ -3063,7 +3070,7 @@ impl BrowserWindow {
             self.mark_dirty();
         }
         self.focus_chrome();
-        if let Some(text) = selection {
+        if let Some(text) = selection.filter(|text| !text.is_empty()) {
             self.find_in_page(text, backwards);
         }
         self.chrome_event(

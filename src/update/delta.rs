@@ -488,8 +488,20 @@ fn relative_slash(dir: &Path, path: &Path) -> Option<String> {
     Some(out)
 }
 
+#[cfg(windows)]
+fn is_dir_not_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+#[cfg(not(windows))]
+fn is_dir_not_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_dir()
+}
+
 fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+    fs::symlink_metadata(path).is_ok_and(|meta| is_dir_not_reparse(&meta))
 }
 
 // Paths have already passed the lexical checks. A regular leaf can
@@ -502,7 +514,7 @@ fn check_parents(root: &Path, relative: &str) -> io::Result<()> {
     for component in parents.split('/') {
         path.push(component);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if is_dir_not_reparse(&meta) => {}
             Ok(_) => return Err(io::Error::other("invalid update parent directory")),
             Err(err) if err.kind() == io::ErrorKind::NotFound => break,
             Err(err) => return Err(err),
@@ -1726,6 +1738,18 @@ mod tests {
         stage(&app.0, "2", &files).unwrap();
         assert!(apply_pending(&app.0).is_err());
         assert_eq!(fs::read(victim).unwrap(), b"old");
+    }
+
+    #[test]
+    fn check_parents_allows_real_subdirs_and_rejects_file_parent() {
+        let app = TempDir::new("check-parents");
+        let sub = app.0.join("locales");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(check_parents(&app.0, "locales/ru.pak").is_ok());
+        assert!(check_parents(&app.0, "missing/deep/file.dll").is_ok());
+
+        fs::write(app.0.join("blocked"), b"file").unwrap();
+        assert!(check_parents(&app.0, "blocked/file.dll").is_err());
     }
 
     #[test]

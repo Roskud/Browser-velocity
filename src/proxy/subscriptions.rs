@@ -47,13 +47,12 @@ pub const MAX_SUBSCRIPTIONS: i64 = 64;
 const MIN_INTERVAL_HOURS: u32 = 1;
 const MAX_INTERVAL_HOURS: u32 = 24 * 31;
 /// Maximum ids interpolated per SQL `IN (...)` clause to stay well within
-/// SQLite expression limits on large subscriptions.
+/// Keep the regression fixture above the old interpolation boundary.
+#[cfg(test)]
 const SQL_CHUNK: usize = 500;
 
-fn id_parameters(count: usize) -> String {
-    let mut list = "?,".repeat(count);
-    list.pop();
-    list
+fn id_list(ids: &[i64]) -> Result<String> {
+    serde_json::to_string(ids).map_err(|err| Error::Invalid(err.to_string()))
 }
 
 /// A subscription as the UI sees it: everything but its address.
@@ -454,20 +453,18 @@ pub fn remember_dropped(conn: &Connection, proxy_ids: &[i64]) -> Result<()> {
     if proxy_ids.is_empty() {
         return Ok(());
     }
-    for chunk in proxy_ids.chunks(SQL_CHUNK) {
-        let list = id_parameters(chunk.len());
-        conn.prepare_cached(&format!(
-            "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
-                 SELECT p.subscription_id,
-                   CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
-                     WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
-                       AND sibling.host=p.host AND sibling.port=p.port AND sibling.id<>p.id)
-                   THEN p.scheme || ':' || p.name ELSE p.scheme END,
-                   p.host, p.port FROM proxies p
-                 WHERE p.id IN ({list}) AND p.subscription_id IS NOT NULL"
-        ))?
-        .execute(rusqlite::params_from_iter(chunk))?;
-    }
+    let selection = id_list(proxy_ids)?;
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO proxy_subscription_dropped (subscription_id, kind, host, port)
+             SELECT p.subscription_id,
+               CASE WHEN EXISTS (SELECT 1 FROM proxies sibling
+                 WHERE sibling.subscription_id=p.subscription_id AND sibling.scheme=p.scheme
+                   AND sibling.host=p.host AND sibling.port=p.port AND sibling.id<>p.id)
+               THEN p.scheme || ':' || p.name ELSE p.scheme END,
+               p.host, p.port FROM proxies p
+             WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.subscription_id IS NOT NULL",
+    )?
+    .execute([selection])?;
     Ok(())
 }
 
@@ -600,16 +597,14 @@ pub fn apply_with_pools(
         Some(id),
         pools.map(|_| &mut pool_routes),
     )?;
-    for chunk in outcome.all_ids.chunks(SQL_CHUNK) {
-        let list = id_parameters(chunk.len());
-        tx.prepare_cached(&format!(
+    if !outcome.all_ids.is_empty() {
+        let selection = id_list(&outcome.all_ids)?;
+        tx.prepare_cached(
             "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0
              WHERE (subscription_id IS NOT ?1 OR subscription_missing IS NOT 0)
-             AND id IN ({list})"
-        ))?
-        .execute(rusqlite::params_from_iter(
-            std::iter::once(id).chain(chunk.iter().copied()),
-        ))?;
+             AND id IN (SELECT value FROM json_each(?2))",
+        )?
+        .execute(params![id, selection])?;
     }
     let missing = if truncated {
         0
@@ -633,12 +628,13 @@ pub fn apply_with_pools(
                 }
             }
         }
-        for chunk in to_mark.chunks(SQL_CHUNK) {
-            let list = id_parameters(chunk.len());
-            tx.prepare_cached(&format!(
-                "UPDATE proxies SET subscription_missing = 1 WHERE id IN ({list})"
-            ))?
-            .execute(rusqlite::params_from_iter(chunk))?;
+        if !to_mark.is_empty() {
+            let selection = id_list(&to_mark)?;
+            tx.prepare_cached(
+                "UPDATE proxies SET subscription_missing = 1
+                 WHERE id IN (SELECT value FROM json_each(?1))",
+            )?
+            .execute([selection])?;
         }
         missing
     };

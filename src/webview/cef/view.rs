@@ -306,10 +306,15 @@ pub struct DownloadOffer {
     pub mime_type: String,
 }
 
+fn starts_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn download_display_url(url: String) -> String {
-    if url.starts_with("data:") {
+    if starts_ascii_ci(&url, "data:") {
         "data:".into()
-    } else if url.starts_with("blob:") {
+    } else if starts_ascii_ci(&url, "blob:") {
         "blob:".into()
     } else {
         url
@@ -326,6 +331,9 @@ fn image_filename(suggested: &str, mime: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    let (stem, suggested_ext) = name
+        .rsplit_once('.')
+        .map_or((name.as_str(), ""), |(stem, ext)| (stem, ext));
     let extension = match mime.as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/png" | "image/apng" => "png",
@@ -337,11 +345,22 @@ fn image_filename(suggested: &str, mime: &str) -> String {
         "image/tiff" => "tif",
         "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
         "image/jxl" => "jxl",
+        // Keep a known safe image extension when a CDN serves generic/empty MIME.
+        "" | "application/octet-stream" => match suggested_ext.to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" => "jpg",
+            "png" => "png",
+            "webp" => "webp",
+            "gif" => "gif",
+            "avif" => "avif",
+            "bmp" => "bmp",
+            "svg" => "svg",
+            "tif" | "tiff" => "tif",
+            "ico" => "ico",
+            "jxl" => "jxl",
+            _ => "bin",
+        },
         _ => "bin",
     };
-    let stem = name
-        .rsplit_once('.')
-        .map_or(name.as_str(), |(stem, _)| stem);
     let stem = if stem == "download" || stem.is_empty() {
         "image"
     } else {
@@ -641,13 +660,13 @@ enum CloseSource {
 const MAX_PENDING_IMAGE_SAVES: usize = 4;
 
 fn blob_download_allowed(source: &str, frame_url: &str) -> bool {
-    if !source.starts_with("blob:") {
+    if !starts_ascii_ci(source, "blob:") {
         return true;
     }
     let Ok(frame) = url::Url::parse(frame_url) else {
         return false;
     };
-    if source.starts_with("blob:null/") {
+    if starts_ascii_ci(source, "blob:null/") {
         return matches!(frame.origin(), url::Origin::Opaque(_));
     }
     url::Url::parse(source).is_ok_and(|blob| blob.origin() == frame.origin())
@@ -742,6 +761,13 @@ impl Shared {
             saves.remove(index)
         };
         (pending.failed)();
+    }
+
+    fn fail_all_image_saves(&self) {
+        let saves = std::mem::take(&mut *self.image_saves.borrow_mut());
+        for save in saves {
+            (save.failed)();
+        }
     }
 
     fn download_path(&self, id: u32) -> Option<PathBuf> {
@@ -1220,7 +1246,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             self.shared.closed.set(true);
             self.shared.cancel_image_menu();
-            self.shared.image_saves.borrow_mut().clear();
+            self.shared.fail_all_image_saves();
             self.shared.commands_ready.set(false);
             if let Some(browser) = browser {
                 PAGES.with_borrow_mut(|pages| pages.remove(&browser.identifier()));
@@ -3148,7 +3174,7 @@ impl ContentView {
         // Associate Save As with the original URL (also across redirects).
         // Other concurrent downloads retain the user's normal preferences.
         let browser_id = browser.identifier();
-        let blob = source.starts_with("blob:");
+        let blob = starts_ascii_ci(&source, "blob:");
         let native = menu.native_save;
         let command = if native {
             None
@@ -3301,6 +3327,14 @@ mod tests {
             "https://other.example.org/path"
         ));
         assert!(!blob_download_allowed(blob, "http://example.org/"));
+        assert!(blob_download_allowed(
+            "BLOB:https://example.org/id",
+            "https://example.org/path"
+        ));
+        assert!(!blob_download_allowed(
+            "BLOB:https://example.org/id",
+            "https://other.example.org/path"
+        ));
         assert!(blob_download_allowed("blob:null/id", "data:text/html,test"));
     }
 
@@ -3311,7 +3345,15 @@ mod tests {
             "data:"
         );
         assert_eq!(
+            download_display_url("DATA:image/png;base64,AAAA".into()),
+            "data:"
+        );
+        assert_eq!(
             download_display_url("blob:https://example.org/id".into()),
+            "blob:"
+        );
+        assert_eq!(
+            download_display_url("BLOB:https://example.org/id".into()),
             "blob:"
         );
         let url = "https://example.org/image.png";
@@ -3326,6 +3368,15 @@ mod tests {
         );
         assert_eq!(image_filename("", "image/jpeg"), "image.jpg");
         assert_eq!(image_filename("CON.cmd", "text/html"), "_CON.bin");
+        assert_eq!(
+            image_filename("photo.WEBP", "application/octet-stream"),
+            "photo.webp"
+        );
+        assert_eq!(image_filename("cat.jpg", ""), "cat.jpg");
+        assert_eq!(
+            image_filename("setup.exe", "application/octet-stream"),
+            "setup.bin"
+        );
     }
 
     fn prepared_view() -> ContentView {

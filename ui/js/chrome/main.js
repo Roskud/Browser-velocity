@@ -2235,6 +2235,7 @@ on("find.focus", (payload) => {
   if (typeof payload?.text === "string") {
     cancelFind();
     els.findInput.value = payload.text;
+    findClear.classList.toggle("hidden", !els.findInput.value);
   }
   els.findInput.focus();
   els.findInput.select();

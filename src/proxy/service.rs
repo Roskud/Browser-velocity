@@ -403,9 +403,14 @@ impl WatchToken {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         // Never reuse a token, even if a cancellation failed.
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .ok()?;
+        let mut current = NEXT.load(Ordering::Relaxed);
+        let id = loop {
+            let next = current.checked_add(1)?;
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(prev) => break prev,
+                Err(actual) => current = actual,
+            }
+        };
         watcher_registry()
             .lock()
             .ok()?

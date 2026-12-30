@@ -2385,4 +2385,29 @@ mod tests {
             .unwrap();
         assert!(active_entry.is_object());
     }
+
+    #[test]
+    fn update_progress_skips_redundant_writes_and_persists_real_changes() {
+        let conn = conn();
+        let id = insert(&conn, "https://dl.example/f.bin", "/d/f.bin", "", 0, false).unwrap();
+        let before = conn.total_changes();
+        // Same received=0, total=0, state=InProgress, error=None must not write.
+        update_progress(&conn, id, 0, 0, DownloadState::InProgress, None).unwrap();
+        update_progress(&conn, id, -10, -5, DownloadState::InProgress, None).unwrap();
+        assert_eq!(conn.total_changes(), before);
+
+        // First real byte progress writes; repeating it skips.
+        update_progress(&conn, id, 128, 1024, DownloadState::InProgress, None).unwrap();
+        let after_first = conn.total_changes();
+        assert_eq!(after_first, before + 1);
+        update_progress(&conn, id, 128, 0, DownloadState::InProgress, None).unwrap();
+        assert_eq!(conn.total_changes(), after_first);
+
+        // Changing error or state writes; repeating identical paused row skips.
+        update_progress(&conn, id, 128, 1024, DownloadState::Paused, Some("net")).unwrap();
+        let after_pause = conn.total_changes();
+        assert_eq!(after_pause, after_first + 1);
+        update_progress(&conn, id, 128, 1024, DownloadState::Paused, Some("net")).unwrap();
+        assert_eq!(conn.total_changes(), after_pause);
+    }
 }

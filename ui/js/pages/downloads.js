@@ -472,6 +472,7 @@ const rates = rateExpiry(id => {
   const item = rows.get(id)?.item;
   if (!item?.bytes_per_second || item.state !== "in_progress") return;
   item.bytes_per_second = 0;
+  item.seconds_left = 0;
   dirtyRows.add(id);
   if (!paint) paint = requestAnimationFrame(flushProgress);
 });
@@ -489,7 +490,10 @@ on("downloads.progress", progress => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return requestLoad();
   rates.clear();
-  for (const { item } of rows.values()) item.bytes_per_second = 0;
+  for (const { item } of rows.values()) {
+    item.bytes_per_second = 0;
+    item.seconds_left = 0;
+  }
   clearTimeout(pending);
   pending = 0;
   again = false;

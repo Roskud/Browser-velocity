@@ -1795,7 +1795,7 @@ impl BrowserWindow {
         let since_ms = now_ms();
         tab.input_check = InputCheck::Pending { since_ms };
         let events = core.events.clone();
-        view.eval_with_result(lifecycle::UNSAVED_INPUT_PROBE, move |answer| {
+        view.eval_with_result(lifecycle::UNSAVED_INPUT_PROBE, move |answer: String| {
             let holds_input = lifecycle::answer_holds_input(&answer);
             let unload = unload.clone();
             let _ = events.send_event(UserEvent::Task(Box::new(move |app| {
@@ -2590,7 +2590,7 @@ impl BrowserWindow {
                 .url
                 .strip_prefix("https://")
                 .or_else(|| tab.url.strip_prefix("http://"))?;
-            let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+            let end = tail.find(['/', '?', '#', '\\']).unwrap_or(tail.len());
             crate::navigation::parse_web_url(&tab.url[..tab.url.len() - tail.len() + end])
         };
         let active = strip.active().and_then(web);
@@ -3227,13 +3227,14 @@ mod tests {
             (4, "https://other.example.org/"),
             (5, "https://example.org@evil.org/"),
             (6, "velocity://history"),
+            (7, "https://example.org\\evil.org/"),
         ] {
             strip.insert(Tab::new(id, url), InsertAt::End, false);
         }
         strip.activate(1);
         assert_eq!(
             super::BrowserWindow::tab_search_filters(&strip)["same_host"],
-            serde_json::json!([1, 2])
+            serde_json::json!([1, 2, 7])
         );
         strip.activate(6);
         assert_eq!(

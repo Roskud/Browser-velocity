@@ -83,7 +83,11 @@ pub(crate) fn valid_image_source(source: &str) -> bool {
     {
         return false;
     }
-    if let Some(data) = source.strip_prefix("data:") {
+    if let Some(data) = source
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &source[5..])
+    {
         let Some((header, body)) = data.split_once(',') else {
             return false;
         };
@@ -101,11 +105,19 @@ pub(crate) fn valid_image_source(source: &str) -> bool {
         return false;
     }
     let web = |url: &str| {
-        (url.starts_with("https://") || url.starts_with("http://"))
+        (url.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || url
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
             && crate::navigation::parse_web_url(url)
                 .is_some_and(|url| url.username().is_empty() && url.password().is_none())
     };
-    if let Some(inner) = source.strip_prefix("blob:") {
+    if let Some(inner) = source
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("blob:"))
+        .map(|_| &source[5..])
+    {
         // Opaque origins use blob:null/<id>. Only the source frame can
         // resolve these, never reinterpret the inner string as a download.
         if let Some(id) = inner.strip_prefix("null/") {

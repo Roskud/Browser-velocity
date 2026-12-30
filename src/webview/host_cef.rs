@@ -2346,7 +2346,8 @@ pub(crate) fn try_copy_text(text: &str) -> bool {
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), target, wide.len());
         let _ = GlobalUnlock(memory);
-        let copied = if !owner.is_invalid() && OpenClipboard(Some(owner)).is_ok() {
+        let owner = (!owner.is_invalid()).then_some(owner);
+        let copied = if OpenClipboard(owner).is_ok() {
             let ok = EmptyClipboard().is_ok()
                 && SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).is_ok();
             let _ = CloseClipboard();

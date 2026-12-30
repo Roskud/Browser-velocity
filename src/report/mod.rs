@@ -1222,4 +1222,44 @@ PANIC unix_ms=1764666000000 thread=main at src/browser/window.rs:1234:5: index o
             "Set-Cookie: <redacted>\nstatus=ok"
         );
     }
+
+    #[test]
+    fn excerpt_backwards_scan_and_extended_secret_keys() {
+        // Orphaned crash log with no startup marker preserves panic and warnings.
+        let orphan = "WARN old\nPANIC boom: bad state\nERROR after\n";
+        let (crash, kept) = excerpt(orphan, Kind::Crash, None);
+        assert_eq!(crash.as_deref(), Some("PANIC boom: bad state"));
+        assert_eq!(kept.len(), 3);
+
+        // Two-run crash log keeps only the crashed run before the latest startup.
+        let two_runs = "\
+2026-12-30T10:00:00Z INFO velocity_browser::app::shell: starting v0.5.2\n\
+WARN from-run-1\n\
+PANIC run-1-crash\n\
+2026-12-30T10:05:00Z INFO velocity_browser::app::shell: starting v0.5.2\n\
+WARN from-run-2\n\
+PANIC run-2-should-not-appear\n";
+        let (crash, kept) = excerpt(two_runs, Kind::Crash, None);
+        assert_eq!(crash.as_deref(), Some("PANIC run-1-crash"));
+        assert!(kept.iter().any(|l| l.contains("from-run-1")));
+        assert!(!kept.iter().any(|l| l.contains("from-run-2")));
+
+        // Manual report still finds a panic older than LOG_LINES warnings.
+        let mut long_log = String::from("PANIC early-panic\n");
+        for i in 0..(LOG_LINES + 10) {
+            long_log.push_str(&format!("WARN line-{i}\n"));
+        }
+        let (crash, kept) = excerpt(&long_log, Kind::Manual, None);
+        assert_eq!(crash.as_deref(), Some("PANIC early-panic"));
+        assert_eq!(kept.len(), LOG_LINES);
+
+        // Newly added secret keys from d6a93a2 are redacted.
+        assert_eq!(
+            sanitize(
+                "proxy_password=pw1 x-hwid: hw2 subscription_url=https://sub.example/tok csrf_token=cf3 presharedkey=pk4",
+                None
+            ),
+            "proxy_password=<redacted> x-hwid: <redacted> subscription_url=<redacted> csrf_token=<redacted> presharedkey=<redacted>"
+        );
+    }
 }

@@ -68,8 +68,8 @@ export function reconcileDownloads(list, nodes) {
 export function patchBytes(item, progress) {
   if (item?.state !== "in_progress" || !progress || !Number.isFinite(progress.received_bytes)) return false;
   item.received_bytes = Math.max(0, progress.received_bytes);
-  item.bytes_per_second = progress.bytes_per_second || 0;
-  item.seconds_left = progress.seconds_left || 0;
+  item.bytes_per_second = Number.isFinite(progress.bytes_per_second) && progress.bytes_per_second > 0 ? progress.bytes_per_second : 0;
+  item.seconds_left = Number.isFinite(progress.seconds_left) && progress.seconds_left > 0 ? progress.seconds_left : 0;
   if (Number.isFinite(progress.total_bytes) && progress.total_bytes > 0) item.total_bytes = progress.total_bytes;
   return true;
 }
@@ -140,7 +140,7 @@ export function stateLine(item, compact = false) {
   }
   if (compact && parts.length > 1) {
     // The full byte counts remain available in the tooltip.
-    if (size) parts[0] = Math.min(99, Math.floor(100 * item.received_bytes / item.total_bytes)) + "%";
+    if (size) parts[0] = Math.max(0, Math.min(99, Math.floor(100 * (item.received_bytes || 0) / item.total_bytes))) + "%";
     else parts.shift();
   }
   return parts.join(" · ");
