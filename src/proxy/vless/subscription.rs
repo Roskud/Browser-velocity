@@ -87,11 +87,15 @@ impl FetchError {
 
 /// A fingerprint as it is shown: `AB:CD:...`.
 pub fn format_fingerprint(fingerprint: &[u8; 32]) -> String {
-    fingerprint
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect::<Vec<_>>()
-        .join(":")
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(95);
+    for byte in fingerprint {
+        if !out.is_empty() {
+            out.push(':');
+        }
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
 }
 
 /// Reads a fingerprint as [`format_fingerprint`] writes it (32 colon-separated
@@ -108,15 +112,15 @@ pub fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
         }
         return Some(fingerprint);
     }
-    let mut count = 0;
-    for part in text.split(':') {
-        if count >= 32 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut parts = text.split(':');
+    for byte in &mut fingerprint {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        fingerprint[count] = u8::from_str_radix(part, 16).ok()?;
-        count += 1;
+        *byte = u8::from_str_radix(part, 16).ok()?;
     }
-    (count == 32).then_some(fingerprint)
+    parts.next().is_none().then_some(fingerprint)
 }
 
 /// `User-Agent`s of VPN clients, tried in turn when the panel did not give
@@ -175,11 +179,19 @@ fn parse_update_hours(raw: &str) -> Option<u32> {
     (1..=24 * 31).contains(&hours).then_some(hours)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FetchedSubscription {
     pub text: String,
     pub meta: SubscriptionMeta,
     pub(crate) pools: Option<Vec<crate::proxy::subformat::ObservedXrayPool>>,
+}
+
+impl std::fmt::Debug for FetchedSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchedSubscription")
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 fn decode_profile_title(raw: &str) -> Option<String> {
@@ -316,10 +328,20 @@ fn extended_list(address: &url::Url, device: bool) -> bool {
 /// so certificate consent and unsupported settings are still checked.
 fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
     use crate::proxy::{keys, subformat};
-    let Some(mut links) = subformat::links(&base.text) else {
+    use zeroize::{Zeroize, Zeroizing};
+    // Keep fragment-sensitive identity here. Pool fingerprints intentionally
+    // discard aliases, which would change the previous merge semantics.
+    let identity = |key: &keys::ServerKey| {
+        let link = Zeroizing::new(key.link());
+        let hash = ring::digest::digest(&ring::digest::SHA256, link.as_bytes());
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(hash.as_ref());
+        bytes
+    };
+    let Some(mut links) = subformat::links(&base.text).map(Zeroizing::new) else {
         return;
     };
-    let Some(pool) = subformat::links(extra) else {
+    let Some(pool) = subformat::links(extra).map(Zeroizing::new) else {
         return;
     };
     if links.len() > MAX_TEXT_BYTES || pool.len() > MAX_TEXT_BYTES {
@@ -335,8 +357,9 @@ fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
     let mut seen: std::collections::HashSet<_> = primary
         .keys
         .iter()
-        .filter_map(|row| row.outcome.as_ref().ok().map(keys::ServerKey::link))
+        .filter_map(|row| row.outcome.as_ref().ok().map(&identity))
         .collect();
+    drop(primary);
     let mut changed = false;
     let mut lines = pool.trim().lines().enumerate();
     for row in keys::read(&pool, false) {
@@ -344,7 +367,7 @@ fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
             break;
         };
         if let Ok(key) = row.outcome {
-            if !seen.insert(key.link()) {
+            if !seen.insert(identity(&key)) {
                 continue;
             }
         }
@@ -356,7 +379,8 @@ fn extend_routes(base: &mut FetchedSubscription, extra: &str) {
         changed = true;
     }
     if changed {
-        base.text = links;
+        base.text.zeroize();
+        base.text = std::mem::take(&mut *links);
     }
 }
 
@@ -376,12 +400,13 @@ async fn fetch_within(
             // Some panels return ordinary links to generic clients and
             // Xray pools to subscription clients. Only negotiate a second
             // representation for identified HTTPS panels with consent.
-            let panel = device.is_some()
+            let panel = !extended
+                && device.is_some()
                 && address.scheme() == "https"
                 && !base.meta.is_empty()
                 && !base.text.trim_start().starts_with(['{', '['])
                 && crate::proxy::subformat::links(&base.text).is_some_and(|links| {
-                    links
+                    zeroize::Zeroizing::new(links)
                         .lines()
                         .any(|line| super::link::looks_like_link(line.trim()))
                 });
@@ -394,10 +419,11 @@ async fn fetch_within(
                 let request =
                     fetch_with_agent(address, route, tls, trusted, device, FALLBACK_AGENTS[0]);
                 match tokio::time::timeout(budget, request).await {
-                    Ok(Ok(extra))
-                        if extended || extra.text.trim_start().starts_with(['{', '[']) =>
-                    {
-                        extend_routes(base, &extra.text)
+                    Ok(Ok(extra)) => {
+                        let text = zeroize::Zeroizing::new(extra.text);
+                        if extended || text.trim_start().starts_with(['{', '[']) {
+                            extend_routes(base, &text);
+                        }
                     }
                     Ok(Err(
                         err @ (FetchError::DeviceLimit(_) | FetchError::DeviceNotAccepted(_)),
@@ -549,7 +575,10 @@ async fn fetch_with_agent(
         match fetched.status {
             200 => {
                 return Ok(FetchedSubscription {
-                    text: String::from_utf8_lossy(&fetched.body).into_owned(),
+                    text: String::from_utf8(fetched.body).unwrap_or_else(|err| {
+                        let bytes = zeroize::Zeroizing::new(err.into_bytes());
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }),
                     meta: parse_meta(&fetched.head),
                     pools: None,
                 })

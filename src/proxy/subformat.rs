@@ -36,7 +36,7 @@ pub fn links(text: &str) -> Option<String> {
     if let Some(found) = yaml_links(text) {
         return Some(found);
     }
-    let inner = decode_base64(text)?;
+    let inner = zeroize::Zeroizing::new(decode_base64(text)?);
     let inner = inner.trim_start_matches('\u{feff}').trim();
     if inner.starts_with('{') || inner.starts_with('[') {
         return json_links(inner);
@@ -95,9 +95,11 @@ pub fn observed_xray_pools(text: &str) -> Option<Vec<ObservedXrayPool>> {
         }
         let mut routes = Vec::new();
         for member in members {
+            let member = zeroize::Zeroizing::new(member);
             for entry in super::keys::read(&member, true) {
                 if let Ok(key) = entry.outcome {
-                    routes.push(route_fingerprint(&key.link()));
+                    let link = zeroize::Zeroizing::new(key.link());
+                    routes.push(route_fingerprint(&link));
                 }
             }
         }
@@ -126,6 +128,9 @@ pub fn xray_pools(text: &str) -> Vec<XrayPool> {
     let decoded;
     let text = if text.starts_with(['{', '[']) {
         text
+    } else if text.contains(':') {
+        // Plain links and YAML cannot be base64-encoded JSON.
+        return Vec::new();
     } else if let Some(value) = decode_base64(text) {
         decoded = zeroize::Zeroizing::new(value);
         decoded.trim_start_matches('\u{feff}').trim()
@@ -272,8 +277,17 @@ pub fn has_link_line(text: &str) -> bool {
 }
 
 fn decode_base64(text: &str) -> Option<String> {
-    let compact: zeroize::Zeroizing<String> =
-        zeroize::Zeroizing::new(text.chars().filter(|c| !c.is_whitespace()).collect());
+    let owned;
+    let compact = if text.contains(char::is_whitespace) {
+        owned = zeroize::Zeroizing::new(
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+        );
+        owned.as_str()
+    } else {
+        text
+    };
     let compact = compact.trim_end_matches('=');
     if compact.is_empty() {
         return None;
@@ -282,7 +296,12 @@ fn decode_base64(text: &str) -> Option<String> {
         .decode(compact)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(compact))
         .ok()?;
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes)
+        .map_err(|err| {
+            use zeroize::Zeroize;
+            err.into_bytes().zeroize();
+        })
+        .ok()
 }
 
 // ------------------------------------------------------------------ links --
