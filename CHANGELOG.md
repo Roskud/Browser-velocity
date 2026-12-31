@@ -4,6 +4,13 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.5.4
+
+<!-- highlight-ru: Исправлен вылет при входе через Google / Pinterest -->
+<!-- highlight-en: Fixed crash on Google / Pinterest sign-in (FedCM) -->
+
+- **Исправлен критический вылет браузера при входе в аккаунт (Pinterest, Google One-Tap и др.):** отключена функция `FedCm` в `DISABLED_FEATURES` (`src/webview/cef/mod.rs`) в качестве защиты от известного бага CEF 158 в Alloy-режиме (`chromiumembedded/cef#4373`), где `AlloyTabInterface::GetBrowserWindowInterface()` возвращает `nullptr` и вызывает аварийное завершение процесса на UI-потоке при запросе FedCM (`navigator.credentials.get({ identity: ... })`). Теперь сайты используют стандартный рабочий OAuth-вход. Добавлен модульный тест `disabled_features_keep_alloy_crash_guards`, закрепляющий защиту для `GlicActorUi` и `FedCm`. *Сборки по-прежнему выпускаются без подписи кода (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.5.3
 
 <!-- highlight-ru: Сохранение картинок, перевод меню и плавный UI -->

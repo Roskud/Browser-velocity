@@ -1061,6 +1061,11 @@ const DISABLED_FEATURES: &[&str] = &[
     // WebContentsAttached; CEF creates that association later, so this
     // Chrome UI feature dereferences a null tab on creation.
     "GlicActorUi",
+    // AlloyTabInterface::GetBrowserWindowInterface() returns null for Alloy
+    // browsers, so FedCM identity requests (e.g. Google One-Tap on Pinterest
+    // sign-in) dereference a null pointer on the UI thread (chromiumembedded/cef#4373).
+    // Disabling FedCm makes sites fall back to the standard OAuth popup flow.
+    "FedCm",
     // Looking for Cast devices on the local network (mDNS, SSDP) costs CPU
     // and wakes Windows' firewall prompt; the browser has no Cast menu.
     "MediaRouter",
@@ -1450,5 +1455,11 @@ mod pump_tests {
             true,
             "https://example.com/"
         ));
+    }
+
+    #[test]
+    fn disabled_features_keep_alloy_crash_guards() {
+        assert!(DISABLED_FEATURES.contains(&"GlicActorUi"));
+        assert!(DISABLED_FEATURES.contains(&"FedCm"));
     }
 }
