@@ -18,8 +18,7 @@ Unicode true
   ; file, where they must then be stored as they are.
   SetCompress off
 !else
-  SetCompressor /SOLID lzma
-  SetCompressorDictSize 32
+  SetCompressor /SOLID zlib
 !endif
 RequestExecutionLevel user
 
