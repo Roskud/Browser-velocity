@@ -283,7 +283,7 @@ function update(snapshot) {
   const engine = snapshot.engine_processes || [];
   updateGraphics(snapshot.gpu, snapshot.engine_summary.roles.gpu);
   const engineMemory = snapshot.engine_summary.working_set;
-  const { rows, live, asleep, unloaded } = snapshot.tab_report;
+  const { rows, live, asleep, unloaded, crashed = 0 } = snapshot.tab_report;
 
   tiles.uptime.set(formatDuration(snapshot.uptime_ms / 1000));
   tiles.host.set(
@@ -291,7 +291,10 @@ function update(snapshot) {
     snapshot.process ? t("perf.private", { size: formatBytes(snapshot.process.private_bytes) }) : ""
   );
   tiles.engine.set(engine.length ? formatBytes(engineMemory) : "–", tn("perf.processes", engine.length));
-  tiles.tabs.set(String(snapshot.tabs), t("perf.tabs.detail", { live, asleep, unloaded }));
+  const tabDetail = crashed > 0
+    ? `${t("perf.tabs.detail", { live, asleep, unloaded })}, ${t("perf.tabs.crashed", { count: crashed })}`
+    : t("perf.tabs.detail", { live, asleep, unloaded });
+  tiles.tabs.set(String(snapshot.tabs), tabDetail);
   updateMemory(snapshot.system_memory);
 
   const { timeline } = snapshot;
@@ -316,7 +319,9 @@ function update(snapshot) {
 
   // The browser's own process first, then the engine's by role.
   const processes = [
-    ...(snapshot.process ? [{ ...snapshot.process, kind: "host" }] : []),
+    ...(snapshot.process
+      ? [snapshot.process.kind === "host" ? snapshot.process : { ...snapshot.process, kind: "host" }]
+      : []),
     ...engine,
   ];
   syncRows(

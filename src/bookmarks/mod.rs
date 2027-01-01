@@ -313,17 +313,110 @@ pub fn edit(
     Ok(())
 }
 
-/// Removes a bookmark or a folder with everything in it.
-pub fn remove(conn: &Connection, id: i64) -> Result<()> {
+/// Snapshot of a deleted bookmark or folder subtree for undo restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedBookmark {
+    pub parent_id: i64,
+    pub position: i64,
+    /// Root entry first, followed by descendants in parent-before-child order.
+    pub entries: Vec<Bookmark>,
+}
+
+/// Removes a bookmark or a folder with everything in it, returning a snapshot
+/// that [`restore_snapshot`] can put back in the same place.
+pub fn remove_with_snapshot(conn: &Connection, id: i64) -> Result<DeletedBookmark> {
     let existing = get(conn, id)?;
     let Some(parent_id) = existing.parent_id else {
         return Err(BookmarkError::RootIsFixed);
     };
+    let position = existing.position;
+    let mut entries = vec![existing];
     with_savepoint(conn, "bookmark_remove", || {
+        let mut cursor = 0usize;
+        while cursor < entries.len() {
+            let parent = entries[cursor].id;
+            let is_folder = entries[cursor].is_folder;
+            cursor += 1;
+            if !is_folder {
+                continue;
+            }
+            let children: Vec<Bookmark> = conn
+                .prepare_cached(
+                    "SELECT id, parent_id, position, is_folder, title, url, created_at
+                     FROM bookmarks WHERE parent_id = ?1 ORDER BY position, id",
+                )?
+                .query_map([parent], row_to_bookmark)?
+                .collect::<rusqlite::Result<_>>()?;
+            entries.extend(children);
+        }
         conn.prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?
             .execute([id])?;
-        renumber(conn, parent_id)
+        renumber(conn, parent_id)?;
+        Ok(DeletedBookmark {
+            parent_id,
+            position,
+            entries,
+        })
     })
+}
+
+/// Restores a previously deleted bookmark or folder subtree, returning the new
+/// ID of its root row. If the original parent folder no longer exists, falls
+/// back to [`OTHER_ID`].
+pub fn restore_snapshot(conn: &Connection, snapshot: &DeletedBookmark) -> Result<i64> {
+    let Some(root) = snapshot.entries.first() else {
+        return Err(BookmarkError::NotFound);
+    };
+    with_savepoint(conn, "bookmark_restore", || {
+        let target_parent = match get(conn, snapshot.parent_id) {
+            Ok(b) if b.is_folder => snapshot.parent_id,
+            _ => OTHER_ID,
+        };
+        let count = child_count(conn, target_parent)?;
+        let pos = snapshot.position.clamp(0, count);
+        conn.prepare_cached(
+            "UPDATE bookmarks SET position = position + 1 WHERE parent_id = ?1 AND position >= ?2",
+        )?
+        .execute(params![target_parent, pos])?;
+        let mut id_map = std::collections::HashMap::with_capacity(snapshot.entries.len());
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO bookmarks (parent_id, position, is_folder, title, url, search_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut root_id = 0i64;
+        for (idx, entry) in snapshot.entries.iter().enumerate() {
+            let (parent_id, position) = if idx == 0 {
+                (target_parent, pos)
+            } else {
+                let mapped = entry
+                    .parent_id
+                    .and_then(|old| id_map.get(&old).copied())
+                    .unwrap_or(root_id);
+                (mapped, entry.position)
+            };
+            insert.execute(params![
+                parent_id,
+                position,
+                i64::from(entry.is_folder),
+                entry.title,
+                entry.url,
+                search_text(&entry.title, entry.url.as_deref()),
+                entry.created_at,
+            ])?;
+            let new_id = conn.last_insert_rowid();
+            id_map.insert(entry.id, new_id);
+            if idx == 0 {
+                root_id = new_id;
+            }
+        }
+        let _ = root;
+        Ok(root_id)
+    })
+}
+
+/// Removes a bookmark or a folder with everything in it.
+pub fn remove(conn: &Connection, id: i64) -> Result<()> {
+    remove_with_snapshot(conn, id).map(|_| ())
 }
 
 /// Removes several bookmarks/folders atomically in one savepoint. Root folders
@@ -1421,6 +1514,39 @@ mod tests {
             move_to(&conn, c, b, None),
             Err(BookmarkError::Cycle)
         ));
+    }
+
+    #[test]
+    fn remove_with_snapshot_and_restore_preserves_nested_subtree_and_order() {
+        let conn = conn();
+        let first = add(&conn, BAR_ID, "First", Some("https://first.example"), None).unwrap();
+        let folder = add(&conn, BAR_ID, "Folder", None, None).unwrap();
+        let child = add(&conn, folder, "Child", Some("https://child.example"), None).unwrap();
+        let sub = add(&conn, folder, "Sub", None, None).unwrap();
+        let leaf = add(&conn, sub, "Leaf", Some("https://leaf.example"), None).unwrap();
+        let last = add(&conn, BAR_ID, "Last", Some("https://last.example"), None).unwrap();
+        assert!(child > 0 && leaf > 0);
+
+        let snap = remove_with_snapshot(&conn, folder).unwrap();
+        assert_eq!(snap.parent_id, BAR_ID);
+        assert_eq!(snap.position, 1);
+        assert_eq!(snap.entries.len(), 4);
+        assert_eq!(children(&conn, BAR_ID).unwrap().len(), 2);
+
+        let restored = restore_snapshot(&conn, &snap).unwrap();
+        let bar = children(&conn, BAR_ID).unwrap();
+        assert_eq!(
+            bar.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![first, restored, last]
+        );
+        let restored_children = children(&conn, restored).unwrap();
+        assert_eq!(restored_children.len(), 2);
+        assert_eq!(restored_children[0].title, "Child");
+        assert_eq!(restored_children[1].title, "Sub");
+        let sub_children = children(&conn, restored_children[1].id).unwrap();
+        assert_eq!(sub_children.len(), 1);
+        assert_eq!(sub_children[0].title, "Leaf");
+        assert_eq!(sub_children[0].url.as_deref(), Some("https://leaf.example"));
     }
 
     #[test]

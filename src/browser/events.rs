@@ -370,6 +370,34 @@ fn remember_site_volume(core: &mut Core, host: String, percent: u16) {
         });
 }
 
+/// Keeps or forgets a site's permanent mute setting.
+fn remember_site_mute(core: &mut Core, host: String, muted: bool) {
+    if host.is_empty() {
+        return;
+    }
+    if muted {
+        core.site_muted.insert(host.clone());
+    } else {
+        core.site_muted.remove(&host);
+    }
+    core.db
+        .execute("remember the mute state of a site", move |conn| {
+            if muted {
+                conn.execute(
+                    "INSERT INTO site_settings (host, key, value) VALUES (?1, ?2, '1')
+                 ON CONFLICT(host, key) DO UPDATE SET value = '1'",
+                    rusqlite::params![host, crate::browser::SITE_MUTE_KEY],
+                )?;
+            } else {
+                conn.execute(
+                    "DELETE FROM site_settings WHERE host = ?1 AND key = ?2",
+                    rusqlite::params![host, crate::browser::SITE_MUTE_KEY],
+                )?;
+            }
+            Ok(())
+        });
+}
+
 /// Whether a translation that began as `job_generation` is still the one
 /// of a tab now at `tab_generation` (`None`: the tab is gone).
 fn translate_job_is_live(tab_generation: Option<u64>, job_generation: u64) -> bool {
@@ -1406,6 +1434,15 @@ impl BrowserWindow {
             // And at the volume chosen for it (put in when its page has
             // loaded, see LoadFinished).
             tab.volume = super::volume::volume_for_site(core.site_volume.get(&new_host).copied());
+            if !self.private {
+                let want_muted = !new_host.is_empty() && core.site_muted.contains(&new_host);
+                if want_muted && !tab.muted {
+                    tab.muted = true;
+                    if let Some(view) = self.views.get(&id) {
+                        view.set_muted(true);
+                    }
+                }
+            }
             tab.favicon = core.favicon_for_host(&new_host).cloned();
             self.chrome_event(
                 "favicon",
@@ -3000,6 +3037,36 @@ impl BrowserWindow {
                 tab.muted = muted;
                 self.mark_dirty();
             }
+        }
+    }
+
+    /// Mutes or unmutes a tab's whole site persistently (in non-private windows)
+    /// and updates every open tab on that host in this window.
+    pub fn set_site_muted(&mut self, core: &mut Core, id: TabId, muted: bool) {
+        let Some(url) = self.strip.get(id).map(|tab| tab.url.clone()) else {
+            return;
+        };
+        if !navigation::is_web_url(&url) {
+            self.set_tab_muted(id, muted);
+            return;
+        }
+        let host = navigation::host_of(&url);
+        if host.is_empty() {
+            self.set_tab_muted(id, muted);
+            return;
+        }
+        if !self.private {
+            remember_site_mute(core, host.clone(), muted);
+        }
+        let ids: Vec<TabId> = self
+            .strip
+            .tabs()
+            .iter()
+            .filter(|tab| navigation::is_web_url(&tab.url) && navigation::host_of(&tab.url) == host)
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in ids {
+            self.set_tab_muted(tab_id, muted);
         }
     }
 

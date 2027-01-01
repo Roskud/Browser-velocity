@@ -79,10 +79,24 @@ pub fn row(item: &Download) -> Value {
         .filter(|name| !name.is_empty())
         .unwrap_or(item.path.as_str());
     let error = item.error.as_deref().map(normalize_error);
+    let copyable_url = (!source_hidden)
+        .then(|| url::Url::parse(trimmed).ok())
+        .flatten()
+        .filter(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
+        .map(|_| item.url.as_str());
+    let finalizing = item.state == crate::downloads::DownloadState::InProgress
+        && item.total_bytes > 0
+        && item.received_bytes >= item.total_bytes;
     json!({
-        "id": item.id, "url": url, "path": item.path, "file_name": file_name,
+        "id": item.id, "url": url, "copyable_url": copyable_url,
+        "path": item.path, "file_name": file_name,
         "source_hidden": source_hidden, "mime": item.mime,
         "total_bytes": item.total_bytes, "received_bytes": item.received_bytes,
+        "finalizing": finalizing,
         "state": item.state, "danger": item.danger, "error": error,
         "started_at": item.started_at, "ended_at": item.ended_at,
         "badge": badge(&item.path),
@@ -123,4 +137,36 @@ fn normalize_error_maps_legacy_webview2_codes_and_preserves_semantic_keys() {
         normalize_error("cef_interrupt_reason_99"),
         "cef_interrupt_reason_99"
     );
+}
+
+#[test]
+fn row_exposes_copyable_url_without_credentials_and_finalizing_flag() {
+    let mut item = Download {
+        id: 1,
+        url: "https://user:pass@example.com/file.bin".into(),
+        path: r"C:\Downloads\file.bin".into(),
+        mime: "application/octet-stream".into(),
+        total_bytes: 100,
+        received_bytes: 100,
+        state: DownloadState::InProgress,
+        danger: crate::downloads::Danger::Safe,
+        error: None,
+        started_at: 1,
+        ended_at: None,
+        private: false,
+    };
+    let cred = row(&item);
+    assert!(cred["copyable_url"].is_null());
+    assert_eq!(cred["finalizing"], true);
+
+    item.url = "https://example.com/archive.tar.gz".into();
+    item.received_bytes = 50;
+    let ok = row(&item);
+    assert_eq!(ok["copyable_url"], "https://example.com/archive.tar.gz");
+    assert_eq!(ok["finalizing"], false);
+
+    item.url = "data:text/plain,secret".into();
+    let hidden = row(&item);
+    assert!(hidden["copyable_url"].is_null());
+    assert_eq!(hidden["source_hidden"], true);
 }

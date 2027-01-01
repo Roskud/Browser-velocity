@@ -1662,6 +1662,29 @@ async function editPassword(entry) {
     },
     icon("eye")
   );
+  const generateBtn = h(
+    "button.btn.small",
+    {
+      type: "button",
+      attrs: { "data-action": "password-generate" },
+      onclick: async () => {
+        try {
+          const res = await call("passwords.generate");
+          if (res?.password) {
+            password.value = res.password;
+            password.type = "text";
+            const label = t("set.passwords.hide");
+            toggleVisibility.title = label;
+            toggleVisibility.setAttribute("aria-label", label);
+            toggleVisibility.setAttribute("aria-pressed", "true");
+          }
+        } catch (error) {
+          showError(error);
+        }
+      },
+    },
+    t("set.passwords.generate")
+  );
   const saved = await dialog({
     title: t(entry ? "set.passwords.edit.title" : "set.passwords.add.title"),
     iconName: "key",
@@ -1670,7 +1693,7 @@ async function editPassword(entry) {
         "div.form",
         h("label.field", h("span.field-label", { text: t("set.passwords.edit.site") }), site),
         h("label.field", h("span.field-label", { text: t("set.passwords.edit.user") }), username),
-        h("label.field", h("span.field-label", { text: t("set.passwords.edit.password") }), h("div.inline-form", password, toggleVisibility))
+        h("label.field", h("span.field-label", { text: t("set.passwords.edit.password") }), h("div.inline-form", password, toggleVisibility, generateBtn))
       ),
     buttons: [
       { label: t("common.cancel"), kind: "ghost", value: false },
@@ -1708,6 +1731,29 @@ async function exportSavedPasswords() {
     const answer = await call("passwords.export");
     toast(t("set.passwords.export.done", { n: answer.count, file: answer.file || "" }), "ok");
     if (answer.unreadable) toast(t("set.passwords.export.unreadable", { n: answer.unreadable }), "warn");
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function auditSavedPasswords() {
+  try {
+    const report = await call("passwords.audit");
+    if (!report || !report.total) {
+      toast(t("set.passwords.audit.empty"));
+      return;
+    }
+    if (!report.weak && !report.reused_entries) {
+      toast(t("set.passwords.audit.clean", { n: report.total }), "ok");
+    } else {
+      toast(
+        t("set.passwords.audit.issues", {
+          weak: report.weak,
+          reused: report.reused_entries,
+        }),
+        "warn"
+      );
+    }
   } catch (error) {
     showError(error);
   }
@@ -1759,6 +1805,12 @@ function savedPasswordsSection() {
             attrs: { "data-action": "passwords-add" },
             disabled: !loaded,
             onclick: () => editPassword(null),
+          }),
+          h("button.btn", {
+            text: t("set.passwords.audit"),
+            attrs: { "data-action": "passwords-audit" },
+            disabled: !count,
+            onclick: auditSavedPasswords,
           }),
           h("button.btn", {
             text: t("set.passwords.export"),
@@ -2587,6 +2639,40 @@ function adblockListsSection() {
 
 // ---- The sections ----------------------------------------------------------------
 
+function resetSectionCard(sectionName) {
+  return section(
+    "",
+    h(
+      "div.group",
+      row(
+        t("set.reset_section.label"),
+        t("set.reset_section.desc"),
+        h("button.btn", {
+          text: t("common.reset"),
+          attrs: { "data-action": `reset-section-${sectionName}` },
+          onclick: async () => {
+            const ok = await confirmDialog({
+              title: t("set.reset_section.label"),
+              text: t("set.reset_section.confirm"),
+              confirmLabel: t("common.reset"),
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              const result = await call("settings.reset_section", { section: sectionName });
+              toast(t("set.reset_section.done"), "ok");
+              if (result?.restart_required) restartWanted = true;
+            } catch (error) {
+              showError(error);
+            }
+            await reload();
+          },
+        })
+      )
+    )
+  );
+}
+
 const views = {
   import: importView,
   about: aboutView,
@@ -2641,6 +2727,7 @@ const views = {
         translationRows()
       )
     ),
+    resetSectionCard("general"),
   ],
   appearance: () => [
     // The first rows are the look itself: under the title "Appearance" they
@@ -2819,6 +2906,7 @@ const views = {
         row(t("set.tray"), t("set.tray.desc"), bool("minimize_to_tray"))
       )
     ),
+    resetSectionCard("appearance"),
   ],
   tabs: () => [
     section(
@@ -2881,6 +2969,7 @@ const views = {
         linkRow(t("page.performance"), t("set.open_performance.desc"), "velocity://performance", t("set.performance.keywords"))
       )
     ),
+    resetSectionCard("tabs"),
   ],
   downloads: () => [
     // One group: a heading would only say "Downloads" under "Downloads".
@@ -2894,6 +2983,7 @@ const views = {
         linkRow(t("set.open_downloads"), "", "velocity://downloads")
       )
     ),
+    resetSectionCard("downloads"),
   ],
   privacy: () => {
     const clear = value("clear_on_exit");
@@ -2979,6 +3069,7 @@ const views = {
           linkRow(t("page.privacy"), t("set.open_privacy.desc"), "velocity://privacy", t("set.privacy.keywords"))
         )
       ),
+      resetSectionCard("privacy"),
     ];
   },
   advanced: () => [

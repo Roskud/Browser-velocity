@@ -71,8 +71,6 @@ async function setSetting(key, value) {
 // ------------------------------------------------------------ filter lists --
 
 /** What is known of one list, in words. */
-let listsPollTimer = 0;
-let listsLoading = false;
 let reloadPromise = null;
 let reloadDirty = false;
 let webrtcSeq = 0;
@@ -80,46 +78,6 @@ let activeRtc = null;
 let activeRtcTimer = 0;
 let finishRtcWait = null;
 const echoRequests = new Set();
-
-function sameLists(a, b) {
-  return a.fetching === b?.fetching && a.lists.length === b?.lists?.length &&
-    a.lists.every((item, i) => {
-      const old = b.lists[i];
-      return item.id === old.id && item.name === old.name && item.enabled === old.enabled &&
-        item.rules === old.rules && item.updated_ms === old.updated_ms && item.error === old.error;
-    });
-}
-
-function stopListsPoll() {
-  if (listsPollTimer) {
-    clearTimeout(listsPollTimer);
-    listsPollTimer = 0;
-  }
-}
-
-function scheduleListsPoll() {
-  stopListsPoll();
-  if (document.hidden || listsLoading) return;
-  listsPollTimer = setTimeout(async () => {
-    listsPollTimer = 0;
-    if (document.hidden || listsLoading || !state) return;
-    const before = state.lists;
-    listsLoading = true;
-    try {
-      const next = await call("privacy.lists");
-      if (state.lists !== before || document.hidden) return;
-      if (next && Array.isArray(next.lists) && !sameLists(next, before)) {
-        state.lists = next;
-        render();
-      }
-    } catch {
-      // Background refresh failure keeps the current list state visible.
-    } finally {
-      listsLoading = false;
-      if (state.lists?.fetching) scheduleListsPoll();
-    }
-  }, 4000);
-}
 
 function stopWebRtcProbe() {
   if (activeRtcTimer) {
@@ -182,8 +140,6 @@ function listsSection() {
         onclick: async () => {
           try {
             apply(await call("privacy.update_lists"));
-            // The fetch goes on in the host: its outcome is read again.
-            scheduleListsPoll();
           } catch (error) {
             showError(error);
           }
@@ -878,12 +834,13 @@ function reload() {
     do {
       reloadDirty = false;
       try {
-        const [privacy, lists] = await Promise.all([call("privacy.state"), call("privacy.lists").catch(() => null)]);
+        const privacy = await call("privacy.state");
         if (!reloadDirty) {
           state = privacy;
-          state.lists = lists;
-          if (lists?.fetching) scheduleListsPoll();
-          else stopListsPoll();
+          if (!state.lists) {
+            state.lists = await call("privacy.lists").catch(() => null);
+            if (reloadDirty) continue;
+          }
           if (current === "permissions" && (permUi.query || permUi.kind || permUi.decision !== "all")) {
             await refreshFilteredPermissions();
             if (reloadDirty) continue;
@@ -905,13 +862,7 @@ function reload() {
   return reloadPromise;
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopListsPoll();
-  else if (state?.lists?.fetching) scheduleListsPoll();
-});
-
 window.addEventListener("pagehide", () => {
-  stopListsPoll();
   for (const controller of echoRequests) controller.abort();
   if (checks.browser?.running) checks.browser = null;
   if (checks.webrtc?.running) checks.webrtc = null;
@@ -921,5 +872,10 @@ window.addEventListener("pagehide", () => {
 
 window.addEventListener("pageshow", event => { if (event.persisted) reload(); });
 
+on("privacy.lists_changed", (next) => {
+  if (!state || !next || !Array.isArray(next.lists)) return;
+  state.lists = next;
+  render();
+});
 on("settings.changed", () => reload());
 await reload();

@@ -1362,6 +1362,9 @@ impl BrowserWindow {
             tab.zoom = *zoom;
         }
         tab.volume = super::volume::volume_for_site(core.site_volume.get(&host).copied());
+        if !self.private && !host.is_empty() && core.site_muted.contains(&host) {
+            tab.muted = true;
+        }
         tab
     }
 

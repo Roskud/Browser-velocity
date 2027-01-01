@@ -208,6 +208,22 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
             );
             None
         }
+        "passwords.generate" => {
+            let Some(secret) = passwords::assist::suggest_password() else {
+                return Some(Err(CmdError::internal(
+                    "could not generate a random password",
+                )));
+            };
+            Some(Ok(json!({ "password": secret.expose() })))
+        }
+        "passwords.audit" => {
+            let vault = core.vault.clone();
+            core.db_reply(responder, move |conn| {
+                let report = passwords::store::audit(conn, vault.as_ref())?;
+                Ok(json!(report))
+            });
+            None
+        }
         "passwords.clear" => {
             let vault = core.vault.clone();
             core.db_reply(responder, move |conn| {

@@ -94,6 +94,7 @@ pub fn rebuild_filter(core: &mut Core) {
                 for (id, rules) in counts {
                     app.core.filter_lists.meta.entry(id).or_default().rules = rules;
                 }
+                broadcast_lists_changed(app);
             })));
         });
     if spawned.is_err() {
@@ -208,9 +209,17 @@ pub fn fetch_lists(core: &mut Core, ids: Vec<String>) {
                     if core.filter_lists_fetching.is_empty() {
                         rebuild_filter(core);
                     }
+                    broadcast_lists_changed(app);
                 })));
             },
         );
+    }
+}
+
+fn broadcast_lists_changed(app: &crate::app::shell::App) {
+    let payload = lists_value(&app.core);
+    for win in app.windows.values() {
+        win.broadcast_page_event("privacy.lists_changed", &payload);
     }
 }
 
@@ -331,6 +340,7 @@ pub fn handle(
                     "open": core.open_proxy_stores(),
                     "unused": core.unused_proxy_stores().len(),
                 },
+                "lists": lists_value(core),
 
             });
             core.db_reply(responder, move |conn| {

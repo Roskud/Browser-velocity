@@ -20,10 +20,14 @@ pub fn handle(
         "perf.snapshot" => {
             let engine = core.engine_processes();
             let summary = super::engine::EngineSummary::of(&engine);
+            let mut process = json!(super::current_process_usage());
+            if let Some(obj) = process.as_object_mut() {
+                obj.insert("kind".into(), json!("host"));
+            }
             let mut snapshot = json!({
                 "uptime_ms": core.metrics.uptime_ms(),
                 "counters": core.metrics.counters(),
-                "process": super::current_process_usage(),
+                "process": process,
                 "engine_processes": engine,
                 "engine_summary": summary,
                 "database": core.db.stats(),
@@ -31,7 +35,6 @@ pub fn handle(
                 "tab_report": super::tabs::TabReport::collect(win.strip.tabs(), |tab| {
                     win.manual_discard_action(tab) != LifecycleAction::Keep
                 }),
-                "views": win.views().count(),
                 "gpu": gpu_state(core),
                 "system_memory": system_memory(core),
             });

@@ -479,12 +479,19 @@ fn popup_data(win: &BrowserWindow, core: &Core, kind: &str, data: Value) -> Valu
                     .iter()
                     .map(|profile| (profile.id, profile.name.as_str())),
             );
-            if let Some(share) = win
-                .strip
-                .get(id)
-                .and_then(|tab| crate::browser::context_menu::tab_share_data(&tab.url, &tab.title))
-            {
-                menu["share"] = share;
+            if let Some(tab) = win.strip.get(id) {
+                if let Some(share) =
+                    crate::browser::context_menu::tab_share_data(&tab.url, &tab.title)
+                {
+                    menu["share"] = share;
+                }
+                if crate::navigation::is_web_url(&tab.url) {
+                    let host = crate::navigation::host_of(&tab.url);
+                    if !host.is_empty() {
+                        menu["host"] = json!(host);
+                        menu["site_muted"] = json!(!win.private && core.site_muted.contains(&host));
+                    }
+                }
             }
             menu
         }

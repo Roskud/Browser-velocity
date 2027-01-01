@@ -32,6 +32,71 @@ pub const PROFILE_COLORS: &[&str] = &[
     "#7c5cff", "#3b82f6", "#06b6d4", "#10b981", "#f59e0b", "#f43f5e", "#a855f7", "#64748b",
 ];
 
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    pub bg: &'static str,
+    pub fg: &'static str,
+}
+
+/// Computes high-contrast foreground color (`#ffffff` or `#151515`) using
+/// WCAG relative luminance, matching the UI helper.
+pub fn contrast_color(hex: &str) -> &'static str {
+    let digits = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    let (r, g, b) = match digits.len() {
+        3 => {
+            let mut it = digits.bytes();
+            let expand = |c: u8| -> Option<u8> {
+                let d = (c as char).to_digit(16)? as u8;
+                Some(d * 17)
+            };
+            match (
+                it.next().and_then(expand),
+                it.next().and_then(expand),
+                it.next().and_then(expand),
+            ) {
+                (Some(r), Some(g), Some(b)) => (r, g, b),
+                _ => return "#ffffff",
+            }
+        }
+        6 => match (
+            u8::from_str_radix(&digits[0..2], 16).ok(),
+            u8::from_str_radix(&digits[2..4], 16).ok(),
+            u8::from_str_radix(&digits[4..6], 16).ok(),
+        ) {
+            (Some(r), Some(g), Some(b)) => (r, g, b),
+            _ => return "#ffffff",
+        },
+        _ => return "#ffffff",
+    };
+    let linear = |v: u8| -> f64 {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    let white = 1.05 / (lum + 0.05);
+    let dark = (lum + 0.05) / 0.0575;
+    if white >= dark {
+        "#ffffff"
+    } else {
+        "#151515"
+    }
+}
+
+/// Static profile palette with precomputed accessible foreground colors.
+pub fn palette() -> Vec<PaletteEntry> {
+    PROFILE_COLORS
+        .iter()
+        .map(|&bg| PaletteEntry {
+            bg,
+            fg: contrast_color(bg),
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
     #[error("profile not found")]
@@ -673,6 +738,16 @@ mod tests {
         delete(&conn, &paths, &work.id).unwrap();
         assert!(!work_paths.dir().exists());
         assert!(matches!(get(&conn, &work.id), Err(ProfileError::NotFound)));
+    }
+
+    #[test]
+    fn palette_precomputes_contrast_colors() {
+        let p = palette();
+        assert_eq!(p.len(), PROFILE_COLORS.len());
+        assert_eq!(contrast_color("#64748b"), "#ffffff");
+        assert_eq!(contrast_color("#f59e0b"), "#151515");
+        assert_eq!(contrast_color("#06b6d4"), "#151515");
+        assert_eq!(contrast_color("not-a-color"), "#ffffff");
     }
 
     #[test]

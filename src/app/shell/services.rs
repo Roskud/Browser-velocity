@@ -1,7 +1,10 @@
 //! Services of the running profile that windows and command handlers use:
 //! proxy status, downloads summary, site permissions, application info.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use serde_json::{json, Value};
 use tao::window::WindowId;
@@ -26,7 +29,7 @@ pub use crate::proxy::service::RouteSummary;
 pub(super) struct StartupServices {
     permissions: HashMap<String, HashMap<String, bool>>,
     filter: Option<(String, Vec<String>, Option<String>)>,
-    site_prefs: Option<(HashMap<String, f64>, HashMap<String, u16>)>,
+    site_prefs: Option<(HashMap<String, f64>, HashMap<String, u16>, HashSet<String>)>,
 }
 
 fn read_permissions(conn: &rusqlite::Connection) -> HashMap<String, HashMap<String, bool>> {
@@ -71,13 +74,14 @@ fn read_filter(
 
 fn read_site_preferences(
     conn: &rusqlite::Connection,
-) -> crate::storage::Result<(HashMap<String, f64>, HashMap<String, u16>)> {
-    use crate::browser::{volume::SITE_VOLUME_KEY, SITE_ZOOM_KEY};
+) -> crate::storage::Result<(HashMap<String, f64>, HashMap<String, u16>, HashSet<String>)> {
+    use crate::browser::{volume::SITE_VOLUME_KEY, SITE_MUTE_KEY, SITE_ZOOM_KEY};
     let mut stmt =
-        conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2)")?;
-    let mut rows = stmt.query([SITE_VOLUME_KEY, SITE_ZOOM_KEY])?;
+        conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2, ?3)")?;
+    let mut rows = stmt.query([SITE_VOLUME_KEY, SITE_ZOOM_KEY, SITE_MUTE_KEY])?;
     let mut zoom = HashMap::new();
     let mut volume = HashMap::new();
+    let mut muted = HashSet::new();
     while let Some(row) = rows.next()? {
         let (Ok(host), Ok(key), Ok(value)) = (
             row.get_ref(0)?.as_str(),
@@ -94,6 +98,10 @@ fn read_site_preferences(
             {
                 volume.insert(host.to_owned(), percent);
             }
+        } else if key == SITE_MUTE_KEY {
+            if value == "1" && !host.is_empty() {
+                muted.insert(host.to_owned());
+            }
         } else if let Some(level) = value
             .parse::<f64>()
             .ok()
@@ -102,7 +110,7 @@ fn read_site_preferences(
             zoom.insert(host.to_owned(), level);
         }
     }
-    Ok((zoom, volume))
+    Ok((zoom, volume, muted))
 }
 
 pub(super) fn load_startup_services(conn: &rusqlite::Connection) -> StartupServices {
@@ -175,9 +183,10 @@ impl Core {
             }
         }
         self.apply_filter(data.filter);
-        if let Some((zoom, volume)) = data.site_prefs {
+        if let Some((zoom, volume, muted)) = data.site_prefs {
             self.site_zoom = zoom;
             self.site_volume = volume;
+            self.site_muted = muted;
         }
     }
 
@@ -576,7 +585,7 @@ mod tests {
             loaded
                 .site_prefs
                 .as_ref()
-                .and_then(|(_, v)| v.get("example.org")),
+                .and_then(|(_, v, _)| v.get("example.org")),
             Some(&80)
         );
 
@@ -589,7 +598,7 @@ mod tests {
             degraded
                 .site_prefs
                 .as_ref()
-                .and_then(|(_, v)| v.get("example.org")),
+                .and_then(|(_, v, _)| v.get("example.org")),
             Some(&80)
         );
     }
@@ -626,8 +635,9 @@ mod tests {
         let (rules, sites_off, _) = loaded.filter.unwrap();
         assert_eq!(rules, "||ads.example^");
         assert_eq!(sites_off, vec!["off.example"]);
-        let (zoom, volume) = loaded.site_prefs.unwrap();
+        let (zoom, volume, muted) = loaded.site_prefs.unwrap();
         assert!(zoom.is_empty());
+        assert!(muted.is_empty());
         assert_eq!(volume.get("good.example"), Some(&125));
         assert!(!volume.contains_key("bad.example"));
     }
@@ -658,8 +668,20 @@ mod tests {
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('muted.example', ?1, '1')",
+            [crate::browser::SITE_MUTE_KEY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO site_settings (host, key, value) VALUES ('notmuted.example', ?1, '0')",
+            [crate::browser::SITE_MUTE_KEY],
+        )
+        .unwrap();
         let loaded = load_startup_services(&conn);
-        let (zoom, volume) = loaded.site_prefs.unwrap();
+        let (zoom, volume, muted) = loaded.site_prefs.unwrap();
+        assert!(muted.contains("muted.example"));
+        assert!(!muted.contains("notmuted.example"));
         assert_eq!(volume.get("v0.example"), Some(&0));
         assert_eq!(volume.get("v300.example"), Some(&300));
         assert!(!volume.contains_key("v301.example"));

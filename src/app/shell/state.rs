@@ -76,6 +76,8 @@ pub enum AppAction {
     },
     /// Bookmarks changed: refresh bookmark state in every window.
     BookmarksChanged,
+    /// Partial history changed: refresh open history pages in regular windows.
+    HistoryChanged,
     /// Downloads changed: refresh download indicators.
     DownloadsChanged {
         private: bool,
@@ -271,6 +273,11 @@ pub struct Core {
     pub site_zoom: std::collections::HashMap<String, f64>,
     /// The volume chosen for each site (see `browser::volume`).
     pub site_volume: std::collections::HashMap<String, u16>,
+    /// Hosts permanently muted by the user (`SITE_MUTE_KEY`).
+    pub site_muted: HashSet<String>,
+    /// Recently deleted bookmarks/folder subtrees kept in memory for undo.
+    pub bookmark_undo: Vec<(u64, crate::bookmarks::DeletedBookmark)>,
+    pub next_bookmark_undo: u64,
     /// Where other browsers keep their data (see `crate::migration`).
     pub migration_roots: crate::migration::Roots,
     /// The profiles of other browsers the latest search found.
@@ -490,6 +497,9 @@ impl Core {
             filter_lists_fetching: HashSet::new(),
             site_zoom: std::collections::HashMap::new(),
             site_volume: std::collections::HashMap::new(),
+            site_muted: HashSet::new(),
+            bookmark_undo: Vec::new(),
+            next_bookmark_undo: 1,
             migration_roots: crate::migration::Roots::of_this_user(),
             migration: crate::migration::SourceRegistry::default(),
             migration_running: false,
@@ -520,6 +530,26 @@ impl Core {
             memory_warned_at: None,
             memory_stand_in: None,
         }
+    }
+
+    /// Saves a deleted bookmark subtree for undo (bounded to 10 entries).
+    pub fn push_bookmark_undo(&mut self, snapshot: crate::bookmarks::DeletedBookmark) -> u64 {
+        const LIMIT: usize = 10;
+        let id = self.next_bookmark_undo;
+        self.next_bookmark_undo = self.next_bookmark_undo.wrapping_add(1).max(1);
+        if self.bookmark_undo.len() >= LIMIT {
+            self.bookmark_undo.remove(0);
+        }
+        self.bookmark_undo.push((id, snapshot));
+        id
+    }
+
+    pub fn take_bookmark_undo(&mut self, id: u64) -> Option<crate::bookmarks::DeletedBookmark> {
+        let pos = self
+            .bookmark_undo
+            .iter()
+            .position(|(token, _)| *token == id)?;
+        Some(self.bookmark_undo.remove(pos).1)
     }
 
     /// The memory of the system: the self-test's stand-in, if it set one.

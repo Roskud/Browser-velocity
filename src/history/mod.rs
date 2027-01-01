@@ -1019,10 +1019,11 @@ pub fn clear_on_exit(conn: &mut Connection, clear: &crate::settings::ClearOnExit
 
 fn clear_history(tx: &Connection) -> Result<()> {
     tx.execute(
-        "DELETE FROM site_settings WHERE key IN (?1,?2)",
+        "DELETE FROM site_settings WHERE key IN (?1,?2,?3)",
         [
             crate::browser::SITE_ZOOM_KEY,
             crate::browser::volume::SITE_VOLUME_KEY,
+            crate::browser::SITE_MUTE_KEY,
         ],
     )?;
     tx.execute("DELETE FROM history_visits", [])?;
@@ -2033,6 +2034,7 @@ mod tests {
         for key in [
             crate::browser::SITE_ZOOM_KEY,
             crate::browser::volume::SITE_VOLUME_KEY,
+            crate::browser::SITE_MUTE_KEY,
             "unrelated",
         ] {
             db.execute(
@@ -2049,7 +2051,7 @@ mod tests {
         };
         db.execute_batch("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON downloads BEGIN SELECT RAISE(ABORT, 'fixture error'); END;").unwrap();
         assert!(clear_on_exit(&mut db, &clear).is_err());
-        assert_eq!(count(&db), 3);
+        assert_eq!(count(&db), 4);
         assert_eq!(counts(&db).unwrap(), (1, 1));
         db.execute_batch("DROP TRIGGER fail_delete").unwrap();
         clear_on_exit(&mut db, &clear).unwrap();

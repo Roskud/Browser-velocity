@@ -188,6 +188,9 @@ pub const ZOOM_STEPS: &[f64] = &[
 /// The key, in `site_settings`, of the zoom chosen for a site.
 pub const SITE_ZOOM_KEY: &str = "zoom";
 
+/// The key, in `site_settings`, for permanently muting a site (`"1"`).
+pub const SITE_MUTE_KEY: &str = "muted";
+
 /// Is `zoom` one a site may be kept at: within the range the steps cover
 /// (Ctrl+wheel zooms by the engine's own steps, not only these), and not
 /// 100% (which is no setting at all)? A stored value that is not is ignored.

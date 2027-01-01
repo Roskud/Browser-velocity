@@ -1060,6 +1060,11 @@ impl App {
             AppAction::ForceQuit => self.begin_exit(0),
             AppAction::SettingsChanged { keys } => self.on_settings_changed(&keys),
             AppAction::BookmarksChanged => self.refresh_bookmarks(),
+            AppAction::HistoryChanged => {
+                for win in self.windows.values_mut().filter(|w| !w.private) {
+                    win.broadcast_page_event("history.changed", &json!({}));
+                }
+            }
             AppAction::DownloadsChanged { private } => {
                 for win in self.windows.values_mut().filter(|w| w.private == private) {
                     win.download_event("downloads.changed", &Value::Null);
@@ -1854,6 +1859,7 @@ impl App {
         // no HTTPS.
         self.core.site_zoom.clear();
         self.core.site_volume.clear();
+        self.core.site_muted.clear();
         self.core.http_only_hosts.clear();
         for win in self.windows.values_mut() {
             win.strip.clear_closed();

@@ -8,6 +8,7 @@ pub struct TabReport<'a> {
     live: usize,
     asleep: usize,
     unloaded: usize,
+    crashed: usize,
     rows: Vec<Row<'a>>,
 }
 
@@ -26,6 +27,7 @@ impl<'a> TabReport<'a> {
             live: 0,
             asleep: 0,
             unloaded: 0,
+            crashed: 0,
             rows: Vec::with_capacity(tabs.len()),
         };
         for tab in tabs {
@@ -33,7 +35,7 @@ impl<'a> TabReport<'a> {
                 TabState::Live => report.live += 1,
                 TabState::Sleeping => report.asleep += 1,
                 TabState::Unloaded => report.unloaded += 1,
-                TabState::Crashed => {}
+                TabState::Crashed => report.crashed += 1,
             }
             report.rows.push(Row {
                 id: tab.id,
@@ -135,6 +137,7 @@ mod tests {
         assert_eq!(report["live"], 50);
         assert_eq!(report["asleep"], 50);
         assert_eq!(report["unloaded"], 50);
+        assert_eq!(report["crashed"], 50);
         let rows = report["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 200);
         assert!(rows.iter().all(|row| row.get("favicon").is_none()));

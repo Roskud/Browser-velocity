@@ -147,6 +147,52 @@ pub fn reveal(conn: &Connection, vault: &dyn SecretVault, id: i64) -> Result<Sec
     vault.unprotect(blob).map_err(read_error)
 }
 
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthReport {
+    pub total: usize,
+    pub weak: usize,
+    pub reused_groups: usize,
+    pub reused_entries: usize,
+    pub unreadable: usize,
+}
+
+/// Checks password strength and reuse strictly inside memory on the DB thread.
+/// Plaintext secrets are wiped on drop and never leave this function.
+pub fn audit(conn: &Connection, vault: &dyn SecretVault) -> Result<HealthReport> {
+    let mut report = HealthReport {
+        total: 0,
+        weak: 0,
+        reused_groups: 0,
+        reused_entries: 0,
+        unreadable: 0,
+    };
+    let mut seen: std::collections::HashMap<Zeroizing<Vec<u8>>, usize> =
+        std::collections::HashMap::new();
+    visit_secrets(conn, |_, _, blob| {
+        report.total += 1;
+        match vault.unprotect(blob) {
+            Ok(secret) => {
+                let text = secret.expose();
+                if super::assist::strength_score(text) <= 1 {
+                    report.weak += 1;
+                }
+                let key = Zeroizing::new(text.as_bytes().to_vec());
+                *seen.entry(key).or_insert(0) += 1;
+            }
+            Err(_) => {
+                report.unreadable += 1;
+            }
+        }
+    })?;
+    for count in seen.values() {
+        if *count > 1 {
+            report.reused_groups += 1;
+            report.reused_entries += *count;
+        }
+    }
+    Ok(report)
+}
+
 /// Stores a password, unless the site and user name already have one that the
 /// vault can read: that one is kept as it is. One it cannot read (saved by
 /// another run of a session-only vault, or damaged) is replaced by this

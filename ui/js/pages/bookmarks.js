@@ -562,8 +562,26 @@ async function remove(item) {
   const index = hadFocus ? items.findIndex((entry) => entry.id === item.id) : -1;
   const focusable = index >= 0 ? [items[index + 1], items[index - 1]].find((entry) => entry && !ROOTS.has(entry.id)) : null;
   try {
-    await call("bookmarks.remove", { id: item.id });
+    const res = await call("bookmarks.remove", { id: item.id });
     if (focusable) focusAfterLoad = focusable.id;
+    if (res && typeof res.undo_id === "number") {
+      const undoId = res.undo_id;
+      toast(
+        t(item.is_folder ? "bm.deleted_folder" : "bm.deleted", { name: rootName(item) }),
+        "",
+        {
+          label: t("common.undo"),
+          onclick: async () => {
+            try {
+              await call("bookmarks.restore", { undo_id: undoId });
+              await load();
+            } catch (error) {
+              showError(error);
+            }
+          },
+        }
+      );
+    }
   } catch (error) {
     showError(error);
   }

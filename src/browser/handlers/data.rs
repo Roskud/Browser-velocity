@@ -711,6 +711,47 @@ pub fn handle(
             });
             Some(Ok(json!({ "restart_required": restart })))
         }
+        "settings.reset_section" => {
+            #[derive(Deserialize)]
+            struct Section {
+                section: String,
+            }
+            let req: Section = parse!(raw);
+            let Some(values) = core.settings.section_reset_values(&req.section) else {
+                return Some(Err(CmdError::invalid("unknown settings section")));
+            };
+            let pairs: Vec<(String, Value)> = values
+                .into_iter()
+                .filter(|(k, _)| may_set_setting(caller.principal, k))
+                .collect();
+            let restart = if pairs.is_empty() {
+                false
+            } else {
+                let (updated, changed_keys) = match core.settings.with_many(pairs) {
+                    Ok(res) => res,
+                    Err(err) => return Some(Err(settings_error(err))),
+                };
+                if changed_keys.is_empty() {
+                    false
+                } else {
+                    let noted_restart = changed_keys
+                        .iter()
+                        .any(|key| RESTART_KEYS.contains(&key.as_str()));
+                    commit_settings_batch(
+                        win,
+                        core,
+                        SettingsBatch {
+                            updated,
+                            changed_keys,
+                            noted_restart,
+                        },
+                        "reset settings section",
+                        "settings_reset_section",
+                    )
+                }
+            };
+            Some(Ok(json!({ "restart_required": restart })))
+        }
         "settings.export" => {
             let mut map = serde_json::Map::new();
             if let Ok(Value::Object(all)) = serde_json::to_value(&core.settings) {
@@ -1330,13 +1371,24 @@ pub fn handle(
                 stamp: String,
             }
             let visit: Visit = parse!(raw);
-            db(core, responder, move |conn| {
-                deleted_if_current(history::delete_displayed(
-                    conn,
-                    &[visit.id],
-                    &[visit.stamp],
-                )?)
-            })
+            core.db_then(
+                move |conn| {
+                    Ok(deleted_if_current(history::delete_displayed(
+                        conn,
+                        &[visit.id],
+                        &[visit.stamp],
+                    )?))
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        app.core.queue(AppAction::HistoryChanged);
+                        responder.send(Ok(val));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "history.delete_selected" => {
             #[derive(Deserialize)]
@@ -1345,13 +1397,24 @@ pub fn handle(
                 stamps: Vec<String>,
             }
             let selection: Selection = parse!(raw);
-            db(core, responder, move |conn| {
-                deleted_if_current(history::delete_displayed(
-                    conn,
-                    &selection.ids,
-                    &selection.stamps,
-                )?)
-            })
+            core.db_then(
+                move |conn| {
+                    Ok(deleted_if_current(history::delete_displayed(
+                        conn,
+                        &selection.ids,
+                        &selection.stamps,
+                    )?))
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        app.core.queue(AppAction::HistoryChanged);
+                        responder.send(Ok(val));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "history.delete_url" => {
             #[derive(Deserialize)]
@@ -1360,9 +1423,22 @@ pub fn handle(
                 url: String,
             }
             let page: Page = parse!(raw);
-            db(core, responder, move |conn| {
-                deleted_if_current(history::delete_displayed_url(conn, page.id, &page.url)?)
-            })
+            core.db_then(
+                move |conn| {
+                    Ok(deleted_if_current(history::delete_displayed_url(
+                        conn, page.id, &page.url,
+                    )?))
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        app.core.queue(AppAction::HistoryChanged);
+                        responder.send(Ok(val));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "history.delete_host" => {
             #[derive(Deserialize)]
@@ -1374,10 +1450,19 @@ pub fn handle(
             if target.is_empty() {
                 return Some(Err(CmdError::invalid("host is empty")));
             }
-            db(core, responder, move |conn| {
-                let removed = history::delete_host(conn, &target)?;
-                Ok(json!({ "removed": removed }))
-            })
+            core.db_then(
+                move |conn| history::delete_host(conn, &target),
+                move |app, result| match result {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            app.core.queue(AppAction::HistoryChanged);
+                        }
+                        responder.send(Ok(json!({ "removed": removed })));
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "history.top_sites" => {
             #[derive(Deserialize, Default)]
@@ -1424,6 +1509,9 @@ pub fn handle(
                     move |app, result| {
                         responder.send(result.map_err(CmdError::from).map(|removed| {
                             app.core.metrics.clear_navigations();
+                            if removed > 0 {
+                                app.core.queue(AppAction::HistoryChanged);
+                            }
                             json!({ "removed": removed })
                         }));
                     },
@@ -1725,10 +1813,58 @@ pub fn handle(
                 id: i64,
             }
             let id: Id = parse!(raw);
-            mutate_bookmarks(core, responder, move |conn| {
-                bookmarks::remove(conn, id.id).map_err(bookmark_error)?;
-                Ok(Value::Null)
-            })
+            core.db_then(
+                move |conn| Ok(bookmarks::remove_with_snapshot(conn, id.id)),
+                move |app, result| match result {
+                    Ok(Ok(snapshot)) => {
+                        let title = snapshot
+                            .entries
+                            .first()
+                            .map(|e| e.title.clone())
+                            .unwrap_or_default();
+                        let is_folder = snapshot.entries.first().is_some_and(|e| e.is_folder);
+                        let undo_id = app.core.push_bookmark_undo(snapshot);
+                        app.core.queue(AppAction::BookmarksChanged);
+                        responder.send(Ok(json!({
+                            "undo_id": undo_id,
+                            "title": title,
+                            "is_folder": is_folder,
+                        })));
+                    }
+                    Ok(Err(err)) => responder.send(Err(bookmark_error(err))),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
+        "bookmarks.restore" => {
+            #[derive(Deserialize)]
+            struct Undo {
+                undo_id: u64,
+            }
+            let undo: Undo = parse!(raw);
+            let Some(snapshot) = core.take_bookmark_undo(undo.undo_id) else {
+                return Some(Err(CmdError::not_found("nothing to restore")));
+            };
+            let fallback = snapshot.clone();
+            core.db_then(
+                move |conn| Ok(bookmarks::restore_snapshot(conn, &snapshot)),
+                move |app, result| match result {
+                    Ok(Ok(id)) => {
+                        app.core.queue(AppAction::BookmarksChanged);
+                        responder.send(Ok(json!({ "id": id })));
+                    }
+                    Ok(Err(err)) => {
+                        app.core.bookmark_undo.push((undo.undo_id, fallback));
+                        responder.send(Err(bookmark_error(err)));
+                    }
+                    Err(err) => {
+                        app.core.bookmark_undo.push((undo.undo_id, fallback));
+                        responder.send(Err(err.into()));
+                    }
+                },
+            );
+            None
         }
         "bookmarks.remove_many" => {
             #[derive(Deserialize)]
@@ -2092,16 +2228,38 @@ pub fn handle(
             struct Clear {
                 #[serde(default)]
                 state: Option<String>,
+                #[serde(default)]
+                range: Option<String>,
             }
             let clear: Clear = parse!(raw);
             let private = win.private;
+            let from_range = match clear.range.as_deref() {
+                None | Some("") => None,
+                Some("all") => Some(0),
+                Some(name) => match range_start(name) {
+                    Some(from) => Some(from),
+                    None => return Some(Err(CmdError::invalid("unknown range"))),
+                },
+            };
             core.db_then(
                 move |conn| {
-                    Ok(downloads::clear_by_state_for_mode(
-                        conn,
-                        private,
-                        clear.state.as_deref(),
-                    ))
+                    if let Some(from) = from_range {
+                        if from == 0 {
+                            Ok(downloads::clear_by_state_for_mode(
+                                conn,
+                                private,
+                                Some("all"),
+                            ))
+                        } else {
+                            downloads::clear_range_for_mode(conn, private, from, i64::MAX).map(Ok)
+                        }
+                    } else {
+                        Ok(downloads::clear_by_state_for_mode(
+                            conn,
+                            private,
+                            clear.state.as_deref(),
+                        ))
+                    }
                 },
                 move |app, result| match result {
                     Ok(Ok(removed)) => {

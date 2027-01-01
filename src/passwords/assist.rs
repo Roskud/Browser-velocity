@@ -452,6 +452,53 @@ fn suggest_password_with(mut fill: impl FnMut(&mut [u8]) -> bool) -> Option<Secr
     Some(Secret::new(String::from_utf8_lossy(&chars).into_owned()))
 }
 
+/// Local password strength score (`0` = very weak, `4` = strong) computed
+/// strictly in Rust without sending the secret anywhere.
+pub fn strength_score(password: &str) -> u8 {
+    let len = password.chars().count();
+    if len == 0 {
+        return 0;
+    }
+    let mut classes = 0u8;
+    if password.chars().any(|c| c.is_ascii_lowercase()) {
+        classes += 1;
+    }
+    if password.chars().any(|c| c.is_ascii_uppercase()) {
+        classes += 1;
+    }
+    if password.chars().any(|c| c.is_ascii_digit()) {
+        classes += 1;
+    }
+    if password
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && !c.is_whitespace())
+    {
+        classes += 1;
+    }
+    let mut score = 0u8;
+    if len >= 8 {
+        score += 1;
+    }
+    if len >= 12 {
+        score += 1;
+    }
+    if classes >= 3 {
+        score += 1;
+    }
+    if classes == 4 && len >= 14 {
+        score += 1;
+    }
+    // Single-character or tiny repetition stays weak.
+    let mut distinct = std::collections::HashSet::new();
+    for ch in password.chars().take(64) {
+        distinct.insert(ch);
+    }
+    if distinct.len() <= 3 {
+        score = score.min(1);
+    }
+    score.min(4)
+}
+
 /// The script that puts `password` into every empty field for a new
 /// password of the document in the tab (the new one and its repetition),
 /// only if the document is still on `site`. It answers "filled", "moved"
@@ -696,5 +743,15 @@ mod tests {
         assert!(new_pw.contains("new InputEvent("));
         assert!(new_pw.contains("composed: true"));
         assert!(new_pw.contains("shadowRoot.activeElement"));
+    }
+
+    #[test]
+    fn strength_score_rates_weak_and_generated_passwords() {
+        assert_eq!(strength_score(""), 0);
+        assert!(strength_score("123456") <= 1);
+        assert!(strength_score("aaaaaaaaaaaa") <= 1);
+        assert!(strength_score("Password123") >= 2);
+        let generated = suggest_password().unwrap();
+        assert_eq!(strength_score(generated.expose()), 4);
     }
 }

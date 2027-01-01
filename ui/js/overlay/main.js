@@ -1051,6 +1051,13 @@ const views = {
         label: t(tab.muted ? "tab.unmute" : "tab.mute"),
         action: act("tabs.mute", { muted: !tab.muted }),
       },
+      tab.web_page && tab.host
+        ? {
+            icon: tab.site_muted ? "volume" : "volume-off",
+            label: t(tab.site_muted ? "tab.unmute_site" : "tab.mute_site"),
+            action: act("tabs.mute_site", { muted: !tab.site_muted }),
+          }
+        : null,
       // A video of a web page in a floating window.
       tab.web_page ? { icon: "window", label: t("tab.pip"), name: "pip", action: act("tabs.pip") } : null,
       // Louder than the page plays it - what volume boosters do elsewhere

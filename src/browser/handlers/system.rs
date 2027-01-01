@@ -130,6 +130,7 @@ pub fn handle(
                                 "profiles": profiles,
                                 "current": current,
                                 "colors": profiles::PROFILE_COLORS,
+                                "palette": profiles::palette(),
                             }))
                         },
                         move |reply| responder.send(reply.map_err(CmdError::internal)),

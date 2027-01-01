@@ -554,6 +554,108 @@ impl Settings {
         defaults
     }
 
+    /// Returns the explicit list of keys belonging to a settings section reset.
+    /// Proxy settings (`proxy_*`) and the shared new-tab note are never included.
+    pub fn section_keys(section: &str) -> Option<&'static [&'static str]> {
+        Some(match section {
+            "general" => &[
+                "startup_mode",
+                "homepage",
+                "show_home_button",
+                "search_engine",
+                "custom_search_url",
+                "language",
+                "default_browser_prompt",
+                "translate_offer",
+                "translate_target",
+                "translate_never",
+            ],
+            "appearance" => &[
+                "theme",
+                "website_theme",
+                "accent",
+                "show_bookmarks_bar",
+                "native_window_frame",
+                "density",
+                "ui_animations",
+                "floating_tabs",
+                "translucent_surfaces",
+                "tab_animations",
+                "popup_animations",
+                "page_animations",
+                "ui_font_size",
+                "corner_style",
+                "tinted_chrome",
+                "tab_close_buttons",
+                "thin_scrollbars",
+                "menu_icons",
+                "newtab_background",
+                "newtab_clock",
+                "newtab_widgets",
+                "newtab_weather_city",
+                "newtab_currency",
+            ],
+            "tabs" => &[
+                "tab_sleep_minutes",
+                "tab_discard_minutes",
+                "preload_new_tab",
+                "confirm_close_multiple",
+                "new_tab_next_to_current",
+                "minimize_to_tray",
+                "link_peek",
+                "link_peek_key",
+                "smart_selection",
+                "hardware_acceleration",
+            ],
+            "downloads" => &[
+                "download_dir",
+                "ask_download_location",
+                "notify_on_download_start",
+            ],
+            "privacy" => &[
+                "tracking_prevention",
+                "adblock_enabled",
+                "prefetch_site_icons",
+                "webrtc_policy",
+                "password_autosave",
+                "general_autofill",
+                "password_autofill",
+                "password_offer_save",
+                "password_suggest",
+                "password_never_save",
+                "block_notification_requests",
+                "clear_on_exit",
+                "notify_proxy_issues",
+            ],
+            "advanced" => &[
+                "devtools_enabled",
+                "file_urls_enabled",
+                "update_notifications_enabled",
+                "crash_reports_ask",
+            ],
+            _ => return None,
+        })
+    }
+
+    /// Returns only the keys of `section` whose current value differs from default.
+    pub fn section_reset_values(&self, section: &str) -> Option<Map<String, Value>> {
+        let keys = Self::section_keys(section)?;
+        let current = self.to_map();
+        let defaults = Settings::default().to_map();
+        let mut out = Map::new();
+        for &key in keys {
+            if key == "newtab_note" || key.starts_with("proxy_") {
+                continue;
+            }
+            if let Some(default_val) = defaults.get(key) {
+                if current.get(key) != Some(default_val) {
+                    out.insert(key.to_string(), default_val.clone());
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// The note is shared by all regular windows. Compare with the text the
     /// user actually edited on the DB thread, not a possibly older UI cache.
     /// Return the current text on conflict without overwriting either draft.
@@ -1582,5 +1684,39 @@ mod tests {
         let updated = initial.with("theme", json!("dark")).unwrap();
         updated.save_all(&db).unwrap();
         assert_eq!(db.total_changes(), after_first + 1);
+    }
+
+    #[test]
+    fn section_keys_never_include_proxy_or_newtab_note() {
+        for section in [
+            "general",
+            "appearance",
+            "tabs",
+            "downloads",
+            "privacy",
+            "advanced",
+        ] {
+            let keys = Settings::section_keys(section).expect(section);
+            assert!(!keys.is_empty(), "{section} must have keys");
+            for key in keys {
+                assert!(
+                    !key.starts_with("proxy_") && *key != "newtab_note",
+                    "forbidden key {key} in section {section}"
+                );
+            }
+        }
+        assert!(Settings::section_keys("nonexistent").is_none());
+
+        let changed = Settings::default()
+            .with("theme", json!("dark"))
+            .unwrap()
+            .with("proxy_kill_switch", json!(true))
+            .unwrap()
+            .with("newtab_note", json!("keep me"))
+            .unwrap();
+        let reset = changed.section_reset_values("appearance").unwrap();
+        assert_eq!(reset.get("theme"), Some(&json!("system")));
+        assert!(!reset.contains_key("proxy_kill_switch"));
+        assert!(!reset.contains_key("newtab_note"));
     }
 }

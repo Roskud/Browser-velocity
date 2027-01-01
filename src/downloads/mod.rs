@@ -799,11 +799,15 @@ pub fn list_filtered(
             let path = value.as_str().map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(2, value.data_type(), Box::new(e))
             })?;
-            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-            if !name
-                .rsplit_once('.')
-                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case(extension))
-            {
+            let name = path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(['.', ' ']);
+            let ext_matches = name.len() > extension.len() + 1
+                && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension)
+                && name.as_bytes()[name.len() - extension.len() - 1] == b'.';
+            if !ext_matches {
                 continue;
             }
         }
@@ -919,6 +923,21 @@ pub fn has_finished_for_mode(conn: &Connection, private: bool) -> Result<bool> {
         )?
         .query_row([private], |r| r.get::<_, i64>(0))?
         != 0)
+}
+
+/// Clears finished downloads strictly for the caller's window mode (`private`)
+/// within `[from_ms, to_ms)`.
+pub fn clear_range_for_mode(
+    conn: &Connection,
+    private: bool,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<usize> {
+    Ok(conn
+        .prepare_cached(
+            "DELETE FROM downloads WHERE private = ?1 AND started_at >= ?2 AND started_at < ?3 AND state NOT IN ('in_progress', 'paused')",
+        )?
+        .execute(rusqlite::params![private, from_ms, to_ms])?)
 }
 
 /// Clears finished downloads matching `state` for `private`.
@@ -2551,5 +2570,54 @@ mod tests {
         assert_eq!(after_pause, after_first + 1);
         update_progress(&conn, id, 128, 1024, DownloadState::Paused, Some("net")).unwrap();
         assert_eq!(conn.total_changes(), after_pause);
+    }
+
+    #[test]
+    fn extension_filter_handles_compound_extensions_and_clear_range_respects_private() {
+        let conn = conn();
+        let a = insert(
+            &conn,
+            "https://dl.example/a",
+            "/d/archive.tar.gz",
+            "",
+            1,
+            false,
+        )
+        .unwrap();
+        let b = insert(
+            &conn,
+            "https://dl.example/b",
+            "/d/archive.tar.gz",
+            "",
+            1,
+            true,
+        )
+        .unwrap();
+        let c = insert(&conn, "https://dl.example/c", "/d/other.gz", "", 1, false).unwrap();
+        finish(&conn, a, DownloadState::Completed, 10, None).unwrap();
+        finish(&conn, b, DownloadState::Completed, 10, None).unwrap();
+        finish(&conn, c, DownloadState::Completed, 10, None).unwrap();
+
+        let found = list_filtered(
+            &conn,
+            "",
+            10,
+            0,
+            false,
+            None,
+            &ListFilter {
+                extension: ".tar.gz".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, a);
+
+        // Clearing regular range must leave private row untouched.
+        assert_eq!(clear_range_for_mode(&conn, false, 0, i64::MAX).unwrap(), 2);
+        assert!(get(&conn, a).unwrap().is_none());
+        assert!(get(&conn, c).unwrap().is_none());
+        assert!(get(&conn, b).unwrap().is_some());
     }
 }

@@ -4,7 +4,7 @@ import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
 import { dayLabel } from "../lib/format.js";
-import { select, initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast } from "../lib/page.js";
+import { select, initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast, popupMenu } from "../lib/page.js";
 
 await initPage("page.downloads");
 
@@ -17,34 +17,43 @@ const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () =
 const inFlightBytes = new Map();
 
 const list = h("div.list.downloads");
-// Clears what has finished; there is nothing to clear while only running
-// downloads (or none) are listed. Like the other pages' header buttons, it
-// has an icon: the bin of "clear history".
+// Clears finished downloads by state or time range using a dropdown menu.
+async function runClear(args, titleKey, textKey) {
+  const ok = await confirmDialog({
+    title: t(titleKey),
+    text: t(textKey),
+    confirmLabel: t("dl.clear"),
+    danger: true,
+  });
+  if (!ok) return;
+  clear.disabled = true;
+  try {
+    try {
+      await call("downloads.clear", args);
+    } catch (error) {
+      showError(error);
+    }
+    await load();
+  } finally {
+    clear.disabled = false;
+  }
+}
+
 const clear = h(
   "button.btn",
   {
     hidden: true,
-    attrs: { "data-action": "clear" },
-    onclick: async () => {
-      const ok = await confirmDialog({
-        title: t("dl.clear"),
-        text: t("dl.clear.text"),
-        confirmLabel: t("dl.clear"),
-        danger: true,
-      });
-      if (!ok) return;
-      clear.disabled = true;
-      try {
-        try {
-          await call("downloads.clear");
-        } catch (error) {
-          showError(error);
-        }
-        await load();
-      } finally {
-        clear.disabled = false;
-      }
-    },
+    attrs: { "data-action": "clear", "aria-haspopup": "menu" },
+    onclick: () =>
+      popupMenu(clear, [
+        { label: t("dl.clear.completed"), action: "clear-completed", onclick: () => runClear({ state: "completed" }, "dl.clear.completed", "dl.clear.completed.text") },
+        { label: t("dl.clear.failed"), action: "clear-failed", onclick: () => runClear({ state: "failed_and_cancelled" }, "dl.clear.failed", "dl.clear.failed.text") },
+        "-",
+        { label: t("dl.clear.day"), action: "clear-day", onclick: () => runClear({ range: "day" }, "dl.clear.day", "dl.clear.range.text") },
+        { label: t("dl.clear.week"), action: "clear-week", onclick: () => runClear({ range: "week" }, "dl.clear.week", "dl.clear.range.text") },
+        "-",
+        { label: t("dl.clear"), action: "clear-all", danger: true, onclick: () => runClear({}, "dl.clear", "dl.clear.text") },
+      ]),
   },
   icon("trash"),
   t("dl.clear")
@@ -186,13 +195,16 @@ function progress(item) {
   return meter;
 }
 
-function sourceButton(url) {
-  if (!/^https?:\/\//i.test(url || "")) return null;
-  try {
-    const source = new URL(url);
-    if (source.username || source.password) return null;
-  } catch {
-    return null;
+function sourceButton(item) {
+  const url = item.copyable_url !== undefined ? item.copyable_url : item.url;
+  if (!url || !/^https?:\/\//i.test(url)) return null;
+  if (item.copyable_url === undefined) {
+    try {
+      const source = new URL(url);
+      if (source.username || source.password) return null;
+    } catch {
+      return null;
+    }
   }
   const label = t("dl.copy_source");
   return h("button.icon-btn", {
@@ -239,7 +251,7 @@ function itemRow(item) {
     ),
     h(
       "div.row-actions.always",
-      item.state === "in_progress" && !finalizing(item)
+      item.state === "in_progress" && !(item.finalizing ?? finalizing(item))
         ? h("button.icon-btn", { title: t("dl.pause"), attrs: { "aria-label": t("dl.pause"), "data-action": "pause-resume" }, onclick: () => act("downloads.pause", item.id) }, icon("pause"))
         : null,
       item.state === "paused"
@@ -255,7 +267,7 @@ function itemRow(item) {
             icon("reload")
           )
         : null,
-      sourceButton(item.url),
+      sourceButton(item),
       // Only takes it off the list: the file stays where it is.
       !active
         ? h(
@@ -365,8 +377,7 @@ function render(hasFinished) {
   retryFailedBtn.hidden = !items.some(
     (item) => (item.state === "interrupted" || item.state === "cancelled") && !!item.retryable
   );
-  // A search shows part of the list; what "clear" would clear is all of it.
-  clear.hidden = !!extension.value || !!statusFilter.value || !!query || !!search.value.trim() || !(hasFinished ?? items.some((item) => item.state !== "in_progress" && item.state !== "paused"));
+  clear.hidden = !(hasFinished ?? items.some((item) => item.state !== "in_progress" && item.state !== "paused"));
   more.hidden = exhausted || search.value.trim() !== query;
 }
 

@@ -486,4 +486,8 @@ on("history.cleared", () => {
   resetList();
   loadTopSites();
 });
+on("history.changed", () => {
+  load(true, true);
+  loadTopSites();
+});
 await Promise.all([load(true, true), loadTopSites()]);

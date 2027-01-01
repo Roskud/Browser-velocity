@@ -210,6 +210,16 @@ pub fn handle(
             win.set_tab_muted(mute.id, mute.muted);
             done()
         }
+        "tabs.mute_site" => {
+            #[derive(Deserialize)]
+            struct MuteSite {
+                id: TabId,
+                muted: bool,
+            }
+            let mute: MuteSite = parse!(raw);
+            win.set_site_muted(core, mute.id, mute.muted);
+            done()
+        }
         "tabs.pip" => {
             #[derive(Deserialize)]
             struct Pip {

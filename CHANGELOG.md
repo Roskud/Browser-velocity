@@ -4,6 +4,18 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.8.0
+
+<!-- highlight-ru: Глушение сайта, отмена удаления и аудит паролей -->
+<!-- highlight-en: Site mute, bookmark undo, list push and password audit -->
+
+- **Постоянное отключение звука сайта (`SITE_MUTE_KEY`):** в `src/browser/commands.rs`, `src/app/shell/{state,services,mod}.rs`, `src/browser/{events,window}.rs`, `src/browser/handlers/{tabs,ui}.rs` и `src/history/mod.rs` добавлено постоянное глушение звука на домен (переключается из контекстного меню вкладки `tabs.mute_site`, применяется при навигации и создании вкладок в не-приватных окнах, сбрасывается при полной очистке истории).
+- **Отмена удаления закладок и папок (`bookmarks.restore`):** `remove_with_snapshot()` и `restore_snapshot()` (`src/bookmarks/mod.rs`) сохраняют всё удалённое поддерево и порядок внутри savepoint (ограниченный стек отмены до 10 записей на `Core`); на `velocity://bookmarks` показывается тост с кнопкой «Отменить».
+- **Сброс отдельной секции настроек (`settings.reset_section`):** в `src/settings/mod.rs` добавлена явная карта ключей по секциям (`general`, `appearance`, `tabs`, `downloads`, `privacy`, `advanced`) без `proxy_*` и `newtab_note`, атомарный обработчик и кнопки «Сбросить этот раздел» в `velocity://settings`.
+- **Push-события вместо опроса и синхронизация истории:** `privacy.state` теперь сразу включает `lists`, а `rebuild_filter`/`fetch_lists` рассылают `privacy.lists_changed` — удалён 4-секундный таймер `scheduleListsPoll()` из `privacy.js`. Частичная очистка и точечные удаления истории теперь рассылают `history.changed` во все обычные окна.
+- **Загрузки, пароли, производительность и профили:** исправлена фильтрация составных расширений (например, `.tar.gz`) и добавлен `clear_range_for_mode()` (`src/downloads/mod.rs`); в `downloads/view.rs` добавлены `copyable_url` (без логина/пароля и `data:`/`blob:`) и `finalizing`, а в `downloads.js` одиночная кнопка очистки заменена меню по статусу и периоду. В `src/passwords/` добавлены `strength_score()`, генератор `passwords.generate` и полностью локальный аудит `passwords.audit` без утечки открытых паролей. В `src/performance/` добавлен счётчик `TabReport.crashed`, убран неиспользуемый `views` и выставлен `kind: "host"`. В `src/profiles/mod.rs` предвычислена контрастная палитра `palette()`.
+- **Документация:** зафиксировано ограничение `getDisplayMedia` на вкладках Alloy в `docs/LIMITATIONS.md`, актуализирован `docs/TECHNICAL_DEBT.md`, уточнён `docs/FEATURES.md` (Link Peek по Shift/Alt vs удалённые пункты контекстного меню `5fbb2ee`) и добавлен §16 в `docs/RUST-MIGRATION.md`. *Сборки по-прежнему выпускаются без подписи кода (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.7.0
 
 <!-- highlight-ru: Rust-вычисления, дубликаты закладок, топ-сайты и бэкап -->

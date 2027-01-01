@@ -220,17 +220,23 @@
     `report/mod.rs`, `update/delta.rs`, `compact_icons()`, `should_apply_zoom()`,
     `prepare-release.py`/`sign-release.py` и `9` новых Playwright-тестов). Сборки
     остаются **неподписанными** (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
-  - В работе (`[wave-v053-1..2]`, `main` @ `9302beb`, подготовка **`v0.5.3`**;
-    выпуск ещё **не опубликован**): аудит и оптимизация 27 коммитов Codex
-    (`44729a2..3201e17`), включая case-insensitive проверки `data:`/`blob:`/`http(s):`
-    в `cef/view.rs` и `context_menu.rs`, `OpenClipboard(owner)` fallback,
-    `json_each(?1)` в `proxy/subscriptions.rs`, защиту от NTFS-junction
-    (`FILE_ATTRIBUTE_REPARSE_POINT`) в `update/delta.rs`, zero-alloc `scheme_of()`
-    (`url_policy.rs`), однопроходный `clip()` (`report/mod.rs`) и очистку
-    `seconds_left` / `START_ALIGNED` / `REDUCED_MOTION` в `ui/js/`.
-    Полный Windows CEF CI и живые замеры ещё предстоят; сборки **не подписаны**
-    (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode). См.
-    `docs/RUST-MIGRATION.md` (разделы 11–12).
+  - Выполнено к **`v0.8.0`** (обновлено от состояния `v0.5.3` / `v0.7.0` @ `522bf536`):
+    - В `v0.5.4`–`v0.7.0` закрыты краш `FedCm` (`cef#4373`), синхронизация
+      медиа-разрешений с Chromium `HostContentSettingsMap`, штатный
+      `DesktopMediaPicker` для `RuntimeStyle::CHROME` вкладок, перенос Smart
+      Selection на Rust, подключение `proxy.presets` / `proxy.parse_line`,
+      сортировка/дубликаты закладок, `history.top_sites`, `history.delete_host`
+      и экспорт/импорт настроек.
+    - В `v0.8.0` добавлены `SITE_MUTE_KEY`, отмена удаления закладок/папок,
+      сброс отдельных секций настроек, `privacy.lists_changed` (удалён
+      4-секундный опрос), `history.changed`, меню очистки загрузок по статусам
+      и периодам, `copyable_url`/`finalizing`, `TabReport.crashed`,
+      `passwords.generate` и локальный аудит `passwords.audit`.
+    - Остаётся в планах: `TabGroup` (v0.9.0), `platform::pick_open_file` для
+      больших HTML/CRX/JSON-файлов, `getDisplayMedia` на вкладках Alloy
+      (зафиксировано в `LIMITATIONS.md`), CEF Windows Sandbox (`CEF-SANDBOX.md`)
+      и подпись сборок (`RELEASE_SIGNING_PUBLIC_KEY = None`, без Authenticode).
+    См. `docs/RUST-MIGRATION.md` (разделы 11–16).
 - (Сделано на CEF: 20 фоновых вкладок открываются за 10 мс потока окна —
   представления создаются, не дожидаясь движка.)
 - (Сделано в 0.1.52: самотест проверяет по журналу сети самого движка, что
