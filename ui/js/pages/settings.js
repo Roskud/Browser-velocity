@@ -21,6 +21,8 @@ import {
   showError,
   toast,
   openUrl,
+  saveTextFile,
+  pickTextFile,
 } from "../lib/page.js";
 
 const info = await initPage("page.settings");
@@ -2986,6 +2988,60 @@ const views = {
         "div.group",
         row(t("set.devtools"), t("set.devtools.desc"), bool("devtools_enabled")),
         row(t("set.file_urls"), t("set.file_urls.desc"), bool("file_urls_enabled"))
+      )
+    ),
+    section(
+      t("set.backup.title"),
+      h(
+        "div.group",
+        row(
+          t("set.backup.export"),
+          t("set.backup.export.desc"),
+          h("button.btn", {
+            attrs: { "data-action": "settings-export" },
+            text: t("set.backup.export"),
+            onclick: async () => {
+              try {
+                const payload = await call("settings.export");
+                saveTextFile("velocity-settings.json", JSON.stringify(payload, null, 2), "application/json");
+                toast(t("set.backup.exported"));
+              } catch (error) {
+                showError(error);
+              }
+            },
+          })
+        ),
+        row(
+          t("set.backup.import"),
+          t("set.backup.import.desc"),
+          h("button.btn", {
+            attrs: { "data-action": "settings-import" },
+            text: t("set.backup.import"),
+            onclick: async () => {
+              try {
+                const file = await pickTextFile(".json,application/json", 512 * 1024);
+                if (!file) return;
+                let parsed;
+                try {
+                  parsed = JSON.parse(file.text);
+                } catch {
+                  toast(t("set.backup.invalid"), "danger");
+                  return;
+                }
+                const values = parsed && typeof parsed.settings === "object" && !Array.isArray(parsed.settings) ? parsed.settings : null;
+                if (!values || parsed.format !== "velocity-settings") {
+                  toast(t("set.backup.invalid"), "danger");
+                  return;
+                }
+                const res = await call("settings.import", { settings: values });
+                toast(t("set.backup.imported", { count: res?.changed || 0 }));
+                await reload();
+              } catch (error) {
+                showError(error);
+              }
+            },
+          })
+        )
       )
     ),
     section(

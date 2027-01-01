@@ -40,18 +40,23 @@ function setRange(visit, checked, extend) {
 const list = h("div.history-list");
 const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () => load(false) });
 const summary = h("span.muted");
+const cancelSearch = debounce(() => {
+  load(true);
+}, 180);
 const search = h("input.input", {
   type: "search",
   placeholder: t("hist.search"),
   attrs: { "aria-label": t("hist.search") },
-  oninput: debounce(() => {
-    load(true);
-  }, 180),
+  oninput: cancelSearch,
 });
 
 const mode = select([["all", t("common.all")], ["url", t("bm.url")], ["host", t("perf.col.site")],
-  ["fuzzy", "≈ " + t("common.search")]], "all", () => load(true));
+  ["fuzzy", "≈ " + t("common.search")]], "all", () => {
+  cancelSearch.cancel?.();
+  load(true);
+});
 mode.setAttribute("aria-label", t("hist.search"));
+const topBar = h("div.top-sites-bar", { hidden: true });
 const bulkBar = h("div.bulk-bar");
 
 mount(
@@ -66,12 +71,47 @@ mount(
         h("div.actions", h("button.btn", { attrs: { "data-action": "clear" }, onclick: clearDialog }, icon("trash"), t("hist.clear")))
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search), mode, summary),
+      topBar,
       bulkBar,
       list,
       h("div.tools.center", more)
     )
   )
 );
+
+async function loadTopSites() {
+  try {
+    const res = await call("history.top_sites", { limit: 8 });
+    const sites = Array.isArray(res) ? res : Array.isArray(res?.sites) ? res.sites : [];
+    if (!sites.length) {
+      topBar.hidden = true;
+      return;
+    }
+    topBar.hidden = false;
+    mount(
+      topBar,
+      h("span.muted", { text: t("hist.top_sites") }),
+      ...sites.map((site) =>
+        h(
+          "button.chip",
+          {
+            title: `${site.host} (${site.visits})`,
+            attrs: { "data-action": "top-site", "data-host": site.host },
+            onclick: () => {
+              search.value = site.host;
+              mode.value = "host";
+              load(true);
+            },
+          },
+          favicon(site.favicon, site.host),
+          h("span", { text: site.host })
+        )
+      )
+    );
+  } catch {
+    topBar.hidden = true;
+  }
+}
 
 const visitNodes = new WeakMap();
 function visitRow(visit) {
@@ -126,7 +166,30 @@ function visitRow(visit) {
             if (ok) await forget("history.delete_url", { id: visit.url_id, url: visit.url }, other => other.url_id !== visit.url_id);
           },
         },
-      ])
+        visit.host
+          ? {
+              label: t("hist.delete_host"),
+              icon: "trash",
+              action: "delete-host",
+              onclick: async () => {
+                const ok = await confirmDialog({
+                  title: t("hist.delete_host"),
+                  text: t("hist.delete_host.text", { host: visit.host }),
+                  confirmLabel: t("common.delete"),
+                  danger: true,
+                });
+                if (ok) {
+                  await forget(
+                    "history.delete_host",
+                    { host: visit.host },
+                    (other) => String(other.host || "").toLowerCase() !== String(visit.host).toLowerCase()
+                  );
+                  loadTopSites();
+                }
+              },
+            }
+          : null,
+      ].filter(Boolean))
     )
   );
   visitNodes.set(visit, row);
@@ -172,13 +235,14 @@ function renderBulkBar() {
 
 async function deleteSelected(ids, stamps) {
   if (deletingSelection) return;
+  const gen = latest;
   const ok = await confirmDialog({
     title: t("hist.delete_selected.title"),
     text: tn("hist.delete_selected.text", ids.length),
     confirmLabel: t("common.delete"),
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || gen !== latest || !selected.size) return;
   deletingSelection = true;
   renderBulkBar();
   try {
@@ -418,5 +482,8 @@ function resetList() {
   render();
 }
 
-on("history.cleared", resetList);
-await load(true, true);
+on("history.cleared", () => {
+  resetList();
+  loadTopSites();
+});
+await Promise.all([load(true, true), loadTopSites()]);

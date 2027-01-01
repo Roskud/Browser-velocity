@@ -914,6 +914,22 @@ pub fn delete_url(conn: &Connection, url_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Deletes all visits and URL entries belonging to `host` (case-insensitive).
+/// Returns the number of visits removed.
+pub fn delete_host(conn: &mut Connection, host: &str) -> Result<usize> {
+    let target = host.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let removed = delete_visits(&tx, "LOWER(u.host) = ?1", &[&target])?;
+    // Remove any URL rows for the host that had zero visits left.
+    tx.prepare_cached("DELETE FROM history_urls WHERE LOWER(host) = ?1")?
+        .execute([&target])?;
+    tx.commit()?;
+    Ok(removed)
+}
+
 /// Deletes all visits with `from_ms <= visit_time < to_ms`. Returns how many
 /// visits were removed.
 pub fn delete_range(conn: &mut Connection, from_ms: i64, to_ms: i64) -> Result<usize> {

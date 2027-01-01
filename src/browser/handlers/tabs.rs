@@ -477,11 +477,11 @@ pub fn handle(
                 "tabs": tabs,
                 "active": win.strip.active_id(),
                 "closed_count": win.strip.closed().count(),
-                // The tabs closed last, the last one first.
+                // The tabs closed last, the last one first (full buffer up to CLOSED_TABS_LIMIT).
                 "closed": win
                     .strip
                     .closed_entries()
-                    .take(10)
+                    .take(crate::tabs::CLOSED_TABS_LIMIT)
                     .map(|(id, closed)| json!({ "closed_id": id, "title": closed.title, "url": closed.url }))
                     .collect::<Vec<_>>(),
                 "views": win.views().count(),
@@ -493,6 +493,12 @@ pub fn handle(
                     .map(|entry| json!({ "id": entry.serial, "title": entry.title, "tabs": entry.tabs }))
                     .collect::<Vec<_>>(),
             })))
+        }
+        "tabs.clear_closed" => {
+            win.strip.clear_closed();
+            win.mark_dirty();
+            core.schedule_session_save();
+            done()
         }
         "tabs.bookmark" => bookmark_active(win, core, responder),
 

@@ -1,5 +1,5 @@
 // velocity://profiles
-import { call } from "../lib/bridge.js";
+import { call, on } from "../lib/bridge.js";
 import { h, icon, mount } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
 import { initPage, dialog, notice, showError, toast, retryList, emptyState } from "../lib/page.js";
@@ -126,7 +126,7 @@ async function editProfile(profile) {
     name.removeAttribute("aria-invalid");
     nameError.classList.add("hidden");
   });
-  let color = profile ? profile.color : data.colors?.[0];
+  let color = profile ? profile.color : (data.colors?.[0] ?? "");
   const saved = await dialog({
     title: t(profile ? "prof.edit" : "prof.new"),
     iconName: "user",
@@ -151,10 +151,25 @@ async function editProfile(profile) {
             name.focus();
             return false;
           }
+          const cleaned = name.value.trim().replace(/\s+/g, " ");
           if (profile) {
-            if (name.value.trim() !== shown) await call("profiles.rename", { id: profile.id, name: name.value });
-            if (color !== profile.color) await call("profiles.set_color", { id: profile.id, color });
+            const payload = { id: profile.id };
+            if (cleaned !== shown) payload.name = name.value;
+            if (color !== profile.color) payload.color = color;
+            if ("name" in payload || "color" in payload) {
+              try {
+                await call("profiles.update", payload);
+              } catch (error) {
+                if (error?.code === "unknown_command") {
+                  if ("name" in payload) await call("profiles.rename", { id: profile.id, name: name.value });
+                  if ("color" in payload) await call("profiles.set_color", { id: profile.id, color });
+                } else {
+                  throw error;
+                }
+              }
+            }
           } else {
+            if (!color) return false;
             await call("profiles.create", { name: name.value, color });
           }
         },
@@ -207,4 +222,5 @@ async function deleteProfile(profile) {
   if (deleted === true) await load(null);
 }
 
+on("profiles.changed", () => load());
 await load();

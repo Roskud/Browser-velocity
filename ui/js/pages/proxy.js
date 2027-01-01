@@ -31,12 +31,43 @@ import {
 } from "../lib/page.js";
 import { countryRows } from "../lib/route.js";
 import { parseProxyLine } from "../lib/proxy-line.js";
-import { PRESET_GROUPS, allPresets, presetById, presetName, appendDomains, geminiSharedHosts, rulesForPresets, mergePresets } from "../lib/presets.js";
+import { PRESET_GROUPS, presetName, appendDomains, geminiSharedHosts, rulesForPresets, mergePresets } from "../lib/presets.js";
 
 const info = await initPage("page.proxy");
 
-// The host supplies the protocol defaults and warnings on first load.
+// The host supplies the protocol defaults, warnings and preset catalog on first load.
 let editor = null;
+let presetGroups = PRESET_GROUPS;
+let geminiSharedList = null;
+let presetsPromise = null;
+function loadPresets() {
+  if (!presetsPromise) {
+    presetsPromise = call("proxy.presets")
+      .then((catalog) => {
+        if (Array.isArray(catalog?.groups) && catalog.groups.length) {
+          presetGroups = catalog.groups;
+        }
+        if (Array.isArray(catalog?.gemini_shared)) {
+          geminiSharedList = catalog.gemini_shared;
+        }
+      })
+      .catch(() => {})
+      .then(() => presetGroups);
+  }
+  return presetsPromise;
+}
+function activePresets() {
+  return presetGroups.flatMap((group) => group.presets);
+}
+function activePresetById(id) {
+  return activePresets().find((preset) => preset.id === id) || null;
+}
+function activeGeminiShared(text) {
+  if (!geminiSharedList) return geminiSharedHosts(text);
+  const sites = new Set(String(text || "").split(/[\s,;]+/).map((s) => s.trim().toLowerCase().replace(/\.$/, "")));
+  if (!sites.has("gemini.google.com")) return null;
+  return geminiSharedList.filter((h) => !sites.has(h) && !sites.has("=" + h)).map((h) => "=" + h);
+}
 const formKinds = () => Object.keys(editor).map(kind => [kind, kind.toUpperCase()]);
 
 let state = null;
@@ -2220,26 +2251,49 @@ async function editProxy(proxy) {
   // A line without a login keeps the login and password typed; anything
   // else is pasted as text.
   const pasteNote = h("div.paste-note", { attrs: { "aria-live": "polite" } });
-  host.addEventListener("paste", (event) => {
-    const text = event.clipboardData ? event.clipboardData.getData("text") : "";
-    const parsed = parseProxyLine(text);
-    if (!parsed) return;
-    event.preventDefault();
+  const applyParsedProxy = (parsed) => {
     if (parsed.kind && parsed.kind !== kind.value) kind.value = parsed.kind;
     host.value = parsed.host;
     port.value = String(parsed.port);
     explicitPort = true;
-    if (parsed.username !== null) {
+    if (parsed.username !== null && parsed.username !== undefined) {
       username.value = parsed.username;
-      password.value = parsed.password;
+      password.value = parsed.password || "";
       clearPassword.checked = false;
     }
     refreshNotes();
     pasteNote.textContent =
       parsed.scheme && !parsed.kind
         ? t("pm.paste.unsupported", { scheme: parsed.scheme.toUpperCase() })
-        : t(parsed.username !== null ? "pm.paste.filled_auth" : "pm.paste.filled");
+        : t(parsed.username !== null && parsed.username !== undefined ? "pm.paste.filled_auth" : "pm.paste.filled");
     pasteNote.classList.toggle("warn", !!(parsed.scheme && !parsed.kind));
+  };
+  host.addEventListener("paste", (event) => {
+    const text = event.clipboardData ? event.clipboardData.getData("text") : "";
+    const trimmed = text.trim();
+    if (!trimmed || /[\r\n]/.test(trimmed) || (!trimmed.includes(":") && !trimmed.includes("@"))) return;
+    const start = host.selectionStart ?? host.value.length;
+    const end = host.selectionEnd ?? host.value.length;
+    event.preventDefault();
+    const restorePlain = () => {
+      if (!host.isConnected) return;
+      host.setRangeText(text, start, end, "end");
+      host.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    call("proxy.parse_line", { text })
+      .then((res) => {
+        if (res && res.proxy) applyParsedProxy(res.proxy);
+        else restorePlain();
+      })
+      .catch((error) => {
+        if (error?.code === "unknown_command") {
+          const parsed = parseProxyLine(text);
+          if (parsed) applyParsedProxy(parsed);
+          else restorePlain();
+        } else {
+          restorePlain();
+        }
+      });
   });
 
   const collect = () => {
@@ -3151,7 +3205,7 @@ function presetPicker(onPick) {
   return ruleChoice({
     label: t("pm.preset.insert"),
     action: "preset-insert",
-    groups: PRESET_GROUPS.map((group) => ({
+    groups: presetGroups.map((group) => ({
       heading: t(`pm.preset.cat.${group.id}`),
       options: group.presets.map((preset) => ({
         value: preset.id,
@@ -3160,11 +3214,12 @@ function presetPicker(onPick) {
         meta: tn("pm.preset.sites", preset.domains.length),
       })),
     })),
-    onPick: (value) => onPick(presetById(value)),
+    onPick: (value) => onPick(activePresetById(value)),
   });
 }
 
 async function editRule(rule, opts = {}) {
+  await loadPresets();
   const pattern = h("textarea.textarea.mono", {
     id: "rule-pattern",
     rows: 3,
@@ -3176,7 +3231,7 @@ async function editRule(rule, opts = {}) {
   const addShared = h("button.btn.small", {
     type: "button", dataset: { action: "gemini-shared" }, text: t("pm.rule.gemini_add"),
     onclick: () => {
-      pattern.value = appendDomains(pattern.value, geminiSharedHosts(pattern.value) || []).text;
+      pattern.value = appendDomains(pattern.value, activeGeminiShared(pattern.value) || []).text;
       syncGemini();
       pattern.focus();
       pattern.setSelectionRange(pattern.value.length, pattern.value.length);
@@ -3186,7 +3241,7 @@ async function editRule(rule, opts = {}) {
   const sharedHint = h("div.hint");
   const gemini = h("div.field", h("div.hint", { text: t("pm.rule.gemini_auto") }), sharedHint, addShared);
   function syncGemini() {
-    const hosts = geminiSharedHosts(pattern.value);
+    const hosts = activeGeminiShared(pattern.value);
     gemini.hidden = !hosts;
     addShared.hidden = !hosts?.length;
     addShared.title = hosts?.join("\n") || "";
@@ -3246,11 +3301,12 @@ async function editRule(rule, opts = {}) {
  * each (noted with its name) or as one rule of them all.
  */
 async function presetsDialog() {
+  await loadPresets();
   const chosen = new Set();
   const route = routeFields(null);
   const summary = h("div.hint.preset-summary");
   const refresh = () => {
-    const presets = allPresets().filter((preset) => chosen.has(preset.id));
+    const presets = activePresets().filter((preset) => chosen.has(preset.id));
     summary.textContent = presets.length
       ? t("pm.preset.summary", { presets: presets.length, sites: mergePresets(presets).length })
       : t("pm.preset.none_chosen");
@@ -3278,7 +3334,7 @@ async function presetsDialog() {
   };
   refresh();
   const add = (mode) => async () => {
-    const presets = allPresets().filter((preset) => chosen.has(preset.id));
+    const presets = activePresets().filter((preset) => chosen.has(preset.id));
     if (!presets.length) {
       summary.classList.add("warn");
       return false;
@@ -3299,7 +3355,7 @@ async function presetsDialog() {
       h(
         "div.form.presets",
         h("p.hint", { text: t("pm.preset.intro") }),
-        PRESET_GROUPS.map((group) =>
+        presetGroups.map((group) =>
           h(
             "div.preset-group",
             { dataset: { group: group.id } },

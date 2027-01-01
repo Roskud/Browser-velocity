@@ -83,6 +83,26 @@ function applySearch() {
   return load();
 }
 
+const retryFailedBtn = h(
+  "button.btn",
+  {
+    hidden: true,
+    attrs: { "data-action": "retry-failed" },
+    onclick: async () => {
+      retryFailedBtn.disabled = true;
+      try {
+        const res = await call("downloads.retry_failed");
+        toast(t("dl.retry_failed.done", { count: res?.count || 0 }));
+      } catch (error) {
+        showError(error);
+      } finally {
+        retryFailedBtn.disabled = false;
+      }
+    },
+  },
+  icon("reload"),
+  t("dl.retry_failed")
+);
 mount(
   document.getElementById("app"),
   h(
@@ -94,6 +114,7 @@ mount(
         h("h1", { text: t("page.downloads") }),
         h(
           "div.actions",
+          retryFailedBtn,
           clear,
           h(
             "button.btn",
@@ -110,7 +131,7 @@ mount(
   )
 );
 
-const fileName = (path) => path.split(/[\\/]/).pop() || path;
+const fileName = (item) => (typeof item === "string" ? item : item.file_name || item.path).split(/[\\/]/).pop() || (typeof item === "string" ? item : item.path);
 
 /** Runs a command on one download: "done", "confirm" (asks first) or "failed". */
 async function act(command, id, extra) {
@@ -191,11 +212,13 @@ function sourceButton(url) {
 function itemRow(item) {
   const active = item.state === "in_progress" || item.state === "paused";
   const done = item.state === "completed";
-  const name = h(done ? "button.linkish.title" : "div.title", { text: fileName(item.path), title: fileName(item.path) });
+  const label = fileName(item);
+  const name = h(done ? "button.linkish.title" : "div.title", { text: label, title: label });
   if (done) name.addEventListener("click", () => open(item));
   // Failed, or stopped by the engine and waiting to be resumed (a network
   // failure): the line under it says why, in red.
   const failed = (!active && !done && item.state !== "cancelled") || stopped(item);
+  const hiddenSource = item.source_hidden ?? /^(data|blob):/i.test(item.url);
   return h(
     "div.list-item.download",
     { class: item.state },
@@ -203,8 +226,8 @@ function itemRow(item) {
     h(
       "div.grow",
       name,
-      h("div.sub", { text: /^(data|blob):/i.test(item.url) ? t("dl.source_hidden") : item.url,
-        title: /^(data|blob):/i.test(item.url) ? "" : item.url }),
+      h("div.sub", { text: hiddenSource ? t("dl.source_hidden") : item.url,
+        title: hiddenSource ? "" : item.url }),
       // Of unknown size: a moving stripe while data arrives.
       active ? progress(item) : null,
       h(
@@ -225,7 +248,7 @@ function itemRow(item) {
       active ? h("button.icon-btn", { title: t("common.cancel"), attrs: { "aria-label": t("common.cancel"), "data-action": "cancel" }, onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
       done ? h("button.icon-btn", { title: t("dl.show"), attrs: { "aria-label": t("dl.show"), "data-action": "show" }, onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
       // A failed or cancelled download from the web can be started again.
-      !active && !done && (item.retryable ?? /^https?:/i.test(item.url || ""))
+      !active && !done && !!item.retryable
         ? h(
             "button.icon-btn",
             { title: t("dl.retry"), attrs: { "aria-label": t("dl.retry"), "data-action": "retry" }, onclick: retryHandler(item.id, () => act("downloads.retry", item.id)) },
@@ -338,6 +361,10 @@ function render(hasFinished) {
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
     }
   }
+  // Show "Retry all failed" when any retryable failed/cancelled download is visible.
+  retryFailedBtn.hidden = !items.some(
+    (item) => (item.state === "interrupted" || item.state === "cancelled") && !!item.retryable
+  );
   // A search shows part of the list; what "clear" would clear is all of it.
   clear.hidden = !!extension.value || !!statusFilter.value || !!query || !!search.value.trim() || !(hasFinished ?? items.some((item) => item.state !== "in_progress" && item.state !== "paused"));
   more.hidden = exhausted || search.value.trim() !== query;
@@ -411,7 +438,8 @@ async function load(append = false) {
       }
       if (!current()) return;
       direction.hidden = extension.hidden = statusFilter.hidden = Array.isArray(answer);
-      if (!answer?.queue) hasFinished = undefined;
+      if (typeof answer?.has_finished === "boolean") hasFinished = answer.has_finished;
+      else if (!answer?.queue) hasFinished = undefined;
       else if (answer.queue.finished) hasFinished = true;
       const entries = Array.isArray(answer) ? answer : answer?.items || [];
       const days = answer?.days || [];
@@ -431,7 +459,9 @@ async function load(append = false) {
       if (end) break;
     }
     if (inFlightBytes.size) {
-      for (const item of next) patchBytes(item, inFlightBytes.get(item.id));
+      for (const item of next) {
+        if (patchBytes(item, inFlightBytes.get(item.id))) rates.track(item);
+      }
     }
     exhausted = end;
     depth = Math.max(1, Math.ceil(next.length / PAGE));

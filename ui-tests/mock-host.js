@@ -211,7 +211,7 @@ const defaults = {
     clear_on_exit: { history: false, downloads: false, cookies: true, cache: false },
     filter: { builtin: 125, total: 127, custom_rules: "ads.example.com\n||tracker.example^", active: true },
     counters: { webviews_created: 5, tabs_slept: 2, tabs_discarded: 1, blocked_requests: 14, tabs_created: 3 },
-    diagnostics: { proxy_mode: "fixed", kill_switch: true, dns: "proxy", gateway: true },
+    diagnostics: { proxy_mode: "fixed", is_proxied: true, kill_switch: true, dns: "proxy", gateway: true },
     private: false,
     stores: { open: 1, unused: 2 },
     sites_off: ["news.example"],
@@ -516,6 +516,20 @@ async function installMockHost(page, overrides = {}) {
             return { ...row, host };
           });
           stored = { ...stored, items, icons };
+        }
+        if (message.cmd === "proxy.parse_line" && stored === undefined) {
+          import("/js/lib/proxy-line.js")
+            .then((mod) => {
+              const receive = window["__vb_" + message.t];
+              if (typeof receive === "function") {
+                receive({ id: message.id, ok: true, data: { proxy: mod.parseProxyLine(message.args?.text || "") } });
+              }
+            })
+            .catch(() => {
+              const receive = window["__vb_" + message.t];
+              if (typeof receive === "function") receive({ id: message.id, ok: true, data: { proxy: null } });
+            });
+          return;
         }
         // `{ __delay: ms, __data: answer }` answers later, like a long
         // operation of the host.

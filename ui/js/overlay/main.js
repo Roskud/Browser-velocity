@@ -827,8 +827,8 @@ const views = {
         .catch((error) => say(h("span", { text: errorWords(error) }), "bad"));
     };
     const chips = [];
-    const value = evaluate(text);
-    if (value !== null) {
+    const value = Object.prototype.hasOwnProperty.call(data, "math") ? data.math : evaluate(text);
+    if (value !== null && value !== undefined) {
       const shown = formatNumber(value, locale);
       chips.push(
         h(
@@ -876,7 +876,14 @@ const views = {
         )
       );
     }
-    for (const result of convert(text, locale).slice(0, 2)) {
+    const unitResults = Array.isArray(data.units)
+      ? data.units.map((u) => ({
+          value: u.value,
+          unit: u.unit,
+          text: `${formatNumber(Number(u.value.toPrecision(6)), locale)} ${u.symbol}`,
+        }))
+      : convert(text, locale);
+    for (const result of unitResults.slice(0, 2)) {
       chips.push(
         h(
           "button.sel-chip",
@@ -1251,6 +1258,20 @@ const views = {
           onclick: () => changeScope(value, ""),
         }));
       }
+    }
+    if (!isPrivate && closedEntries.length) {
+      const clearClosedBtn = h("button.search-scope", {
+        text: t("tab_search.clear_closed"),
+        dataset: { action: "clear-closed" },
+        onclick: () => {
+          send("tabs.clear_closed");
+          closedEntries.length = 0;
+          closedById.clear();
+          clearClosedBtn.remove();
+          resetResults();
+        },
+      });
+      scopes.append(clearClosedBtn);
     }
     function changeScope(value, key) {
       input.focus();
@@ -2081,7 +2102,7 @@ const views = {
       }
       if (current === mine) redraw();
     };
-    const retryable = (item) => /^https?:/i.test(item.url || "");
+    const retryable = (item) => !!item.retryable;
     const row = (item) => {
       const name = item.path.split(/[\\/]/).pop() || item.path;
       const running = item.state === "in_progress";

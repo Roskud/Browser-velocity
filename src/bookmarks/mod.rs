@@ -326,6 +326,181 @@ pub fn remove(conn: &Connection, id: i64) -> Result<()> {
     })
 }
 
+/// Removes several bookmarks/folders atomically in one savepoint. Root folders
+/// and missing IDs are skipped; affected parents are renumbered once each.
+pub fn remove_many(conn: &Connection, ids: &[i64]) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut parents = std::collections::BTreeSet::new();
+    let mut removed = 0usize;
+    with_savepoint(conn, "bookmark_remove_many", || {
+        let mut del = conn.prepare_cached("DELETE FROM bookmarks WHERE id = ?1")?;
+        for &id in ids {
+            let Some(existing) = conn
+                .prepare_cached(
+                    "SELECT id, parent_id, position, is_folder, title, url, created_at
+                     FROM bookmarks WHERE id = ?1",
+                )?
+                .query_row([id], row_to_bookmark)
+                .optional()?
+            else {
+                continue;
+            };
+            let Some(parent_id) = existing.parent_id else {
+                continue;
+            };
+            if del.execute([id])? > 0 {
+                removed += 1;
+                parents.insert(parent_id);
+            }
+        }
+        for parent_id in parents {
+            renumber(conn, parent_id)?;
+        }
+        Ok(removed)
+    })
+}
+
+/// Sort order for a bookmark folder (folders are always placed before links).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    NameAsc,
+    NameDesc,
+    Url,
+    Newest,
+}
+
+/// Sorts direct children of `parent_id`, keeping folders before bookmarks and
+/// updating only rows whose position actually changed.
+pub fn sort_folder(conn: &Connection, parent_id: i64, order: SortOrder) -> Result<usize> {
+    require_folder(conn, parent_id)?;
+    let mut rows = children(conn, parent_id)?;
+    if rows.len() < 2 {
+        return Ok(0);
+    }
+    let original_ids: Vec<i64> = rows.iter().map(|b| b.id).collect();
+    rows.sort_by(|a, b| {
+        b.is_folder.cmp(&a.is_folder).then_with(|| match order {
+            SortOrder::NameAsc => a
+                .title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id)),
+            SortOrder::NameDesc => b
+                .title
+                .to_lowercase()
+                .cmp(&a.title.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id)),
+            SortOrder::Url => a
+                .url
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .cmp(&b.url.as_deref().unwrap_or("").to_lowercase())
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id)),
+            SortOrder::Newest => b
+                .created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id)),
+        })
+    });
+    let mut changed = 0usize;
+    with_savepoint(conn, "bookmark_sort", || {
+        let mut update = conn.prepare_cached("UPDATE bookmarks SET position = ?2 WHERE id = ?1")?;
+        for (pos, (row, old_id)) in rows.iter().zip(original_ids.iter()).enumerate() {
+            if row.id != *old_id || row.position != pos as i64 {
+                update.execute(params![row.id, pos as i64])?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// A group of bookmarks sharing the same normalized URL.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DuplicateGroup {
+    pub url: String,
+    pub keep_id: i64,
+    pub items: Vec<Bookmark>,
+}
+
+fn normalized_dup_key(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let mut out = format!(
+            "{}://{}",
+            parsed.scheme().to_ascii_lowercase(),
+            parsed.host_str().unwrap_or("").to_ascii_lowercase()
+        );
+        if let Some(port) = parsed.port() {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        let path = parsed.path();
+        if path != "/" || parsed.query().is_some() {
+            out.push_str(path);
+        }
+        if let Some(q) = parsed.query() {
+            out.push('?');
+            out.push_str(q);
+        }
+        if let Some(f) = parsed.fragment() {
+            out.push('#');
+            out.push_str(f);
+        }
+        out
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+/// Finds all URLs appearing more than once across the bookmark tree.
+/// When `keep_bar` is true, prefers keeping a copy sitting directly on the
+/// bookmarks bar (`BAR_ID`), breaking ties by oldest creation time then ID.
+pub fn find_duplicates(conn: &Connection, keep_bar: bool) -> Result<Vec<DuplicateGroup>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, position, is_folder, title, url, created_at
+         FROM bookmarks
+         WHERE is_folder = 0 AND url IS NOT NULL AND url != ''
+         ORDER BY created_at, id",
+    )?;
+    let all: Vec<Bookmark> = stmt
+        .query_map([], row_to_bookmark)?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut by_key: std::collections::BTreeMap<String, Vec<Bookmark>> =
+        std::collections::BTreeMap::new();
+    for bm in all {
+        if let Some(url) = bm.url.as_deref() {
+            by_key.entry(normalized_dup_key(url)).or_default().push(bm);
+        }
+    }
+    let mut groups = Vec::new();
+    for (key, items) in by_key {
+        if items.len() < 2 {
+            continue;
+        }
+        let keep_id = if keep_bar {
+            items
+                .iter()
+                .find(|b| b.parent_id == Some(BAR_ID))
+                .unwrap_or(&items[0])
+                .id
+        } else {
+            items[0].id
+        };
+        groups.push(DuplicateGroup {
+            url: key,
+            keep_id,
+            items,
+        });
+    }
+    Ok(groups)
+}
+
 fn is_descendant(conn: &Connection, candidate: i64, ancestor: i64) -> Result<bool> {
     let mut current = Some(candidate);
     let mut hops = 0;
@@ -1283,5 +1458,65 @@ mod tests {
             get(&conn, id).unwrap().url.as_deref(),
             Some("https://safe.example/")
         );
+    }
+
+    #[test]
+    fn sort_folder_keeps_folders_first_and_handles_orders() {
+        let conn = conn();
+        let a = add(&conn, BAR_ID, "Zeta", Some("https://a.example"), None).unwrap();
+        let b = add(&conn, BAR_ID, "Alpha", Some("https://z.example"), None).unwrap();
+        let f = add_folder(&conn, BAR_ID, "Work", None).unwrap();
+        let changed = sort_folder(&conn, BAR_ID, SortOrder::NameAsc).unwrap();
+        assert!(changed > 0);
+        assert_eq!(
+            children(&conn, BAR_ID)
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![f, b, a]
+        );
+        sort_folder(&conn, BAR_ID, SortOrder::NameDesc).unwrap();
+        assert_eq!(
+            children(&conn, BAR_ID)
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![f, a, b]
+        );
+        sort_folder(&conn, BAR_ID, SortOrder::Url).unwrap();
+        assert_eq!(
+            children(&conn, BAR_ID)
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect::<Vec<_>>(),
+            vec![f, a, b]
+        );
+    }
+
+    #[test]
+    fn find_duplicates_and_remove_many_respect_roots_and_keep_bar() {
+        let conn = conn();
+        let f = add_folder(&conn, OTHER_ID, "Archive", None).unwrap();
+        let old = add(&conn, f, "Old", Some("https://Example.COM/"), None).unwrap();
+        let bar = add(&conn, BAR_ID, "Bar", Some("https://example.com"), None).unwrap();
+        let _unique = add(&conn, BAR_ID, "Unique", Some("https://other.example"), None).unwrap();
+
+        let groups_oldest = find_duplicates(&conn, false).unwrap();
+        assert_eq!(groups_oldest.len(), 1);
+        assert_eq!(groups_oldest[0].keep_id, old);
+        assert_eq!(groups_oldest[0].items.len(), 2);
+
+        let groups_bar = find_duplicates(&conn, true).unwrap();
+        assert_eq!(groups_bar[0].keep_id, bar);
+
+        // Root IDs and missing IDs must be safely ignored.
+        let removed = remove_many(&conn, &[BAR_ID, OTHER_ID, 999_999, old, old]).unwrap();
+        assert_eq!(removed, 1);
+        assert!(find_duplicates(&conn, false).unwrap().is_empty());
+        assert!(get(&conn, bar).is_ok());
+        assert!(get(&conn, BAR_ID).is_ok());
     }
 }

@@ -159,11 +159,22 @@ pub fn handle(
                 color: String,
             }
             let create: Create = parse!(raw);
-            global_db(core, responder, move |conn| {
-                let profile =
-                    profiles::create(conn, &create.name, &create.color).map_err(profile_error)?;
-                serde_json::to_value(profile).map_err(CmdError::internal)
-            })
+            core.global_db_then(
+                move |conn| {
+                    Ok(profiles::create(conn, &create.name, &create.color).map_err(profile_error))
+                },
+                move |app, result| match result {
+                    Ok(Ok(profile)) => {
+                        for w in app.windows.values_mut() {
+                            w.broadcast_page_event("profiles.changed", &json!({}));
+                        }
+                        responder.send(serde_json::to_value(profile).map_err(CmdError::internal));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "profiles.rename" => {
             #[derive(Deserialize)]
@@ -172,16 +183,35 @@ pub fn handle(
                 name: String,
             }
             let rename: Rename = parse!(raw);
-            if rename.id == core.profile.id {
-                if let Ok(name) = profiles::clean_name(&rename.name) {
-                    core.profile.name = name;
-                    win.mark_dirty();
-                }
-            }
-            global_db(core, responder, move |conn| {
-                profiles::rename(conn, &rename.id, &rename.name).map_err(profile_error)?;
-                Ok(Value::Null)
-            })
+            let id = rename.id;
+            let raw_name = rename.name;
+            core.global_db_then(
+                move |conn| {
+                    let out = (|| -> crate::ui::ipc::CmdResult {
+                        let cleaned = profiles::clean_name(&raw_name).map_err(profile_error)?;
+                        profiles::rename(conn, &id, &cleaned).map_err(profile_error)?;
+                        Ok(json!({ "id": id, "name": cleaned }))
+                    })();
+                    Ok(out)
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        if val["id"].as_str() == Some(app.core.profile.id.as_str()) {
+                            if let Some(cleaned) = val["name"].as_str() {
+                                app.core.profile.name = cleaned.to_string();
+                            }
+                        }
+                        for w in app.windows.values_mut() {
+                            w.mark_dirty();
+                            w.broadcast_page_event("profiles.changed", &json!({}));
+                        }
+                        responder.send(Ok(Value::Null));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "profiles.set_color" => {
             #[derive(Deserialize)]
@@ -190,16 +220,87 @@ pub fn handle(
                 color: String,
             }
             let color: Color = parse!(raw);
-            if color.id == core.profile.id
-                && profiles::PROFILE_COLORS.contains(&color.color.as_str())
-            {
-                core.profile.color = color.color.clone();
-                win.mark_dirty();
+            let id = color.id;
+            let new_color = color.color;
+            core.global_db_then(
+                move |conn| {
+                    let out = (|| -> crate::ui::ipc::CmdResult {
+                        profiles::set_color(conn, &id, &new_color).map_err(profile_error)?;
+                        Ok(json!({ "id": id, "color": new_color }))
+                    })();
+                    Ok(out)
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        if val["id"].as_str() == Some(app.core.profile.id.as_str()) {
+                            if let Some(c) = val["color"].as_str() {
+                                app.core.profile.color = c.to_string();
+                            }
+                        }
+                        for w in app.windows.values_mut() {
+                            w.mark_dirty();
+                            w.broadcast_page_event("profiles.changed", &json!({}));
+                        }
+                        responder.send(Ok(Value::Null));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
+        "profiles.update" => {
+            #[derive(Deserialize)]
+            struct Update {
+                id: String,
+                name: Option<String>,
+                color: Option<String>,
             }
-            global_db(core, responder, move |conn| {
-                profiles::set_color(conn, &color.id, &color.color).map_err(profile_error)?;
-                Ok(Value::Null)
-            })
+            let upd: Update = parse!(raw);
+            let id = upd.id;
+            let req_name = upd.name;
+            let req_color = upd.color;
+            core.global_db_then(
+                move |conn| {
+                    let out = (|| -> crate::ui::ipc::CmdResult {
+                        let tx = conn.transaction().map_err(crate::storage::Error::from)?;
+                        let mut saved_name: Option<String> = None;
+                        let mut saved_color: Option<String> = None;
+                        if let Some(name) = req_name {
+                            let cleaned = profiles::clean_name(&name).map_err(profile_error)?;
+                            profiles::rename(&tx, &id, &cleaned).map_err(profile_error)?;
+                            saved_name = Some(cleaned);
+                        }
+                        if let Some(color) = req_color {
+                            profiles::set_color(&tx, &id, &color).map_err(profile_error)?;
+                            saved_color = Some(color);
+                        }
+                        tx.commit().map_err(crate::storage::Error::from)?;
+                        Ok(json!({ "id": id, "name": saved_name, "color": saved_color }))
+                    })();
+                    Ok(out)
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        if val["id"].as_str() == Some(app.core.profile.id.as_str()) {
+                            if let Some(n) = val["name"].as_str() {
+                                app.core.profile.name = n.to_string();
+                            }
+                            if let Some(c) = val["color"].as_str() {
+                                app.core.profile.color = c.to_string();
+                            }
+                        }
+                        for w in app.windows.values_mut() {
+                            w.mark_dirty();
+                            w.broadcast_page_event("profiles.changed", &json!({}));
+                        }
+                        responder.send(Ok(Value::Null));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
         "profiles.delete" => {
             #[derive(Deserialize)]
@@ -217,17 +318,33 @@ pub fn handle(
                 )));
             }
             let paths = core.paths.clone();
-            global_db(core, responder, move |conn| {
-                let profile = profiles::get(conn, &delete.id).map_err(profile_error)?;
-                if profile.name != delete.confirm_name {
-                    return Err(CmdError::new(
-                        "confirmation_mismatch",
-                        "the profile name does not match",
-                    ));
-                }
-                profiles::delete(conn, &paths, &delete.id).map_err(profile_error)?;
-                Ok(Value::Null)
-            })
+            core.global_db_then(
+                move |conn| {
+                    let out = (|| -> crate::ui::ipc::CmdResult {
+                        let profile = profiles::get(conn, &delete.id).map_err(profile_error)?;
+                        if profile.name != delete.confirm_name {
+                            return Err(CmdError::new(
+                                "confirmation_mismatch",
+                                "the profile name does not match",
+                            ));
+                        }
+                        profiles::delete(conn, &paths, &delete.id).map_err(profile_error)?;
+                        Ok(Value::Null)
+                    })();
+                    Ok(out)
+                },
+                move |app, result| match result {
+                    Ok(Ok(val)) => {
+                        for w in app.windows.values_mut() {
+                            w.broadcast_page_event("profiles.changed", &json!({}));
+                        }
+                        responder.send(Ok(val));
+                    }
+                    Ok(Err(err)) => responder.send(Err(err)),
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
         }
 
         // ---- error page --------------------------------------------------
@@ -266,21 +383,4 @@ pub fn handle(
         }
         _ => unknown(command),
     }
-}
-
-/// Runs work on the global database (profile registry) off the UI thread.
-fn global_db<F>(core: &Core, responder: Responder, work: F) -> Handled
-where
-    F: FnOnce(&mut rusqlite::Connection) -> crate::ui::ipc::CmdResult + Send + 'static,
-{
-    core.global_db.spawn(
-        move |conn| Ok(work(conn)),
-        move |result| {
-            responder.send(match result {
-                Ok(reply) => reply,
-                Err(err) => Err(err.into()),
-            })
-        },
-    );
-    None
 }

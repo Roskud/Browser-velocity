@@ -104,7 +104,11 @@ pub fn search(strip: &TabStrip, private: bool) -> Value {
     out["closed"] = Value::Array(
         strip
             .closed_entries()
-            .take(if private { 0 } else { 10 })
+            .take(if private {
+                0
+            } else {
+                crate::tabs::CLOSED_TABS_LIMIT
+            })
             .map(|(id, tab)| {
                 json!({
                     "closed_id": id,
@@ -232,7 +236,7 @@ mod tests {
         let full = search(&strip, false).to_string().len();
         let expected = strip
             .closed_entries()
-            .take(10)
+            .take(crate::tabs::CLOSED_TABS_LIMIT)
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         strip.clear_closed();
@@ -261,7 +265,7 @@ mod tests {
             data["tabs"][0],
             json!({"id":1,"title":"Page 1","url":"https://example.org/1","host":"example.org"})
         );
-        assert_eq!(data["closed"].as_array().unwrap().len(), 10);
+        assert_eq!(data["closed"].as_array().unwrap().len(), 12);
         let latest = strip.closed_entries().next().unwrap().0;
         assert_eq!(
             data["closed"][0],
@@ -321,7 +325,7 @@ mod tests {
 
         let found = search(&strip, false);
         assert_eq!(found["tabs"].as_array().unwrap().len(), 179);
-        assert_eq!(found["closed"].as_array().unwrap().len(), 10);
+        assert_eq!(found["closed"].as_array().unwrap().len(), 21);
         assert!(found["tabs"]
             .as_array()
             .unwrap()
@@ -388,7 +392,7 @@ mod tests {
         assert_eq!(tabs[0]["id"], 1);
         assert_eq!(tabs[239]["id"], 240);
         let closed = public["closed"].as_array().unwrap();
-        assert_eq!(closed.len(), 10);
+        assert_eq!(closed.len(), 16);
         assert_eq!(closed[0]["title"], "Page 256");
 
         let private = search(&strip, true);

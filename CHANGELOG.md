@@ -4,6 +4,27 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.7.0
+
+<!-- highlight-ru: Умное выделение на Rust, дубликаты и сортировка закладок, топ-сайты, бэкап настроек -->
+<!-- highlight-en: Rust Smart Selection, bookmark sorting/duplicates, top sites, settings backup -->
+
+- **Перенос вычислений на Rust (`v0.7.0`, `docs/RUST-MIGRATION.md` §15):**
+  - **Умное выделение (`src/browser/selection.rs`, `src/browser/window/peek.rs`):** полный рекурсивный парсер арифметики `evaluate()` и конвертер физических величин `convert()` (8 категорий, с фиксом смешанного регистра `Kb`/`Mb`/`Gb`/`Tb` для бит против байт) перенесены из `smart.js` на Rust и приходят прямо в снимке `SELECTION_POPUP` (`math` / `units`); JS оставляет только локальное форматирование `Intl.NumberFormat`.
+  - **Менеджер прокси (`ui/js/pages/proxy.js`, `src/proxy/import.rs`):** наконец подключены серверные команды `proxy.presets` и `proxy.parse_line` из `v0.6.0` (с сохранением предупреждения `pm.paste.unsupported` для `socks4`/`socks4a` в `import.rs` и безопасным восстановлением текста при нераспознанной строке).
+  - **Загрузки (`src/downloads/view.rs`, `src/browser/handlers/data.rs`):** устаревшая карта WebView2 `interrupt_reason_<n>` перенесена в Rust (`normalize_error()`); не-фильтрованная ветка `downloads.list` теперь тоже отдаёт `downloads::view::row` (с `file_name`, `source_hidden`, `badge`, `retryable`); `overlay/main.js` и `downloads.js` переведены на серверный `item.retryable` и исправлен сброс скорости `rates.track(item)` после `patchBytes`.
+- **Новые функции для пользователей:**
+  - **Закладки (`src/bookmarks/mod.rs`, `bookmarks.js`):** сортировка папки (`bookmarks.sort`: по имени А–Я/Я–А, по адресу, по дате, папки всегда сверху) и поиск/удаление дубликатов (`bookmarks.duplicates` + `bookmarks.remove_many` с выбором предпочтения панели закладок и защитой корневых папок).
+  - **История (`src/history/mod.rs`, `history.js`):** удаление всех посещений домена (`history.delete_host`) из меню строки и панель часто посещаемых сайтов (`history.top_sites`, переиспользует ранее не подключённый `history::top_sites`) с быстрым фильтром по домену.
+  - **Загрузки (`src/downloads/mod.rs`, `downloads.js`):** кнопка «Повторить неудачные» (`downloads.retry_failed`), фильтр состояния в `downloads.clear` (`clear_by_state_for_mode`) и точный DB-флаг `has_finished` (кнопка очистки больше не скрывается при >101 активной загрузке).
+  - **Закрытые вкладки (`src/browser/handlers/tabs.rs`, `src/ui/tab_popup.rs`, `src/history/picker.rs`):** в поиске вкладок (`Ctrl+Shift+A`) теперь доступны все `25` недавно закрытых вкладок (вместо обрезки на `10`) и кнопка «Очистить закрытые» (`tabs.clear_closed`).
+  - **Резервная копия настроек (`src/browser/handlers/data.rs`, `settings.js`):** экспорт и импорт настроек в JSON (`settings.export` / `settings.import`, без `proxy_*` и `newtab_note`, с валидацией и атомарным сохранением в SQLite savepoint).
+- **Исправления гонок и ошибок:**
+  - **Профили (`src/app/shell/state.rs`, `src/browser/handlers/system.rs`, `profiles.js`):** добавлен `global_db_then` — `profiles.rename`/`set_color` больше не мутируют `core.profile` оптимистично до записи в SQLite; добавлены атомарная команда `profiles.update` и событие `profiles.changed` для синхронизации открытых окон; исправлено сравнение пробелов и защита от пустой палитры цветов.
+  - **Конфиденциальность (`privacy.js`):** убран устаревший дубль `DEFAULT_MANAGEABLE_PERMS` (8 из 15) и fallback для `is_proxied`; исправлены 3 гонки (`permUi.reqSeq`/таймер при сбросе фильтра, проверка `current === "permissions"`, повторная проверка `reloadDirty` после `await`).
+  - **История и производительность (`history.js`, `bookmarks.js`, `performance.js`):** отмена debounce поиска при смене `mode`, защита `deleteSelected` от сброса списка во время диалога, пропуск лишнего `bookmarks.view` при поиске и исправленная коллизия ключей строк для двух одинаковых GPU (`performance.js`).
+  - Полный паритет переводов (`en=2437 ru=2447 uk=2447 miss=0 bad_ph=0`), `check-ipc-args.py` — **189 команд, 0 подозрительных**. *Сборки по-прежнему выпускаются без подписи кода (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.6.0
 
 <!-- highlight-ru: Демонстрация экрана и крупный перенос ядра на Rust -->

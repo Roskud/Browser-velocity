@@ -33,18 +33,57 @@ fn badge(path: &str) -> (&'static str, String) {
     )
 }
 
+/// Translates legacy WebView2 `interrupt_reason_<n>` error strings stored in SQLite
+/// into the semantic `dl.error.*` keys used by the UI and CEF backend.
+pub fn normalize_error(error: &str) -> &str {
+    match error {
+        "interrupt_reason_1"
+        | "interrupt_reason_7"
+        | "interrupt_reason_10"
+        | "interrupt_reason_11" => "file",
+        "interrupt_reason_2" => "access_denied",
+        "interrupt_reason_3" => "disk_full",
+        "interrupt_reason_4" => "name_too_long",
+        "interrupt_reason_5" => "too_large",
+        "interrupt_reason_6" => "virus",
+        "interrupt_reason_8" => "policy",
+        "interrupt_reason_9" => "security_check",
+        "interrupt_reason_12" | "interrupt_reason_14" | "interrupt_reason_16" => "network",
+        "interrupt_reason_13" => "timeout",
+        "interrupt_reason_15"
+        | "interrupt_reason_17"
+        | "interrupt_reason_23"
+        | "interrupt_reason_24" => "server",
+        "interrupt_reason_18" | "interrupt_reason_19" | "interrupt_reason_25" => "server_file",
+        "interrupt_reason_20" | "interrupt_reason_22" => "no_permission",
+        "interrupt_reason_21" => "certificate",
+        "interrupt_reason_27" => "browser_closed",
+        "interrupt_reason_29" => "crashed",
+        other => other,
+    }
+}
+
 pub fn row(item: &Download) -> Value {
     // Never clone a data payload into the display model. Keep the scheme
     // for older renderers. The actual retry operation reads the original DB row.
-    let url = match item.url.trim_start().split_once(':') {
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("data") => "data:",
-        Some((scheme, _)) if scheme.eq_ignore_ascii_case("blob") => "blob:",
-        _ => item.url.as_str(),
+    let trimmed = item.url.trim_start();
+    let (url, source_hidden) = match trimmed.split_once(':') {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("data") => ("data:", true),
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("blob") => ("blob:", true),
+        _ => (item.url.as_str(), false),
     };
+    let file_name = item
+        .path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(item.path.as_str());
+    let error = item.error.as_deref().map(normalize_error);
     json!({
-        "id": item.id, "url": url, "path": item.path, "mime": item.mime,
+        "id": item.id, "url": url, "path": item.path, "file_name": file_name,
+        "source_hidden": source_hidden, "mime": item.mime,
         "total_bytes": item.total_bytes, "received_bytes": item.received_bytes,
-        "state": item.state, "danger": item.danger, "error": item.error,
+        "state": item.state, "danger": item.danger, "error": error,
         "started_at": item.started_at, "ended_at": item.ended_at,
         "badge": badge(&item.path),
         "retryable": url.len() == item.url.len() && super::retryable(item)
@@ -72,4 +111,16 @@ fn badges_follow_basename_and_hide_long_extensions() {
     assert_eq!(badge("tool.appimage"), ("program", String::new()));
     assert_eq!(badge("archive.tar.gz"), ("archive", "GZ".into()));
     assert_eq!(summary(&[])["finished"], 0);
+}
+
+#[test]
+fn normalize_error_maps_legacy_webview2_codes_and_preserves_semantic_keys() {
+    assert_eq!(normalize_error("interrupt_reason_3"), "disk_full");
+    assert_eq!(normalize_error("interrupt_reason_12"), "network");
+    assert_eq!(normalize_error("interrupt_reason_21"), "certificate");
+    assert_eq!(normalize_error("disk_full"), "disk_full");
+    assert_eq!(
+        normalize_error("cef_interrupt_reason_99"),
+        "cef_interrupt_reason_99"
+    );
 }

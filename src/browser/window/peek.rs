@@ -147,6 +147,8 @@ impl BrowserWindow {
                     "text": text,
                     "link": crate::browser::selection::link(&text),
                     "money": crate::browser::selection::money(&text),
+                    "math": crate::browser::selection::evaluate(&text),
+                    "units": crate::browser::selection::convert(&text),
                     "engine": engine.name_in(&core.language),
                     // The language a translation is made into.
                     "language": crate::app::shell::state::translate_target(&core.settings, &core.language),

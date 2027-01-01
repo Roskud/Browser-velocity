@@ -55,6 +55,11 @@ mount(
           // Moving bookmarks in and out is rarer: it waits behind "more".
           // The icons are those of the same actions in the proxy manager.
           menuButton(t("common.more"), () => [
+            { label: t("bm.sort.name_asc"), icon: "list", action: "sort-name-asc", onclick: () => sortFolder("name_asc") },
+            { label: t("bm.sort.name_desc"), icon: "list", action: "sort-name-desc", onclick: () => sortFolder("name_desc") },
+            { label: t("bm.sort.url"), icon: "globe", action: "sort-url", onclick: () => sortFolder("url") },
+            { label: t("bm.sort.newest"), icon: "clock", action: "sort-newest", onclick: () => sortFolder("newest") },
+            { label: t("bm.duplicates"), icon: "search", action: "find-duplicates", onclick: () => duplicatesDialog(false) },
             { label: t("bm.import_file"), icon: "upload", action: "import", onclick: importFile },
             { label: t("bm.export_file"), icon: "download", action: "export", onclick: exportFile },
             { label: t("bm.from_browser"), icon: "window", action: "from-browser", onclick: () => openUrl("velocity://settings/import") },
@@ -385,8 +390,65 @@ function navigate(id, trigger) {
   return load(trigger);
 }
 
+async function sortFolder(order) {
+  try {
+    const res = await call("bookmarks.sort", { id: folder, order });
+    toast(t("bm.sorted", { count: res?.changed || 0 }));
+    await load();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function duplicatesDialog(keepBar) {
+  try {
+    const res = await call("bookmarks.duplicates", { keep_bar: keepBar });
+    const groups = res?.groups || [];
+    if (!groups.length) {
+      toast(t("bm.duplicates.none"));
+      return;
+    }
+    const extraIds = [];
+    for (const g of groups) {
+      for (const item of g.items) {
+        if (item.id !== g.keep_id) extraIds.push(item.id);
+      }
+    }
+    const ok = await dialog({
+      title: t("bm.duplicates.title"),
+      iconName: "bookmark",
+      build: () => {
+        const preview = h("div.list");
+        for (const g of groups.slice(0, 12)) {
+          preview.append(
+            h("div.list-item", h("div.grow", h("div.title", { text: g.items[0]?.title || g.url }), h("div.sub", { text: g.url })), h("span.muted", { text: `×${g.items.length}` }))
+          );
+        }
+        return h("div.form", h("p", { text: t("bm.duplicates.text", { groups: groups.length, extra: extraIds.length }) }), preview);
+      },
+      buttons: [
+        { label: t("common.cancel"), kind: "ghost", value: false },
+        { label: t("bm.duplicates.keep_bar"), kind: "", value: "toggle_bar" },
+        { label: t("bm.duplicates.remove", { count: extraIds.length }), kind: "danger", value: true },
+      ],
+    });
+    if (ok === "toggle_bar") return duplicatesDialog(!keepBar);
+    if (ok !== true) return;
+    const removed = await call("bookmarks.remove_many", { ids: extraIds });
+    toast(t("bm.duplicates.removed", { count: removed?.removed || 0 }));
+    await load();
+  } catch (error) {
+    showError(error);
+  }
+}
+
 async function load(trigger = null) {
   const revision = ++viewRevision;
+  const queryNow = search.value.trim();
+  if (!trigger && found && queryNow && found.query === queryNow && view.path.length) {
+    await runSearch();
+    return;
+  }
   try {
     const next = await call("bookmarks.view", searchMode.hidden ? { id: folder } : { id: folder, offset: 0, url_refs: true });
     if (revision !== viewRevision) return;

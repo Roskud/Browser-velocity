@@ -312,11 +312,16 @@ pub fn parse_single_line(text: &str) -> Option<ParsedSingleLine> {
     let (scheme, kind, rest) = match line.split_once("://") {
         Some((raw_scheme, after)) => {
             let lower = raw_scheme.to_ascii_lowercase();
-            let parsed_kind = ProxyKind::parse(&lower)?;
-            if parsed_kind.is_key() {
-                return None;
-            }
-            (Some(lower), Some(parsed_kind), after.trim_end_matches('/'))
+            let parsed_kind = if matches!(lower.as_str(), "socks4" | "socks4a") {
+                None
+            } else {
+                let k = ProxyKind::parse(&lower)?;
+                if k.is_key() {
+                    return None;
+                }
+                Some(k)
+            };
+            (Some(lower), parsed_kind, after.trim_end_matches('/'))
         }
         None => (None, None, line.trim_end_matches('/')),
     };
@@ -996,7 +1001,11 @@ mod tests {
         assert_eq!(v6.username.as_deref(), Some("u"));
         assert_eq!(v6.password.as_deref(), Some("p"));
 
-        assert_eq!(parse_single_line("socks4://1.2.3.4:1080"), None);
+        let s4 = parse_single_line("socks4://1.2.3.4:1080").unwrap();
+        assert_eq!(s4.scheme.as_deref(), Some("socks4"));
+        assert_eq!(s4.kind, None);
+        assert_eq!(s4.host, "1.2.3.4");
+        assert_eq!(s4.port, 1080);
         assert_eq!(parse_single_line("[fe80::1%eth0]:8080"), None);
         assert_eq!(parse_single_line("1234:8080"), None);
         assert_eq!(parse_single_line("a:1\nb:2"), None);

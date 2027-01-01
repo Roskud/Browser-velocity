@@ -417,17 +417,6 @@ function dataView() {
 
 // ------------------------------------------------------------ permissions --
 
-const DEFAULT_MANAGEABLE_PERMS = [
-  "microphone",
-  "camera",
-  "notifications",
-  "geolocation",
-  "clipboard_read",
-  "automatic_downloads",
-  "midi",
-  "protected_media",
-];
-
 function permissionLabel(kind) {
   return t(has(`permission.kind.${kind}`) ? `permission.kind.${kind}` : "permission.kind.other");
 }
@@ -442,14 +431,14 @@ async function refreshFilteredPermissions() {
   else if (permUi.decision === "block") args.allow = false;
   try {
     const res = await call("privacy.permissions_query", args);
-    if (seq !== permUi.reqSeq) return;
+    if (seq !== permUi.reqSeq || current !== "permissions") return;
     permUi.filtered = Array.isArray(res?.items) ? res.items : [];
     const holder = main.querySelector(".perm-results");
     if (holder) mount(holder, permissionsResultsNode());
     const live = main.querySelector(".perm-count");
     if (live) live.textContent = t("pv.perm.results", { count: permUi.filtered.length });
   } catch (error) {
-    if (seq === permUi.reqSeq) showError(error);
+    if (seq === permUi.reqSeq && current === "permissions") showError(error);
   }
 }
 
@@ -536,9 +525,7 @@ function permissionsResultsNode() {
 }
 
 function permissionsView() {
-  const manageable = Array.isArray(state.manageable_permissions) && state.manageable_permissions.length
-    ? state.manageable_permissions
-    : DEFAULT_MANAGEABLE_PERMS;
+  const manageable = Array.isArray(state.manageable_permissions) ? state.manageable_permissions : [];
   const total = state.private ? 0 : (state.permissions || []).length;
   const kindOptions = [["", t("pv.perm.filter.all_kinds")], ...manageable.map((k) => [k, permissionLabel(k)])];
   const decisionOptions = [
@@ -786,9 +773,7 @@ function directResult() {
   }
   const direct = result.external_ip;
   const browser = checks.browser && checks.browser.v4 && checks.browser.v4.ip;
-  const proxied = typeof state.diagnostics.is_proxied === "boolean"
-    ? state.diagnostics.is_proxied
-    : ["fixed", "rotation", "pac"].includes(state.diagnostics.proxy_mode);
+  const proxied = !!state.diagnostics.is_proxied;
   let verdict = null;
   if (direct && browser && proxied) {
     verdict = direct === browser ? notice("danger", t("pv.diag.same")) : notice("ok", t("pv.diag.different"));
@@ -901,7 +886,11 @@ function reload() {
           else stopListsPoll();
           if (current === "permissions" && (permUi.query || permUi.kind || permUi.decision !== "all")) {
             await refreshFilteredPermissions();
+            if (reloadDirty) continue;
           } else {
+            ++permUi.reqSeq;
+            clearTimeout(permFilterTimer);
+            permFilterTimer = 0;
             permUi.filtered = null;
           }
           render();

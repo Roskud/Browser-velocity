@@ -785,14 +785,14 @@ test("menus and header buttons of the pages have icons", async ({ page }) => {
   const errors = await open(page, "bookmarks");
   await page.locator('.page-header [data-action="more"]').click();
   const items = page.locator(".page-menu-item");
-  await expect(items).toHaveCount(3);
+  await expect(items).toHaveCount(8);
   for (const item of await items.all()) await expect(item.locator("svg.icon")).toHaveCount(1);
   expect(errors).toEqual([]);
 
   await open(page, "history");
   await page.locator(".list-item").first().hover();
   await page.locator('.list-item [data-action="more"]').first().click();
-  await expect(page.locator(".page-menu-item")).toHaveCount(2);
+  await expect(page.locator(".page-menu-item")).toHaveCount(3);
   for (const item of await page.locator(".page-menu-item").all()) await expect(item.locator("svg.icon")).toHaveCount(1);
 
   await open(page, "downloads");

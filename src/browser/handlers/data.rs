@@ -711,6 +711,74 @@ pub fn handle(
             });
             Some(Ok(json!({ "restart_required": restart })))
         }
+        "settings.export" => {
+            let mut map = serde_json::Map::new();
+            if let Ok(Value::Object(all)) = serde_json::to_value(&core.settings) {
+                for (k, v) in all {
+                    if !k.starts_with("proxy_") && k != "newtab_note" {
+                        map.insert(k, v);
+                    }
+                }
+            }
+            Some(Ok(json!({
+                "format": "velocity-settings",
+                "version": 1,
+                "settings": Value::Object(map),
+            })))
+        }
+        "settings.import" => {
+            #[derive(Deserialize)]
+            struct Import {
+                #[serde(default)]
+                settings: serde_json::Map<String, Value>,
+            }
+            let body: Import = parse!(raw);
+            if body.settings.is_empty() {
+                return Some(Ok(json!({ "restart_required": false, "changed": 0 })));
+            }
+            let entries: Vec<(String, Value)> = body
+                .settings
+                .into_iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("proxy_")
+                        && k != "newtab_note"
+                        && may_set_setting(caller.principal, k)
+                })
+                .collect();
+            if entries.is_empty() {
+                return Some(Ok(json!({ "restart_required": false, "changed": 0 })));
+            }
+            let (updated, changed_keys) = match core.settings.with_many(entries) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Some(Err(match err {
+                        crate::settings::SettingsError::InvalidValue { .. } => {
+                            CmdError::new("setting_invalid", err.to_string())
+                        }
+                        other => CmdError::invalid(other.to_string()),
+                    }));
+                }
+            };
+            let count = changed_keys.len();
+            if count == 0 {
+                return Some(Ok(json!({ "restart_required": false, "changed": 0 })));
+            }
+            let noted_restart = changed_keys
+                .iter()
+                .any(|key| RESTART_KEYS.contains(&key.as_str()));
+            let restart = commit_settings_batch(
+                win,
+                core,
+                SettingsBatch {
+                    updated,
+                    changed_keys,
+                    noted_restart,
+                },
+                "import settings",
+                "settings_import",
+            );
+            Some(Ok(json!({ "restart_required": restart, "changed": count })))
+        }
         "settings.choose_download_dir" => choose_download_dir(win, core, responder),
         "settings.default_browser" => default_browser_state(responder),
         "settings.make_default_browser" => make_default_browser(responder),
@@ -1196,7 +1264,11 @@ pub fn handle(
                                 return json!([]);
                             };
                             let open = win.strip.tabs().iter().map(|tab| tab.url.as_str());
-                            let closed = win.strip.closed().take(10).map(|tab| tab.url.as_str());
+                            let closed = win
+                                .strip
+                                .closed()
+                                .take(crate::tabs::CLOSED_TABS_LIMIT)
+                                .map(|tab| tab.url.as_str());
                             let rows = history::visible_matches(items, scope, open.chain(closed));
                             let mut icons = RowIcons::new(query.grouped_icons);
                             let items = rows
@@ -1290,6 +1362,46 @@ pub fn handle(
             let page: Page = parse!(raw);
             db(core, responder, move |conn| {
                 deleted_if_current(history::delete_displayed_url(conn, page.id, &page.url)?)
+            })
+        }
+        "history.delete_host" => {
+            #[derive(Deserialize)]
+            struct Host {
+                host: String,
+            }
+            let host: Host = parse!(raw);
+            let target = host.host.trim().to_string();
+            if target.is_empty() {
+                return Some(Err(CmdError::invalid("host is empty")));
+            }
+            db(core, responder, move |conn| {
+                let removed = history::delete_host(conn, &target)?;
+                Ok(json!({ "removed": removed }))
+            })
+        }
+        "history.top_sites" => {
+            #[derive(Deserialize, Default)]
+            struct Top {
+                limit: Option<u32>,
+            }
+            let top: Top = parse!(raw);
+            let limit = top.limit.unwrap_or(8).clamp(1, 24);
+            db(core, responder, move |conn| {
+                let sites = history::top_sites(conn, limit)?;
+                let icons = history::favicons_of(conn, sites.iter().map(|s| s.host.as_str()))?;
+                Ok(json!({
+                    "sites": sites.into_iter().map(|s| {
+                        let icon = icons.get(&s.host).cloned();
+                        json!({
+                            "id": s.id,
+                            "url": s.url,
+                            "title": s.title,
+                            "host": s.host,
+                            "visits": s.visit_count,
+                            "favicon": icon,
+                        })
+                    }).collect::<Vec<_>>()
+                }))
             })
         }
         "history.clear" => {
@@ -1617,6 +1729,47 @@ pub fn handle(
                 Ok(Value::Null)
             })
         }
+        "bookmarks.remove_many" => {
+            #[derive(Deserialize)]
+            struct Ids {
+                ids: Vec<i64>,
+            }
+            let ids: Ids = parse!(raw);
+            if ids.ids.len() > 2_000 {
+                return Some(Err(CmdError::invalid("too many bookmark ids")));
+            }
+            mutate_bookmarks(core, responder, move |conn| {
+                let removed = bookmarks::remove_many(conn, &ids.ids).map_err(bookmark_error)?;
+                Ok(json!({ "removed": removed }))
+            })
+        }
+        "bookmarks.sort" => {
+            #[derive(Deserialize)]
+            struct Sort {
+                id: i64,
+                order: bookmarks::SortOrder,
+            }
+            let sort: Sort = parse!(raw);
+            mutate_bookmarks(core, responder, move |conn| {
+                let changed =
+                    bookmarks::sort_folder(conn, sort.id, sort.order).map_err(bookmark_error)?;
+                Ok(json!({ "changed": changed }))
+            })
+        }
+        "bookmarks.duplicates" => {
+            #[derive(Deserialize, Default)]
+            struct Opts {
+                #[serde(default)]
+                keep_bar: bool,
+            }
+            let opts: Opts = parse!(raw);
+            db(core, responder, move |conn| {
+                let groups =
+                    bookmarks::find_duplicates(conn, opts.keep_bar).map_err(bookmark_error)?;
+                let extra: usize = groups.iter().map(|g| g.items.len().saturating_sub(1)).sum();
+                Ok(json!({ "groups": groups, "extra": extra }))
+            })
+        }
         "bookmarks.move" => {
             #[derive(Deserialize)]
             struct Move {
@@ -1755,21 +1908,27 @@ pub fn handle(
                         &filter,
                     )?;
                     let days = history::day_boundaries(conn, items.iter().map(|d| d.started_at))?;
-                    let mut reply = json!({"days":days,"queue":downloads::view::summary(&items)});
+                    let has_finished = downloads::has_finished_for_mode(conn, private)?;
+                    let mut reply = json!({"days":days,"queue":downloads::view::summary(&items),"has_finished":has_finished});
                     reply["items"] = Value::Array(match list.known {
                         Some(known) => downloads::page_delta(&items, &known),
                         None => items.iter().map(downloads::view::row).collect(),
                     });
                     return Ok(reply);
                 }
-                to_value(downloads::list_before(
-                    conn,
-                    &list.text,
-                    limit,
-                    list.offset,
-                    private,
-                    list.before,
-                )?)
+                Ok(Value::Array(
+                    downloads::list_before(
+                        conn,
+                        &list.text,
+                        limit,
+                        list.offset,
+                        private,
+                        list.before,
+                    )?
+                    .iter()
+                    .map(downloads::view::row)
+                    .collect(),
+                ))
             })
         }
         "downloads.open" | "downloads.show" => {
@@ -1928,17 +2087,69 @@ pub fn handle(
             None
         }
         "downloads.clear" => {
+            #[derive(Deserialize, Default)]
+            struct Clear {
+                #[serde(default)]
+                state: Option<String>,
+            }
+            let clear: Clear = parse!(raw);
             let private = win.private;
             core.db_then(
-                move |conn| downloads::clear_finished_for_mode(conn, private),
+                move |conn| {
+                    Ok(downloads::clear_by_state_for_mode(
+                        conn,
+                        private,
+                        clear.state.as_deref(),
+                    ))
+                },
                 move |app, result| match result {
-                    Ok(removed) => {
+                    Ok(Ok(removed)) => {
                         if removed > 0 {
                             app.core.queue(AppAction::DownloadsChanged { private });
                         }
                         responder.send(Ok(json!({ "removed": removed })));
                     }
+                    Ok(Err(msg)) => responder.send(Err(CmdError::invalid(msg))),
                     Err(err) => responder.send(Err(err.into())),
+                },
+            );
+            None
+        }
+        "downloads.retry_failed" => {
+            let window = win.id();
+            let private = win.private;
+            core.db_then(
+                move |conn| downloads::retryable_failed_targets(conn, private, 10),
+                move |app, result| {
+                    let targets = match result {
+                        Ok(targets) => targets,
+                        Err(err) => return responder.send(Err(err.into())),
+                    };
+                    let Some(win) = app.windows.get_mut(&window) else {
+                        return responder.send(Ok(json!({ "count": 0 })));
+                    };
+                    let core = &mut app.core;
+                    let count = targets.len();
+                    for (url, context) in targets {
+                        if context == crate::tabs::DEFAULT_CONTEXT {
+                            win.open_url(
+                                core,
+                                &url,
+                                crate::browser::window::Disposition::Background,
+                                None,
+                            );
+                        } else {
+                            win.open_tab(
+                                core,
+                                &url,
+                                crate::tabs::InsertAt::AfterActive,
+                                false,
+                                None,
+                                &context,
+                            );
+                        }
+                    }
+                    responder.send(Ok(json!({ "count": count })));
                 },
             );
             None

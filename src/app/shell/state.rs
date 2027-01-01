@@ -585,6 +585,20 @@ impl Core {
         });
     }
 
+    /// Runs `work` on the global profile-registry database worker, then `then`
+    /// on the UI thread (used when host state must update only on `Ok`).
+    pub fn global_db_then<T, F, G>(&self, work: F, then: G)
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut rusqlite::Connection) -> crate::storage::Result<T> + Send + 'static,
+        G: FnOnce(&mut super::App, crate::storage::Result<T>) + Send + 'static,
+    {
+        let events = self.events.clone();
+        self.global_db.spawn(work, move |result| {
+            let _ = events.send_event(UserEvent::Task(Box::new(move |app| then(app, result))));
+        });
+    }
+
     /// How windows and views are to look: the theme the user chose and
     /// whether it comes out dark right now.
     pub fn appearance(&self) -> crate::webview::host::Appearance {

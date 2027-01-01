@@ -244,7 +244,7 @@ function updateGraphics(gpu, usage) {
     gpuBody,
     gpuRows,
     adapters,
-    (adapter) => `${adapter.vendor_id}:${adapter.device_id}:${adapter.name}`,
+    (adapter, index) => `${adapter.vendor_id}:${adapter.device_id}:${adapter.name}:${index}`,
     () => {
       const name = h("span.gpu-name");
       const badges = h("span.gpu-badges");

@@ -960,6 +960,35 @@ html[data-animations="off"] .bar.indeterminate > span {
   font-weight: 600;
 }
 
+/* Top visited sites chip bar on velocity://history. */
+.top-sites-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.top-sites-bar[hidden] {
+  display: none;
+}
+.top-sites-bar .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.top-sites-bar .chip:hover {
+  border-color: var(--accent-ring);
+  background: var(--accent-softer);
+}
+
 @media (max-width: 760px) {
   .sidebar {
     width: 64px;

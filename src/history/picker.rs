@@ -133,7 +133,11 @@ impl TabSearchIndex {
                 .collect(),
             closed: strip
                 .closed_entries()
-                .take(if private { 0 } else { 10 })
+                .take(if private {
+                    0
+                } else {
+                    crate::tabs::CLOSED_TABS_LIMIT
+                })
                 .map(|(id, t)| IndexedTab::new(id, &t.title, &t.url))
                 .collect(),
         }

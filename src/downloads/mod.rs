@@ -910,6 +910,70 @@ pub fn clear_finished_for_mode(
         .execute([private])?)
 }
 
+/// Whether at least one finished (completed, interrupted, or cancelled) download
+/// exists in the caller's window mode.
+pub fn has_finished_for_mode(conn: &Connection, private: bool) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused'))",
+        )?
+        .query_row([private], |r| r.get::<_, i64>(0))?
+        != 0)
+}
+
+/// Clears finished downloads matching `state` for `private`.
+/// Accepted values: `"all"` (default), `"completed"`, `"interrupted"`,
+/// `"cancelled"`, `"failed_and_cancelled"`.
+pub fn clear_by_state_for_mode(
+    conn: &Connection,
+    private: bool,
+    state: Option<&str>,
+) -> std::result::Result<usize, &'static str> {
+    let sql = match state.unwrap_or("all") {
+        "" | "all" => {
+            "DELETE FROM downloads WHERE private = ?1 AND state NOT IN ('in_progress', 'paused')"
+        }
+        "completed" => "DELETE FROM downloads WHERE private = ?1 AND state = 'completed'",
+        "interrupted" => "DELETE FROM downloads WHERE private = ?1 AND state = 'interrupted'",
+        "cancelled" => "DELETE FROM downloads WHERE private = ?1 AND state = 'cancelled'",
+        "failed_and_cancelled" => {
+            "DELETE FROM downloads WHERE private = ?1 AND state IN ('interrupted', 'cancelled')"
+        }
+        _ => return Err("unknown download state filter"),
+    };
+    let mut stmt = conn.prepare_cached(sql).map_err(|_| "storage error")?;
+    stmt.execute([private]).map_err(|_| "storage error")
+}
+
+/// Returns up to `limit` retryable (interrupted/cancelled, http/https) downloads
+/// for the caller's window mode.
+pub fn retryable_failed_targets(
+    conn: &Connection,
+    private: bool,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT url, context FROM downloads
+         WHERE private = ?1 AND state IN ('interrupted', 'cancelled')
+         ORDER BY started_at DESC, id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![private, limit.clamp(1, 50) as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(url, _)| {
+            let trimmed = url.trim_start();
+            trimmed.len() >= 7
+                && (trimmed[..7].eq_ignore_ascii_case("http://")
+                    || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")))
+        })
+        .collect())
+}
+
 /// Clears entries started in `from_ms..to_ms`, except running ones.
 pub fn clear_range(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<usize> {
     Ok(conn
