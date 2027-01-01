@@ -212,8 +212,6 @@ pub struct NavMeta {
     pub translate_generation: u64,
     /// A translation, or what follows one, is being asked for.
     pub translate_busy: bool,
-    /// CEF reports active capture. Asking permission alone does not pin a tab.
-    pub media_capture: bool,
     /// Counts the documents loaded in this tab: what was offered to one is
     /// not done to the next.
     pub document: u64,
@@ -1165,6 +1163,9 @@ impl BrowserWindow {
     /// whatever the page was still asking the user (permissions, a blocked
     /// popup) is withdrawn.
     pub(super) fn remove_view(&mut self, id: TabId) {
+        if let Some(tab) = self.strip.get_mut(id) {
+            tab.capture = 0;
+        }
         self.forget_tab_requests(id);
         self.forget_tab_logins(id);
         if let Some(view) = self.views.remove(&id) {
@@ -1725,7 +1726,7 @@ impl BrowserWindow {
         lifecycle::TabActivity {
             is_active: self.strip.active_id() == Some(tab.id),
             has_active_download: self.view(tab.id).is_some_and(view_has_downloads),
-            is_capturing: self.nav.get(&tab.id).is_some_and(|meta| meta.media_capture),
+            is_capturing: tab.capture != 0,
         }
     }
 

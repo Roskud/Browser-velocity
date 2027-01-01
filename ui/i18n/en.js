@@ -69,6 +69,9 @@ export default {
   // ---- Chrome ----
   "chrome.new_tab": "New tab",
   "chrome.close_tab": "Close tab",
+  "chrome.capture_audio": "Capturing audio",
+  "chrome.capture_video": "Capturing video",
+  "chrome.capture_both": "Capturing audio and video",
   "chrome.mute_tab": "Mute tab",
   "chrome.unmute_tab": "Unmute tab",
   "tabcard.sleeping": "Sleeping to save memory",

@@ -10,6 +10,7 @@ struct Flags {
     loading: bool,
     pinned: bool,
     audible: bool,
+    capture: u8,
     muted: bool,
     state: TabState,
 }
@@ -20,6 +21,7 @@ impl From<&Tab> for Flags {
             loading: tab.loading,
             pinned: tab.pinned,
             audible: tab.audible,
+            capture: tab.capture,
             muted: tab.muted,
             state: tab.state,
         }
@@ -223,6 +225,9 @@ mod tests {
         edit!(loading, true);
         edit!(pinned, true);
         edit!(audible, true);
+        edit!(capture, 3);
+        edit!(capture, 2);
+        edit!(capture, 0);
         edit!(muted, true);
         edit!(state, TabState::Sleeping);
     }

@@ -189,7 +189,8 @@ pub enum ViewEvent {
     /// The browser started or stopped accessing an audio or video source.
     #[cfg(windows)]
     MediaCapture {
-        active: bool,
+        video: bool,
+        audio: bool,
     },
     /// The page entered or left HTML fullscreen.
     Fullscreen {

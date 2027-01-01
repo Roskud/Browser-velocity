@@ -68,6 +68,8 @@ pub struct Tab {
     pub pinned: bool,
     pub muted: bool,
     pub audible: bool,
+    /// Live CEF source types only (audio = 1, video = 2). Never restored.
+    pub capture: u8,
     /// Zoom factor (1.0 = 100 %).
     pub zoom: f64,
     /// Volume in percent of what the page plays (see `browser::volume`);
@@ -120,6 +122,7 @@ impl Tab {
             pinned: false,
             muted: false,
             audible: false,
+            capture: 0,
             zoom: 1.0,
             volume: 100,
             state: TabState::Unloaded,
@@ -601,6 +604,7 @@ impl TabStrip {
                 };
                 let protected = tab.pinned
                     || tab.audible
+                    || tab.capture != 0
                     || tab.loading
                     || matches!(
                         tab.input_check,

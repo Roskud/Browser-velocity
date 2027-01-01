@@ -2744,3 +2744,23 @@ test("find.focus with non-empty text immediately shows the clear button", async 
   await expect(clear).not.toHaveClass(/hidden/);
   expect(errors).toEqual([]);
 });
+
+test("capture remains distinct from playback mute on pinned and background tabs", async ({ page }) => {
+  const errors = await open(page);
+  const state = structuredClone(snapshot);
+  const pinned = state.tabs.find(tab => tab.pinned);
+  const node = page.locator(".tab.pinned");
+  for (const [capture, label] of [[1, "Capturing audio"], [3, "Capturing audio and video"], [2, "Capturing video"], [0, ""]]) {
+    Object.assign(pinned, { capture, muted: true });
+    await page.evaluate(s => window.__mock.emit("state", s), state);
+    if (capture) {
+      await expect(node.locator(".tab-capture")).toBeVisible();
+      await expect(node).toHaveAccessibleName(new RegExp("^" + label + " · "));
+    } else {
+      await expect(node.locator(".tab-capture")).toBeHidden();
+      await expect(node).not.toHaveAccessibleName(/^Capturing/);
+    }
+    await expect(node.locator(".tab-audio")).toHaveAttribute("aria-label", "Unmute tab");
+  }
+  expect(errors).toEqual([]);
+});

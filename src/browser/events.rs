@@ -539,7 +539,6 @@ impl BrowserWindow {
                 // A document came: no hand-off to an application is pending.
                 meta.external_nav = None;
                 meta.translated = false;
-                meta.media_capture = false;
                 meta.translate_busy = false;
                 if !self.infobars.is_empty() {
                     self.remove_infobars_tagged(&format!("unresponsive:{id}"));
@@ -858,9 +857,16 @@ impl BrowserWindow {
                 }
             }
             #[cfg(windows)]
-            ViewEvent::MediaCapture { active } => {
-                self.nav.entry(id).or_default().media_capture = active;
-                if active {
+            ViewEvent::MediaCapture { audio, video } => {
+                // Capture belongs to the view, not a tentative navigation.
+                let capture = u8::from(audio) | (u8::from(video) << 1);
+                if let Some(tab) = self.strip.get_mut(id) {
+                    if tab.capture != capture {
+                        tab.capture = capture;
+                        self.mark_dirty();
+                    }
+                }
+                if capture != 0 {
                     self.wake_for_work(id);
                 }
             }
@@ -898,6 +904,7 @@ impl BrowserWindow {
                         tab.state = TabState::Crashed;
                         tab.loading = false;
                         tab.audible = false;
+                        tab.capture = 0;
                     }
                     if is_active {
                         self.toast("danger", "toast.tab_crashed", json!({}));

@@ -247,6 +247,7 @@ impl BrowserWindow {
                 t.state = TabState::Unloaded;
                 t.loading = false;
                 t.audible = false;
+                t.capture = 0;
             }
             active_dead |= Some(tab) == active;
         }

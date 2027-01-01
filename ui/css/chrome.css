@@ -184,6 +184,36 @@ body.chrome {
   justify-content: center;
   contain-intrinsic-inline-size: 44px;
 }
+/* Independent of the favicon and mute control, including compact tabs. */
+.tab-capture {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  inset-inline-start: 4px;
+  top: 3px;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  background: #b51c40;
+  color: white;
+  border-radius: 6px;
+  padding: 2px 3px;
+  box-shadow: 0 0 0 1px var(--bg-1);
+}
+.tab-capture[data-mask="1"]::before, .tab-capture[data-mask="3"]::before {
+  content: "";
+  width: 4px;
+  height: 7px;
+  border-radius: 3px;
+  background: currentColor;
+}
+.tab-capture[data-mask="2"]::after, .tab-capture[data-mask="3"]::after {
+  content: "";
+  width: 8px;
+  height: 6px;
+  background: currentColor;
+  clip-path: polygon(0 0,65% 0,65% 35%,100% 0,100% 100%,65% 65%,65% 100%,0 100%);
+}
 .tab.pinned .tab-icon {
   margin: 0;
 }

@@ -101,10 +101,11 @@ function tabClasses(tab, active) {
 function createTabNode(id) {
   const iconBox = h("span.tab-icon");
   const title = h("span.tab-title");
+  const capture = h("span.tab-capture.hidden", { attrs: { "aria-hidden": "true" } });
   const audio = h("button.tab-audio.hidden", { tabIndex: -1 });
   const close = h("button.tab-close", { tabIndex: -1, title: t("chrome.close_tab"), attrs: { "aria-label": t("chrome.close_tab") } }, icon("close"));
-  const node = h("div.tab", { role: "tab", dataset: { id } }, iconBox, title, audio, close);
-  node.parts = { iconBox, title, audio, close };
+  const node = h("div.tab", { role: "tab", dataset: { id } }, iconBox, title, audio, close, capture);
+  node.parts = { iconBox, title, audio, close, capture };
 
   close.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -238,10 +239,17 @@ function renderTabContents(node, tab) {
     node.tabIndex = active ? 0 : -1;
   }
   const title = tab.title || tab.url || t("chrome.new_tab");
-  if (parts.label !== title) {
+  const mask = tab.capture || 0;
+  if (parts.label !== title || parts.captureMask !== mask) {
     parts.label = title;
+    parts.captureMask = mask;
     parts.title.textContent = title;
-    node.setAttribute("aria-label", title);
+    const label = mask ? t(["", "chrome.capture_audio", "chrome.capture_video", "chrome.capture_both"][mask]) : "";
+    parts.capture.classList.toggle("hidden", !mask);
+    parts.capture.dataset.mask = String(mask);
+    if (label) node.title = label;
+    else node.removeAttribute("title");
+    node.setAttribute("aria-label", label ? label + " · " + title : title);
   }
   renderTabIcon(node, tab);
 
@@ -255,6 +263,7 @@ function renderTabContents(node, tab) {
     parts.muted = tab.muted;
     audio.dataset.muted = tab.muted ? "1" : "0";
     audio.title = t(tab.muted ? "chrome.unmute_tab" : "chrome.mute_tab");
+    audio.setAttribute("aria-label", audio.title);
     mount(audio, icon(tab.muted ? "volume-off" : "volume"));
   }
 }

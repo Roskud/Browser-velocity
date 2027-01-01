@@ -166,7 +166,10 @@ pub enum ViewEvent {
     /// The page went into or out of full screen.
     Fullscreen(bool),
     /// Actual use of audio or video sources, independent of permission prompts.
-    MediaCapture(bool),
+    MediaCapture {
+        video: bool,
+        audio: bool,
+    },
     /// The page took the keyboard focus.
     Focused,
     /// What a search in the page found (`ContentView::find`).
@@ -844,7 +847,7 @@ wrap_display_handler! {
             video: ::std::os::raw::c_int,
             audio: ::std::os::raw::c_int,
         ) {
-            self.shared.send(ViewEvent::MediaCapture(video != 0 || audio != 0));
+            self.shared.send(ViewEvent::MediaCapture { video: video != 0, audio: audio != 0 });
         }
 
         fn on_fullscreen_mode_change(

@@ -69,6 +69,9 @@ export default {
   // ---- Панель браузера ----
   "chrome.new_tab": "Нова вкладка",
   "chrome.close_tab": "Закрити вкладку",
+  "chrome.capture_audio": "Захоплення звуку",
+  "chrome.capture_video": "Захоплення відео",
+  "chrome.capture_both": "Захоплення звуку й відео",
   "chrome.mute_tab": "Вимкнути звук",
   "chrome.unmute_tab": "Увімкнути звук",
   "tabcard.sleeping": "Спить, щоб берегти пам’ять",
