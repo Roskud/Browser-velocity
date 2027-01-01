@@ -166,6 +166,14 @@ impl Core {
             }
         });
         self.permissions = data.permissions;
+        #[cfg(all(windows, feature = "cef-engine"))]
+        for kind in ["microphone", "camera"] {
+            if let Some(sites) = self.permissions.get(kind) {
+                for (origin, &allow) in sites {
+                    crate::webview::host::sync_media_permission(origin, kind, Some(allow));
+                }
+            }
+        }
         self.apply_filter(data.filter);
         if let Some((zoom, volume)) = data.site_prefs {
             self.site_zoom = zoom;
@@ -350,6 +358,43 @@ impl Core {
                 core.pending_permissions
                     .retain(|p| !Arc::ptr_eq(p, &change));
                 let success = result.is_ok();
+                // Mirror persisted microphone/camera choices into non-private
+                // Chromium HostContentSettingsMaps so `enumerateDevices()`
+                // shows real hardware labels after Allow and revocations take
+                // effect immediately. Failed Allow writes are never mirrored.
+                #[cfg(all(windows, feature = "cef-engine"))]
+                {
+                    use crate::webview::host::sync_media_permission;
+                    match change.as_ref() {
+                        Change::Decide(keys, allow) if success || !*allow => {
+                            for (origin, kind) in keys {
+                                if matches!(kind.as_str(), "microphone" | "camera") {
+                                    sync_media_permission(origin, kind, Some(*allow));
+                                }
+                            }
+                        }
+                        Change::Decide(_, _) => {}
+                        Change::Forget(origin, kind) => match kind.as_deref() {
+                            None => {
+                                sync_media_permission(origin, "microphone", None);
+                                sync_media_permission(origin, "camera", None);
+                            }
+                            Some(k @ ("microphone" | "camera")) => {
+                                sync_media_permission(origin, k, None);
+                            }
+                            Some(_) => {}
+                        },
+                        Change::Clear => {
+                            for kind in ["microphone", "camera"] {
+                                if let Some(sites) = core.permissions.get(kind) {
+                                    for origin in sites.keys() {
+                                        sync_media_permission(origin, kind, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // On an explicit settings edit, invalidate Chromium's old
                 // answer too, including a stored denial. Do not clear the
                 // answer to a successful live prompt (needed by workers).

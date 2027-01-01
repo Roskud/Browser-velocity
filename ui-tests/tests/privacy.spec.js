@@ -194,6 +194,12 @@ test("permissions: stored decisions are listed and can be forgotten one by one",
   await expect(rows.nth(0)).toContainText("Camera");
   await expect(rows.nth(0).locator(".badge")).toHaveText("Allowed");
   await expect(rows.nth(1).locator(".badge")).toHaveText("Blocked");
+  // Regression guard: flex actions must live inside the cell so buttons never
+  // overlap the decision badge (seen with "Разрешено" / "Запретить").
+  const badgeBox = await rows.nth(0).locator(".badge").boundingBox();
+  const blockBox = await rows.nth(0).getByRole("button", { name: "Block" }).boundingBox();
+  expect(badgeBox && blockBox).toBeTruthy();
+  expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(blockBox.x);
   await rows.nth(1).getByRole("button", { name: "Forget" }).click();
   expect(await last(page, "privacy.permission_remove")).toEqual({ origin: "https://maps.example", kind: "geolocation" });
 });

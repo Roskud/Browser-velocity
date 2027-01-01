@@ -49,8 +49,40 @@ thread_local! {
 
 thread_local! {
     // Network contexts can first open after the user edits site settings.
-    // No grants are mirrored here: CEF must ask the Rust policy again.
+    // No notification grants are mirrored here: CEF must ask Rust again.
     static NOTIFICATION_RESETS: RefCell<std::collections::HashSet<String>> = RefCell::default();
+    // Persisted top-level microphone/camera decisions mirrored into non-private
+    // Chromium HostContentSettingsMaps so `enumerateDevices()` exposes real
+    // device IDs and labels for sites the user explicitly allowed.
+    static MEDIA_PERMISSIONS: RefCell<std::collections::HashMap<(String, String), Option<bool>>> = RefCell::default();
+}
+
+pub fn sync_media_permission(origin: &str, kind: &str, decision: Option<bool>) {
+    if !matches!(kind, "microphone" | "camera")
+        || !crate::privacy::permissions::is_valid_origin(origin)
+    {
+        return;
+    }
+    MEDIA_PERMISSIONS.with_borrow_mut(|map| {
+        map.insert((origin.to_owned(), kind.to_owned()), decision);
+    });
+    let contexts = CONTEXTS.with_borrow(|contexts| {
+        contexts
+            .values()
+            .filter(|c| !c.private)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    for context in contexts {
+        let weak = Rc::downgrade(&context);
+        let origin = origin.to_owned();
+        let kind = kind.to_owned();
+        context.when_ready(move |ready| {
+            if let (Ok(()), Some(context)) = (ready, weak.upgrade()) {
+                context.set_media_permission(&origin, &kind, decision);
+            }
+        });
+    }
 }
 
 pub fn reset_notification(origin: &str) {
@@ -288,6 +320,10 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
                 let origins = NOTIFICATION_RESETS.with_borrow(Clone::clone);
                 for origin in origins {
                     context.reset_notification(&origin);
+                }
+                let media = MEDIA_PERMISSIONS.with_borrow(Clone::clone);
+                for ((origin, kind), decision) in media {
+                    context.set_media_permission(&origin, &kind, decision);
                 }
             }
         });

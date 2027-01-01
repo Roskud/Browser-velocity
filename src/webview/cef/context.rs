@@ -124,6 +124,29 @@ impl Context {
         );
     }
 
+    /// Mirrors a persisted top-level microphone or camera decision into
+    /// Chromium's HostContentSettingsMap so `enumerateDevices()` exposes real
+    /// device IDs and labels after the user explicitly grants access, and
+    /// revocations immediately take effect.
+    pub fn set_media_permission(&self, origin: &str, kind: &str, decision: Option<bool>) {
+        if self.private || !crate::privacy::permissions::is_valid_origin(origin) {
+            return;
+        }
+        let setting = match kind {
+            "microphone" => ContentSettingTypes::MEDIASTREAM_MIC,
+            "camera" => ContentSettingTypes::MEDIASTREAM_CAMERA,
+            _ => return,
+        };
+        let value = match decision {
+            Some(true) => ContentSettingValues::ALLOW,
+            Some(false) => ContentSettingValues::BLOCK,
+            None => ContentSettingValues::DEFAULT,
+        };
+        let url = CefString::from(origin);
+        self.inner
+            .set_content_setting(Some(&url), Some(&url), setting, value);
+    }
+
     /// Whether `other` is this context, or one sharing its storage.
     pub fn is(&self, other: &RequestContext) -> bool {
         let mut other = other.clone();

@@ -1325,10 +1325,16 @@ wrap_permission_handler! {
                 return 0;
             };
             let Some(kind) = super::permissions::media(requested_permissions) else {
+                tracing::debug!(
+                    requested_permissions,
+                    origin = %text(requesting_origin),
+                    "refused unlabelled media access permission mask"
+                );
                 callback.cancel();
                 return 1;
             };
             let origin = text(requesting_origin);
+            tracing::debug!(requested_permissions, kind, %origin, "media access permission requested");
             let top_origin = browser.and_then(|b| b.main_frame()).and_then(|main| frame_site(&main));
             let (Some(frame), Some(site), Some(top)) = (frame, crate::navigation::origin_of(&origin), top_origin.clone()) else {
                 callback.cancel();

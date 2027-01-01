@@ -76,7 +76,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-l);
   background: var(--bg-1);
-  overflow: hidden;
+  overflow-x: auto;
 }
 .perm-table .perm-site {
   overflow-wrap: anywhere;

@@ -510,20 +510,23 @@ function permissionsResultsNode() {
             h("td", { text: permissionLabel(item.kind) }),
             h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
             h(
-              "td.tight.perm-actions",
-              !state.private && item.kind !== "other" && !item.kind.startsWith("external:")
-                ? h("button.btn.small", {
-                    text: t(item.allow ? "pv.perm.block" : "pv.perm.allow"),
-                    attrs: { "aria-label": [t(item.allow ? "pv.perm.block" : "pv.perm.allow"), permissionLabel(item.kind), item.origin].join(" · ") },
-                    onclick: event => editDecision(event.currentTarget, item, false),
-                  })
-                : null,
-              h("button.btn.small", {
-                text: t("pv.perm.forget"),
-                title: t("pv.perm.forget.hint"),
-                attrs: { "aria-label": [t("pv.perm.forget"), permissionLabel(item.kind), item.origin].join(" · ") },
-                onclick: event => editDecision(event.currentTarget, item, true),
-              })
+              "td.tight",
+              h(
+                "div.perm-actions",
+                !state.private && item.kind !== "other" && !item.kind.startsWith("external:")
+                  ? h("button.btn.small", {
+                      text: t(item.allow ? "pv.perm.block" : "pv.perm.allow"),
+                      attrs: { "aria-label": [t(item.allow ? "pv.perm.block" : "pv.perm.allow"), permissionLabel(item.kind), item.origin].join(" · ") },
+                      onclick: event => editDecision(event.currentTarget, item, false),
+                    })
+                  : null,
+                h("button.btn.small", {
+                  text: t("pv.perm.forget"),
+                  title: t("pv.perm.forget.hint"),
+                  attrs: { "aria-label": [t("pv.perm.forget"), permissionLabel(item.kind), item.origin].join(" · ") },
+                  onclick: event => editDecision(event.currentTarget, item, true),
+                })
+              )
             )
           )
         )
