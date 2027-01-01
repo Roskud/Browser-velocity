@@ -6,8 +6,8 @@
 
 ## 0.7.0
 
-<!-- highlight-ru: Умное выделение на Rust, дубликаты и сортировка закладок, топ-сайты, бэкап настроек -->
-<!-- highlight-en: Rust Smart Selection, bookmark sorting/duplicates, top sites, settings backup -->
+<!-- highlight-ru: Rust-вычисления, дубликаты закладок, топ-сайты и бэкап -->
+<!-- highlight-en: Rust Smart Selection, bookmarks tools, top sites & backup -->
 
 - **Перенос вычислений на Rust (`v0.7.0`, `docs/RUST-MIGRATION.md` §15):**
   - **Умное выделение (`src/browser/selection.rs`, `src/browser/window/peek.rs`):** полный рекурсивный парсер арифметики `evaluate()` и конвертер физических величин `convert()` (8 категорий, с фиксом смешанного регистра `Kb`/`Mb`/`Gb`/`Tb` для бит против байт) перенесены из `smart.js` на Rust и приходят прямо в снимке `SELECTION_POPUP` (`math` / `units`); JS оставляет только локальное форматирование `Intl.NumberFormat`.
