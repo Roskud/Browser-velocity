@@ -364,6 +364,7 @@ pub struct BrowserWindow {
     pub page_fullscreen: bool,
     pub find: FindState,
     recent_find: find::Recent,
+    pub(crate) settings_index: Option<(TabId, u64, crate::settings::search::Index)>,
     pub infobars: Infobars,
     /// The toolbar needs a fresh state snapshot.
     dirty: bool,
@@ -581,6 +582,7 @@ impl BrowserWindow {
             page_fullscreen: false,
             find: FindState::default(),
             recent_find: Default::default(),
+            settings_index: None,
             infobars: Infobars::default(),
             dirty: true,
             session_dirty: false,
@@ -1196,6 +1198,7 @@ impl BrowserWindow {
 
     fn forget_requests(&mut self, id: TabId, keep_external: bool) {
         self.recent_find.remove(id);
+        self.settings_index.take_if(|(tab, _, _)| *tab == id);
         if self.strip.active_id() == Some(id) && self.find.open {
             if !keep_external {
                 if let Some(view) = self.view(id) {

@@ -63,6 +63,43 @@ pub struct Assessment {
     pub overrides_pages: bool,
 }
 
+/// Derive optional disclosures on read so existing installed manifests
+/// and new installation offers share the same severity and grouping.
+pub fn project(assessment: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Some(object) = assessment.as_object_mut() else {
+        return;
+    };
+    let names = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let granted = names("warnings");
+    let requested = names("optional");
+    let mut codes = Vec::new();
+    for &(name, code) in WARNINGS {
+        if requested.contains(name) && !granted.contains(code) && !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    object.insert("optional_warnings".into(), serde_json::json!(codes));
+}
+
+#[test]
+fn card_warnings_are_unique_ranked_and_exclude_granted() {
+    let mut value = serde_json::json!({"warnings":["tabs"],"optional":["webNavigation","tabCapture","debugger","desktopCapture","unknown"]});
+    project(&mut value);
+    assert_eq!(
+        value["optional_warnings"],
+        serde_json::json!(["debugger", "capture"])
+    );
+}
+
 /// Permissions that are worth a warning, the gravest first, and the code of
 /// the warning. Several permissions can share a warning.
 const WARNINGS: &[(&str, &str)] = &[

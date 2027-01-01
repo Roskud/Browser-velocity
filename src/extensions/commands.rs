@@ -377,7 +377,7 @@ fn offer_of(
     from: Provenance,
     installed: Option<Installed>,
 ) -> Value {
-    json!({
+    let mut offer = json!({
         "ticket": ticket,
         "id": package.id,
         "name": package.name,
@@ -403,7 +403,9 @@ fn offer_of(
             "version": installed.version,
             "enabled": installed.enabled,
         })),
-    })
+    });
+    super::permissions::project(&mut offer["assessment"]);
+    offer
 }
 
 fn summary(installed: &[Installed], state: &ListState) -> Value {
@@ -450,6 +452,7 @@ fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
         .iter()
         .map(|extension| {
             let mut value = serde_json::to_value(extension).unwrap_or(Value::Null);
+            super::permissions::project(&mut value["assessment"]);
             value["files_missing"] = json!(core_state.missing.contains(&extension.id));
             value["problem"] = core_state
                 .problems
@@ -716,11 +719,23 @@ pub fn handle(
             if let Some(filter) = raw.get("filter").filter(|f| f.is_object()) {
                 let text = filter["text"].as_str().unwrap_or_default().to_owned();
                 let mode = filter["mode"].as_str().unwrap_or_default().to_owned();
+                let problems_first = filter["problems_first"].as_bool().unwrap_or(false);
                 let recent = filter["recent"].as_bool().unwrap_or(false);
                 core.db_reply(responder, move |conn| {
-                    let ids = store::matching_ids(conn, &text, &mode, recent, |id| {
+                    let mut ids = store::matching_ids(conn, &text, &mode, recent, |id| {
                         state.missing.contains(id) || state.problems.contains_key(id)
                     })?;
+                    if problems_first {
+                        ids.sort_by_key(|id| {
+                            if state.missing.contains(id) {
+                                0
+                            } else if state.problems.contains_key(id) {
+                                1
+                            } else {
+                                2
+                            }
+                        });
+                    }
                     Ok(json!({"revision":revision,"ids":ids}))
                 });
                 return None;
@@ -741,6 +756,7 @@ pub fn handle(
                     });
                     attach_pages(&mut details, &ext, &root);
                     details["assessment"] = ext.assessment;
+                    super::permissions::project(&mut details["assessment"]);
                     details["sites"] = json!(ext.sites);
                     Ok(details)
                 });

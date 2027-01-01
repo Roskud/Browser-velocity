@@ -143,6 +143,36 @@ impl Menu {
     }
 }
 
+/// Group favicon recipients once per page. Distinct bookmarked copies
+/// of the same URL keep their own identity, position and parent.
+pub fn index_sites(view: &mut serde_json::Value) {
+    let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, row) in view["items"].as_array().into_iter().flatten().enumerate() {
+        let Some(host) = row["host"].as_str().filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if row["is_folder"] == true {
+            continue;
+        }
+        let lower = host.to_ascii_lowercase();
+        groups
+            .entry(lower.strip_prefix("www.").unwrap_or(&lower).to_owned())
+            .or_default()
+            .push(i);
+    }
+    view["site_groups"] = serde_json::json!(groups);
+}
+
+#[test]
+fn aliases_share_one_group_without_losing_bookmarks() {
+    let mut view = serde_json::json!({"items":[{"host":"WWW.Example.org"},{"is_folder":true},{"host":"example.org"}]});
+    index_sites(&mut view);
+    assert_eq!(
+        view["site_groups"],
+        serde_json::json!({"example.org":[0,2]})
+    );
+}
+
 fn unique_hosts<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut seen = HashSet::with_capacity(hosts.size_hint().0);
     hosts

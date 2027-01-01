@@ -1275,3 +1275,72 @@ test("format.js: non-finite timestamps and numbers return safe empty values", as
   expect(result.today).toBe("Today");
   expect(result.yesterday).toBe("Yesterday");
 });
+
+test("Velocity Core reuses shortcut IDs and replaces changed rows", async ({ page }) => {
+  const items = [1, 2].map(id => ({ id, title: String(id), url: "https://example.org/" + id, host: "example.org", cache_key: "v" + id }));
+  const errors = await open(page, "newtab", { overrides: { "newtab.sites": { items, icons: {} } } });
+  await expect(page.locator(".nt-site[data-site-id]")).toHaveCount(2);
+  await page.evaluate(() => {
+    const mock = window.__mock;
+    const second = mock.fixtures["newtab.sites"].items[1];
+    mock.fixtures["newtab.sites"] = { items: [1, { ...second, title: "Revised", cache_key: "new" }], icons: {} };
+    mock.emit("newtab.changed", {});
+  });
+  await expect(page.locator(".nt-site[data-site-id='2']")).toContainText("Revised");
+  expect(await last(page, "newtab.sites")).toEqual({ grouped_icons: true, known: { 1: "v1", 2: "v2" } });
+  await expect(page.locator(".nt-site[data-site-id='1']")).toContainText("1");
+  expect(errors).toEqual([]);
+});
+
+test("Velocity Core renders the first history summary without a second call", async ({ page }) => {
+  const errors = await open(page, "history", { overrides: {
+    "history.query": { items: [], days: [], icons: {}, stats: { urls: 0, visits: 0 } },
+  } });
+  await expect.poll(() => count(page, "history.query")).toBe(1);
+  await expect(page.locator(".empty-state")).toBeVisible();
+  expect(await count(page, "history.stats")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("Velocity Core settings registers visible labels once and uses the returned row plan", async ({ page }) => {
+  const errors = await open(page, "settings", { overrides: {
+    "settings.get": { ...defaults["settings.get"], search_index: 1 },
+  }, init: () => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.ipc.postMessage = text => {
+      const { cmd, args } = JSON.parse(text);
+      if (cmd === "settings.search") {
+        window.__mock.fixtures[cmd] = { revision: args.revision, terms: [{ word: args.query, stem: args.query }],
+          sections: [[0, [[0, [0]]]]], links: [] };
+      }
+      return post(text);
+    };
+  } });
+  const input = page.locator(".settings-search input");
+  await input.fill("xyz");
+  await expect(page.locator(".search-origin")).toHaveCount(1);
+  const first = await last(page, "settings.search");
+  expect(first.catalog[0].groups[0][1].length).toBeGreaterThan(0);
+  await input.fill("xyzz");
+  await expect.poll(() => last(page, "settings.search")).toEqual({ query: "xyzz", revision: first.revision });
+  expect(errors).toEqual([]);
+});
+
+test("Velocity Core progress patches keep file details and use the latest byte count", async ({ page }) => {
+  const item = { id: 8, path: "C:/Downloads/demo.zip", url: "https://example.org/demo.zip", state: "in_progress",
+    received_bytes: 10, total_bytes: 1000, danger: "safe", started_at: 1700000000000, progress_key: "p1", badge: ["archive", "ZIP"] };
+  const errors = await open(page, "downloads", { overrides: {
+    "downloads.list": { items: [item], days: [[0, "2023-11-14"]], queue: { finished: 0 } },
+  } });
+  const row = page.locator(".list-item.download");
+  await expect(row).toContainText("demo.zip");
+  await page.evaluate(() => {
+    window.__mock.fixtures["downloads.list"] = { items: [{ progress: [8, 900, 1000] }], days: [[0, "2023-11-14"]], queue: { finished: 0 } };
+    window.__mock.emit("downloads.changed", {});
+  });
+  await expect(row).toContainText("900");
+  await expect(row).toContainText("demo.zip");
+  await expect(row.locator(".file-badge")).toHaveAttribute("data-kind", "archive");
+  expect((await last(page, "downloads.list")).known).toEqual([[8, "p1"]]);
+  expect(errors).toEqual([]);
+});

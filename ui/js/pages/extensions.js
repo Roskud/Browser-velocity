@@ -51,7 +51,7 @@ const search = h("input.input", { type: "search", placeholder: t("common.search"
 const labels = [["all", "common.all"], ["enabled", "common.enabled"], ["disabled", "common.disabled"], ["problem", "extmenu.problem"]];
 const statusFilter = select(labels.map(([value, key]) => [value, t(key)]), "all", filterCards);
 statusFilter.setAttribute("aria-label", t("perf.col.state"));
-const sortOrder = select([["name", "A → Z"], ["recent", "📅 ↓"]], "name", filterCards);
+const sortOrder = select([["name", "A → Z"], ["recent", "📅 ↓"], ["problems", t("extmenu.problem") + " ↑"]], "name", filterCards);
 sortOrder.setAttribute("aria-label", t("page.extensions") + " A → Z");
 const filters = h("div.tools", { hidden: true, style: { flexWrap: "wrap" } },
   h("div.search-box.grow", icon("search"), search), statusFilter, sortOrder);
@@ -74,6 +74,7 @@ async function filterCards() {
   try {
     const answer = await call("extensions.list", { filter: {
       text: search.value.trim(), mode: statusFilter.value, recent: sortOrder.value === "recent",
+      ...(sortOrder.value === "problems" ? { problems_first: true } : {}),
     } });
     if (request !== filterRevision || !answer?.ids) return;
     if (answer.revision !== data.revision) return reload();
@@ -215,12 +216,14 @@ const OPTIONAL_WARNINGS = {
  * not read again here from the raw patterns.
  */
 function askedLater(assessment) {
-  const granted = new Set(assessment.warnings || []);
   const hadAll = assessment.sites && assessment.sites.kind === "all";
-  const warnings = [];
-  for (const entry of assessment.optional || []) {
-    const code = Object.hasOwn(OPTIONAL_WARNINGS, entry) ? OPTIONAL_WARNINGS[entry] : null;
-    if (code && !granted.has(code) && !warnings.includes(code)) warnings.push(code);
+  const warnings = assessment.optional_warnings || [];
+  if (!assessment.optional_warnings) {
+    const granted = new Set(assessment.warnings || []);
+    for (const entry of assessment.optional || []) {
+      const code = Object.hasOwn(OPTIONAL_WARNINGS, entry) ? OPTIONAL_WARNINGS[entry] : null;
+      if (code && !granted.has(code) && !warnings.includes(code)) warnings.push(code);
+    }
   }
   const optionalSites = assessment.optional_sites || { kind: "none" };
   const lines = [];

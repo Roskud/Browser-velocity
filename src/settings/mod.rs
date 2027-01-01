@@ -4,6 +4,8 @@
 //! (key = field name, value = JSON). Unknown or malformed rows fall back to
 //! the default for that field, so a damaged value can never prevent start-up.
 
+pub mod search;
+
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

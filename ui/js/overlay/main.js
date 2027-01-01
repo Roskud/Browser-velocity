@@ -2101,7 +2101,7 @@ const views = {
       const node = h(
         "div.dl-item",
         { class: item.state, dataset: { id: item.id }, attrs: { role: "listitem", "aria-label": name } },
-        risky ? icon("alert", "risky") : fileBadge(item.path),
+        risky ? icon("alert", "risky") : fileBadge(item.path, item.badge),
         h(
           "div.info",
           h("div.name", { text: name, title: item.path }),

@@ -404,14 +404,18 @@ async function loadSites() {
   if (sitesFrame) cancelAnimationFrame(sitesFrame);
   sitesFrame = 0;
   const request = ++sitesRequest;
-  const list = await call("newtab.sites", { grouped_icons: true });
+  const cached = new Map(siteList.filter(site => site.cache_key).map(site => [site.id, site]));
+  const args = { grouped_icons: true };
+  if (cached.size) args.known = Object.fromEntries(Array.from(cached, ([id, site]) => [id, site.cache_key]));
+  const list = await call("newtab.sites", args);
   if (request !== sitesRequest) return;
   const focused = sites.contains(document.activeElement) ? document.activeElement : null;
   const previous = siteList;
-  siteList = Array.isArray(list) ? list : list?.items || [];
-  if (list?.icons) {
-    for (const site of siteList) site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
-  }
+  siteList = Array.isArray(list) ? list : (list?.items || []).map(site => {
+    if (typeof site === "number") return cached.get(site);
+    if (list.icons) site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
+    return site;
+  });
   // Event handlers capture the index. Reuse tiles only while the same
   // shortcut occupies the same slot, and leave the add button in place.
   if (previous.length === siteList.length && sites.childElementCount === siteList.length + 1) {
@@ -773,6 +777,7 @@ async function loadWidgets() {
   const config = await call("newtab.widgets");
   if (request !== widgetsRequest) return;
   widgetConfig = {
+    available: Array.isArray(config?.available) ? config.available : WIDGETS,
     widgets: Array.isArray(config && config.widgets) ? config.widgets : [],
     city: (config && config.city) || "",
     note: (config && config.note) || "",
@@ -793,7 +798,8 @@ async function openWidgetsDialog() {
     spellcheck: false,
     attrs: { "data-field": "city" },
   });
-  const rows = WIDGETS.map((id) =>
+  const available = widgetConfig.available || WIDGETS;
+  const rows = available.map((id) =>
     h(
       "div.nt-widget-option",
       { attrs: { "data-widget-option": id } },
@@ -832,7 +838,7 @@ async function openWidgetsDialog() {
         action: "save-widgets",
         onclick: async () => {
           // In the order they are offered.
-          const widgets = WIDGETS.filter((id) => chosen.has(id));
+          const widgets = available.filter((id) => chosen.has(id));
           try {
             await call("newtab.set_widgets", { widgets, city: cityInput.value.trim() });
             if (currency !== widgetConfig.currency) await call("newtab.set_currency", { currency });

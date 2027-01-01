@@ -183,9 +183,9 @@ export function badgeText(path) {
 
 /** A file's badge: a tile coloured by its kind, with its extension (or a
  * file's glyph when it has none to show). */
-export function fileBadge(path) {
-  const text = badgeText(path);
-  return h("span.file-badge", { dataset: { kind: fileKind(path) }, attrs: { "aria-hidden": "true" } }, text ? h("span", { text }) : icon("file"));
+export function fileBadge(path, badge) {
+  const [kind, text] = badge || [fileKind(path), badgeText(path)];
+  return h("span.file-badge", { dataset: { kind }, attrs: { "aria-hidden": "true" } }, text ? h("span", { text }) : icon("file"));
 }
 
 // Retrying creates a new download. A second click must not start another

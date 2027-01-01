@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::storage::Result;
 
 mod picker;
+pub mod view;
 pub(crate) use picker::matches_folded;
 pub use picker::{saved_matches, tab_search, visible_matches, Scope, TabSearchIndex};
 
@@ -1336,6 +1337,21 @@ mod tests {
     use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
 
     const DAY: i64 = 86_400_000;
+
+    #[test]
+    fn history_window_projects_counts_only_on_first_compact_page() {
+        let db = conn();
+        let first = view::window(&db, "", None, 150, "all", true).unwrap();
+        assert_eq!(first.stats.unwrap()["visits"], 0);
+        assert!(view::window(&db, "", Some((1, 1)), 150, "all", true)
+            .unwrap()
+            .stats
+            .is_none());
+        assert!(view::window(&db, "", None, 150, "all", false)
+            .unwrap()
+            .stats
+            .is_none());
+    }
 
     fn conn() -> Connection {
         open_memory_connection(&PROFILE_SCHEMA).unwrap()

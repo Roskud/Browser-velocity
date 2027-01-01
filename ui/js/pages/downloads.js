@@ -199,7 +199,7 @@ function itemRow(item) {
   return h(
     "div.list-item.download",
     { class: item.state },
-    fileBadge(item.path),
+    fileBadge(item.path, item.badge),
     h(
       "div.grow",
       name,
@@ -296,7 +296,7 @@ function rowFor(item, focus) {
 
 const headings = new Map();
 let renderedMinute = -1;
-function render() {
+function render(hasFinished) {
   if (items.length === 0) {
     rows.clear();
     headings.clear();
@@ -339,7 +339,7 @@ function render() {
     }
   }
   // A search shows part of the list; what "clear" would clear is all of it.
-  clear.hidden = !!extension.value || !!statusFilter.value || !!query || !!search.value.trim() || !items.some((item) => item.state !== "in_progress" && item.state !== "paused");
+  clear.hidden = !!extension.value || !!statusFilter.value || !!query || !!search.value.trim() || !(hasFinished ?? items.some((item) => item.state !== "in_progress" && item.state !== "paused"));
   more.hidden = exhausted || search.value.trim() !== query;
 }
 
@@ -385,6 +385,7 @@ async function load(append = false) {
     const reuse = !append && text === query && signature === appliedFilters;
     const pages = reuse ? depth : 1;
     let end = false;
+    let hasFinished = append ? undefined : false;
     for (let i = 0; i < pages; i++) {
       const tail = next.at(-1);
       // Include a few neighbours so a new download at the head does
@@ -395,27 +396,34 @@ async function load(append = false) {
         const stop = Math.min(items.length, (i + 1) * PAGE + 4);
         for (let k = start; k < stop; k++) {
           const row = items[k];
-          if (row.cache_key) known.push([row.id, row.cache_key]);
+          const key = row.cache_key || row.progress_key;
+          if (key) known.push([row.id, key]);
         }
       }
       const args = { text, limit: PAGE + 1, before: tail ? [tail.started_at, tail.id] : null };
       if (!direction.hidden) Object.assign(args, { filter, known });
       let answer = await call("downloads.list", args);
       if (!current()) return;
-      if (answer?.items?.some(row => typeof row === "number" && !rows.has(row))) {
+      if (answer?.items?.some(row => typeof row === "number" ? !rows.has(row) : row.progress && !rows.has(row.progress[0]))) {
         // A missing local row invalidates this page only.
         delete args.known;
         answer = await call("downloads.list", args);
       }
       if (!current()) return;
       direction.hidden = extension.hidden = statusFilter.hidden = Array.isArray(answer);
+      if (!answer?.queue) hasFinished = undefined;
+      else if (answer.queue.finished) hasFinished = true;
       const entries = Array.isArray(answer) ? answer : answer?.items || [];
       const days = answer?.days || [];
       let at = 0, day;
       for (let j = 0; j < Math.min(entries.length, PAGE); j++) {
         if (days[at]?.[0] === j) day = days[at++][1];
         const entry = entries[j];
-        const item = typeof entry === "number" ? rows.get(entry)?.item : entry;
+        let item = typeof entry === "number" ? rows.get(entry)?.item : entry;
+        if (entry.progress) {
+          const [id, received_bytes, total_bytes] = entry.progress;
+          item = { ...rows.get(id).item, received_bytes, total_bytes };
+        }
         if (!item) continue;
         next.push(item.day === day ? item : { ...item, day });
       }
@@ -430,7 +438,7 @@ async function load(append = false) {
     appliedFilters = signature;
     query = text;
     items = next;
-    render();
+    render(hasFinished);
   } catch (error) {
     if (!current()) return;
     if (items.length && query === text && signature === appliedFilters) showError(error);

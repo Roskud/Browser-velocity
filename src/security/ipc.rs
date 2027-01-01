@@ -161,6 +161,7 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
             Who::Page(P::Privacy),
         ],
     ),
+    ("settings.search", &[Who::Page(P::Settings)]),
     ("settings.reset", &[Who::Page(P::Settings)]),
     // The system's folder picker for the download folder, which saves what
     // the user chose there: from the settings page only.

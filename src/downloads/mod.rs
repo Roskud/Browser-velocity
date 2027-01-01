@@ -93,6 +93,8 @@ pub struct Download {
     pub context: String,
 }
 
+pub mod view;
+
 /// A process-local display cache hint. Never use this for file operations:
 /// those re-read the database and check the caller's privacy mode. Running
 /// rows are mutable in JS (byte events), so always send their current state.
@@ -113,13 +115,25 @@ pub fn page_delta(items: &[Download], known: &[(i64, String)]) -> Vec<serde_json
         .iter()
         .map(|item| {
             if item.state.is_active() {
-                return serde_json::json!(item);
+                // Only clients which understand progress patches echo this
+                // distinct key. A change to anything but counters forces a row.
+                let fingerprint = hash.hash_one((
+                    item.id, &item.url, &item.path, &item.mime, item.state,
+                    item.danger, &item.error, item.started_at, item.ended_at, item.private, &item.context,
+                ));
+                let token = format!("p{fingerprint:016x}");
+                if hints.get(&item.id).copied() == Some(token.as_str()) {
+                    return serde_json::json!({"progress":[item.id, item.received_bytes, item.total_bytes]});
+                }
+                let mut row = view::row(item);
+                row["progress_key"] = token.into();
+                return row;
             }
             let token = format!("{:016x}", hash.hash_one(item));
             if hints.get(&item.id).copied() == Some(token.as_str()) {
                 return item.id.into();
             }
-            let mut row = serde_json::json!(item);
+            let mut row = view::row(item);
             row["cache_key"] = token.into();
             row
         })
@@ -2388,6 +2402,34 @@ mod tests {
             .find(|v| v.get("id").and_then(|x| x.as_i64()) == Some(active))
             .unwrap();
         assert!(active_entry.is_object());
+    }
+
+    #[test]
+    fn active_download_delta_sends_only_bytes_until_metadata_changes() {
+        let db = conn();
+        let id = insert(
+            &db,
+            "https://example.org/a.zip",
+            "/d/a.zip",
+            "application/zip",
+            100,
+            false,
+        )
+        .unwrap();
+        let mut items = list(&db, "", 10, 0, false).unwrap();
+        let full = page_delta(&items, &[]);
+        let known = [(id, full[0]["progress_key"].as_str().unwrap().to_string())];
+        items[0].received_bytes = 42;
+        let delta = page_delta(&items, &known);
+        assert_eq!(delta[0], serde_json::json!({"progress":[id,42,100]}));
+        let size = |v: &Vec<serde_json::Value>| serde_json::to_vec(v).unwrap().len();
+        eprintln!("download full={} patch={}", size(&full), size(&delta));
+        assert!(size(&delta) * 4 < size(&full));
+        items[0].state = DownloadState::Paused;
+        assert_eq!(page_delta(&items, &known)[0]["state"], "paused");
+        items[0].state = DownloadState::InProgress;
+        items[0].path.push_str(".part");
+        assert_eq!(page_delta(&items, &known)[0]["path"], "/d/a.zip.part");
     }
 
     #[test]

@@ -158,74 +158,9 @@ impl RowIcons {
 
 /// Build the row on the database worker. Move the owned strings into JSON
 /// before returning to the UI thread, which owns the live favicon cache.
-fn history_row(visit: history::Visit) -> Value {
-    let stamp = visit.stamp();
-    let mut row = serde_json::Map::with_capacity(7);
-    row.insert("visit_id".into(), visit.visit_id.into());
-    row.insert("url_id".into(), visit.url_id.into());
-    row.insert("url".into(), visit.url.into());
-    row.insert("title".into(), visit.title.into());
-    row.insert("host".into(), visit.host.into());
-    row.insert("visit_time".into(), visit.visit_time.into());
-    row.insert("stamp".into(), stamp.into());
-    Value::Object(row)
-}
-
-fn history_reply_with<'a>(
-    mut items: Vec<Value>,
-    grouped: bool,
-    compact: bool,
-    days: Vec<(usize, String)>,
-    lookup: impl Fn(&str) -> Option<&'a str>,
-) -> Value {
-    if !grouped {
-        for row in &mut items {
-            let icon = row["host"]
-                .as_str()
-                .filter(|host| !host.is_empty())
-                .and_then(&lookup)
-                .filter(|data| !data.is_empty())
-                .map(Value::from);
-            row["favicon"] = icon.unwrap_or(Value::Null);
-        }
-        return Value::Array(items);
-    }
-    let mut icons = serde_json::Map::new();
-    let mut aliases = serde_json::Map::new();
-    {
-        let mut seen = std::collections::HashSet::with_capacity(items.len());
-        let mut images = std::collections::HashMap::<&str, &str>::new();
-        for row in &items {
-            let Some(host) = row["host"].as_str() else {
-                continue;
-            };
-            if host.is_empty() || !seen.insert(host) {
-                continue;
-            }
-            let Some(data) = lookup(host).filter(|data| !data.is_empty()) else {
-                continue;
-            };
-            if compact {
-                let owner = *images.entry(data).or_insert(host);
-                if owner != host {
-                    aliases.insert(host.into(), owner.into());
-                    continue;
-                }
-            }
-            icons.insert(host.into(), data.into());
-        }
-    }
-    let mut reply = serde_json::Map::with_capacity(4);
-    reply.insert("items".into(), Value::Array(items));
-    reply.insert("icons".into(), Value::Object(icons));
-    if compact {
-        reply.insert("days".into(), json!(days));
-    }
-    if !aliases.is_empty() {
-        reply.insert("aliases".into(), Value::Object(aliases));
-    }
-    Value::Object(reply)
-}
+use crate::history::view::history_reply_with;
+#[cfg(test)]
+use crate::history::view::history_row;
 
 fn history_reply(
     core: &Core,
@@ -288,21 +223,13 @@ fn bookmark_anchor_cursor(
     Ok(position.map(|pos| (pos, after)))
 }
 
+#[cfg(test)]
 fn newtab_reply<'a>(
     sites: Vec<history::NewTabSite>,
     grouped: bool,
-    mut lookup: impl FnMut(&history::NewTabSite) -> Option<&'a str>,
+    lookup: impl FnMut(&history::NewTabSite) -> Option<&'a str>,
 ) -> Value {
-    let mut icons = RowIcons::new(grouped);
-    let items = sites
-        .into_iter()
-        .map(|site| {
-            let mut row = json!(site);
-            icons.attach(&mut row, &site.host, lookup(&site));
-            row
-        })
-        .collect();
-    icons.finish(Value::Array(items))
+    crate::browser::newtab::project(sites, grouped, &Value::Null, lookup)
 }
 
 fn attach_bookmark_tree_favicons<'a>(
@@ -633,6 +560,7 @@ fn make_default_browser(responder: Responder) -> Handled {
 
 fn settings_payload(core: &Core) -> Value {
     json!({
+        "search_index": 1,
         "values": core.settings,
         "defaults": Settings::default(),
         "restart_keys": RESTART_KEYS,
@@ -687,6 +615,23 @@ pub fn handle(
     match command {
         // ---- settings ----------------------------------------------------
         "settings.get" => Some(Ok(settings_payload(core))),
+        "settings.search" => {
+            use crate::settings::search::{Index, Request};
+            let request: Request = parse!(raw);
+            let Some(tab) = caller.tab else {
+                return Some(Err(CmdError::forbidden()));
+            };
+            if let Some(catalog) = request.catalog {
+                win.settings_index = Index::build(catalog, request.elsewhere)
+                    .map(|index| (tab, request.revision, index));
+            }
+            let plan = win
+                .settings_index
+                .as_ref()
+                .filter(|(id, rev, _)| *id == tab && *rev == request.revision)
+                .and_then(|(_, _, index)| index.search(&request.query, request.revision));
+            Some(Ok(plan.unwrap_or(Value::Null)))
+        }
         "settings.set" => {
             #[derive(Deserialize)]
             struct Set {
@@ -724,6 +669,7 @@ pub fn handle(
         // ---- new tab widgets ------------------------------------------------
         "newtab.widgets" => Some(Ok(json!({
             "widgets": core.settings.newtab_widgets,
+            "available": crate::settings::NEWTAB_WIDGETS,
             "city": core.settings.newtab_weather_city,
             "note": if win.private { "" } else { core.settings.newtab_note.as_str() },
             "currency": rates_base(core),
@@ -915,6 +861,7 @@ pub fn handle(
         }
         "newtab.sites" => {
             let grouped = raw.get("grouped_icons").and_then(Value::as_bool) == Some(true);
+            let known = raw.get("known").cloned().unwrap_or_default();
             // Only what the user added by hand: never sites from the history.
             core.db_then(
                 |conn| {
@@ -926,17 +873,18 @@ pub fn handle(
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|(sites, icons)| {
                         let mut missing = MissingFavicons::default();
-                        let reply = newtab_reply(sites, grouped, |site| {
-                            let icon = app
-                                .core
-                                .favicon_for_host(&site.host)
-                                .map(AsRef::as_ref)
-                                .or_else(|| icons.get(&site.host).map(String::as_str));
-                            if prefetch_icons && icon.is_none() {
-                                missing.push(&site.host, &site.url);
-                            }
-                            icon
-                        });
+                        let reply =
+                            crate::browser::newtab::project(sites, grouped, &known, |site| {
+                                let icon = app
+                                    .core
+                                    .favicon_for_host(&site.host)
+                                    .map(AsRef::as_ref)
+                                    .or_else(|| icons.get(&site.host).map(String::as_str));
+                                if prefetch_icons && icon.is_none() {
+                                    missing.push(&site.host, &site.url);
+                                }
+                                icon
+                            });
                         if !missing.urls.is_empty() {
                             app.core.prefetch_missing_favicons(missing.urls);
                         }
@@ -1205,26 +1153,28 @@ pub fn handle(
             let compact = grouped_icons && query.mode.is_some();
             core.db_then(
                 move |conn| {
-                    let visits = history::visit_window(
+                    history::view::window(
                         conn,
                         &query.text,
                         before,
                         limit,
                         query.mode.as_deref().unwrap_or_default(),
-                    )?;
-                    let days = if compact {
-                        history::day_boundaries(conn, visits.iter().map(|v| v.visit_time))?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((
-                        visits.into_iter().map(history_row).collect::<Vec<_>>(),
-                        days,
-                    ))
+                        compact,
+                    )
                 },
                 move |app, result| {
-                    responder.send(result.map_err(CmdError::from).map(|(items, days)| {
-                        history_reply(&app.core, items, grouped_icons, compact, days)
+                    responder.send(result.map_err(CmdError::from).map(|window| {
+                        let mut reply = history_reply(
+                            &app.core,
+                            window.items,
+                            grouped_icons,
+                            compact,
+                            window.days,
+                        );
+                        if let Some(stats) = window.stats {
+                            reply["stats"] = stats;
+                        }
+                        reply
                     }))
                 },
             );
@@ -1297,10 +1247,7 @@ pub fn handle(
             }
             None
         }
-        "history.stats" => db(core, responder, |conn| {
-            let (urls, visits) = history::counts(conn)?;
-            Ok(json!({ "urls": urls, "visits": visits }))
-        }),
+        "history.stats" => db(core, responder, |conn| Ok(history::view::stats(conn)?)),
 
         // ---- bookmarks ---------------------------------------------------
         // Preserve the legacy full-list command. Only the toolbar's live
@@ -1374,6 +1321,7 @@ pub fn handle(
                                 if folder.offset.is_some() {
                                     view["more"] = more.into();
                                     compact_icons(&mut view);
+                                    bookmarks::view::index_sites(&mut view);
                                 }
                                 view
                             })
@@ -1665,6 +1613,7 @@ pub fn handle(
                                     if let Some(more) = more {
                                         view["more"] = more.into();
                                         compact_icons(&mut view);
+                                        bookmarks::view::index_sites(&mut view);
                                     }
                                     view
                                 })
@@ -1707,7 +1656,12 @@ pub fn handle(
                     .map(|(&id, _)| id)
                     .collect();
                 return db(core, responder, move |conn| {
-                    to_value(downloads::recent(conn, private, &live)?)
+                    Ok(Value::Array(
+                        downloads::recent(conn, private, &live)?
+                            .iter()
+                            .map(downloads::view::row)
+                            .collect(),
+                    ))
                 });
             }
             db(core, responder, move |conn| {
@@ -1722,12 +1676,12 @@ pub fn handle(
                         &filter,
                     )?;
                     let days = history::day_boundaries(conn, items.iter().map(|d| d.started_at))?;
-                    if let Some(known) = list.known {
-                        let mut reply = json!({"days":days});
-                        reply["items"] = Value::Array(downloads::page_delta(&items, &known));
-                        return Ok(reply);
-                    }
-                    return Ok(json!({"items":items,"days":days}));
+                    let mut reply = json!({"days":days,"queue":downloads::view::summary(&items)});
+                    reply["items"] = Value::Array(match list.known {
+                        Some(known) => downloads::page_delta(&items, &known),
+                        None => items.iter().map(downloads::view::row).collect(),
+                    });
+                    return Ok(reply);
                 }
                 to_value(downloads::list_before(
                     conn,

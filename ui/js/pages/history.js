@@ -276,7 +276,8 @@ function showStats() {
 // its way replaces it, and only the answer to the latest is shown.
 let latest = 0;
 
-async function load(reset) {
+async function load(reset, summary = false) {
+  const revision = statsRevision;
   // The next page continues the list on screen; while that list is still
   // being replaced, there is nothing to continue yet.
   const requested = search.value.trim();
@@ -320,7 +321,12 @@ async function load(reset) {
     }
     query = requested;
     exhausted = page.length < PAGE;
+    if (reply?.stats && revision === statsRevision) {
+      statsRevision++;
+      stats = reply.stats;
+    }
     render(start);
+    if (summary && !reply?.stats && revision === statsRevision) await refreshStats();
   } catch (error) {
     if (!isCurrent()) return;
     if (reset) {
@@ -330,7 +336,7 @@ async function load(reset) {
       positions.clear();
       more.hidden = true;
       renderBulkBar();
-      mount(list, retryList(error, () => load(true)));
+      mount(list, retryList(error, () => load(true, summary)));
     } else {
       showError(error);
     }
@@ -385,7 +391,7 @@ async function clearDialog() {
     return;
   }
   resetList();
-  if (range !== "all") await Promise.all([load(true), refreshStats()]);
+  if (range !== "all") await load(true, true);
 }
 
 function removalFailed(error) {
@@ -412,4 +418,4 @@ function resetList() {
 }
 
 on("history.cleared", resetList);
-await Promise.all([load(true), refreshStats()]);
+await load(true, true);

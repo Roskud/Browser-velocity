@@ -69,7 +69,7 @@ const runSearch = debounce(() => {
   const next = searchInput.value.trim();
   if (next === query) return;
   query = next;
-  render();
+  render(true);
 }, 120);
 searchInput.addEventListener("input", runSearch);
 searchInput.addEventListener("keydown", (event) => {
@@ -2979,8 +2979,8 @@ const views = {
 
 // ---- Search ------------------------------------------------------------------------
 //
-// Every section is built and only the rows that match what was typed are
-// kept, with the words marked. A row matches when each word typed begins a
+// Register the catalog once, then build matching sections and highlight
+// the returned rows. A row matches when each word typed begins a
 // word of the row (what it shows, and the words it is also found by), of
 // its group's heading or of its section's name in the list on the left. A
 // Russian word is compared without its ending, so "пароль" finds "пароли".
@@ -3085,13 +3085,14 @@ function highlight(node, terms) {
 const MARKED = ".label, .desc, .about-name, .about-status span, .check-row span, .fact-value, .segmented button, .chip span";
 
 /** The group with only its rows that match, or null if none does. */
-function filterSection(node, terms, sectionWords) {
+function filterSection(node, terms, sectionWords, indices) {
   const title = node.querySelector(":scope > h2");
-  const titleWords = [...sectionWords, ...wordsOf(title ? title.textContent : "")];
+  const titleWords = indices ? [] : [...sectionWords, ...wordsOf(title ? title.textContent : "")];
+  let position = 0;
   let found = 0;
   for (const item of [...node.querySelectorAll(".row")]) {
-    const words = [...titleWords, ...wordsOf(`${shownText(item)} ${item.dataset.keywords || ""}`)];
-    if (covers(words, terms)) {
+    const words = indices ? null : [...titleWords, ...wordsOf(`${shownText(item)} ${item.dataset.keywords || ""}`)];
+    if (indices ? indices[found] === position++ : covers(words, terms)) {
       found += 1;
       for (const part of item.querySelectorAll(MARKED)) highlight(part, terms);
     } else {
@@ -3108,25 +3109,66 @@ function filterSection(node, terms, sectionWords) {
   return node;
 }
 
-function searchView() {
-  const terms = termsOf(query);
+const sectionNodes = id => [views[id]()].flat(4).filter((node) => node instanceof Element && node.matches("section.section"));
+
+// Only the DOM knows the translated labels and currently selected options.
+// Upload those strings once. Further keystrokes send a revision and a query.
+let catalogRevision = 0;
+let registered = false;
+let searchRequest = 0;
+async function indexedSearch(request) {
+  const args = { revision: catalogRevision, query };
+  let initial = null;
+  if (!registered) {
+    initial = SEARCHED.map(sectionNodes);
+    args.catalog = initial.map((sections, i) => ({
+      name: t("set.nav." + SEARCHED[i]),
+      groups: sections.map(node => [
+        node.querySelector(":scope > h2")?.textContent || "",
+        Array.from(node.querySelectorAll(".row"), row => shownText(row) + " " + (row.dataset.keywords || "")),
+      ]),
+    }));
+    args.elsewhere = ELSEWHERE.map(item => [t(item.label), item.desc ? t(item.desc) : "", t(item.words)].join(" "));
+  }
+  let plan;
+  try {
+    plan = await call("settings.search", args);
+  } catch {
+    // Older hosts and oversized catalogs use the compatibility renderer.
+  }
+  if (request !== searchRequest || args.query !== query) return;
+  if (plan?.revision !== catalogRevision || !Array.isArray(plan?.sections)) {
+    registered = false;
+    if (!initial) return indexedSearch(request);
+    paint(null, initial);
+    return;
+  }
+  registered = true;
+  paint(plan, initial);
+}
+
+function searchView(plan, initial) {
+  const terms = plan ? plan.terms : termsOf(query);
   const found = [];
   if (terms.length) {
     const results = [];
-    for (const id of SEARCHED) {
-      const name = t(`set.nav.${id}`);
-      const sectionWords = wordsOf(name);
-      const nodes = [views[id]()].flat(4).filter((node) => node instanceof Element && node.matches("section.section"));
-      const kept = nodes.map((node) => filterSection(node, terms, sectionWords)).filter(Boolean);
+    const sections = plan ? plan.sections : SEARCHED.map((_, i) => [i, null]);
+    for (const [index, groups] of sections) {
+      const id = SEARCHED[index];
+      const name = t("set.nav." + id);
+      const sectionWords = plan ? [] : wordsOf(name);
+      const nodes = initial?.[index] || sectionNodes(id);
+      const kept = groups
+        ? groups.map(([i, rows]) => nodes[i] && filterSection(nodes[i], terms, [], rows)).filter(Boolean)
+        : nodes.map(node => filterSection(node, terms, sectionWords)).filter(Boolean);
       if (!kept.length) continue;
       const origin = h("button.linkish", { text: name, onclick: () => showSection(id) });
       highlight(origin, terms);
-      // A section asked for by its name comes first.
-      results.push({ named: covers(sectionWords, terms), nodes: [h("div.search-origin", origin), kept] });
+      results.push({ named: !plan && covers(sectionWords, terms), nodes: [h("div.search-origin", origin), kept] });
     }
-    results.sort((a, b) => Number(b.named) - Number(a.named));
+    if (!plan) results.sort((a, b) => Number(b.named) - Number(a.named));
     for (const result of results) found.push(result.nodes);
-    const elsewhere = ELSEWHERE.filter((item) => covers(elsewhereWords(item), terms));
+    const elsewhere = plan ? plan.links.map(i => ELSEWHERE[i]) : ELSEWHERE.filter(item => covers(elsewhereWords(item), terms));
     if (elsewhere.length) {
       const rows = elsewhere.map((item) => {
         const node = linkRow(t(item.label), item.desc ? t(item.desc) : "", item.url || (() => showSection(item.section)));
@@ -3215,8 +3257,23 @@ function restoreFocus(spot) {
   }
 }
 
-function render() {
+function render(typing = false) {
   if (!data) return;
+  const request = ++searchRequest;
+  if (typing !== true) {
+    registered = false;
+    catalogRevision++;
+  }
+  if (query && data.search_index === 1) {
+    indexedSearch(request).catch(error => {
+      if (request === searchRequest) showError(error);
+    });
+    return;
+  }
+  paint();
+}
+
+function paint(plan, initial) {
   const searching = query.length > 0;
   nav.select(searching ? null : current);
   document.body.classList.toggle("searching", searching);
@@ -3227,7 +3284,7 @@ function render() {
     !searching && data.restart_pending
       ? notice("warn", t("set.restart_pending"), h("button.btn.primary", { text: t("common.restart_now"), onclick: () => send("app.restart") }))
       : null,
-    searching ? searchView() : views[current](),
+    searching ? searchView(plan, initial) : views[current](),
   ];
   // Only where the user actually moved to a different place (a sidebar
   // click, a closed search, "#section" from the address bar) - never on a

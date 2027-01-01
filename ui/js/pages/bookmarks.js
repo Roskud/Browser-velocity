@@ -341,7 +341,9 @@ function render(focusFolder = false) {
               stopBookmarkMoreObserver();
               return;
             }
-            if (entries.some((entry) => entry.isIntersecting)) appendMore();
+            // A short page can expose the footer immediately. Keep its
+            // button stable until the user asks for the next window.
+            if (entries.some(entry => entry.isIntersecting) && (!root || root.scrollHeight > root.clientHeight)) appendMore();
           },
           { root, rootMargin: "240px 0px" }
         );
@@ -538,14 +540,25 @@ function indexSites(page, target = { path: page.path, items: [], sites: new Map(
   const { sites } = target;
   const aliases = page.aliases || {};
   const icons = page.icons || {};
-  for (const row of page.items) {
-    target.items.push(row);
-    if (!row.host || row.is_folder) continue;
-    const site = siteKey(row.host);
-    if (!sites.has(site)) sites.set(site, []);
-    sites.get(site).push(row);
+  target.items.push(...page.items);
+  const attach = (rows, row) => {
+    rows.push(row);
     const key = Object.hasOwn(aliases, row.host) ? aliases[row.host] : row.host;
     row.favicon = Object.hasOwn(icons, key) ? icons[key] : null;
+  };
+  if (page.site_groups) {
+    for (const [site, indices] of Object.entries(page.site_groups)) {
+      if (!sites.has(site)) sites.set(site, []);
+      const rows = sites.get(site);
+      for (const index of indices) attach(rows, page.items[index]);
+    }
+  } else {
+    for (const row of page.items) {
+      if (!row.host || row.is_folder) continue;
+      const site = siteKey(row.host);
+      if (!sites.has(site)) sites.set(site, []);
+      attach(sites.get(site), row);
+    }
   }
   target.more = !!page.more;
   return target;
