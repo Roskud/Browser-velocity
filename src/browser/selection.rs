@@ -172,10 +172,9 @@ fn not_math(source: &str) -> bool {
         let has_double_dash = {
             let mut segs = source.split(['-', '–']);
             let mut digit_runs = 0usize;
-            let mut prev_digit = false;
             let mut found = false;
             if let Some(first) = segs.next() {
-                prev_digit = first.bytes().last().is_some_and(|b| b.is_ascii_digit());
+                let mut prev_digit = first.bytes().last().is_some_and(|b| b.is_ascii_digit());
                 for seg in segs {
                     let starts = seg.bytes().next().is_some_and(|b| b.is_ascii_digit());
                     let all_digits = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
@@ -202,15 +201,11 @@ fn not_math(source: &str) -> bool {
     let mut parts = source.split(['-', '–']).map(str::trim);
     let first = parts.next();
     let rest: Vec<&str> = parts.collect();
-    if !rest.is_empty()
+    !rest.is_empty()
         && first.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         && rest
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_math_func(name: &str) -> bool {
@@ -1191,9 +1186,7 @@ pub fn convert(text: &str) -> Vec<Conversion> {
     let mut chars = source.char_indices();
     let mut end_num = 0usize;
     if let Some((i, c)) = chars.next() {
-        if matches!(c, '-' | '+' | '−') {
-            end_num = i + c.len_utf8();
-        } else if c.is_ascii_digit() {
+        if matches!(c, '-' | '+' | '−') || c.is_ascii_digit() {
             end_num = i + c.len_utf8();
         } else {
             return Vec::new();
