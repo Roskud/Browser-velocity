@@ -2840,7 +2840,7 @@ const views = {
           return row;
         })
       );
-      if (notify) reportSize();
+      reportSize();
     };
 
     const commit = (item, newTab) => {
