@@ -356,6 +356,7 @@ impl Shared {
     /// (deduplicated against probes already in flight).
     fn on_network_change(&self) {
         let closed_hy2 = super::hysteria2::client::reset_all();
+        let marked_stale = self.router.mark_all_tunnels_stale();
         self.network_changed.send_replace(());
         let status = self.router.status();
         let traffic = self.router.traffic();
@@ -388,11 +389,12 @@ impl Shared {
         } else {
             0
         };
-        if closed_hy2 > 0 || queued > 0 {
+        if closed_hy2 > 0 || marked_stale > 0 || queued > 0 {
             tracing::info!(
                 closed_hy2,
+                marked_stale,
                 queued,
-                "network changed; reset pooled sessions and queued re-probes"
+                "network changed; reset pooled sessions, marked tunnels stale and queued re-probes"
             );
         }
     }

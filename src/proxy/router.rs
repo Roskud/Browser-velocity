@@ -1550,6 +1550,19 @@ impl Router {
         closed
     }
 
+    /// Marks every open tunnel stale so idle or half-open connections left
+    /// behind by sleep/wake or a network change are reaped once idle without
+    /// interrupting an active transfer.
+    pub fn mark_all_tunnels_stale(&self) -> usize {
+        let Ok(tunnels) = self.tunnels.lock() else {
+            return 0;
+        };
+        for tunnel in tunnels.values() {
+            tunnel.stale.store(true, Ordering::Relaxed);
+        }
+        tunnels.len()
+    }
+
     /// Closes every open connection (shutdown, or the user asked for it).
     pub fn close_all_tunnels(&self) {
         if let Ok(tunnels) = self.tunnels.lock() {

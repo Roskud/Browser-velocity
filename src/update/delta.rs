@@ -876,7 +876,7 @@ pub fn apply_pending(dir: &Path) -> Result<Option<String>, DeltaError> {
         return Ok(None);
     };
     let result = apply_files(dir, &staging, &pending);
-    if result.is_ok() && require_clear_journal(dir).is_ok() {
+    if !matches!(result, Err(DeltaError::Io(_))) && require_clear_journal(dir).is_ok() {
         let _ = fs::remove_dir_all(&staging);
     }
     result.map(|()| Some(pending.version))

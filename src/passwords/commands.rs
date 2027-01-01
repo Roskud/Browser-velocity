@@ -180,9 +180,9 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
             let vault = core.vault.clone();
             let folder = core.download_dir();
             core.db_then(
-                move |conn| passwords::export::export_csv(conn, vault.as_ref()),
+                move |conn| Ok(passwords::export::export_csv(conn, vault.as_ref())),
                 move |_app, result| match result {
-                    Ok(exported) => {
+                    Ok(Ok(exported)) => {
                         std::thread::spawn(move || {
                             let reply = passwords::export::write_new_file(
                                 &folder,
@@ -202,6 +202,7 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
                             responder.send(reply);
                         });
                     }
+                    Ok(Err(err)) => responder.send(Err(err.into())),
                     Err(err) => responder.send(Err(err.into())),
                 },
             );
