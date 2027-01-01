@@ -504,3 +504,65 @@ mark.found {
   padding-top: 8px;
   padding-bottom: 8px;
 }
+
+/* The radio labels remain text. The same choices and keyboard navigation
+   work even if images are disabled or there is no room for previews. */
+.appearance-previews .segmented {
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--radius-l);
+}
+.appearance-previews .segmented button {
+  flex: 1 1 auto;
+  height: auto;
+  min-width: 108px;
+  padding: 6px 6px 8px;
+  border-radius: var(--radius-m);
+}
+.appearance-previews .seg-thumb {
+  border-radius: var(--radius-m);
+  box-shadow: inset 0 0 0 1px var(--glint);
+}
+.appearance-previews .segmented button::before {
+  content: "";
+  display: block;
+  height: 54px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-s);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.appearance-previews [data-choice="dark"] { --preview-base: #101923; }
+.appearance-previews [data-choice="light"] { --preview-base: #edf2f7; }
+.appearance-previews [data-choice="system"] {
+  --preview-base: linear-gradient(118deg, #101923 50%, #edf2f7 50%);
+}
+.appearance-previews :is([data-choice="dark"], [data-choice="light"], [data-choice="system"])::before {
+  background:
+    linear-gradient(var(--accent-a), var(--accent-a)) 8px 6px / 30% 3px no-repeat,
+    linear-gradient(#8498aa66, #8498aa66) center 22px / 70% 5px no-repeat,
+    linear-gradient(#8498aa40, #8498aa40) center 36px / 36% 4px no-repeat,
+    linear-gradient(#8396ae33, #8396ae33) top / 100% 14px no-repeat,
+    var(--preview-base);
+}
+.appearance-previews [data-choice="plain"]::before { background: var(--bg-0); }
+.appearance-previews [data-choice="glow"]::before {
+  background: url("../img/fjord.webp") center / cover;
+}
+html[data-theme="light"] .appearance-previews [data-choice="glow"]::before {
+  background-image: linear-gradient(#e9f4ff 8%, #d9eafa80), url("../img/fjord.webp");
+}
+.appearance-previews [data-choice="aurora"]::before {
+  background:
+    radial-gradient(ellipse at 70% 40%, var(--accent-soft), transparent 68%),
+    linear-gradient(105deg, transparent, #2dd4bf40 23%, transparent 42%, var(--accent-soft) 64%, transparent),
+    var(--bg-0);
+}
+@media (max-width: 760px) {
+  .appearance-previews .segmented button {
+    min-width: 0;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .appearance-previews .segmented button::before { height: 44px; }
+}

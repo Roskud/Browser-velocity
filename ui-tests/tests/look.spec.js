@@ -315,3 +315,39 @@ for (const lang of ["en", "ru", "uk"]) {
     expect(await date.evaluate((node) => node.getBoundingClientRect().right <= innerWidth)).toBe(true);
   });
 }
+
+test("the Fjord backdrop loads locally, switches with the theme and respects opaque surfaces", async ({ page }) => {
+  await installMockHost(page, {});
+  const image = page.waitForResponse((response) => response.url().endsWith("/img/fjord.webp"));
+  await page.goto("/pages/newtab.html?theme=dark&lang=en&ntbg=glow");
+  expect((await image).headers()["content-type"]).toBe("image/webp");
+  const backdrop = () => page.locator(".nt").evaluate((el) => getComputedStyle(el, "::before").backgroundImage);
+  const dark = await backdrop();
+  expect(dark).toContain("fjord.webp");
+  await page.evaluate(() => window.__mock.emit("ui.config", { theme: "light", translucent_surfaces: false }));
+  expect(await backdrop()).not.toBe(dark);
+  expect(await backdrop()).toContain("fjord.webp");
+  await expect(page.locator(".nt-search-box")).toHaveCSS("backdrop-filter", "none");
+  await page.evaluate(() => window.__mock.emit("ui.config", { newtab_background: "plain" }));
+  expect(await backdrop()).toBe("none");
+});
+
+test("in a narrow window the widget control scrolls clear of the page and the shortcuts fit", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 480 });
+  await installMockHost(page, {
+    "newtab.sites": Array.from({ length: 5 }, (_, id) => ({
+      id: id + 1, title: "Long shortcut name", url: "https://example.com/", host: "example.com", position: id + 1,
+    })),
+  });
+  await page.goto("/pages/newtab.html?theme=dark&lang=ru&font=large");
+  await expect(page.locator(".nt-site")).toHaveCount(6);
+  const button = page.locator(".nt-customize");
+  const clock = await page.locator(".nt-clock").boundingBox();
+  const box = await button.boundingBox();
+  expect(box.y + box.height).toBeLessThanOrEqual(clock.y);
+  const app = page.locator("#app");
+  expect(await app.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await app.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await expect(button).not.toBeInViewport();
+  await expect(page.locator(".nt-site-add")).toBeInViewport();
+});

@@ -1,6 +1,11 @@
 /* velocity://newtab */
 body.page-newtab {
   background: var(--bg-0);
+  --nt-glass: color-mix(in srgb, var(--bg-1) 78%, transparent);
+  --nt-shadow: 0 8px 26px rgb(3 12 27 / 15%), var(--rim);
+}
+html[data-theme="light"] .page-newtab {
+  --nt-shadow: 0 7px 24px rgb(21 47 79 / 10%), var(--rim);
 }
 .page-newtab #app {
   display: block;
@@ -10,15 +15,21 @@ body.page-newtab {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 34px;
+  gap: clamp(24px, 4vh, 36px);
   min-height: 100vh;
-  padding: 13vh 24px 48px;
+  padding: clamp(48px, 13vh, 170px) 24px 30px;
+}
+.nt-clock,
+.nt-word,
+.nt-weather-temp,
+.nt-widget-head {
+  font-family: var(--font-display);
 }
 .nt-hero {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 26px;
+  gap: 30px;
   width: 100%;
 }
 .nt-logo {
@@ -41,7 +52,7 @@ body.page-newtab {
   color: var(--text-1);
   font-size: calc(34px + var(--font-delta));
   font-weight: 650;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.045em;
 }
 .nt-search {
   /* The entrance animation gives each hero child its own stacking context. */
@@ -61,8 +72,14 @@ body.page-newtab {
   box-shadow: var(--shadow-1);
 }
 html[data-surfaces="on"] .nt-search-box {
-  background: color-mix(in srgb, var(--bg-1) 72%, transparent);
-  backdrop-filter: blur(20px);
+  background: var(--glass-sheen), var(--nt-glass);
+  border-color: var(--glass-edge);
+  box-shadow: var(--nt-shadow);
+  backdrop-filter: blur(18px);
+}
+html[data-surfaces="on"] .nt-search-box:focus-within {
+  border-color: var(--glint);
+  box-shadow: var(--nt-shadow), 0 0 0 3px color-mix(in srgb, var(--glint) 13%, transparent);
 }
 .nt-search-box:focus-within {
   border-color: var(--accent);
@@ -82,6 +99,7 @@ html[data-surfaces="on"] .nt-search-box {
   color: var(--text-1);
   font-size: calc(15px + var(--font-delta));
   user-select: text;
+  text-overflow: ellipsis;
 }
 .nt-input:focus-visible {
   outline: none;
@@ -209,15 +227,24 @@ html[data-surfaces="on"] .nt-search-box {
   border-radius: calc(17px * var(--round));
   background: var(--bg-2);
   border: 1px solid var(--line);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .08), var(--shadow-1);
+  box-shadow: var(--shadow-1);
+}
+html[data-surfaces="on"] .nt-site:hover {
+  background-color: var(--nt-glass);
+  border-color: var(--glass-edge);
 }
 html[data-surfaces="on"] .nt-site-icon {
-  background: color-mix(in srgb, var(--bg-2) 76%, transparent);
+  background: var(--glass-sheen), var(--nt-glass);
+  border-color: var(--glass-edge);
+  box-shadow: var(--nt-shadow);
+}
+html[data-surfaces="on"] .nt-site-icon.lettered {
+  background: var(--glass-sheen), color-mix(in srgb, var(--tile-color) 16%, var(--nt-glass));
 }
 .nt-site-icon.add {
   border-style: dashed;
   border-color: var(--line-strong);
-  background: transparent;
+  background: var(--bg-1);
   color: var(--text-2);
 }
 /* A button, drawn like the shortcuts beside it (not as a grey button). */
@@ -242,15 +269,16 @@ html[data-surfaces="on"] .nt-site-icon {
 }
 /* A site without an icon yet: its letter on a colour of its own. */
 .nt-site-icon.lettered {
+  --tile-color: hsl(var(--tile-hue, 250) 70% 55%);
   border-color: hsl(var(--tile-hue, 250) 60% 55% / 0.35);
-  background: hsl(var(--tile-hue, 250) 70% 55% / 0.16);
+  background: color-mix(in srgb, var(--tile-color) 16%, var(--bg-1));
 }
 .nt-site-icon.lettered .favicon.letter {
-  color: hsl(var(--tile-hue, 250) 80% 72%);
+  color: hsl(var(--tile-hue, 250) 88% 81%);
   font-weight: 600;
 }
 html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
-  color: hsl(var(--tile-hue, 250) 70% 38%);
+  color: hsl(var(--tile-hue, 250) 75% 28%);
 }
 .nt-site:focus-visible {
   outline: 2px solid var(--accent);
@@ -276,7 +304,8 @@ html[data-theme="light"] .nt-site-icon.lettered .favicon.letter {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--font-size-s);
+  font-size: var(--font-size);
+  font-weight: 500;
 }
 
 /* ---- Onboarding wizard -------------------------------------------------- */
@@ -569,13 +598,18 @@ html[data-surfaces="on"] .ob-overlay {
 
 @media (max-width: 620px) {
   .nt-sites {
-    max-width: calc(2 * 132px + 12px);
+    width: min(100%, 276px);
   }
+  .nt-site {
+    width: calc(50% - 6px);
+  }
+  .nt { padding-inline: 16px; }
+  .nt-search-box { gap: 8px; padding-left: 14px; }
 }
 
 /* ---- Backdrop (Settings - Appearance - Customization) --------------------
- * "glow": a soft light of the accent colour behind the logo and search box.
- * "aurora": the same light, larger, slowly drifting; still when animations
+ * "glow": accent light over a local still, fetched only for this mode.
+ * "aurora": colours slowly drifting, still when animations
  * are off or the system asks for reduced motion. "plain": none. */
 .page-newtab .nt {
   position: relative;
@@ -588,12 +622,30 @@ html[data-surfaces="on"] .ob-overlay {
   inset: 0;
   z-index: -1;
   pointer-events: none;
+}
+:root[data-nt-background="glow"] .page-newtab {
+  --nt-glass: rgb(14 29 47 / 78%);
+  background: #040b16;
+}
+:root[data-nt-background="glow"] .page-newtab .nt::before {
   background:
-    radial-gradient(ellipse 520px 300px at 50% 18%, color-mix(in srgb, var(--accent-a) 10%, transparent), transparent 70%),
-    radial-gradient(ellipse 420px 260px at 62% 30%, color-mix(in srgb, var(--accent-b) 7%, transparent), transparent 70%);
+    radial-gradient(ellipse 60% 65% at 50% 20%, color-mix(in srgb, var(--accent-a) 16%, transparent), transparent 80%),
+    linear-gradient(transparent 48%, rgb(3 10 23 / 25%) 76%, transparent),
+    url("../img/fjord.webp") center / cover no-repeat, #040b16;
+}
+:root[data-theme="dark"][data-nt-background="glow"] .nt-site-label {
+  color: var(--text-1);
+  text-shadow: 0 1px 4px #000, 0 1px 12px #000;
+}
+:root[data-theme="light"][data-nt-background="glow"] .page-newtab {
+  --nt-glass: rgb(249 252 255 / 79%);
+  background: #ecf5ff;
 }
 :root[data-theme="light"][data-nt-background="glow"] .page-newtab .nt::before {
-  opacity: 0.7;
+  background:
+    radial-gradient(ellipse 70% 57% at 50% 20%, #f8fcff, transparent 96%),
+    linear-gradient(#d6e8fa 12%, rgb(226 238 249 / 62%) 77%, rgb(211 229 245 / 42%)),
+    url("../img/fjord.webp") center / cover no-repeat;
 }
 :root[data-nt-background="aurora"] .page-newtab .nt::before {
   inset: -12%;
@@ -701,15 +753,15 @@ html[data-surfaces="on"] .ob-overlay {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  margin-bottom: -8px;
+  margin-bottom: -4px;
   user-select: none;
 }
 .nt-time {
   color: var(--text-1);
-  font-size: calc(clamp(52px, 9vh, 78px) + var(--font-delta) * 2);
-  font-weight: 300;
+  font-size: calc(clamp(54px, 10.5vh, 94px) + var(--font-delta) * 2);
+  font-weight: 430;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.055em;
+  letter-spacing: -0.065em;
   line-height: 1.05;
 }
 .nt-caption {
@@ -720,7 +772,7 @@ html[data-surfaces="on"] .ob-overlay {
   gap: 4px 12px;
   margin-top: 6px;
   color: var(--text-2);
-  font-size: var(--font-size);
+  font-size: calc(14px + var(--font-delta));
 }
 .nt-greeting {
   font-weight: 500;
@@ -735,14 +787,14 @@ html[data-surfaces="on"] .ob-overlay {
   content: "";
   width: 4px;
   height: 4px;
-  background: var(--accent);
+  background: var(--glint);
   border-radius: 50%;
 }
 @media (max-width: 440px) {
   .nt-caption { flex-direction: column; }
   .nt-date::before { display: none; }
 }
-/* With the clock shown, the logo steps back to a small mark beside it. */
+/* Show either the logo or the clock. */
 :root[data-nt-clock="on"] .nt-logo {
   display: none;
 }
@@ -774,8 +826,11 @@ html[data-surfaces="on"] .ob-overlay {
   animation: nt-widget-in var(--medium) var(--ease) both;
 }
 html[data-surfaces="on"] .nt-widget {
-  background: linear-gradient(135deg, var(--accent-soft), transparent 68%), color-mix(in srgb, var(--bg-1) 84%, transparent);
-  backdrop-filter: blur(14px);
+  background: var(--glass-sheen), var(--nt-glass);
+  border-color: var(--glass-edge);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--nt-shadow);
+  backdrop-filter: blur(18px);
 }
 @keyframes nt-widget-in {
   from {
@@ -799,7 +854,7 @@ html[data-surfaces="on"] .nt-widget {
 .nt-widget-head .icon {
   width: 18px;
   height: 18px;
-  color: var(--accent-text);
+  color: var(--glint);
 }
 .nt-widget-body {
   display: flex;
@@ -830,8 +885,8 @@ html[data-surfaces="on"] .nt-widget {
   width: 52px;
   height: 52px;
   border-radius: calc(16px * var(--round));
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--glint) 14%, transparent);
+  color: var(--glint);
 }
 .nt-weather-icon .icon {
   width: 30px;
@@ -895,17 +950,17 @@ html[data-surfaces="on"] .nt-widget {
   border: 1px solid var(--line-strong);
   border-radius: calc(999px * var(--round));
   background: var(--bg-1);
-  color: var(--text-2);
+  color: var(--text-1);
   font-size: var(--font-size);
-  opacity: 0.78;
   transition: opacity var(--fast);
 }
 html[data-surfaces="on"] .nt-customize {
-  background: color-mix(in srgb, var(--bg-1) 80%, transparent);
+  opacity: 0.94;
+  background: var(--glass-sheen), var(--nt-glass);
+  box-shadow: var(--nt-shadow);
   backdrop-filter: blur(12px);
 }
-.nt-customize:hover,
-.nt-customize:focus-visible {
+html .nt-customize:is(:hover, :focus-visible) {
   opacity: 1;
   color: var(--text-1);
   border-color: var(--accent);
@@ -1018,21 +1073,6 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
   animation-delay: 0.18s;
 }
 
-/* A static horizon behind the default clock. No animation or image requests. */
-.nt-horizon {
-  display: none;
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100vh;
-  pointer-events: none;
-  z-index: -1;
-  color: var(--accent-a);
-  opacity: .21;
-  mask-image: linear-gradient(90deg, black, transparent 39% 61%, black);
-}
-:root[data-nt-background="glow"] .nt-horizon { display: block; }
-.nt-horizon path:nth-child(n+10) { color: var(--accent-b); }
 .nt-submit {
   display: grid;
   place-items: center;
@@ -1047,7 +1087,7 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
 }
 .nt-submit:disabled {
   color: var(--text-2);
-  background: var(--bg-3);
+  background: var(--menu-hover);
   cursor: default;
 }
 .nt-submit:enabled:hover { box-shadow: 0 0 0 4px var(--accent-soft); }
@@ -1057,9 +1097,21 @@ html[data-animations="on"][data-page-motion="on"] .nt-hero > :nth-child(n + 4) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@media (max-height: 680px) {
+@media (max-height: 720px) {
   .nt { padding-top: 7vh; gap: 20px; }
   .nt-hero { gap: 20px; }
+}
+/* With no side gutter the floating button would cover the last widget.
+   Anchor it to the scroll container, clear of the clock and search. */
+@media (max-width: 1159px) {
+  .page-newtab #app { position: relative; }
+  .nt { padding-top: max(66px, 10vh); }
+  .nt-customize {
+    position: absolute;
+    top: 12px;
+    bottom: auto;
+    right: 12px;
+  }
 }
 
 .nt-note-count {

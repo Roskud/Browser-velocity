@@ -457,7 +457,7 @@ export default {
   "profile.default_name": "Профіль 1",
 
   // ---- Нова вкладка ----
-  "newtab.search_placeholder": "Введіть пошуковий запит або адресу",
+  "newtab.search_placeholder": "Пошук або адреса сайту",
   "newtab.private_title": "Приватне вікно",
   "newtab.private_text": "Історію, файли cookie й дані сайтів буде видалено після закриття вікна. Завантаження та закладки збережуться. Ваші дії, як і раніше, видно провайдеру, роботодавцю та сайтам, які ви відвідуєте.",
 
@@ -1236,9 +1236,9 @@ export default {
   "set.thin_scrollbars": "Тонкі смуги прокручування",
   "set.thin_scrollbars.desc": "На сторінках браузера та в меню. Під курсором смуга стає ширшою.",
   "set.newtab_background": "Фон нової вкладки",
-  "set.newtab_background.desc": "«Сяйво» нерухоме, «Північне сяйво» повільно рухається (якщо анімації увімкнені).",
+  "set.newtab_background.desc": "«Фіорд» — нерухомий пейзаж. «Північне сяйво» плавно рухається, якщо ввімкнено анімації.",
   "set.newtab_background.plain": "Без фону",
-  "set.newtab_background.glow": "Сяйво",
+  "set.newtab_background.glow": "Фіорд",
   "set.newtab_background.aurora": "Північне сяйво",
   "set.newtab_widgets": "Віджети нової вкладки",
   "set.newtab_widgets.desc": "Картки під сайтами на новій вкладці. Місце для погоди та валюта вибираються там само, кнопкою «Віджети».",

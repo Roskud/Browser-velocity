@@ -459,7 +459,7 @@ export default {
   "profile.default_name": "Профиль 1",
 
   // ---- Новая вкладка ----
-  "newtab.search_placeholder": "Введите поисковый запрос или адрес",
+  "newtab.search_placeholder": "Поиск или адрес сайта",
   "newtab.private_title": "Приватное окно",
   "newtab.private_text":
     "История, файлы cookie и данные сайтов удалятся после закрытия окна. Загрузки и закладки сохранятся. Ваши действия по-прежнему видны провайдеру, работодателю и сайтам, которые вы посещаете.",
@@ -1240,9 +1240,9 @@ export default {
   "set.thin_scrollbars": "Тонкие полосы прокрутки",
   "set.thin_scrollbars.desc": "На страницах браузера и в меню. Под курсором полоса становится шире.",
   "set.newtab_background": "Фон новой вкладки",
-  "set.newtab_background.desc": "«Сияние» неподвижно, «Северное сияние» медленно движется (если анимации включены).",
+  "set.newtab_background.desc": "«Фьорд» — статичный пейзаж. «Северное сияние» плавно движется, если включены анимации.",
   "set.newtab_background.plain": "Без фона",
-  "set.newtab_background.glow": "Сияние",
+  "set.newtab_background.glow": "Фьорд",
   "set.newtab_background.aurora": "Северное сияние",
   "set.newtab_widgets": "Виджеты новой вкладки",
   "set.newtab_widgets.desc": "Карточки под сайтами на новой вкладке. Место для погоды и валюта выбираются там же, кнопкой «Виджеты».",

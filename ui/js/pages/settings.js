@@ -2747,7 +2747,8 @@ const views = {
             ],
             value("theme"),
             (theme) => set("theme", theme)
-          )
+          ),
+          "appearance-previews"
         ),
         info.platform === "windows"
           ? row(
@@ -2858,7 +2859,8 @@ const views = {
             ["plain", "glow", "aurora"].map((kind) => [kind, t(`set.newtab_background.${kind}`)]),
             value("newtab_background"),
             (kind) => set("newtab_background", kind)
-          )
+          ),
+          "appearance-previews"
         ),
         row(t("set.newtab_clock"), t("set.newtab_clock.desc"), bool("newtab_clock")),
         // The new tab page's widgets: none at first; the weather's place and

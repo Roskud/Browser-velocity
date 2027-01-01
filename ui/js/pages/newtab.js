@@ -1243,28 +1243,10 @@ async function launchOnboarding() {
   renderWizard();
 }
 
-function horizon() {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("class", "nt-horizon");
-  svg.setAttribute("viewBox", "0 0 1440 800");
-  svg.setAttribute("preserveAspectRatio", "none");
-  svg.setAttribute("aria-hidden", "true");
-  for (let i = 0; i < 18; i++) {
-    const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", `M0 ${280 + i * 14} C300 ${610 - i * 11} 410 315 720 380 S1160 ${620 - i * 22} 1440 ${290 + i * 13}`);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "currentColor");
-    svg.append(path);
-  }
-  return svg;
-}
-
 mount(
   app,
   h(
     "main.nt",
-    horizon(),
     h(
       "div.nt-hero",
       clock,

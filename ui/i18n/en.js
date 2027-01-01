@@ -455,7 +455,7 @@ export default {
   "profile.default_name": "Profile 1",
 
   // ---- New tab ----
-  "newtab.search_placeholder": "Search the web or enter an address",
+  "newtab.search_placeholder": "Search or enter a URL",
   "newtab.private_title": "Private window",
   "newtab.private_text":
     "History, cookies and site data are deleted when you close this window. Downloads and bookmarks are kept. Your activity is still visible to your internet provider, employer and the sites you visit.",
@@ -1230,9 +1230,9 @@ export default {
   "set.thin_scrollbars": "Thin scrollbars",
   "set.thin_scrollbars.desc": "On the browser's pages and in menus. They widen under the pointer.",
   "set.newtab_background": "New tab backdrop",
-  "set.newtab_background.desc": "Glow is still; Aurora drifts slowly (when animations are on).",
+  "set.newtab_background.desc": "Fjord is a still landscape. Aurora drifts slowly when animations are on.",
   "set.newtab_background.plain": "None",
-  "set.newtab_background.glow": "Glow",
+  "set.newtab_background.glow": "Fjord",
   "set.newtab_background.aurora": "Aurora",
   "set.newtab_widgets": "New tab widgets",
   "set.newtab_widgets.desc": "Cards under the sites on the new tab page. The weather's place and the currency are chosen there, with «Widgets».",

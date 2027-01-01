@@ -574,6 +574,7 @@ export function segmented(options, value, onChange) {
         h("button", {
           class: optionValue === active ? "active" : "",
           text: label,
+          dataset: { choice: optionValue },
           attrs: { role: "radio", "aria-checked": String(optionValue === active), tabindex: optionValue === reachable ? "0" : "-1" },
           onclick: () => choose(optionValue, false),
         })
