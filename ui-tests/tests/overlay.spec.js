@@ -73,7 +73,7 @@ test("the main menu has a legible keyboard focus ring in both themes and every a
     };
     const result = [];
     for (const theme of ["dark", "light"]) {
-      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose"]) {
+      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose", "arctic"]) {
         root.dataset.theme = theme;
         root.dataset.accent = accent;
         const style = getComputedStyle(node);

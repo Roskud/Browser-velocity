@@ -54,6 +54,8 @@
   --accent-amber-b: #ea8a0c;
   --accent-rose-a: #fb7185;
   --accent-rose-b: #e11d67;
+  --accent-arctic-a: #98eaff;
+  --accent-arctic-b: #257aca;
 
   --accent-a: var(--accent-violet-a);
   --accent-b: var(--accent-violet-b);
@@ -171,6 +173,26 @@
   --menu-focus: color-mix(in srgb, var(--accent-fill) 62%, var(--text-1));
 }
 
+:root[data-accent="arctic"] {
+  --accent-a: var(--accent-arctic-a);
+  --accent-b: var(--accent-arctic-b);
+  --accent: #56b9f4;
+  --accent-fill: #94ddff;
+  --text-on-accent: #071c2f;
+  --accent-text: #91ddff;
+  --accent-soft: rgb(89 195 255 / 17%);
+  --accent-softer: rgb(89 195 255 / 9%);
+  --accent-ring: rgb(109 207 255 / 65%);
+}
+:root[data-theme="light"][data-accent="arctic"] {
+  --accent: #1676b7;
+  --accent-fill: #096390;
+  --text-on-accent: #fff;
+  --accent-text: #085c86;
+  --accent-soft: rgb(25 124 185 / 14%);
+  --accent-softer: rgb(25 124 185 / 7%);
+  --accent-ring: rgb(9 99 144 / 65%);
+}
 :root[data-accent="blue"] {
   --accent-a: var(--accent-blue-a);
   --accent-b: var(--accent-blue-b);

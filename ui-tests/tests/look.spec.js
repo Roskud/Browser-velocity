@@ -285,7 +285,7 @@ test("primary actions and muted labels meet AA in both themes and every accent",
     const results = [];
     for (const theme of ["light", "dark"]) {
       root.dataset.theme = theme;
-      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose"]) {
+      for (const accent of ["violet", "blue", "cyan", "emerald", "amber", "rose", "arctic"]) {
         root.dataset.accent = accent;
         button.removeAttribute("style");
         const primary = contrast();

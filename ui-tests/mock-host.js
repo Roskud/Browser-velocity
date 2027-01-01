@@ -288,7 +288,7 @@ const defaults = {
     defaults: {},
     restart_keys: ["native_window_frame", "hardware_acceleration"],
     restart_pending: false,
-    accents: ["violet", "blue", "cyan", "emerald", "amber", "rose"],
+    accents: ["violet", "blue", "cyan", "emerald", "amber", "rose", "arctic"],
     languages: ["auto", "en", "ru"],
     search_engines: [{ id: "duckduckgo", name: "DuckDuckGo" }, { id: "google", name: "Google" }],
     download_dir: "C:\\Users\\me\\Downloads",

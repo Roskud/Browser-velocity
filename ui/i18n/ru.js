@@ -1191,6 +1191,7 @@ export default {
   "set.accent.cyan": "Бирюзовый",
   "set.accent.emerald": "Изумрудный",
   "set.accent.amber": "Янтарный",
+  "set.accent.arctic": "Арктический",
   "set.accent.rose": "Розовый",
   "set.density": "Плотность",
   "set.density.desc": "Компактный вид помещает больше на небольших экранах.",

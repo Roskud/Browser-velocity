@@ -472,8 +472,8 @@ test.describe("accent colours", () => {
   test("are named in words and say which one is chosen", async ({ page }) => {
     const errors = await open(page, {}, { section: "appearance" });
     const swatches = page.locator(".swatch");
-    await expect(swatches).toHaveCount(6);
-    for (const [accent, name] of [["violet", "Фиолетовый"], ["blue", "Синий"], ["cyan", "Бирюзовый"], ["emerald", "Изумрудный"], ["amber", "Янтарный"], ["rose", "Розовый"]]) {
+    await expect(swatches).toHaveCount(7);
+    for (const [accent, name] of [["violet", "Фиолетовый"], ["blue", "Синий"], ["cyan", "Бирюзовый"], ["emerald", "Изумрудный"], ["amber", "Янтарный"], ["rose", "Розовый"], ["arctic", "Арктический"]]) {
       const swatch = page.locator(`.swatch[data-accent="${accent}"]`);
       await expect(swatch).toHaveAttribute("title", name);
       await expect(page.getByRole("button", { name, exact: true })).toHaveAttribute("aria-pressed", accent === "violet" ? "true" : "false");

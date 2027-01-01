@@ -417,6 +417,8 @@ html[data-animations="on"] .segmented.thumb-ready .seg-thumb {
 /* Color swatches */
 .swatches {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
 }
 .swatch {
@@ -1028,6 +1030,9 @@ html[data-animations="off"] .bar.indeterminate > span {
 }
 
 /* ---- Bits shared by the smaller pages ----------------------------------- */
+.swatch[data-accent="arctic"] {
+  background: linear-gradient(135deg, var(--accent-arctic-a), var(--accent-arctic-b));
+}
 .swatch[data-accent="violet"] {
   background: linear-gradient(135deg, var(--accent-violet-a), var(--accent-violet-b));
 }

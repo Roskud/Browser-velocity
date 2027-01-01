@@ -109,7 +109,7 @@ pub enum TabCloseButtons {
 #[serde(rename_all = "snake_case")]
 pub enum NewTabBackground {
     Plain,
-    /// A soft glow of the accent colour behind the search box.
+    /// A still fjord with an accent glow. Keeps the original stored name.
     #[default]
     Glow,
     /// Slowly drifting accent-coloured light (still when animations are off).
@@ -506,7 +506,7 @@ pub const RESTART_KEYS: &[&str] = &[
     "tracking_prevention",
 ];
 
-pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "emerald", "amber", "rose"];
+pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "emerald", "amber", "rose", "arctic"];
 pub const LANGUAGES: &[&str] = &["auto", "en", "ru", "uk"];
 
 impl Settings {
@@ -1320,6 +1320,7 @@ mod tests {
         assert!(s
             .with("proxy_check_url", json!("http://insecure.test/"))
             .is_err());
+        assert!(s.with("accent", json!("arctic")).is_ok());
         assert!(s.with("accent", json!("#ff0000")).is_err());
         let rot = json!({"interval_secs": 5});
         assert!(s.with("proxy_rotation", rot).is_err());

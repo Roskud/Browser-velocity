@@ -364,7 +364,7 @@ html[data-surfaces="on"] .btn:not(.ghost, .danger, .primary):enabled {
 
 .switch input:checked + .track::after {
   transform: translateX(16px);
-  background: #fff;
+  background: var(--text-on-accent);
 }
 /* Held down, the knob stretches towards where it will go. */
 .switch input:active:not(:disabled) + .track::after {

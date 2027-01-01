@@ -1187,6 +1187,7 @@ export default {
   "set.accent.cyan": "Бірюзовий",
   "set.accent.emerald": "Смарагдовий",
   "set.accent.amber": "Бурштиновий",
+  "set.accent.arctic": "Арктичний",
   "set.accent.rose": "Рожевий",
   "set.density": "Щільність",
   "set.density.desc": "Компактний вигляд вміщує більше на невеликих екранах.",

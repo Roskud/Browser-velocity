@@ -1181,6 +1181,7 @@ export default {
   "set.accent.cyan": "Cyan",
   "set.accent.emerald": "Emerald",
   "set.accent.amber": "Amber",
+  "set.accent.arctic": "Arctic",
   "set.accent.rose": "Rose",
   "set.density": "Density",
   "set.density.desc": "Compact fits more on small screens.",
