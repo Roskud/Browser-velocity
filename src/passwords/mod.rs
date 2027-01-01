@@ -28,8 +28,8 @@ pub mod commands;
 
 pub use import::{import_csv, normalize_site, ImportReport, Skip, SkipReason};
 pub use store::{
-    add_if_new, compare, delete, delete_all, for_sites, list, reveal, save, update, SaveOutcome,
-    SavedPassword,
+    add_if_new, compare, delete, delete_all, exists, for_sites, list, reveal, save, update,
+    SaveOutcome, SavedPassword,
 };
 
 /// The largest export accepted, in bytes: what one IPC message can carry

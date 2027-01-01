@@ -829,6 +829,8 @@ pub fn handle(
             core.proxy.download_with(
                 move |fetcher| async move {
                     let mut updates = Vec::new();
+                    let mut failed = 0usize;
+                    let mut last_err = None;
                     for (id, current) in from_store {
                         match webstore::check_chrome_update(
                             &fetcher,
@@ -844,7 +846,16 @@ pub fn handle(
                             Ok(_) => {}
                             // One the store no longer has is left as it is.
                             Err(webstore::FetchError::NotInStore(_)) => {}
-                            Err(err) => return Err(err),
+                            Err(err) => {
+                                tracing::warn!(%id, %err, "extension update check failed");
+                                failed += 1;
+                                last_err = Some(err);
+                            }
+                        }
+                    }
+                    if failed == checked && updates.is_empty() {
+                        if let Some(err) = last_err {
+                            return Err(err);
                         }
                     }
                     Ok(updates)
@@ -1427,6 +1438,7 @@ mod tests {
             missing: Default::default(),
             allowed,
             held,
+            revision: 0,
             problems: problems
                 .iter()
                 .map(|(id, why)| (id.to_string(), why.to_string()))

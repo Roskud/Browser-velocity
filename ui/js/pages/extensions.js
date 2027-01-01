@@ -317,10 +317,29 @@ async function switchExtension(extension, enabled) {
     if (filtering()) return filterCards();
     const before = content.querySelector(`.ext-card[data-id="${CSS.escape(extension.id)}"]`);
     if (redraw || !before) return render();
-    const focused = before.contains(document.activeElement);
+    const active = document.activeElement;
+    const focused = before.contains(active);
+    const focusKey = focused
+      ? active.getAttribute("data-action") || (active.matches('input[role="switch"]') ? "__switch__" : active.matches("select") ? "select" : null)
+      : null;
+    const selection = focused && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
     const after = card(extension);
     before.replaceWith(after);
-    if (focused) after.querySelector('input[role="switch"]')?.focus({ preventScroll: true });
+    if (focused) {
+      const target =
+        focusKey === "__switch__"
+          ? after.querySelector('input[role="switch"]')
+          : focusKey === "select"
+          ? after.querySelector("select")
+          : focusKey
+          ? after.querySelector(`[data-action="${CSS.escape(focusKey)}"]`)
+          : null;
+      const el = target || after.querySelector('input[role="switch"]');
+      el?.focus({ preventScroll: true });
+      if (selection && el && typeof el.setSelectionRange === "function") {
+        try { el.setSelectionRange(selection[0], selection[1]); } catch {}
+      }
+    }
   } catch (error) {
     showError(error);
     await reload();
@@ -398,6 +417,7 @@ function siteChoice(extension) {
       }
     }
   );
+  choose.dataset.action = "site-mode";
   return h("div.ext-where", h("div.ext-where-head", h("span", { text: t("ext.where.title") }), choose), only);
 }
 

@@ -111,15 +111,40 @@ where
 
     let (app, theirs) = tokio::io::duplex(PIPE);
     let (from_app, to_app) = tokio::io::split(app);
+    let cancelled = Arc::new(tokio::sync::Notify::new());
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(uplink(
         send,
         from_app,
         framing,
         header,
         driver_guard.clone(),
+        cancelled.clone(),
+        flag.clone(),
     ));
-    tokio::spawn(downlink(response, to_app, framing, on_fault, driver_guard));
+    tokio::spawn(downlink(
+        response,
+        to_app,
+        framing,
+        on_fault,
+        driver_guard,
+        cancelled,
+        flag,
+    ));
     Ok(Box::new(theirs))
+}
+
+/// Signals `downlink` as soon as the browser stops writing (EOF, reset, or drop).
+struct CancelOnDrop {
+    notify: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
 }
 
 /// The browser's side: the VLESS request first, then what the browser sends.
@@ -129,7 +154,13 @@ async fn uplink(
     framing: Framing,
     header: Zeroizing<Vec<u8>>,
     _driver: Arc<AbortOnDrop>,
+    cancelled: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let _cancel = CancelOnDrop {
+        notify: cancelled,
+        flag,
+    };
     let encoded = framing.encode(&header);
     drop(header);
     if send_bytes(&mut send, encoded).await.is_err() {
@@ -216,28 +247,42 @@ async fn downlink(
     framing: Framing,
     on_fault: Option<FaultHook>,
     _driver: Arc<AbortOnDrop>,
+    cancelled: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let response = match tokio::time::timeout(ANSWER, response).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => {
-            if let Some(hook) = on_fault {
-                hook(ConnectError::proxy(
-                    FailureKind::Closed,
-                    format!("HTTP/2 stream failed before answering: {err}"),
-                ));
+    let response = if flag.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = to_app.shutdown().await;
+        return;
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancelled.notified() => {
+                let _ = to_app.shutdown().await;
+                return;
             }
-            let _ = to_app.shutdown().await;
-            return;
-        }
-        Err(_) => {
-            if let Some(hook) = on_fault {
-                hook(ConnectError::proxy(
-                    FailureKind::Timeout,
-                    "the server did not answer the HTTP/2 stream in time",
-                ));
+            res = tokio::time::timeout(ANSWER, response) => match res {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => {
+                    if let Some(hook) = on_fault {
+                        hook(ConnectError::proxy(
+                            FailureKind::Closed,
+                            format!("HTTP/2 stream failed before answering: {err}"),
+                        ));
+                    }
+                    let _ = to_app.shutdown().await;
+                    return;
+                }
+                Err(_) => {
+                    if let Some(hook) = on_fault {
+                        hook(ConnectError::proxy(
+                            FailureKind::Timeout,
+                            "the server did not answer the HTTP/2 stream in time",
+                        ));
+                    }
+                    let _ = to_app.shutdown().await;
+                    return;
+                }
             }
-            let _ = to_app.shutdown().await;
-            return;
         }
     };
     if response.status() != StatusCode::OK {
@@ -256,7 +301,16 @@ async fn downlink(
     let mut body: RecvStream = response.into_body();
     let mut frames = Frames::default();
     let mut header = ResponseHeader::default();
-    'read: while let Some(next) = body.data().await {
+    'read: loop {
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            break 'read;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancelled.notified() => break 'read,
+            item = body.data() => item,
+        };
+        let Some(next) = next else { break 'read };
         let Ok(chunk) = next else { break 'read };
         let _ = body.flow_control().release_capacity(chunk.len());
         match framing {

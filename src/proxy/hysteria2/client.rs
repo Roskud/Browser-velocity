@@ -54,6 +54,7 @@ struct Session {
     /// not close the connection once the authentication request is answered.
     _requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     activity: Arc<StdMutex<Instant>>,
+    answer_timeouts: Arc<std::sync::atomic::AtomicU32>,
     network: watch::Receiver<()>,
 }
 
@@ -76,6 +77,7 @@ impl Session {
         StreamLease {
             connection: self.connection.clone(),
             activity: self.activity.clone(),
+            answer_timeouts: self.answer_timeouts.clone(),
         }
     }
 
@@ -91,6 +93,7 @@ impl Session {
 struct StreamLease {
     connection: quinn::Connection,
     activity: Arc<StdMutex<Instant>>,
+    answer_timeouts: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Drop for StreamLease {
@@ -366,6 +369,9 @@ pub async fn connect(
             });
         match answer {
             Ok(Answer::Connected) => {
+                lease
+                    .answer_timeouts
+                    .store(0, std::sync::atomic::Ordering::Release);
                 break (
                     connect,
                     send,
@@ -373,9 +379,12 @@ pub async fn connect(
                         recv,
                         _lease: lease,
                     },
-                )
+                );
             }
             Ok(Answer::Refused(message)) => {
+                lease
+                    .answer_timeouts
+                    .store(0, std::sync::atomic::Ordering::Release);
                 let message: String = message.chars().take(200).collect();
                 return Err(ConnectError::target(
                     FailureKind::Unreachable,
@@ -386,7 +395,13 @@ pub async fn connect(
                 if attempt == 0
                     && reused
                     && (connection.close_reason().is_some()
-                        || (err.kind == FailureKind::Timeout && !shared())) =>
+                        || (err.kind == FailureKind::Timeout
+                            && (!shared()
+                                || lease
+                                    .answer_timeouts
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                    + 1
+                                    >= 2))) =>
             {
                 if connection.close_reason().is_none() {
                     connection.close(0u32.into(), b"answer timed out");
@@ -395,12 +410,15 @@ pub async fn connect(
                 continue;
             }
             Err(err) => {
-                if err.kind == FailureKind::Timeout
-                    && connection.close_reason().is_none()
-                    && !shared()
-                {
-                    connection.close(0u32.into(), b"answer timed out");
-                    return Err(ConnectError::proxy(FailureKind::Timeout, err.detail));
+                if err.kind == FailureKind::Timeout && connection.close_reason().is_none() {
+                    let count = lease
+                        .answer_timeouts
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    if !shared() || count >= 2 {
+                        connection.close(0u32.into(), b"answer timed out");
+                        return Err(ConnectError::proxy(FailureKind::Timeout, err.detail));
+                    }
                 }
                 return Err(err);
             }
@@ -690,6 +708,7 @@ async fn dial(
                 connection,
                 _requests: requests,
                 activity: Arc::new(StdMutex::new(Instant::now())),
+                answer_timeouts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 network: network_changes().subscribe(),
             })
         }

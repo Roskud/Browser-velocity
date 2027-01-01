@@ -144,9 +144,7 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
                 let password = typed
                     .filter(|password| !password.is_empty())
                     .ok_or(Error::EmptyPassword)?;
-                if passwords::compare(conn, vault.as_ref(), &site, &username, &password)?
-                    != passwords::SaveOutcome::New
-                {
+                if passwords::exists(conn, &site, &username)? {
                     return Err(Error::Duplicate.into());
                 }
                 let id = passwords::save(conn, vault.as_ref(), &site, &username, &password)?;

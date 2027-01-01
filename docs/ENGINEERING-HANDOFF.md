@@ -31,6 +31,14 @@
 | `ui/js/chrome/main.js`, `overlay/main.js`, `settings.js`, `privacy.js` | `fitToolbar`/`placeToast` cache keys, `"error"` toast alias, dangling `aria-activedescendant`, `reload()` race, `checkDirectAddress()` pre-confirm guard | Fixed all 5 UI bugs | Targeted Playwright **496/496 PASS**; Python gates **177/0, 31/31, 25/25** | Wave 2 |
 | `scripts/media-qa/media.html` | Missing `getSupportedConstraints()` and PTZ checks | Added `Constraints` and `PTZ камеры` buttons | Ready for hardware QA | Wave 2 |
 
+| `src/storage/mod.rs:524` | Reverted `spawn` callback-on-close after CI confirmed existing contract test `db_spawn_execute_and_flush_after_close_do_not_panic` forbids invoking `done` after `db.close()` | Restored original contract | Pending push CI | Wave 3 |
+| `src/extensions/commands.rs:1440` | Test helper `state()` missed new `revision` field on Windows | Added `revision: 0` | Pending push CI | Wave 3 |
+| `src/proxy/vless/h2link.rs:114,212` | Closed/cancelled gRPC/XHTTP tabs leaked `downlink` + `h2` driver up to 60s and fired false `on_fault` | Added `CancelOnDrop` + `tokio::select!` on `response` and `body.data()` | Pending push CI | Wave 3 |
+| `src/proxy/hysteria2/client.rs:55,75,365` | Dead shared QUIC session stalled concurrent streams with no close/failover | Track `answer_timeouts` per session; close & report `Stage::Proxy` after 2 consecutive timeouts | Pending push CI | Wave 3 |
+| `src/extensions/commands.rs:831` | `check_updates` aborted entire batch on first non-`NotInStore` error | Collect per-extension errors; fail only if all extensions fail | Pending push CI | Wave 3 |
+| `ui/js/pages/extensions.js:320,395` | `switchExtension` stole focus to toggle switch; `<select>` lacked `data-action="site-mode"` | Preserve exact focused control + selection; added `data-action="site-mode"` | Local Playwright `121/121 PASS` | Wave 3 |
+| `src/passwords/{store,mod,commands}.rs` | `passwords.add` decrypted existing secret just to check duplicate | Added `passwords::exists()` (`SELECT EXISTS(...)`) | Pending push CI | Wave 3 |
+
 ## Remaining High-Priority Queue (Batch 3 → `v0.5.6`)
 1. `src/proxy/vless/h2link.rs`: cancel `downlink` on client EOF/error (prevent leaked tasks & false proxy faults).
 2. `src/proxy/hysteria2/client.rs`: recover dead shared QUIC session after consecutive answer timeouts.

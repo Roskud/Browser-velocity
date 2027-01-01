@@ -233,6 +233,17 @@ pub enum SaveOutcome {
     Changed,
 }
 
+/// Returns whether a saved password already exists for `site` and `username`
+/// without decrypting its secret blob.
+pub fn exists(conn: &Connection, site: &str, username: &str) -> Result<bool> {
+    let found: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM saved_passwords WHERE site = ?1 AND username = ?2)",
+        )?
+        .query_row(params![site, username], |row| row.get(0))?;
+    Ok(found)
+}
+
 /// Compares a password used to sign in with what is saved for the site and
 /// user name. A saved password the vault cannot read counts as changed, so
 /// that the user can save the one that works.
