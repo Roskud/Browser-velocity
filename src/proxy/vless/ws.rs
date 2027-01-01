@@ -150,9 +150,72 @@ where
     let (from_app, to_app) = tokio::io::split(app);
     let (server_read, server_write) = tokio::io::split(io);
     let server_write = Arc::new(Mutex::new(server_write));
+    let cancelled = Arc::new(tokio::sync::Notify::new());
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(uplink(server_write.clone(), from_app, mode, header));
-    tokio::spawn(downlink(server_read, server_write, to_app, mode, leftover));
-    Ok(Box::new(theirs))
+    tokio::spawn(downlink(
+        server_read,
+        server_write,
+        to_app,
+        mode,
+        leftover,
+        cancelled.clone(),
+        flag.clone(),
+    ));
+    Ok(Box::new(WatchOnDrop {
+        inner: theirs,
+        cancelled,
+        flag,
+    }))
+}
+
+/// Signals `downlink` only when the caller actually drops the stream (never
+/// on a graceful half-close via `shutdown()`).
+struct WatchOnDrop<S> {
+    inner: S,
+    cancelled: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S> Drop for WatchOnDrop<S> {
+    fn drop(&mut self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.cancelled.notify_waiters();
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WatchOnDrop<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WatchOnDrop<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// A client message (always masked, RFC 6455 5.3) of `opcode` carrying
@@ -374,12 +437,17 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
     mut to_app: impl AsyncWrite + Unpin,
     mode: Mode,
     leftover: Vec<u8>,
+    cancelled: Arc<tokio::sync::Notify>,
+    flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut frames = Frames::default();
     let mut header = ResponseHeader::default();
     let mut buffer = vec![0u8; CHUNK];
     let mut incoming = leftover;
     loop {
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if !incoming.is_empty() {
             match mode {
                 Mode::Raw => {
@@ -418,7 +486,12 @@ async fn downlink<IO: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
-        match server.read(&mut buffer).await {
+        let read = tokio::select! {
+            biased;
+            _ = cancelled.notified() => return,
+            read = server.read(&mut buffer) => read,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             // After stripping the response header, raw transfers need
             // neither an intermediate Vec nor a copy per read.
@@ -700,5 +773,38 @@ mod tests {
                 .expect("malformed host must be rejected");
             assert_eq!(err.kind, FailureKind::Protocol, "{bad_host:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn dropping_raw_stream_cancels_downlink_immediately() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (server_read, server_write) = tokio::io::split(client);
+        let server_write = Arc::new(Mutex::new(server_write));
+        let (app, theirs) = tokio::io::duplex(4096);
+        let (_from_app, to_app) = tokio::io::split(app);
+        let handle = tokio::spawn(downlink(
+            server_read,
+            server_write,
+            to_app,
+            Mode::Raw,
+            Vec::new(),
+            cancelled.clone(),
+            flag.clone(),
+        ));
+        let wrapped = WatchOnDrop {
+            inner: theirs,
+            cancelled,
+            flag,
+        };
+        drop(wrapped);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("downlink must exit when caller drops stream")
+            .expect("downlink task panicked");
+        // Keep server alive until after downlink exited to prove it did not
+        // rely on server EOF.
+        let _ = server.write(&[]).await;
     }
 }

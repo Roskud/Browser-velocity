@@ -368,7 +368,24 @@ impl Package {
                     )));
                 };
                 let relative = format!("{prefix}{name}");
-                if kind.is_symlink() || is_litter(&relative) || is_reserved_top_level(&relative) {
+                let is_reparse = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        entry
+                            .metadata()
+                            .is_ok_and(|meta| meta.file_attributes() & 0x0400 != 0)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        false
+                    }
+                };
+                if kind.is_symlink()
+                    || is_reparse
+                    || is_litter(&relative)
+                    || is_reserved_top_level(&relative)
+                {
                     left_out += 1;
                     continue;
                 }

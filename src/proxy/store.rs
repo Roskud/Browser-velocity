@@ -655,10 +655,49 @@ pub(super) fn save_keys_in(
     }
     let mut matches = vec![None; links.len()];
     for (endpoint, indices) in positions {
-        let Some(mut rows) = existing.remove(&endpoint) else {
+        let Some(rows) = existing.remove(&endpoint) else {
             continue;
         };
         let single = rows.len() == 1 && indices.len() == 1;
+        let mut taken = vec![false; rows.len()];
+        let mut by_link_name: HashMap<(&[u8], &str), (usize, Vec<usize>)> = HashMap::new();
+        let mut by_link: HashMap<&[u8], (usize, Vec<usize>)> = HashMap::new();
+        let mut by_name: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+        for (pos, row) in rows.iter().enumerate() {
+            if let Some(link) = row.link.as_ref() {
+                let bytes = link.expose().as_bytes();
+                let ln = by_link_name.entry((bytes, row.name.as_str())).or_default();
+                ln.0 += 1;
+                ln.1.push(pos);
+                let l = by_link.entry(bytes).or_default();
+                l.0 += 1;
+                l.1.push(pos);
+            }
+            let n = by_name.entry(row.name.as_str()).or_default();
+            n.0 += 1;
+            n.1.push(pos);
+        }
+        let mark_taken =
+            |pos: usize,
+             taken: &mut [bool],
+             by_link_name: &mut HashMap<(&[u8], &str), (usize, Vec<usize>)>,
+             by_link: &mut HashMap<&[u8], (usize, Vec<usize>)>,
+             by_name: &mut HashMap<&str, (usize, Vec<usize>)>| {
+                taken[pos] = true;
+                let row = &rows[pos];
+                if let Some(link) = row.link.as_ref() {
+                    let bytes = link.expose().as_bytes();
+                    if let Some(entry) = by_link_name.get_mut(&(bytes, row.name.as_str())) {
+                        entry.0 = entry.0.saturating_sub(1);
+                    }
+                    if let Some(entry) = by_link.get_mut(bytes) {
+                        entry.0 = entry.0.saturating_sub(1);
+                    }
+                }
+                if let Some(entry) = by_name.get_mut(row.name.as_str()) {
+                    entry.0 = entry.0.saturating_sub(1);
+                }
+            };
         // A labelled match has priority over the same URL under another
         // label. Still accept an unambiguous exact URL after a local rename.
         for require_label in [true, false] {
@@ -666,13 +705,27 @@ pub(super) fn save_keys_in(
                 if matches[i].is_some() {
                     continue;
                 }
-                let mut candidates = rows.iter().enumerate().filter(|(_, r)| {
-                    r.link.as_ref() == Some(&links[i].1) && (!require_label || r.name == links[i].2)
-                });
-                if let Some((pos, _)) = candidates.next() {
-                    if candidates.next().is_none() {
-                        matches[i] = Some((rows.swap_remove(pos).id, true));
-                    }
+                let bytes = links[i].1.expose().as_bytes();
+                let found = if require_label {
+                    by_link_name
+                        .get(&(bytes, links[i].2.as_str()))
+                        .filter(|(live, _)| *live == 1)
+                        .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+                } else {
+                    by_link
+                        .get(bytes)
+                        .filter(|(live, _)| *live == 1)
+                        .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+                };
+                if let Some(pos) = found {
+                    mark_taken(
+                        pos,
+                        &mut taken,
+                        &mut by_link_name,
+                        &mut by_link,
+                        &mut by_name,
+                    );
+                    matches[i] = Some((rows[pos].id, true));
                 }
             }
         }
@@ -680,14 +733,23 @@ pub(super) fn save_keys_in(
             if matches[i].is_some() {
                 continue;
             }
-            let mut candidates = rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| single || r.name == links[i].2);
-            if let Some((pos, _)) = candidates.next() {
-                if candidates.next().is_none() {
-                    matches[i] = Some((rows.swap_remove(pos).id, false));
-                }
+            let found = if single {
+                (!taken[0]).then_some(0)
+            } else {
+                by_name
+                    .get(links[i].2.as_str())
+                    .filter(|(live, _)| *live == 1)
+                    .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+            };
+            if let Some(pos) = found {
+                mark_taken(
+                    pos,
+                    &mut taken,
+                    &mut by_link_name,
+                    &mut by_link,
+                    &mut by_name,
+                );
+                matches[i] = Some((rows[pos].id, false));
             }
         }
     }

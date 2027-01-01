@@ -272,7 +272,7 @@ impl MediaSource {
 
 /// A question of the page's that waits for the browser's answer.
 enum Waiting {
-    Permission(u64, PermissionPromptCallback),
+    Permission(u64, PermissionPromptCallback, Option<(Frame, String)>),
     Media(MediaAccessCallback, u32, MediaSource),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
@@ -725,7 +725,7 @@ impl Shared {
 
 fn refuse(waiting: Waiting) {
     match waiting {
-        Waiting::Permission(_, callback) => callback.cont(PermissionRequestResult::DENY),
+        Waiting::Permission(_, callback, _) => callback.cont(PermissionRequestResult::DENY),
         Waiting::Media(callback, _, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
@@ -940,6 +940,7 @@ wrap_load_handler! {
             if frame.as_deref().is_some_and(|frame| frame.is_main() == 1) {
                 self.shared.signals.borrow_mut().reset();
                 self.shared.cancel_image_menu();
+                self.shared.drain_evals();
                 self.shared.find_serial.set(self.shared.find_serial.get().wrapping_add(1));
             }
             // What the filter lists hide of this site's pages, in every
@@ -1363,11 +1364,19 @@ wrap_permission_handler! {
                 callback.cont(PermissionRequestResult::DENY);
                 return 1;
             };
-            let id = self.shared.wait(Waiting::Permission(prompt_id, callback.clone()));
+            let main = browser.and_then(|b| b.main_frame());
+            let top_origin = main.as_ref().and_then(frame_site);
+            let top_source = match (main, top_origin.as_ref()) {
+                (Some(frame), Some(site)) => Some((frame, site.clone())),
+                _ => None,
+            };
+            let id = self
+                .shared
+                .wait(Waiting::Permission(prompt_id, callback.clone(), top_source));
             self.shared.send(ViewEvent::Permission {
                 id,
                 origin: text(requesting_origin),
-                top_origin: browser.and_then(|b| b.main_frame()).and_then(|main| frame_site(&main)),
+                top_origin,
                 kind,
             });
             1
@@ -1381,7 +1390,7 @@ wrap_permission_handler! {
             // CEF also notifies us when we answered the prompt ourselves.
             // In that case resolve_permission already took the callback.
             let request = self.shared.waiting.borrow().iter().find_map(|(&id, waiting)| {
-                matches!(waiting, Waiting::Permission(prompt, _) if *prompt == prompt_id)
+                matches!(waiting, Waiting::Permission(prompt, _, _) if *prompt == prompt_id)
                     .then_some(id)
             });
             if let Some(id) = request {
@@ -2736,11 +2745,25 @@ impl ContentView {
     pub fn resolve_permission(&self, id: u64, allow: Option<bool>) {
         let waiting = self.shared.waiting.borrow_mut().remove(&id);
         match waiting {
-            Some(Waiting::Permission(_, callback)) => callback.cont(match allow {
-                Some(true) => PermissionRequestResult::ACCEPT,
-                Some(false) => PermissionRequestResult::DENY,
-                None => PermissionRequestResult::DISMISS,
-            }),
+            Some(Waiting::Permission(_, callback, top)) => {
+                let current_top = match (allow, top.as_ref()) {
+                    (Some(true), Some((frame, expected))) => {
+                        frame
+                            .browser()
+                            .and_then(|b| b.main_frame())
+                            .and_then(|main| frame_site(&main))
+                            .as_deref()
+                            == Some(expected.as_str())
+                    }
+                    _ => true,
+                };
+                let result = match allow {
+                    Some(true) if current_top => PermissionRequestResult::ACCEPT,
+                    Some(true) | Some(false) => PermissionRequestResult::DENY,
+                    None => PermissionRequestResult::DISMISS,
+                };
+                callback.cont(result);
+            }
             Some(Waiting::Media(callback, kinds, source)) => match allow {
                 // This callback accepts a mask, not a desktop source ID.
                 // Never let an Allow fall through to full-desktop capture.

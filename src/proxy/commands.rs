@@ -699,49 +699,10 @@ pub fn handle(
             if ids.is_empty() {
                 return Some(Ok(json!({ "deleted": 0 })));
             }
-            // The selected proxy going away must not leave the mode pointing
-            // at nothing silently: clearing the selection makes the kill
-            // switch (or the direct fallback) explicit in the UI.
-            let deleted_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
-            if core
-                .settings
-                .proxy_active_id
-                .is_some_and(|id| deleted_set.contains(&id))
-            {
-                if let Err(err) = set_setting(win, core, "proxy_active_id", Value::Null) {
-                    return Some(Err(err));
-                }
-            }
-            if let super::config::RotationPool::List { ids: pool_ids } =
-                &core.settings.proxy_rotation.pool
-            {
-                if pool_ids.iter().any(|id| deleted_set.contains(id)) {
-                    let mut rotation = core.settings.proxy_rotation.clone();
-                    if let super::config::RotationPool::List { ids: next_ids } = &mut rotation.pool
-                    {
-                        next_ids.retain(|id| !deleted_set.contains(id));
-                    }
-                    if let Ok(value) = serde_json::to_value(rotation) {
-                        let _ = set_setting(win, core, "proxy_rotation", value);
-                    }
-                }
-            }
-            if core
-                .settings
-                .proxy_failover
-                .backups
-                .iter()
-                .any(|id| deleted_set.contains(id))
-            {
-                let mut failover = core.settings.proxy_failover.clone();
-                failover.backups.retain(|id| !deleted_set.contains(id));
-                if let Ok(value) = serde_json::to_value(failover) {
-                    let _ = set_setting(win, core, "proxy_failover", value);
-                }
-            }
             // The separate storage of tabs bound to these proxies goes with
             // them (once the rows are gone, and not while a tab still uses
-            // it: then it is removed at the next start).
+            // it: then it is removed at the next start). Settings that pointed
+            // at deleted proxies are cleared only after the DB delete succeeds.
             let gone = ids.clone();
             let resolutions = body.resolutions;
             let vault = core.vault.clone();
@@ -752,6 +713,78 @@ pub fn handle(
                 },
                 move |app, result| match result {
                     Ok((deleted, data)) => {
+                        let deleted_set: std::collections::HashSet<i64> =
+                            gone.iter().copied().collect();
+                        let mut changed_keys = Vec::new();
+                        if app
+                            .core
+                            .settings
+                            .proxy_active_id
+                            .is_some_and(|id| deleted_set.contains(&id))
+                        {
+                            if let Ok(updated) =
+                                app.core.settings.with("proxy_active_id", Value::Null)
+                            {
+                                app.core.settings = updated;
+                                changed_keys.push("proxy_active_id".to_string());
+                            }
+                        }
+                        if let super::config::RotationPool::List { ids: pool_ids } =
+                            &app.core.settings.proxy_rotation.pool
+                        {
+                            if pool_ids.iter().any(|id| deleted_set.contains(id)) {
+                                let mut rotation = app.core.settings.proxy_rotation.clone();
+                                if let super::config::RotationPool::List { ids: next_ids } =
+                                    &mut rotation.pool
+                                {
+                                    next_ids.retain(|id| !deleted_set.contains(id));
+                                }
+                                if let Ok(value) = serde_json::to_value(rotation) {
+                                    if let Ok(updated) =
+                                        app.core.settings.with("proxy_rotation", value)
+                                    {
+                                        app.core.settings = updated;
+                                        changed_keys.push("proxy_rotation".to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if app
+                            .core
+                            .settings
+                            .proxy_failover
+                            .backups
+                            .iter()
+                            .any(|id| deleted_set.contains(id))
+                        {
+                            let mut failover = app.core.settings.proxy_failover.clone();
+                            failover.backups.retain(|id| !deleted_set.contains(id));
+                            if let Ok(value) = serde_json::to_value(failover) {
+                                if let Ok(updated) = app.core.settings.with("proxy_failover", value)
+                                {
+                                    app.core.settings = updated;
+                                    changed_keys.push("proxy_failover".to_string());
+                                }
+                            }
+                        }
+                        if !changed_keys.is_empty() {
+                            let updated = app.core.settings.clone();
+                            let saved_keys = changed_keys.clone();
+                            app.core
+                                .db
+                                .execute("clear deleted proxy refs", move |conn| {
+                                    for key in &saved_keys {
+                                        updated.save_key(conn, key).map_err(|err| {
+                                            crate::storage::Error::Invalid(err.to_string())
+                                        })?;
+                                    }
+                                    Ok(())
+                                });
+                            app.core
+                                .queue(crate::app::shell::state::AppAction::SettingsChanged {
+                                    keys: changed_keys,
+                                });
+                        }
                         app.core.proxy.set_data(data, &app.core.settings);
                         app.core.remove_proxy_stores(&gone);
                         app.proxy_configuration_changed();
@@ -958,6 +991,11 @@ pub fn handle(
                 };
                 let allow_insecure = request.allow_insecure;
                 let group = request.group;
+                let pools = if truncated {
+                    None
+                } else {
+                    super::subformat::observed_xray_pools(&request.text)
+                };
                 return mutate(core, responder, move |conn, vault| {
                     let now = crate::storage::now_ms();
                     let url = address.to_string();
@@ -985,7 +1023,7 @@ pub fn handle(
                         if truncated {
                             super::subscriptions::Feed::Truncated
                         } else {
-                            super::subscriptions::Feed::Complete(None)
+                            super::subscriptions::Feed::Complete(pools.as_deref())
                         },
                     )?
                     .map_err(|code| invalid(code, "the text holds no key that can be used"))?;

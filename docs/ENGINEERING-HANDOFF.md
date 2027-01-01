@@ -2,9 +2,9 @@
 
 ## Snapshot
 - **Repository:** `https://github.com/Roskud/Browser-velocity` (`main`)
-- **Target release being published:** `v0.5.6` (previous stable: `v0.5.5` / `96657fa3`)
+- **Latest published release:** `v0.5.6` (`00e28a5d`, `CI 53163332944` all 5 jobs PASS, `CEF 53163333152` PASS, all 4 asset SHA-256 verified)
 - **Starting HEAD (audited):** `b8d6bd48de7eb5bf8826bced0725317233754e33`
-- **Previous green CI HEAD:** `83f62644` (`CI 53162378154`: Linux Core PASS 1m35s, Windows clippy/unit PASS 4m22s, UI Playwright PASS 4m42s)
+- **Next target release:** `v0.5.7` (Wave 4+)
 - **Environment:** Windows x64, Rust `1.100.1`, Node `v26.15.1`, Python `3.12.10`, Playwright Chromium `153.0.8010.12`
 
 ## Completed Fixes
@@ -37,17 +37,28 @@
 | `src/proxy/hysteria2/client.rs:55,75,365` | Dead shared QUIC session stalled concurrent streams with no close/failover | Track `answer_timeouts` per session; close & report `Stage::Proxy` after 2 consecutive timeouts | Pending push CI | Wave 3 |
 | `src/extensions/commands.rs:831` | `check_updates` aborted entire batch on first non-`NotInStore` error | Collect per-extension errors; fail only if all extensions fail | Pending push CI | Wave 3 |
 | `ui/js/pages/extensions.js:320,395` | `switchExtension` stole focus to toggle switch; `<select>` lacked `data-action="site-mode"` | Preserve exact focused control + selection; added `data-action="site-mode"` | Local Playwright `121/121 PASS` | Wave 3 |
-| `src/passwords/{store,mod,commands}.rs` | `passwords.add` decrypted existing secret just to check duplicate | Added `passwords::exists()` (`SELECT EXISTS(...)`) | Pending push CI | Wave 3 |
+| `src/passwords/{store,mod,commands}.rs` | `passwords.add` decrypted existing secret just to check duplicate | Added `passwords::exists()` (`SELECT EXISTS(...)`) | `CI 53163332944` PASS (`v0.5.6`) | `83f62644` |
+| `src/proxy/commands.rs` | `proxy.delete` cleared `proxy_active_id`/`proxy_rotation`/`proxy_failover` before DB delete succeeded; `proxy.key_add` dropped Xray balancer pools | Moved ref clearing into `db_then` `Ok` branch; passed `observed_xray_pools` to `apply_with_pools` | Pending push CI | Wave 4 |
+| `src/proxy/store.rs` | O(K²) per-endpoint matching in `save_keys_in` | Indexed by `(link, name)`, `link`, `name` with live counts | Pending push CI | Wave 4 |
+| `src/proxy/vless/ws.rs` | Dropped caller left `downlink` parked on silent `Mode::Raw` server | Added `WatchOnDrop` wrapper + `tokio::select!` + regression test (preserves graceful half-close) | Pending push CI | Wave 4 |
+| `src/extensions/windows.rs` | Arbitrary walk order hit 2,000-file/64 MiB cap before seeing background/popup | Scan manifest entrypoints first in `wants_windows` | Pending push CI | Wave 4 |
+| `src/extensions/package.rs` | `from_folder` checked only `is_symlink()` on Windows | Added `FILE_ATTRIBUTE_REPARSE_POINT` check under `#[cfg(windows)]` | Pending push CI | Wave 4 |
+| `src/extensions/store.rs`, `commands.rs` | `list_cards` fetched full `assessment`/`sites` JSON for collapsed cards; uninstall cleanup called `store::get` | SQL `CASE WHEN EXISTS (json_each(?1))` projection; added `store::exists` | Pending push CI | Wave 4 |
+| `src/passwords/commands.rs` | `passwords.export` called `sync_all()` on DB worker thread | Split into `db_then` CSV build + `std::thread::spawn` file write | Pending push CI | Wave 4 |
+| `src/update/delta.rs` | `apply_pending` deleted `.velocity-update/` on pre-journal failure | Require `result.is_ok() && require_clear_journal(dir).is_ok()` | Pending push CI | Wave 4 |
+| `src/webview/cef/view.rs` | `Waiting::Permission` did not re-check `top_origin` before `ACCEPT`; `on_load_start` did not drain stale `evals` | Store/verify main frame origin on `ACCEPT`; call `drain_evals()` on main-frame `on_load_start` | Pending push CI | Wave 4 |
+| `src/settings/mod.rs`, `src/browser/handlers/data.rs` | `apply_settings_patch`/`compute_settings_reset` did N full-struct JSON round-trips | Added `Settings::with_many` (single round-trip happy path + per-key error fallback) | Pending push CI | Wave 4 |
+| `src/tabs/unsaved_input.js` | PiP and playing muted video tabs were not protected from discard | Protect `pictureInPictureElement` and playing `<video>` (`readyState >= 2`) | Local Playwright `314/314 PASS` | Wave 4 |
+| `ui/js/pages/settings.js` | `minutes()` lacked Enter commit; cookie import allocated per-item `Blob` & skipped `app_bound`/`unreadable`; VOT toggle omitted `base` | Enter commit, `TextEncoder`, accumulate counters, pass `base: list.revision` & apply patch | Local Playwright `314/314 PASS` | Wave 4 |
+| `ui/js/pages/bookmarks.js` | `load()` on `bookmarks.changed` fired redundant/racing `runSearch()` | Refresh search only when `found.query === query`; clear `found` when empty | Local Playwright `314/314 PASS` | Wave 4 |
 
-## Remaining High-Priority Queue (Batch 3 → `v0.5.6`)
-1. `src/proxy/vless/h2link.rs`: cancel `downlink` on client EOF/error (prevent leaked tasks & false proxy faults).
-2. `src/proxy/hysteria2/client.rs`: recover dead shared QUIC session after consecutive answer timeouts.
-3. `src/proxy/commands.rs:703`: defer settings cleanup in `proxy.delete` until SQLite delete succeeds.
-4. `src/extensions/commands.rs:825`: collect per-extension errors in `extensions.check_updates` instead of aborting batch.
-5. `ui/js/pages/extensions.js`: fix `switchExtension` focus stealing, add `data-action="site-mode"` to `<select>`, skip redundant `reload(true)`.
-6. `src/passwords/commands.rs:141`: `EXISTS` check instead of vault decrypt in `passwords.add`.
-7. `src/webview/cef/view.rs:1351,2733`: store & re-check `top_origin` for `Waiting::Permission` capture/PTZ prompts.
-8. Bump version to `0.5.6` and publish verified release via `ci.yml` (`publish_release=true`).
+## Remaining High-Priority Queue (Wave 5 → `v0.5.7`)
+1. `src/proxy/service.rs`: interrupt half-open gateway tunnels on `on_network_change` (sleep/wake / network drop).
+2. `src/extensions/crx.rs:264` + `package.rs:351`: avoid extra full-archive copy during CRX signature verification (~1 GiB peak for 256 MiB CRX).
+3. `ui/js/pages/extensions.js:801`: chunk `file.arrayBuffer()` via `file.slice()` during large package upload.
+4. `src/app/shell/services.rs:372-377`: check CEF notification reset coverage on `Change::Clear` & replace `"error"` toast kind with `"danger"` across Rust callers.
+5. `src/downloads/mod.rs:773`: avoid reading full download rows during filtered scans before paging.
+6. Verify green Linux/Windows/CEF CI on Wave 4, continue Wave 5, then prepare & publish `v0.5.7`.
 
 ## Platform Blockers (Require Owner / Separate Build)
 - **Screen sharing (`getDisplayMedia`) in CEF 158.0.7 Alloy**: `_cef_media_access_callback_t` exposes only `cont(u32)` / `cancel()`, no desktop source ID or Alloy picker API. Denied safely with `permission.screen_unavailable`.

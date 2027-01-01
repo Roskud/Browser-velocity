@@ -163,10 +163,28 @@ pub(super) fn list_cards(
     conn: &Connection,
     expanded: &std::collections::HashSet<String>,
 ) -> storage::Result<Vec<Installed>> {
-    let mut statement = conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM extensions ORDER BY name COLLATE NOCASE,id"
-    ))?;
-    let rows = statement.query_map([], |row| {
+    if expanded.is_empty() {
+        let mut statement = conn.prepare_cached(
+            "SELECT id, name, version, description, enabled, directory, origin, source, verified,
+             manifest_version, 'null', options_page, popup_page, icon, installed_at, updated_at,
+             pinned, NULL FROM extensions ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = statement.query_map([], |row| read_installed(row, false))?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    }
+    let ids = serde_json::to_string(&expanded.iter().collect::<Vec<_>>())
+        .unwrap_or_else(|_| "[]".to_string());
+    let mut statement = conn.prepare_cached(
+        "SELECT id, name, version, description, enabled, directory, origin, source, verified,
+         manifest_version,
+         CASE WHEN EXISTS (SELECT 1 FROM json_each(?1) WHERE value = extensions.id)
+              THEN assessment ELSE 'null' END,
+         options_page, popup_page, icon, installed_at, updated_at, pinned,
+         CASE WHEN EXISTS (SELECT 1 FROM json_each(?1) WHERE value = extensions.id)
+              THEN sites ELSE NULL END
+         FROM extensions ORDER BY name COLLATE NOCASE, id",
+    )?;
+    let rows = statement.query_map([ids], |row| {
         let id = row.get_ref(0)?.as_str().unwrap_or_default();
         read_installed(row, expanded.contains(id))
     })?;
@@ -224,6 +242,13 @@ pub fn get(conn: &Connection, id: &str) -> storage::Result<Option<Installed>> {
         .prepare_cached(&format!("SELECT {COLUMNS} FROM extensions WHERE id = ?1"))?
         .query_row([id], row_to_installed)
         .optional()?)
+}
+
+pub fn exists(conn: &Connection, id: &str) -> storage::Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM extensions WHERE id = ?1)")?
+        .query_row([id], |row| row.get::<_, i64>(0))?
+        != 0)
 }
 
 /// Is there an extension that should run? The engine is started with

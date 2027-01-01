@@ -377,6 +377,9 @@ function minutes(key) {
   input.addEventListener("change", () => {
     if (!redrawing) commit();
   });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !redrawing) commit();
+  });
   commitCarried(input, commit);
   return h("div.with-unit", input, h("span.unit", { text: t("unit.min") }));
 }
@@ -1125,7 +1128,8 @@ function cookieFileReport(report) {
 const MAX_COOKIE_FILE_BYTES = 16 * 1024 * 1024;
 // Keep each JSON IPC payload comfortably below the 2 MiB message envelope.
 const COOKIE_CHUNK_BYTES = Math.floor(MAX_MESSAGE_BYTES * 0.7);
-const utf8Bytes = (text) => new Blob([text]).size;
+const utf8Encoder = new TextEncoder();
+const utf8Bytes = (text) => utf8Encoder.encode(text).byteLength;
 
 function splitCookieChunks(text) {
   const clean = text.replace(/^\uFEFF/, "");
@@ -1207,6 +1211,8 @@ async function importCookiesPayload(rawText) {
       total.total += part.total || 0;
       total.imported += part.imported || 0;
       total.duplicates += part.duplicates || 0;
+      total.app_bound += part.app_bound || 0;
+      total.unreadable += part.unreadable || 0;
       total.skipped += part.skipped || 0;
       total.expired += part.expired || 0;
       total.partitioned += part.partitioned || 0;
@@ -2369,8 +2375,19 @@ function votControl() {
   if (installed) {
     return toggle(installed.enabled, async (enabled) => {
       try {
-        const answer = await call("extensions.set_enabled", { id: VOT.id, enabled });
-        if (answer && answer.extensions) extensions.list = answer;
+        const params = { id: VOT.id, enabled };
+        if (typeof list.revision === "number") params.base = list.revision;
+        const answer = await call("extensions.set_enabled", params);
+        if (answer && answer.extensions) {
+          extensions.list = answer;
+        } else if (answer && answer.patch && extensions.list === list) {
+          const { patch, ...meta } = answer;
+          delete meta.base;
+          Object.assign(extensions.list, meta);
+          Object.assign(installed, patch);
+        } else {
+          await loadExtensions();
+        }
         if (answer && answer.restart_needed) toast(t("ext.restart"));
       } catch (error) {
         showError(error);

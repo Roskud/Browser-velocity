@@ -1214,9 +1214,7 @@ pub fn handle(
                                         let _ = store::remove_with(&root, &id, {
                                             let id = id.clone();
                                             move || {
-                                                db.call(move |conn| {
-                                                    Ok(store::get(conn, &id)?.is_none())
-                                                })
+                                                db.call(move |conn| Ok(!store::exists(conn, &id)?))
                                             }
                                         });
                                     });

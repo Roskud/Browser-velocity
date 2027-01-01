@@ -179,22 +179,32 @@ pub fn handle(core: &Core, command: &str, raw: &Value, responder: Responder) -> 
         "passwords.export" => {
             let vault = core.vault.clone();
             let folder = core.download_dir();
-            core.db_reply(responder, move |conn| {
-                let exported = passwords::export::export_csv(conn, vault.as_ref())?;
-                let path = passwords::export::write_new_file(
-                    &folder,
-                    "velocity-passwords",
-                    &exported.text,
-                )
-                .map_err(|err| CmdError::new("write_failed", err.to_string()))?;
-                tracing::info!(count = exported.count, "saved passwords exported");
-                Ok(json!({
-                    "count": exported.count,
-                    "unreadable": exported.unreadable,
-                    "path": path.to_string_lossy(),
-                    "file": path.file_name().map(|name| name.to_string_lossy()),
-                }))
-            });
+            core.db_then(
+                move |conn| passwords::export::export_csv(conn, vault.as_ref()),
+                move |_app, result| match result {
+                    Ok(exported) => {
+                        std::thread::spawn(move || {
+                            let reply = passwords::export::write_new_file(
+                                &folder,
+                                "velocity-passwords",
+                                &exported.text,
+                            )
+                            .map_err(|err| CmdError::new("write_failed", err.to_string()))
+                            .map(|path| {
+                                tracing::info!(count = exported.count, "saved passwords exported");
+                                json!({
+                                    "count": exported.count,
+                                    "unreadable": exported.unreadable,
+                                    "path": path.to_string_lossy(),
+                                    "file": path.file_name().map(|name| name.to_string_lossy()),
+                                })
+                            });
+                            responder.send(reply);
+                        });
+                    }
+                    Err(err) => responder.send(Err(err.into())),
+                },
+            );
             None
         }
         "passwords.clear" => {

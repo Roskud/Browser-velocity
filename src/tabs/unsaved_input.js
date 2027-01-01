@@ -80,6 +80,10 @@
       (isTextField(element) && !element.disabled && !element.readOnly && holdsText(element)));
   const holdsDraft = (root) => {
     if (typeof root.defaultView?.onbeforeunload === "function") return true;
+    if (root.pictureInPictureElement) return true;
+    for (const video of root.querySelectorAll("video")) {
+      if (!video.paused && !video.ended && video.readyState >= 2) return true;
+    }
     if (root.designMode === "on" && root.body && (root.body.textContent || "").trim() !== "") return true;
     if (typingInto(root.activeElement)) return true;
     for (const field of root.querySelectorAll("input, textarea, select")) {

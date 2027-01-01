@@ -82,12 +82,85 @@ const MAX_SCANNED_FILES: usize = 2_000;
 const MAX_SCANNED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 32;
 
+/// Returns normalized relative file paths referenced as JS/HTML entrypoints
+/// in `manifest.json` so large extensions detect window APIs even when the
+/// directory walk hits its budget before visiting them.
+fn manifest_entrypoints(dir: &Path) -> Vec<PathBuf> {
+    let manifest_path = dir.join("manifest.json");
+    let Ok(bytes) =
+        super::package::read_limited(&manifest_path, super::manifest::MAX_MANIFEST_BYTES as u64)
+    else {
+        return Vec::new();
+    };
+    let Some(manifest) = super::manifest::parse_json(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_rel = |raw: Option<&str>| {
+        let Some(raw) = raw else { return };
+        let trimmed = raw.trim().trim_start_matches('/').replace('\\', "/");
+        if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains(':') {
+            return;
+        }
+        let path = dir.join(trimmed);
+        if path.is_file() {
+            out.push(path);
+        }
+    };
+    if let Some(bg) = manifest.get("background").and_then(Value::as_object) {
+        push_rel(bg.get("service_worker").and_then(Value::as_str));
+        if let Some(scripts) = bg.get("scripts").and_then(Value::as_array) {
+            for script in scripts {
+                push_rel(script.as_str());
+            }
+        }
+    }
+    for key in ["action", "browser_action"] {
+        if let Some(action) = manifest.get(key).and_then(Value::as_object) {
+            push_rel(action.get("default_popup").and_then(Value::as_str));
+        }
+    }
+    if let Some(opts) = manifest.get("options_ui").and_then(Value::as_object) {
+        push_rel(opts.get("page").and_then(Value::as_str));
+    }
+    push_rel(manifest.get("options_page").and_then(Value::as_str));
+    out
+}
+
+fn file_wants_windows(path: &Path) -> bool {
+    let Ok(text) = fs::read(path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&text);
+    // Windows of its own; or its pages ask which tab is the
+    // active one of the current window, which the shim answers
+    // in the extension's toolbar window as Chrome does.
+    text.contains("chrome.windows")
+        || text.contains("browser.windows")
+        || (text.contains("tabs.query") && text.contains("currentWindow"))
+}
+
 /// Does the extension's code use windows of its own, or ask from its pages
 /// for the active tab of the current window? Only then is the bridge kept
 /// open for it: a page costs memory, and most extensions do neither.
 pub fn wants_windows(dir: &Path) -> bool {
     let mut files = 0usize;
     let mut bytes = 0u64;
+    let mut visited = std::collections::HashSet::new();
+    for entry in manifest_entrypoints(dir) {
+        if !visited.insert(entry.clone()) {
+            continue;
+        }
+        files += 1;
+        let size = fs::metadata(&entry).map(|meta| meta.len()).unwrap_or(0);
+        if files > MAX_SCANNED_FILES || size > MAX_SCANNED_BYTES.saturating_sub(bytes) {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        if file_wants_windows(&entry) {
+            return true;
+        }
+    }
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
     while let Some((folder, depth)) = pending.pop() {
         let Ok(entries) = fs::read_dir(&folder) else {
@@ -120,23 +193,17 @@ pub fn wants_windows(dir: &Path) -> bool {
             {
                 continue;
             }
+            if !visited.insert(path.clone()) {
+                continue;
+            }
             files += 1;
             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
             if files > MAX_SCANNED_FILES || size > MAX_SCANNED_BYTES.saturating_sub(bytes) {
                 return false;
             }
             bytes = bytes.saturating_add(size);
-            if let Ok(text) = fs::read(&path) {
-                let text = String::from_utf8_lossy(&text);
-                // Windows of its own; or its pages ask which tab is the
-                // active one of the current window, which the shim answers
-                // in the extension's toolbar window as Chrome does.
-                if text.contains("chrome.windows")
-                    || text.contains("browser.windows")
-                    || (text.contains("tabs.query") && text.contains("currentWindow"))
-                {
-                    return true;
-                }
+            if file_wants_windows(&path) {
+                return true;
             }
         }
     }

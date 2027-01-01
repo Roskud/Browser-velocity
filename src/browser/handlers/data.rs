@@ -323,27 +323,19 @@ fn apply_settings_patch(
     current: &Settings,
     pairs: impl IntoIterator<Item = (&'static str, Value)>,
 ) -> Result<Option<SettingsBatch>, CmdError> {
-    let mut updated = current.clone();
-    let mut changed_keys = Vec::new();
-    let mut noted_restart = false;
-    for (key, value) in pairs {
-        let next = updated.with(key, value).map_err(|err| match err {
-            crate::settings::SettingsError::InvalidValue { .. } => {
-                CmdError::new("setting_invalid", err.to_string())
-            }
-            other => CmdError::invalid(other.to_string()),
-        })?;
-        if next != updated {
-            updated = next;
-            noted_restart |= RESTART_KEYS.contains(&key);
-            if !changed_keys.iter().any(|existing| existing == key) {
-                changed_keys.push(key.to_string());
-            }
+    let entries = pairs.into_iter().map(|(k, v)| (k.to_string(), v));
+    let (updated, changed_keys) = current.with_many(entries).map_err(|err| match err {
+        crate::settings::SettingsError::InvalidValue { .. } => {
+            CmdError::new("setting_invalid", err.to_string())
         }
-    }
+        other => CmdError::invalid(other.to_string()),
+    })?;
     if changed_keys.is_empty() {
         Ok(None)
     } else {
+        let noted_restart = changed_keys
+            .iter()
+            .any(|key| RESTART_KEYS.contains(&key.as_str()));
         Ok(Some(SettingsBatch {
             updated,
             changed_keys,
@@ -354,6 +346,19 @@ fn apply_settings_patch(
 
 fn compute_settings_reset(current: &Settings) -> Option<SettingsBatch> {
     let reset_map = current.reset_values();
+    if let Ok((updated, changed_keys)) = current.with_many(reset_map.clone()) {
+        if changed_keys.is_empty() {
+            return None;
+        }
+        let noted_restart = changed_keys
+            .iter()
+            .any(|key| RESTART_KEYS.contains(&key.as_str()));
+        return Some(SettingsBatch {
+            updated,
+            changed_keys,
+            noted_restart,
+        });
+    }
     let mut updated = current.clone();
     let mut changed_keys = Vec::with_capacity(reset_map.len());
     let mut noted_restart = false;

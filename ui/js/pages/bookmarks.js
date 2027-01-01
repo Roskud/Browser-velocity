@@ -413,9 +413,18 @@ async function load(trigger = null) {
     // results to refresh, and must not wait on a second copy of that query.
     // Navigation removes the focused row or parent crumb. Move focus only
     // if the user has not gone somewhere else while the folder was loading.
-    const focusFolder = trigger && document.activeElement === trigger && !search.value.trim();
-    if (first || focusFolder) render(focusFolder);
-    else await runSearch();
+    const query = search.value.trim();
+    const focusFolder = trigger && document.activeElement === trigger && !query;
+    if (!query) {
+      found = null;
+      render(focusFolder);
+    } else if (first || focusFolder) {
+      render(focusFolder);
+    } else if (found && found.query === query) {
+      await runSearch();
+    } else {
+      render(false);
+    }
   } catch (error) {
     if (revision === viewRevision) {
       folder = view.path.at(-1)?.id || 1;

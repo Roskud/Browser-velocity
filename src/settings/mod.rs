@@ -692,6 +692,50 @@ impl Settings {
         Ok(updated)
     }
 
+    /// Applies multiple `(key, value)` updates in a single JSON round-trip on
+    /// the happy path, returning the updated settings and the deduplicated
+    /// list of keys whose value actually changed.
+    pub fn with_many(
+        &self,
+        pairs: impl IntoIterator<Item = (String, Value)>,
+    ) -> Result<(Settings, Vec<String>), SettingsError> {
+        let entries: Vec<(String, Value)> = pairs.into_iter().collect();
+        let mut map = self.to_map();
+        let mut changed_keys = Vec::new();
+        for (key, value) in &entries {
+            let Some(current) = map.get(key) else {
+                return Err(SettingsError::UnknownKey(key.clone()));
+            };
+            if current != value {
+                map.insert(key.clone(), value.clone());
+                if !changed_keys.iter().any(|existing| existing == key) {
+                    changed_keys.push(key.clone());
+                }
+            }
+        }
+        if changed_keys.is_empty() {
+            return Ok((self.clone(), Vec::new()));
+        }
+        if let Ok(updated) = serde_json::from_value::<Settings>(Value::Object(map)) {
+            if updated.validate().is_ok() {
+                return Ok((updated, changed_keys));
+            }
+        }
+        // Slow fallback to report the exact offending key and reason.
+        let mut updated = self.clone();
+        changed_keys.clear();
+        for (key, value) in entries {
+            let next = updated.with(&key, value)?;
+            if next != updated {
+                updated = next;
+                if !changed_keys.iter().any(|existing| existing == &key) {
+                    changed_keys.push(key);
+                }
+            }
+        }
+        Ok((updated, changed_keys))
+    }
+
     /// JSON value of one key.
     pub fn get(&self, key: &str) -> Option<Value> {
         self.to_map().remove(key)
