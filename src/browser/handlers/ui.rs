@@ -1,5 +1,6 @@
 //! Commands from the browser UI itself: toolbar, window frame, popups.
 
+use crate::{app::shell::services::PermissionReply, privacy::permissions::Change};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -545,10 +546,11 @@ fn infobar_action(
         if let Some(answer) = crate::browser::infobars::permission_answer(&bar, action) {
             win.resolve_permission(answer.tab, answer.request, Some(answer.allow));
             // A private window remembers nothing.
-            if !win.private {
-                for (origin, kind) in answer.remember {
-                    core.remember_permission(&origin, &kind, answer.allow);
-                }
+            if !win.private && !answer.remember.is_empty() {
+                core.change_permissions(
+                    Change::Decide(answer.remember, answer.allow),
+                    PermissionReply::Prompt(win.id()),
+                );
             }
         }
         return;
@@ -560,7 +562,10 @@ fn infobar_action(
                 win.launch_external(core, &answer.url, app);
             }
             if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
-                core.remember_permission(&origin, &kind, true);
+                core.change_permissions(
+                    Change::Decide(vec![(origin, kind)], true),
+                    PermissionReply::Prompt(win.id()),
+                );
             }
         }
         return;

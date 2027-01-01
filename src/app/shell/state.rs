@@ -257,6 +257,7 @@ pub struct Core {
     pub downloads_live: HashMap<i64, LiveDownload>,
     /// Stored site permission decisions: kind -> (origin -> allow).
     pub permissions: HashMap<String, HashMap<String, bool>>,
+    pub pending_permissions: Vec<Arc<crate::privacy::permissions::Change>>,
     /// The content filter shared by every web view of the profile.
     pub filter: Arc<crate::privacy::FilterShared>,
     /// The user's own filter rules, as typed.
@@ -482,6 +483,7 @@ impl Core {
             pending_exit_clear: None,
             downloads_live: HashMap::new(),
             permissions: HashMap::new(),
+            pending_permissions: Vec::new(),
             filter: Arc::new(crate::privacy::FilterShared::default()),
             custom_rules: String::new(),
             filter_lists: Default::default(),

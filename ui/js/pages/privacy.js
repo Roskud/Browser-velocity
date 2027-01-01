@@ -475,6 +475,7 @@ async function removeSitePermission(origin, kind) {
 }
 
 function permissionsResultsNode() {
+  if (state.private) return h("div");
   const all = state.permissions || [];
   const items = permUi.filtered ?? all;
   if (!all.length) {
@@ -523,7 +524,7 @@ function permissionsView() {
   const manageable = Array.isArray(state.manageable_permissions) && state.manageable_permissions.length
     ? state.manageable_permissions
     : DEFAULT_MANAGEABLE_PERMS;
-  const total = (state.permissions || []).length;
+  const total = state.private ? 0 : (state.permissions || []).length;
   const kindOptions = [["", t("pv.perm.filter.all_kinds")], ...manageable.map((k) => [k, permissionLabel(k)])];
   const decisionOptions = [
     ["all", t("pv.perm.filter.all_decisions")],

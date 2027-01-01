@@ -158,6 +158,16 @@ pub fn for_origin(
     items
 }
 
+/// Derive UI counters and rows from the same SQLite snapshot.
+pub fn list_summary(items: &[SitePermission]) -> PermissionSummary {
+    let allowed = items.iter().filter(|row| row.allow).count();
+    PermissionSummary {
+        total: items.len(),
+        allowed,
+        blocked: items.len() - allowed,
+    }
+}
+
 /// Counts total, allowed, and blocked permission entries in memory.
 pub fn summary_counts(decisions: &HashMap<String, HashMap<String, bool>>) -> PermissionSummary {
     let mut allowed = 0usize;
@@ -229,6 +239,53 @@ pub fn is_known_kind(kind: &str) -> bool {
     false
 }
 
+/// A single serialized write on the profile DB worker. Combined prompts
+/// commit together even when SQLite rejects the second row.
+#[derive(Debug)]
+pub enum Change {
+    Decide(Vec<(String, String)>, bool),
+    Forget(String, Option<String>),
+    Clear,
+}
+
+impl Change {
+    pub fn affects(&self, origin: &str, kind: &str) -> bool {
+        match self {
+            Self::Decide(keys, _) => keys.iter().any(|(o, k)| o == origin && k == kind),
+            Self::Forget(o, k) => o == origin && k.as_deref().is_none_or(|v| v == kind),
+            Self::Clear => true,
+        }
+    }
+
+    pub fn write(&self, conn: &mut Connection) -> Result<usize> {
+        match self {
+            Self::Decide(keys, allow) => {
+                if keys.is_empty() {
+                    return Err(crate::storage::Error::Invalid(
+                        "empty permission change".into(),
+                    ));
+                }
+                let tx = conn.transaction()?;
+                for (origin, kind) in keys {
+                    if !set(&tx, origin, kind, *allow)? {
+                        return Err(crate::storage::Error::Invalid(
+                            "invalid permission entry".into(),
+                        ));
+                    }
+                }
+                tx.commit()?;
+                Ok(keys.len())
+            }
+            Self::Forget(origin, Some(kind)) => {
+                remove(conn, origin, kind)?;
+                Ok(0)
+            }
+            Self::Forget(origin, None) => remove_origin(conn, origin),
+            Self::Clear => clear(conn),
+        }
+    }
+}
+
 /// Stores a decision. Returns false for unknown kinds or malformed origins.
 pub fn set(conn: &Connection, origin: &str, kind: &str, allow: bool) -> Result<bool> {
     if !is_known_kind(kind) || !is_valid_origin(origin) {
@@ -278,6 +335,26 @@ pub fn list(conn: &Connection) -> Result<Vec<SitePermission>> {
 mod tests {
     use super::*;
     use crate::storage::{open_memory_connection, PROFILE_SCHEMA};
+
+    #[test]
+    fn paired_capture_rolls_back_if_second_write_fails() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_mic BEFORE INSERT ON site_permissions
+            WHEN NEW.kind = 'microphone' BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+        let change = Change::Decide(
+            vec![
+                ("https://meet.example".into(), "camera".into()),
+                ("https://meet.example".into(), "microphone".into()),
+            ],
+            true,
+        );
+        assert!(change.write(&mut conn).is_err());
+        assert!(list(&conn).unwrap().is_empty());
+        assert!(conn.is_autocommit());
+    }
 
     #[test]
     fn store_list_revoke() {

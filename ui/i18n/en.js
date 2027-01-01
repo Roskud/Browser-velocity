@@ -625,6 +625,7 @@ export default {
   "permission.ask.camera_and_microphone": "{site} wants to use your camera and microphone",
   "permission.screen_unavailable": "Screen sharing is unavailable because this browser cannot safely select a window. No capture started.",
   "permission.ask.camera_and_ptz": "{site} wants to use your camera and control its pan, tilt and zoom",
+  "permission.save_failed": "Could not save this decision. Check permissions before restarting.",
   "permission.ask.screen": "{site} wants to share your screen",
   "permission.ask.screen_and_microphone": "{site} wants to share your screen and use your microphone this time",
   "permission.kind.camera": "Camera",

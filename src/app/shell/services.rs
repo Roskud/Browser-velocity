@@ -6,7 +6,13 @@ use std::{collections::HashMap, time::Instant};
 use serde_json::{json, Value};
 use tao::window::WindowId;
 
-use super::Core;
+use super::{state::Responder, Core};
+use permissions::Change;
+
+pub enum PermissionReply {
+    Prompt(WindowId),
+    Command(Responder),
+}
 use crate::{browser::window::BrowserWindow, privacy::permissions, tabs::Tab};
 
 pub use crate::proxy::service::RouteSummary;
@@ -306,6 +312,15 @@ impl Core {
 
     /// Stored decision for a site permission, if any.
     pub fn permission_for(&self, origin: &str, kind: &str) -> Option<bool> {
+        // Never reuse an earlier grant during a pending revoke. A second
+        // prompt must also not turn a pending Allow into a permanent grant.
+        if self
+            .pending_permissions
+            .iter()
+            .any(|change| change.affects(origin, kind))
+        {
+            return Some(false);
+        }
         self.permissions.get(kind)?.get(origin).copied()
     }
 
@@ -320,15 +335,69 @@ impl Core {
         true
     }
 
-    pub fn remember_permission(&mut self, origin: &str, kind: &str, allow: bool) -> bool {
-        if !self.cache_permission(origin, kind, allow) {
-            return false;
-        }
-        let (origin, kind) = (origin.to_string(), kind.to_string());
-        self.db.execute("store permission", move |conn| {
-            permissions::set(conn, &origin, &kind, allow).map(|_| ())
-        });
-        true
+    pub fn change_permissions(&mut self, change: Change, reply: PermissionReply) {
+        use std::sync::Arc;
+        let change = Arc::new(change);
+        self.pending_permissions.push(change.clone());
+        let write = change.clone();
+        self.db_then(
+            move |conn| write.write(conn),
+            move |app, result| {
+                let core = &mut app.core;
+                core.pending_permissions
+                    .retain(|p| !Arc::ptr_eq(p, &change));
+                let success = result.is_ok();
+                // The DB worker serializes commits and posts completions in order.
+                // Failed grants never enter memory. Failed revocations must not
+                // restore a cached Allow while the user is fixing storage.
+                match change.as_ref() {
+                    Change::Decide(keys, allow) if success || !*allow => {
+                        for (origin, kind) in keys {
+                            core.cache_permission(origin, kind, *allow);
+                        }
+                    }
+                    Change::Decide(_, _) => {}
+                    Change::Forget(origin, kind) if success => {
+                        core.forget_permission(origin, kind.as_deref())
+                    }
+                    Change::Clear if success => core.clear_permissions(),
+                    Change::Forget(..) | Change::Clear => {
+                        for (kind, sites) in &mut core.permissions {
+                            for (origin, allow) in sites {
+                                if change.affects(origin, kind) {
+                                    *allow = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = &result {
+                    tracing::warn!(%err, "could not save site permission changes");
+                }
+                match reply {
+                    PermissionReply::Prompt(window) => {
+                        if !success {
+                            if let Some(win) = app.windows.get(&window) {
+                                win.toast("error", "permission.save_failed", json!({}));
+                            }
+                        }
+                    }
+                    PermissionReply::Command(responder) => {
+                        responder.send(
+                            result
+                                .map(|count| match change.as_ref() {
+                                    Change::Decide(keys, allow) => {
+                                        json!({"origin":keys[0].0,"kind":keys[0].1,"allow":allow})
+                                    }
+                                    Change::Forget(..) => Value::Null,
+                                    Change::Clear => json!({"removed":count}),
+                                })
+                                .map_err(Into::into),
+                        );
+                    }
+                }
+            },
+        );
     }
 
     pub fn forget_permission(&mut self, origin: &str, kind: Option<&str>) {
@@ -352,10 +421,6 @@ impl Core {
 
     pub fn site_permissions(&self, origin: &str) -> Vec<permissions::SitePermission> {
         permissions::for_origin(&self.permissions, origin)
-    }
-
-    pub fn permissions_summary(&self) -> permissions::PermissionSummary {
-        permissions::summary_counts(&self.permissions)
     }
 
     /// The web engine's processes with their roles and resource usage.
