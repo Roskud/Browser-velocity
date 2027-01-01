@@ -25,8 +25,9 @@ body.overlay {
   background: linear-gradient(160deg, var(--menu-glint), transparent 68px), var(--menu-surface);
 }
 html[data-surfaces="on"] .popup {
+  border-color: var(--glass-edge);
   box-shadow: var(--rim);
-  background: linear-gradient(160deg, var(--menu-glint), transparent 68px), var(--menu-surface);
+  background: var(--glass-sheen) top / 100% 106px no-repeat, var(--menu-surface);
 }
 .popup-scroll {
   overflow-y: auto;

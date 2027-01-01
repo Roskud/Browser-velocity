@@ -4,6 +4,9 @@ body.page {
   overflow: hidden;
   background: var(--bg-0);
 }
+html[data-surfaces="on"] body.page:not(.page-newtab) {
+  background-image: linear-gradient(145deg, color-mix(in srgb, var(--bg-1) 68%, transparent), transparent 88%);
+}
 
 #app {
   display: flex;
@@ -19,12 +22,17 @@ body.page {
   flex: none;
   padding: 24px 12px;
   border-right: 1px solid var(--line);
-  background: linear-gradient(155deg, var(--menu-glint), transparent 185px), var(--bg-1);
+  background: linear-gradient(155deg, var(--menu-glint), transparent 240px), var(--bg-1);
   overflow-y: auto;
 }
 /* Scroll the sidebar in a short window instead of compressing its controls. */
 .sidebar > * {
   flex-shrink: 0;
+}
+.sidebar-title,
+.page-header h1,
+.section > h2 {
+  font-family: var(--font-display);
 }
 .sidebar-title {
   display: flex;
@@ -91,6 +99,13 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
   color: var(--text-1);
   font-weight: 600;
 }
+html[data-surfaces="on"] .nav-item.active {
+  background: linear-gradient(110deg, var(--accent-soft), transparent), var(--menu-hover);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+html[data-surfaces="on"] .nav-item.active::before {
+  background: var(--glint);
+}
 .nav-item.active > .icon {
   color: var(--menu-focus);
 }
@@ -135,7 +150,7 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
   min-width: 0;
   font-size: calc(24px + var(--font-delta));
   font-weight: 650;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.035em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -208,6 +223,9 @@ html[data-animations="on"][data-page-motion="on"] .nav-item.active::before {
   border-radius: var(--radius-l);
   background: linear-gradient(160deg, var(--menu-glint), transparent 92px), var(--bg-1);
   overflow: hidden;
+}
+html[data-surfaces="on"] .group {
+  box-shadow: inset 0 0 0 1px var(--line), var(--shadow-1);
 }
 .row {
   display: flex;

@@ -193,6 +193,10 @@ textarea {
   white-space: nowrap;
   transition: transform var(--fast) var(--ease);
 }
+html[data-surfaces="on"] .btn:not(.ghost, .danger, .primary):enabled {
+  background-image: linear-gradient(var(--menu-glint), transparent);
+  box-shadow: var(--rim);
+}
 .btn:hover {
   background: var(--bg-3);
 }

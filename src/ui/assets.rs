@@ -52,6 +52,7 @@ pub fn content_type(path: &str) -> &'static str {
         "json" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "webp" => "image/webp",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "txt" => "text/plain; charset=utf-8",
@@ -102,6 +103,7 @@ mod tests {
         assert_eq!(content_type("js/mod.mjs"), "text/javascript; charset=utf-8");
         assert_eq!(content_type("fonts/ui.woff2"), "font/woff2");
         assert_eq!(content_type("icons/app.svg"), "image/svg+xml");
+        assert_eq!(content_type("img/fjord.webp"), "image/webp");
         assert_eq!(content_type("pages/html"), "application/octet-stream");
         assert_eq!(content_type("html"), "application/octet-stream");
         assert_eq!(content_type("unknown.bin"), "application/octet-stream");

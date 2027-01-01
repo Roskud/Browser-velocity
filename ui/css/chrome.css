@@ -1,5 +1,15 @@
 /* Browser chrome: tab strip, toolbar, bookmarks bar, find bar, info bars. */
 
+/* Only the frame uses the deeper backing. A user-selected tint wins. */
+:root[data-theme="dark"]:not([data-tint="on"]) {
+  --bg-0: #0e141c;
+  --bg-1: #1b242e;
+  --bg-2: #2c3947;
+}
+:root[data-theme="light"]:not([data-tint="on"]) {
+  --bg-0: #e2eaf3;
+}
+
 body.chrome {
   background: var(--bg-0);
 }
@@ -158,7 +168,7 @@ body.chrome {
 .tab:hover {
   /* A step towards the active tab's color, never past it: the tab under
      the pointer must not look more chosen than the chosen one. */
-  background: color-mix(in srgb, var(--bg-1) 60%, var(--bg-0));
+  background: color-mix(in srgb, var(--text-1) 8%, var(--bg-0));
   color: var(--text-1);
 }
 .tab.active {
@@ -592,7 +602,7 @@ body.chrome {
   white-space: nowrap;
 }
 .proxy-chip.proxied {
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--accent-a) 36%, transparent);
   background: var(--accent-soft);
   color: var(--text-1);
 }
@@ -1107,21 +1117,46 @@ html[data-floating-tabs="on"] .tab.active {
   box-shadow: var(--shadow-1);
 }
 html[data-floating-tabs="on"] .tab.active::after {
-  width: min(44px, 42%);
+  width: clamp(12px, 100% - 32px, 82%);
   left: 0;
   right: 0;
   margin-inline: auto;
   border-radius: 2px;
 }
 
+/* Surface effects stay inside the native frame metrics. No backdrop blur
+   on the strip, which can move hundreds of tabs in a single frame. */
+html[data-surfaces="on"] .tabstrip {
+  background-image: linear-gradient(112deg, var(--menu-glint), transparent 68%);
+}
 html[data-surfaces="on"] .tab.active {
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.22), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  background-color: var(--bg-2);
+  background-image: var(--glass-sheen);
+  box-shadow: inset 0 0 0 1px var(--glass-edge), 0 2px 6px rgb(4 13 27 / 15%);
 }
-html[data-theme="light"][data-surfaces="on"] .tab.active {
-  box-shadow: 0 1px 3px rgb(0 0 0 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.7);
+html[data-surfaces="on"] .tab.active::after {
+  background: linear-gradient(90deg, transparent, var(--glint) 14% 86%, transparent);
 }
-html[data-surfaces="on"] .omnibox:focus-within {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+html[data-surfaces="on"] .toolbar {
+  background-image: linear-gradient(var(--menu-glint), transparent);
+}
+html[data-surfaces="on"] .omnibox {
+  border-color: var(--line-strong);
+  box-shadow: inset 0 1px 3px rgb(0 9 23 / 18%);
+}
+html[data-theme="light"][data-surfaces="on"] .omnibox {
+  background: var(--field-bg);
+  box-shadow: inset 0 1px 2px rgb(25 54 88 / 6%);
+}
+html[data-surfaces="on"] .omnibox:hover {
+  border-color: color-mix(in srgb, var(--text-1) 25%, transparent);
+}
+html[data-surfaces="on"] .omnibox:is(:focus-within, [aria-expanded="true"]) {
+  border-color: var(--glint);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+html[data-surfaces="on"] .profile-btn {
+  background-image: linear-gradient(150deg, color-mix(in srgb, var(--accent-a) 48%, transparent), transparent 70%);
 }
 
 @keyframes infobar-in {
