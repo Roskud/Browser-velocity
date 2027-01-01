@@ -402,7 +402,16 @@ test("bookmarks: importing from another browser is offered", async ({ page }) =>
   await expect(page.locator('[data-action="from-browser"]')).toHaveCount(0);
   await page.locator('.page-header [data-action="more"]').click();
   await expect(page.locator(".page-menu")).toBeVisible();
-  await expect(page.locator(".page-menu-item")).toHaveText(["Import bookmarks…", "Export bookmarks…", "Import from another browser…"]);
+  await expect(page.locator(".page-menu-item")).toHaveText([
+    "Sort by name (A–Z)",
+    "Sort by name (Z–A)",
+    "Sort by address",
+    "Sort by newest",
+    "Find duplicates…",
+    "Import bookmarks…",
+    "Export bookmarks…",
+    "Import from another browser…",
+  ]);
   await page.locator('[data-action="from-browser"]').click();
   expect(await last(page, "tabs.open")).toMatchObject({ url: "velocity://settings/import" });
   await expect(page.locator(".page-menu")).toHaveCount(0);
@@ -457,7 +466,11 @@ test("history: grouped by day, searchable, and cleared only on request", async (
   // A row's actions are in its menu.
   await page.locator(".list-item").first().hover();
   await page.locator(".list-item").first().getByTitle("More").click();
-  await expect(page.locator(".page-menu-item")).toHaveText(["Remove from history", "Remove all visits to this page"]);
+  await expect(page.locator(".page-menu-item")).toHaveText([
+    "Remove from history",
+    "Remove all visits to this page",
+    "Remove all visits to this site",
+  ]);
   await page.locator('.page-menu [data-action="delete-visit"]').click();
   expect(await last(page, "history.delete_visit")).toEqual({ id: 31, stamp: "visit-31" });
   await expect(page.locator(".list-item")).toHaveCount(2);
@@ -672,13 +685,13 @@ test("downloads: clearing is offered only when something has finished, and a fai
 });
 
 test("downloads: a failed or cancelled web download offers Retry, a finished one and a page's own data do not", async ({ page }) => {
-  const row = (id, url, state) => ({ id, url, path: `C:\\Users\\me\\Downloads\\f${id}.zip`, mime: "", total_bytes: 100, received_bytes: 40, state, danger: "safe", error: null, started_at: id, ended_at: id });
+  const row = (id, url, state, retryable = false) => ({ id, url, path: `C:\\Users\\me\\Downloads\\f${id}.zip`, mime: "", total_bytes: 100, received_bytes: 40, state, danger: "safe", error: null, started_at: id, ended_at: id, retryable });
   const errors = await open(page, "downloads", {
     "downloads.list": [
-      row(1, "https://example.com/a.zip", "interrupted"),
-      row(2, "https://example.com/b.zip", "cancelled"),
-      row(3, "https://example.com/c.zip", "completed"),
-      row(4, "blob:https://example.com/1", "interrupted"),
+      row(1, "https://example.com/a.zip", "interrupted", true),
+      row(2, "https://example.com/b.zip", "cancelled", true),
+      row(3, "https://example.com/c.zip", "completed", false),
+      row(4, "blob:https://example.com/1", "interrupted", false),
     ],
     "downloads.retry": null,
   });
@@ -1556,7 +1569,7 @@ test("history: a long page address wraps and Escape keeps every visit", async ({
 test("downloads: two rapid Retry clicks send one request until the host answers", async ({ page }) => {
   const errors = await open(page, "downloads", {
     "downloads.list": [{ id: 8, url: "https://example.com/f.zip", path: "f.zip", total_bytes: 100, received_bytes: 40,
-      state: "interrupted", danger: "safe", error: null, started_at: 1, ended_at: 2 }],
+      state: "interrupted", danger: "safe", error: null, started_at: 1, ended_at: 2, retryable: true }],
     "downloads.retry": { __delay: 300, __data: null },
   });
   const retry = page.locator('[data-action="retry"]');

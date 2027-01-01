@@ -1388,7 +1388,8 @@ pub fn handle(
             let limit = top.limit.unwrap_or(8).clamp(1, 24);
             db(core, responder, move |conn| {
                 let sites = history::top_sites(conn, limit)?;
-                let icons = history::favicons_of(conn, sites.iter().map(|s| s.host.as_str()))?;
+                let hosts: Vec<String> = sites.iter().map(|s| s.host.clone()).collect();
+                let icons = history::favicons_of(conn, &hosts)?;
                 Ok(json!({
                     "sites": sites.into_iter().map(|s| {
                         let icon = icons.get(&s.host).cloned();

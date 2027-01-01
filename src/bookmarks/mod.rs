@@ -1465,7 +1465,7 @@ mod tests {
         let conn = conn();
         let a = add(&conn, BAR_ID, "Zeta", Some("https://a.example"), None).unwrap();
         let b = add(&conn, BAR_ID, "Alpha", Some("https://z.example"), None).unwrap();
-        let f = add_folder(&conn, BAR_ID, "Work", None).unwrap();
+        let f = add(&conn, BAR_ID, "Work", None, None).unwrap();
         let changed = sort_folder(&conn, BAR_ID, SortOrder::NameAsc).unwrap();
         assert!(changed > 0);
         assert_eq!(
@@ -1499,7 +1499,7 @@ mod tests {
     #[test]
     fn find_duplicates_and_remove_many_respect_roots_and_keep_bar() {
         let conn = conn();
-        let f = add_folder(&conn, OTHER_ID, "Archive", None).unwrap();
+        let f = add(&conn, OTHER_ID, "Archive", None, None).unwrap();
         let old = add(&conn, f, "Old", Some("https://Example.COM/"), None).unwrap();
         let bar = add(&conn, BAR_ID, "Bar", Some("https://example.com"), None).unwrap();
         let _unique = add(&conn, BAR_ID, "Unique", Some("https://other.example"), None).unwrap();

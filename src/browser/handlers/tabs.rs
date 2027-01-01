@@ -497,7 +497,7 @@ pub fn handle(
         "tabs.clear_closed" => {
             win.strip.clear_closed();
             win.mark_dirty();
-            core.schedule_session_save();
+            win.session_dirty = true;
             done()
         }
         "tabs.bookmark" => bookmark_active(win, core, responder),

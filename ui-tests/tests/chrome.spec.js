@@ -2084,7 +2084,7 @@ test("a profile never named is called by the interface's default name; a typed n
 
 test("the profiles page names an unnamed profile, renames it only when changed, and deletes it by its shown name", async ({ page }) => {
   const errors = collectErrors(page);
-  await installMockHost(page, { "profiles.list": UNNAMED, "profiles.delete": null, "profiles.set_color": null, "profiles.rename": null });
+  await installMockHost(page, { "profiles.list": UNNAMED, "profiles.delete": null, "profiles.update": null, "profiles.set_color": null, "profiles.rename": null });
   await page.goto("/pages/profiles.html?theme=dark&lang=ru");
   const card = page.locator(".profile-card").first();
   await expect(card.locator(".name")).toHaveText("Профиль 1");
@@ -2099,7 +2099,7 @@ test("the profiles page names an unnamed profile, renames it only when changed, 
   await dialog.getByRole("button", { name: "Сохранить" }).click();
   await expect(dialog).toHaveCount(0);
   expect(await page.evaluate(() => window.__mock.count("profiles.rename"))).toBe(0);
-  expect(await page.evaluate(() => window.__mock.last("profiles.set_color"))).toEqual({ id: "default", color: "#3b82f6" });
+  expect(await page.evaluate(() => window.__mock.last("profiles.update"))).toEqual({ id: "default", color: "#3b82f6" });
 
   // Deleting it asks for the name shown; the host is sent the one it keeps.
   await card.getByTitle("Удалить").click();
