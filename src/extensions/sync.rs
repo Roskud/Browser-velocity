@@ -105,22 +105,28 @@ pub fn steps(
     renew: &[String],
     given_before: &[String],
 ) -> Steps {
+    use std::collections::{HashMap, HashSet};
+    let wanted_ids: HashSet<&str> = wanted.iter().map(|w| w.id.as_str()).collect();
+    let given_ids: HashSet<&str> = given_before.iter().map(String::as_str).collect();
+    let renew_ids: HashSet<&str> = renew.iter().map(String::as_str).collect();
+    let listed_by_id: HashMap<&str, &Listed> =
+        listed.iter().map(|item| (item.id.as_str(), item)).collect();
     let mut steps = Steps::default();
     for listed in listed {
-        if wanted.iter().any(|wanted| wanted.id == listed.id) {
+        if wanted_ids.contains(listed.id.as_str()) {
             continue;
         }
-        if given_before.contains(&listed.id) {
+        if given_ids.contains(listed.id.as_str()) {
             steps.remove.push(listed.id.clone());
         } else {
             steps.engines_own.push(listed.id.clone());
         }
     }
     for wanted in wanted {
-        let existing = listed
-            .iter()
-            .find(|listed| listed.id == wanted.id)
-            .filter(|_| !renew.contains(&wanted.id));
+        let existing = listed_by_id
+            .get(wanted.id.as_str())
+            .copied()
+            .filter(|_| !renew_ids.contains(wanted.id.as_str()));
         if let Some(listed) = existing {
             if !listed.sites.is(wanted.sites.as_deref()) {
                 steps

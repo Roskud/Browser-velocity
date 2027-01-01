@@ -2772,7 +2772,7 @@ impl BrowserWindow {
                                 .and_then(|owner| app.windows.get(owner))
                             {
                                 if win.view_by_id(id).is_some() {
-                                    win.toast("error", "toast.image_unavailable", json!({}));
+                                    win.toast("danger", "toast.image_unavailable", json!({}));
                                 }
                             }
                         })));
@@ -2851,7 +2851,7 @@ impl BrowserWindow {
             ContextAction::CopyUrl(url) if is_web_url(&url) => {
                 #[cfg(all(windows, feature = "cef-engine"))]
                 if !crate::webview::host::try_copy_text(&url) {
-                    self.toast("error", "error.clipboard_failed", json!({}));
+                    self.toast("danger", "error.clipboard_failed", json!({}));
                 }
                 #[cfg(not(all(windows, feature = "cef-engine")))]
                 crate::webview::host::copy_text(&url);

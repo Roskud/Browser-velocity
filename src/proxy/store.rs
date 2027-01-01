@@ -660,44 +660,51 @@ pub(super) fn save_keys_in(
         };
         let single = rows.len() == 1 && indices.len() == 1;
         let mut taken = vec![false; rows.len()];
-        let mut by_link_name: HashMap<(&[u8], &str), (usize, Vec<usize>)> = HashMap::new();
-        let mut by_link: HashMap<&[u8], (usize, Vec<usize>)> = HashMap::new();
-        let mut by_name: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+        #[derive(Default)]
+        struct Bucket {
+            live: usize,
+            positions: Vec<usize>,
+        }
+        let mut by_link_name: HashMap<(&[u8], &str), Bucket> = HashMap::new();
+        let mut by_link: HashMap<&[u8], Bucket> = HashMap::new();
+        let mut by_name: HashMap<&str, Bucket> = HashMap::new();
         for (pos, row) in rows.iter().enumerate() {
             if let Some(link) = row.link.as_ref() {
                 let bytes = link.expose().as_bytes();
                 let ln = by_link_name.entry((bytes, row.name.as_str())).or_default();
-                ln.0 += 1;
-                ln.1.push(pos);
+                ln.live += 1;
+                ln.positions.push(pos);
                 let l = by_link.entry(bytes).or_default();
-                l.0 += 1;
-                l.1.push(pos);
+                l.live += 1;
+                l.positions.push(pos);
             }
             let n = by_name.entry(row.name.as_str()).or_default();
-            n.0 += 1;
-            n.1.push(pos);
+            n.live += 1;
+            n.positions.push(pos);
         }
-        let mark_taken =
-            |pos: usize,
-             taken: &mut [bool],
-             by_link_name: &mut HashMap<(&[u8], &str), (usize, Vec<usize>)>,
-             by_link: &mut HashMap<&[u8], (usize, Vec<usize>)>,
-             by_name: &mut HashMap<&str, (usize, Vec<usize>)>| {
-                taken[pos] = true;
-                let row = &rows[pos];
-                if let Some(link) = row.link.as_ref() {
-                    let bytes = link.expose().as_bytes();
-                    if let Some(entry) = by_link_name.get_mut(&(bytes, row.name.as_str())) {
-                        entry.0 = entry.0.saturating_sub(1);
-                    }
-                    if let Some(entry) = by_link.get_mut(bytes) {
-                        entry.0 = entry.0.saturating_sub(1);
-                    }
+        fn mark_taken<'a>(
+            rows: &'a [Candidate],
+            pos: usize,
+            taken: &mut [bool],
+            by_link_name: &mut HashMap<(&'a [u8], &'a str), Bucket>,
+            by_link: &mut HashMap<&'a [u8], Bucket>,
+            by_name: &mut HashMap<&'a str, Bucket>,
+        ) {
+            taken[pos] = true;
+            let row = &rows[pos];
+            if let Some(link) = row.link.as_ref() {
+                let bytes = link.expose().as_bytes();
+                if let Some(entry) = by_link_name.get_mut(&(bytes, row.name.as_str())) {
+                    entry.live = entry.live.saturating_sub(1);
                 }
-                if let Some(entry) = by_name.get_mut(row.name.as_str()) {
-                    entry.0 = entry.0.saturating_sub(1);
+                if let Some(entry) = by_link.get_mut(bytes) {
+                    entry.live = entry.live.saturating_sub(1);
                 }
-            };
+            }
+            if let Some(entry) = by_name.get_mut(row.name.as_str()) {
+                entry.live = entry.live.saturating_sub(1);
+            }
+        }
         // A labelled match has priority over the same URL under another
         // label. Still accept an unambiguous exact URL after a local rename.
         for require_label in [true, false] {
@@ -709,16 +716,21 @@ pub(super) fn save_keys_in(
                 let found = if require_label {
                     by_link_name
                         .get(&(bytes, links[i].2.as_str()))
-                        .filter(|(live, _)| *live == 1)
-                        .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+                        .filter(|bucket| bucket.live == 1)
+                        .and_then(|bucket| {
+                            bucket.positions.iter().copied().find(|&pos| !taken[pos])
+                        })
                 } else {
                     by_link
                         .get(bytes)
-                        .filter(|(live, _)| *live == 1)
-                        .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+                        .filter(|bucket| bucket.live == 1)
+                        .and_then(|bucket| {
+                            bucket.positions.iter().copied().find(|&pos| !taken[pos])
+                        })
                 };
                 if let Some(pos) = found {
                     mark_taken(
+                        &rows,
                         pos,
                         &mut taken,
                         &mut by_link_name,
@@ -738,11 +750,12 @@ pub(super) fn save_keys_in(
             } else {
                 by_name
                     .get(links[i].2.as_str())
-                    .filter(|(live, _)| *live == 1)
-                    .and_then(|(_, list)| list.iter().copied().find(|&pos| !taken[pos]))
+                    .filter(|bucket| bucket.live == 1)
+                    .and_then(|bucket| bucket.positions.iter().copied().find(|&pos| !taken[pos]))
             };
             if let Some(pos) = found {
                 mark_taken(
+                    &rows,
                     pos,
                     &mut taken,
                     &mut by_link_name,

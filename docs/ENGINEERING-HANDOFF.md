@@ -51,14 +51,17 @@
 | `src/tabs/unsaved_input.js` | PiP and playing muted video tabs were not protected from discard | Protect `pictureInPictureElement` and playing `<video>` (`readyState >= 2`) | Local Playwright `314/314 PASS` | Wave 4 |
 | `ui/js/pages/settings.js` | `minutes()` lacked Enter commit; cookie import allocated per-item `Blob` & skipped `app_bound`/`unreadable`; VOT toggle omitted `base` | Enter commit, `TextEncoder`, accumulate counters, pass `base: list.revision` & apply patch | Local Playwright `314/314 PASS` | Wave 4 |
 | `ui/js/pages/bookmarks.js` | `load()` on `bookmarks.changed` fired redundant/racing `runSearch()` | Refresh search only when `found.query === query`; clear `found` when empty | Local Playwright `314/314 PASS` | Wave 4 |
+| `src/proxy/store.rs` | Closure lifetime E0597 in `save_keys_in` on Linux CI `53167065866` | Replaced closure with `struct Bucket` + `fn mark_taken<'a>` | Pending push CI | Wave 5 |
+| `src/extensions/sync.rs` | O(N×M) linear scans in `steps()` | HashSet/HashMap lookups preserving exact output order | Pending push CI | Wave 5 |
+| `ui/js/pages/extensions.js` | `installFromFile()` called `file.arrayBuffer()` (whole 256 MiB in JS heap) | Stream chunks via `file.slice(...).arrayBuffer()` | Local Playwright `extensions.spec.js` **47/47 PASS** | Wave 5 |
+| `src/downloads/mod.rs` | `list_filtered()` read full `COLUMNS` for skipped rows | Scan `(id, url, path)` first, fetch full rows only for matched IDs via `json_each` | Pending push CI | Wave 5 |
+| `src/browser/events.rs`, `window.rs` | Sent toast kind `"error"` instead of `"danger"` | Switched all 3 Rust call sites to `"danger"` | Pending push CI | Wave 5 |
 
-## Remaining High-Priority Queue (Wave 5 → `v0.5.7`)
-1. `src/proxy/service.rs`: interrupt half-open gateway tunnels on `on_network_change` (sleep/wake / network drop).
-2. `src/extensions/crx.rs:264` + `package.rs:351`: avoid extra full-archive copy during CRX signature verification (~1 GiB peak for 256 MiB CRX).
-3. `ui/js/pages/extensions.js:801`: chunk `file.arrayBuffer()` via `file.slice()` during large package upload.
-4. `src/app/shell/services.rs:372-377`: check CEF notification reset coverage on `Change::Clear` & replace `"error"` toast kind with `"danger"` across Rust callers.
-5. `src/downloads/mod.rs:773`: avoid reading full download rows during filtered scans before paging.
-6. Verify green Linux/Windows/CEF CI on Wave 4, continue Wave 5, then prepare & publish `v0.5.7`.
+## Remaining High-Priority Queue (Wave 6 → `v0.5.7`)
+1. Wait for green Linux + Windows + CEF CI on Wave 5 push.
+2. Check `src/proxy/service.rs`: wire `network_changed` to active gateway tunnels if feasible without adding lock contention.
+3. Bump version to `0.5.7` (Cargo.toml, Cargo.lock, installer/velocity.nsi, README.md, CHANGELOG.md) and publish verified release via `ci.yml` (`publish_release=true`).
+4. Note: `src/extensions/crx.rs` cannot avoid a contiguous `message` buffer while using `ring::signature::UnparsedPublicKey::verify` (no streaming verify API in `ring`).
 
 ## Platform Blockers (Require Owner / Separate Build)
 - **Screen sharing (`getDisplayMedia`) in CEF 158.0.7 Alloy**: `_cef_media_access_callback_t` exposes only `cont(u32)` / `cancel()`, no desktop source ID or Alloy picker API. Denied safely with `permission.screen_unavailable`.

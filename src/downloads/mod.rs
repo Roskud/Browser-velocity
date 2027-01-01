@@ -761,25 +761,28 @@ pub fn list_filtered(
     };
     // Only fixed SQL fragments above. Apply both cursor components in
     // the same direction even when hundreds of transfers share a timestamp.
-    let sql=format!("SELECT {COLUMNS} FROM downloads WHERE private=?1 AND (started_at,id) {op} (?2,?3){state} ORDER BY started_at {order},id {order}");
+    let filter_clause =
+        format!("FROM downloads WHERE private=?1 AND (started_at,id) {op} (?2,?3){state} ORDER BY started_at {order},id {order}");
     if needle.is_empty() && extension.is_empty() {
-        let mut stmt = conn.prepare_cached(&format!("{sql} LIMIT ?4 OFFSET ?5"))?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} {filter_clause} LIMIT ?4 OFFSET ?5"
+        ))?;
         let rows = stmt.query_map(params![private, time, id, limit, offset], row_to_download)?;
         return rows
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into);
     }
     let limit = limit as usize;
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&format!("SELECT id, url, path {filter_clause}"))?;
     let mut rows = stmt.query(params![private, time, id])?;
-    let mut found = Vec::new();
+    let mut matched_ids: Vec<i64> = Vec::with_capacity(limit.min(64));
     let mut skipped = 0;
-    while found.len() < limit {
+    while matched_ids.len() < limit {
         let Some(row) = rows.next()? else {
             break;
         };
         // Most entries in a filtered search will not be shown. Read only
-        // their searchable text, and build/classify a Download after paging.
+        // their searchable text, and fetch full rows only after paging.
         let matches = |column| -> rusqlite::Result<bool> {
             let value = row.get_ref(column)?;
             let text = value.as_str().map_err(|error| {
@@ -811,9 +814,25 @@ pub fn list_filtered(
             skipped += 1;
             continue;
         }
-        found.push(row_to_download(row)?);
+        matched_ids.push(row.get(0)?);
     }
-    Ok(found)
+    if matched_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json_ids = serde_json::to_string(&matched_ids).unwrap_or_else(|_| "[]".to_string());
+    let mut by_id = std::collections::HashMap::with_capacity(matched_ids.len());
+    let mut full = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM downloads WHERE id IN (SELECT value FROM json_each(?1))"
+    ))?;
+    let loaded = full.query_map([json_ids], row_to_download)?;
+    for row in loaded {
+        let item = row?;
+        by_id.insert(item.id, item);
+    }
+    Ok(matched_ids
+        .into_iter()
+        .filter_map(|row_id| by_id.remove(&row_id))
+        .collect())
 }
 
 /// Keep long transfers within reach in the small toolbar menu. Fetch any

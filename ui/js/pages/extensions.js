@@ -820,12 +820,13 @@ async function installFromFile(file) {
   setBusy({ text: t("ext.reading", { percent: 0 }), id: null });
   let offer;
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const begun = await call("extensions.upload_begin", { size: bytes.length });
+    const size = file.size;
+    const begun = await call("extensions.upload_begin", { size });
     const piece = begun.piece_bytes;
-    for (let at = 0; at < bytes.length; at += piece) {
-      await call("extensions.upload_piece", { upload: begun.upload, data: base64(bytes.subarray(at, at + piece)) });
-      setBusy({ text: t("ext.reading", { percent: Math.min(99, Math.round(((at + piece) / bytes.length) * 100)) }), id: null });
+    for (let at = 0; at < size; at += piece) {
+      const chunk = new Uint8Array(await file.slice(at, Math.min(size, at + piece)).arrayBuffer());
+      await call("extensions.upload_piece", { upload: begun.upload, data: base64(chunk) });
+      setBusy({ text: t("ext.reading", { percent: Math.min(99, Math.round(((at + piece) / size) * 100)) }), id: null });
     }
     offer = await call("extensions.upload_end", { upload: begun.upload });
   } catch (error) {

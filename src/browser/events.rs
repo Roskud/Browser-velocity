@@ -2082,7 +2082,7 @@ impl BrowserWindow {
                     if let Some(view) = self.view_by_id(view) {
                         view.resolve_download_path(request, None);
                     }
-                    self.toast("error", "toast.download_failed_unnamed", json!({}));
+                    self.toast("danger", "toast.download_failed_unnamed", json!({}));
                 }
                 Err(err) => {
                     tracing::warn!(%err, "save dialog unavailable; saving to the downloads folder");
