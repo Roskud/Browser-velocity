@@ -81,3 +81,27 @@
 .perm-table .perm-site {
   overflow-wrap: anywhere;
 }
+.perm-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+.perm-add,
+.perm-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.perm-toolbar {
+  margin: 14px 0 12px;
+}
+.perm-add .input,
+.perm-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+.perm-no-matches {
+  margin-top: 8px;
+}

@@ -31,6 +31,16 @@ let current = SECTIONS.includes(info.section) ? info.section : "protection";
 let state = null;
 /** Results of the leak checks, kept while the page is open. */
 const checks = { browser: null, direct: null, webrtc: null };
+/** Permissions filter & quick-add state (actual filtering/sorting runs in Rust). */
+const permUi = {
+  query: "",
+  kind: "",
+  decision: "all",
+  addSite: "",
+  addKind: "microphone",
+  filtered: null,
+  reqSeq: 0,
+};
 
 const main = h("div.content");
 const nav = sidebar(
@@ -407,48 +417,203 @@ function dataView() {
 
 // ------------------------------------------------------------ permissions --
 
-function permissionsView() {
-  const items = state.permissions;
-  return [
-    h("div.page-header", h("h1", { text: t("pv.nav.permissions") })),
-    h("p.page-sub", { text: t("pv.perm.intro") }),
-    items.length
-      ? h(
-          "div.table-wrap",
+const DEFAULT_MANAGEABLE_PERMS = [
+  "microphone",
+  "camera",
+  "notifications",
+  "geolocation",
+  "clipboard_read",
+  "automatic_downloads",
+  "midi",
+  "protected_media",
+];
+
+function permissionLabel(kind) {
+  return t(has(`permission.kind.${kind}`) ? `permission.kind.${kind}` : "permission.kind.other");
+}
+
+let permFilterTimer = 0;
+
+async function refreshFilteredPermissions() {
+  const seq = ++permUi.reqSeq;
+  const args = { query: permUi.query };
+  if (permUi.kind) args.kind = permUi.kind;
+  if (permUi.decision === "allow") args.allow = true;
+  else if (permUi.decision === "block") args.allow = false;
+  try {
+    const res = await call("privacy.permissions_query", args);
+    if (seq !== permUi.reqSeq) return;
+    permUi.filtered = Array.isArray(res?.items) ? res.items : [];
+    const holder = main.querySelector(".perm-results");
+    if (holder) mount(holder, permissionsResultsNode());
+  } catch (error) {
+    if (seq === permUi.reqSeq) showError(error);
+  }
+}
+
+function schedulePermissionFilter() {
+  clearTimeout(permFilterTimer);
+  permFilterTimer = setTimeout(() => refreshFilteredPermissions(), 100);
+}
+
+async function setSitePermission(origin, kind, allow) {
+  try {
+    await call("privacy.permission_set", { origin, kind, allow });
+    await reload();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+async function removeSitePermission(origin, kind) {
+  try {
+    await call("privacy.permission_remove", { origin, kind });
+    await reload();
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function permissionsResultsNode() {
+  const all = state.permissions || [];
+  const items = permUi.filtered ?? all;
+  if (!all.length) {
+    return emptyState("lock", t("pv.perm.empty.title"), t("pv.perm.empty.text"));
+  }
+  if (!items.length) {
+    return h("p.section-note.perm-no-matches", { text: t("pv.perm.no_matches") });
+  }
+  return h(
+    "div.table-wrap",
+    h(
+      "table.table.perm-table",
+      h("thead", h("tr", h("th", { text: t("pv.perm.site") }), h("th", { text: t("pv.perm.what") }), h("th", { text: t("pv.perm.decision") }), h("th.tight"))),
+      h(
+        "tbody",
+        items.map((item) =>
           h(
-            "table.table.perm-table",
-            h("thead", h("tr", h("th", { text: t("pv.perm.site") }), h("th", { text: t("pv.perm.what") }), h("th", { text: t("pv.perm.decision") }), h("th.tight"))),
+            "tr",
+            // A secure site is named without its scheme, like in the
+            // address bar; "http://" stays as a warning.
+            h("td.perm-site", { text: item.origin.replace(/^https:\/\//, ""), title: item.origin }),
+            h("td", { text: permissionLabel(item.kind) }),
+            h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
             h(
-              "tbody",
-              items.map((item) =>
-                h(
-                  "tr",
-                  // A secure site is named without its scheme, like in the
-                  // address bar; "http://" stays as a warning.
-                  h("td.perm-site", { text: item.origin.replace(/^https:\/\//, ""), title: item.origin }),
-                  h("td", { text: t(has(`permission.kind.${item.kind}`) ? `permission.kind.${item.kind}` : "permission.kind.other") }),
-                  h("td", h("span.badge", { class: item.allow ? "ok" : "danger", text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") })),
-                  h(
-                    "td.tight",
-                    h("button.btn.small", {
-                      text: t("pv.perm.forget"),
-                      title: t("pv.perm.forget.hint"),
-                      onclick: async () => {
-                        try {
-                          await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
-                        } catch (error) {
-                          showError(error);
-                        }
-                        await reload();
-                      },
-                    })
-                  )
-                )
-              )
+              "td.tight.perm-actions",
+              !state.private && item.kind !== "other" && !item.kind.startsWith("external:")
+                ? h("button.btn.small", {
+                    text: t(item.allow ? "pv.perm.block" : "pv.perm.allow"),
+                    onclick: () => setSitePermission(item.origin, item.kind, !item.allow),
+                  })
+                : null,
+              h("button.btn.small", {
+                text: t("pv.perm.forget"),
+                title: t("pv.perm.forget.hint"),
+                onclick: () => removeSitePermission(item.origin, item.kind),
+              })
             )
           )
         )
-      : emptyState("lock", t("pv.perm.empty.title"), t("pv.perm.empty.text")),
+      )
+    )
+  );
+}
+
+function permissionsView() {
+  const manageable = Array.isArray(state.manageable_permissions) && state.manageable_permissions.length
+    ? state.manageable_permissions
+    : DEFAULT_MANAGEABLE_PERMS;
+  const total = (state.permissions || []).length;
+  const kindOptions = [["", t("pv.perm.filter.all_kinds")], ...manageable.map((k) => [k, permissionLabel(k)])];
+  const decisionOptions = [
+    ["all", t("pv.perm.filter.all_decisions")],
+    ["allow", t("pv.perm.allowed")],
+    ["block", t("pv.perm.blocked")],
+  ];
+  const addSite = async (allow) => {
+    const raw = permUi.addSite.trim();
+    if (!raw) return;
+    try {
+      await call("privacy.permission_set", { origin: raw, kind: permUi.addKind, allow });
+      permUi.addSite = "";
+      const input = main.querySelector('[data-keep="perm-add-site"]');
+      if (input) input.value = "";
+      await reload();
+    } catch (error) {
+      showError(error);
+    }
+  };
+  return [
+    h("div.page-header", h("h1", { text: t("pv.nav.permissions") })),
+    h("p.page-sub", { text: t("pv.perm.intro") }),
+    notice("", t("pv.perm.windows_hint")),
+    state.private ? notice("warn", t("pv.perm.private_note")) : null,
+    !state.private
+      ? section(
+          t("pv.perm.add.title"),
+          h(
+            "div.perm-add",
+            h("input.input", {
+              type: "text",
+              placeholder: t("pv.perm.add.site"),
+              value: permUi.addSite,
+              dataset: { keep: "perm-add-site" },
+              oninput: (event) => {
+                permUi.addSite = event.target.value;
+              },
+              onkeydown: (event) => {
+                if (event.key === "Enter") addSite(true);
+              },
+            }),
+            select(permUi.addKind, manageable.map((k) => [k, permissionLabel(k)]), (val) => {
+              permUi.addKind = val;
+            }),
+            h("button.btn.primary", { text: t("pv.perm.add.allow"), onclick: () => addSite(true) }),
+            h("button.btn", { text: t("pv.perm.add.block"), onclick: () => addSite(false) })
+          )
+        )
+      : null,
+    h(
+      "div.perm-toolbar",
+      h("input.input.perm-search", {
+        type: "search",
+        placeholder: t("pv.perm.filter.placeholder"),
+        value: permUi.query,
+        dataset: { keep: "perm-query" },
+        oninput: (event) => {
+          permUi.query = event.target.value;
+          schedulePermissionFilter();
+        },
+      }),
+      select(permUi.kind, kindOptions, (val) => {
+        permUi.kind = val;
+        refreshFilteredPermissions();
+      }),
+      select(permUi.decision, decisionOptions, (val) => {
+        permUi.decision = val;
+        refreshFilteredPermissions();
+      }),
+      total && !state.private
+        ? h("button.btn.danger", {
+            text: t("pv.perm.clear_all"),
+            onclick: async () => {
+              const ok = await confirmDialog({
+                title: t("pv.perm.clear_all"),
+                text: t("pv.perm.clear_all.confirm"),
+                danger: true,
+              });
+              if (!ok) return;
+              try {
+                await call("privacy.permissions_clear");
+                await reload();
+              } catch (error) {
+                showError(error);
+              }
+            },
+          })
+        : null
+    ),
+    h("div.perm-results", permissionsResultsNode()),
   ];
 }
 
@@ -701,6 +866,11 @@ function reload() {
           state.lists = lists;
           if (lists?.fetching) scheduleListsPoll();
           else stopListsPoll();
+          if (current === "permissions" && (permUi.query || permUi.kind || permUi.decision !== "all")) {
+            await refreshFilteredPermissions();
+          } else {
+            permUi.filtered = null;
+          }
           render();
         }
       } catch (error) {

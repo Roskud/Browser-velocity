@@ -203,6 +203,42 @@ test("permissions: nothing stored is an explained empty state", async ({ page })
   await expect(page.locator(".empty-state")).toContainText("No stored decisions");
 });
 
+test("permissions: decisions can be toggled, added manually and filtered through Rust", async ({ page }) => {
+  await open(
+    page,
+    {
+      "privacy.permissions_query": {
+        items: [{ origin: "https://maps.example", kind: "geolocation", allow: false, updated_at: 1 }],
+        total: 2,
+        allowed: 1,
+        blocked: 1,
+      },
+    },
+    "permissions"
+  );
+  const rows = page.locator("tbody tr");
+  await expect(rows).toHaveCount(2);
+  await rows.nth(0).getByRole("button", { name: "Block" }).click();
+  await expect.poll(() => last(page, "privacy.permission_set")).toEqual({
+    origin: "https://meet.example",
+    kind: "camera",
+    allow: false,
+  });
+
+  await page.getByPlaceholder("Site, e.g. discord.com").fill("discord.com");
+  await page.locator(".perm-add").getByRole("button", { name: "Allow" }).click();
+  await expect.poll(() => last(page, "privacy.permission_set")).toEqual({
+    origin: "discord.com",
+    kind: "microphone",
+    allow: true,
+  });
+
+  await page.getByPlaceholder("Search by site or permission").fill("maps");
+  await expect.poll(() => last(page, "privacy.permissions_query")).toEqual({ query: "maps" });
+  await expect(rows).toHaveCount(1);
+  await expect(rows.nth(0)).toContainText("maps.example");
+});
+
 test("leak checks: the proxied address differs from the direct one", async ({ page }) => {
   const asked = await echoService(page, { "api.ipify.org": { ip: "203.0.113.10" }, "api64.ipify.org": { ip: "203.0.113.10" } });
   const errors = await open(

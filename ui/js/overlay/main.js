@@ -2425,6 +2425,64 @@ const views = {
     const tone = security === "insecure" ? "warn" : security === "certificate_error" ? "danger" : "";
     const title = site.host || t({ internal: "security.internal", local: "security.local" }[security] || "site.page_info");
     const route = site.host ? routeText(site.route) : "";
+    const perms = Array.isArray(site.permissions) ? site.permissions : [];
+    const permList = h("div.site-perms");
+    const redrawPerms = (items, notify = false) => {
+      if (!site.host || site.private) {
+        mount(permList);
+        return;
+      }
+      if (!items.length) {
+        mount(permList, h("div.bubble-note", { text: t("site.permissions.none") }));
+        if (notify) reportSize();
+        return;
+      }
+      mount(
+        permList,
+        items.map((item) => {
+          const label = t(has(`permission.kind.${item.kind}`) ? `permission.kind.${item.kind}` : "permission.kind.other");
+          const canToggle = item.kind !== "other" && !item.kind.startsWith("external:");
+          return h(
+            "div.site-perm-row",
+            h("span.site-perm-name", { text: label }),
+            canToggle
+              ? h("button.btn.small", {
+                  class: item.allow ? "" : "danger",
+                  text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked"),
+                  onclick: async () => {
+                    try {
+                      await call("privacy.permission_set", { origin: item.origin, kind: item.kind, allow: !item.allow });
+                      redrawPerms(
+                        items.map((p) => (p.kind === item.kind ? { ...p, allow: !p.allow } : p)),
+                        true
+                      );
+                    } catch {}
+                  },
+                })
+              : h("span.bubble-note", { text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") }),
+            h(
+              "button.icon-btn",
+              {
+                title: t("pv.perm.forget"),
+                attrs: { "aria-label": t("pv.perm.forget") },
+                onclick: async () => {
+                  try {
+                    await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
+                    redrawPerms(
+                      items.filter((p) => p.kind !== item.kind),
+                      true
+                    );
+                  } catch {}
+                },
+              },
+              icon("close")
+            )
+          );
+        })
+      );
+      if (notify) reportSize();
+    };
+    redrawPerms(perms);
     return h(
       "div.bubble",
       h(
@@ -2435,6 +2493,7 @@ const views = {
       ),
       h("div.bubble-note", { text: t(`security.${security}_long`) }),
       route ? h("dl.kv", h("dt", { text: t("site.route") }), h("dd", { text: route, title: route })) : null,
+      site.host && !site.private ? permList : null,
       site.host
         ? h(
             "div.bubble-actions",
@@ -2781,7 +2840,7 @@ const views = {
           return row;
         })
       );
-      reportSize();
+      if (notify) reportSize();
     };
 
     const commit = (item, newTab) => {

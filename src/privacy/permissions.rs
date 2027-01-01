@@ -4,6 +4,8 @@
 //! decisions inside the profile, so they can be listed and revoked from the
 //! privacy page and are dropped together with the profile.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
@@ -44,6 +46,25 @@ pub const KINDS: &[&str] = &[
     "other",
 ];
 
+/// Permissions shown prominently in the quick-add selector and filter menu.
+pub const MANAGEABLE_KINDS: &[&str] = &[
+    "microphone",
+    "camera",
+    "notifications",
+    "geolocation",
+    "clipboard_read",
+    "automatic_downloads",
+    "midi",
+    "protected_media",
+    "window_management",
+    "sensors",
+    "file_access",
+    "local_network",
+    "loopback_network",
+    "pointer_lock",
+    "keyboard_lock",
+];
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SitePermission {
     /// Scheme + host (+ port): `https://example.com`.
@@ -51,6 +72,142 @@ pub struct SitePermission {
     pub kind: String,
     pub allow: bool,
     pub updated_at: i64,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionSummary {
+    pub total: usize,
+    pub allowed: usize,
+    pub blocked: usize,
+}
+
+pub fn is_valid_origin(origin: &str) -> bool {
+    !origin.is_empty() && crate::navigation::origin_of(origin).as_deref() == Some(origin)
+}
+
+/// Normalizes user-entered site input into a canonical `http(s)` origin.
+/// Bare hosts like `discord.com` or `localhost:3000` default to `https://`
+/// (or `http://` for bare loopback hosts with no explicit scheme).
+pub fn normalize_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if is_valid_origin(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if let Some(origin) = crate::navigation::origin_of(trimmed) {
+        return Some(origin);
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    let host_only = trimmed.split('/').next().unwrap_or(trimmed);
+    let candidate = if host_only.starts_with("localhost")
+        || host_only.starts_with("127.0.0.1")
+        || host_only.starts_with("[::1]")
+    {
+        format!("http://{trimmed}")
+    } else {
+        format!("https://{trimmed}")
+    };
+    crate::navigation::origin_of(&candidate)
+}
+
+/// Expands a prompt permission kind into the persistent kinds that should be
+/// stored when the user clicks Allow or Block. Screen sharing stays one-time.
+pub fn remember_kinds_for(kind: &str) -> Vec<&str> {
+    match kind {
+        "camera_and_microphone" => vec!["camera", "microphone"],
+        "screen" | "screen_and_microphone" => Vec::new(),
+        other if is_known_kind(other) => vec![other],
+        _ => Vec::new(),
+    }
+}
+
+/// Returns whether a single permission kind can be set explicitly from
+/// Settings or the address-bar site-info popup.
+pub fn is_settable_kind(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "screen" | "camera_and_microphone" | "screen_and_microphone" | "other"
+    ) && is_known_kind(kind)
+}
+
+/// Returns all stored decisions for `origin`, sorted by permission kind.
+pub fn for_origin(
+    decisions: &HashMap<String, HashMap<String, bool>>,
+    origin: &str,
+) -> Vec<SitePermission> {
+    if origin.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for (kind, sites) in decisions {
+        if let Some(&allow) = sites.get(origin) {
+            items.push(SitePermission {
+                origin: origin.to_string(),
+                kind: kind.clone(),
+                allow,
+                updated_at: 0,
+            });
+        }
+    }
+    items.sort_by(|a, b| a.kind.cmp(&b.kind));
+    items
+}
+
+/// Counts total, allowed, and blocked permission entries in memory.
+pub fn summary_counts(decisions: &HashMap<String, HashMap<String, bool>>) -> PermissionSummary {
+    let mut allowed = 0usize;
+    let mut blocked = 0usize;
+    for sites in decisions.values() {
+        for &allow in sites.values() {
+            if allow {
+                allowed += 1;
+            } else {
+                blocked += 1;
+            }
+        }
+    }
+    PermissionSummary {
+        total: allowed + blocked,
+        allowed,
+        blocked,
+    }
+}
+
+/// Filters and deterministically sorts stored site permissions on the Rust side.
+pub fn filter_and_sort(
+    mut items: Vec<SitePermission>,
+    query: &str,
+    kind_filter: Option<&str>,
+    allow_filter: Option<bool>,
+) -> Vec<SitePermission> {
+    let needle = query.trim().to_ascii_lowercase();
+    let kind_filter = kind_filter.map(str::trim).filter(|k| !k.is_empty());
+    items.retain(|item| {
+        if let Some(kind) = kind_filter {
+            if item.kind != kind {
+                return false;
+            }
+        }
+        if let Some(allow) = allow_filter {
+            if item.allow != allow {
+                return false;
+            }
+        }
+        if !needle.is_empty() {
+            let origin_match = item.origin.to_ascii_lowercase().contains(&needle);
+            let kind_match = item.kind.to_ascii_lowercase().contains(&needle);
+            if !origin_match && !kind_match {
+                return false;
+            }
+        }
+        true
+    });
+    items.sort_by(|a, b| a.origin.cmp(&b.origin).then_with(|| a.kind.cmp(&b.kind)));
+    items
 }
 
 pub fn is_known_kind(kind: &str) -> bool {
@@ -73,7 +230,7 @@ pub fn is_known_kind(kind: &str) -> bool {
 
 /// Stores a decision. Returns false for unknown kinds or malformed origins.
 pub fn set(conn: &Connection, origin: &str, kind: &str, allow: bool) -> Result<bool> {
-    if !is_known_kind(kind) || crate::navigation::origin_of(origin).as_deref() != Some(origin) {
+    if !is_known_kind(kind) || !is_valid_origin(origin) {
         return Ok(false);
     }
     conn.prepare_cached(
@@ -198,5 +355,90 @@ mod tests {
             assert!(!set(&conn, origin, "camera", true).unwrap(), "{origin}");
         }
         assert!(list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remember_kinds_and_normalize_origin_work_for_media_flows() {
+        assert_eq!(
+            remember_kinds_for("camera_and_microphone"),
+            vec!["camera", "microphone"]
+        );
+        assert!(remember_kinds_for("screen").is_empty());
+        assert!(remember_kinds_for("screen_and_microphone").is_empty());
+        assert!(remember_kinds_for("not_real").is_empty());
+        assert_eq!(remember_kinds_for("microphone"), vec!["microphone"]);
+        assert_eq!(remember_kinds_for("notifications"), vec!["notifications"]);
+
+        assert!(is_settable_kind("microphone"));
+        assert!(is_settable_kind("camera"));
+        assert!(is_settable_kind("notifications"));
+        assert!(!is_settable_kind("screen"));
+        assert!(!is_settable_kind("camera_and_microphone"));
+        assert!(!is_settable_kind("other"));
+
+        assert_eq!(
+            normalize_origin("discord.com").as_deref(),
+            Some("https://discord.com")
+        );
+        assert_eq!(
+            normalize_origin(" https://discord.com/channels/@me ").as_deref(),
+            Some("https://discord.com")
+        );
+        assert_eq!(
+            normalize_origin("localhost:3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(normalize_origin("javascript:alert(1)"), None);
+        assert_eq!(normalize_origin(""), None);
+    }
+
+    #[test]
+    fn filter_sort_for_origin_and_summary_counts_are_exact() {
+        let mut decisions: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        decisions
+            .entry("microphone".into())
+            .or_default()
+            .insert("https://discord.com".into(), true);
+        decisions
+            .entry("camera".into())
+            .or_default()
+            .insert("https://discord.com".into(), false);
+        decisions
+            .entry("notifications".into())
+            .or_default()
+            .insert("https://telegram.org".into(), true);
+
+        let summary = summary_counts(&decisions);
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.allowed, 2);
+        assert_eq!(summary.blocked, 1);
+
+        let discord = for_origin(&decisions, "https://discord.com");
+        assert_eq!(discord.len(), 2);
+        assert_eq!(discord[0].kind, "camera");
+        assert!(!discord[0].allow);
+        assert_eq!(discord[1].kind, "microphone");
+        assert!(discord[1].allow);
+
+        let mut items = discord;
+        items.push(SitePermission {
+            origin: "https://telegram.org".into(),
+            kind: "notifications".into(),
+            allow: true,
+            updated_at: 1,
+        });
+        assert_eq!(filter_and_sort(items.clone(), "disc", None, None).len(), 2);
+        assert_eq!(
+            filter_and_sort(items.clone(), "", Some("notifications"), None).len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort(items.clone(), "", None, Some(false)).len(),
+            1
+        );
+        assert_eq!(
+            filter_and_sort(items, "DISCORD", Some("microphone"), Some(true)).len(),
+            1
+        );
     }
 }

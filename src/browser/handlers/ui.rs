@@ -545,8 +545,10 @@ fn infobar_action(
         if let Some(answer) = crate::browser::infobars::permission_answer(&bar, action) {
             win.resolve_permission(answer.tab, answer.request, Some(answer.allow));
             // A private window remembers nothing.
-            if let Some((origin, kind)) = answer.remember.filter(|_| !win.private) {
-                core.remember_permission(&origin, &kind, answer.allow);
+            if !win.private {
+                for (origin, kind) in answer.remember {
+                    core.remember_permission(&origin, &kind, answer.allow);
+                }
             }
         }
         return;

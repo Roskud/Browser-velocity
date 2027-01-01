@@ -309,18 +309,26 @@ impl Core {
         self.permissions.get(kind)?.get(origin).copied()
     }
 
-    pub fn remember_permission(&mut self, origin: &str, kind: &str, allow: bool) {
-        if !permissions::is_known_kind(kind) {
-            return;
+    pub fn cache_permission(&mut self, origin: &str, kind: &str, allow: bool) -> bool {
+        if !permissions::is_known_kind(kind) || !permissions::is_valid_origin(origin) {
+            return false;
         }
         self.permissions
             .entry(kind.to_owned())
             .or_default()
             .insert(origin.to_owned(), allow);
+        true
+    }
+
+    pub fn remember_permission(&mut self, origin: &str, kind: &str, allow: bool) -> bool {
+        if !self.cache_permission(origin, kind, allow) {
+            return false;
+        }
         let (origin, kind) = (origin.to_string(), kind.to_string());
         self.db.execute("store permission", move |conn| {
             permissions::set(conn, &origin, &kind, allow).map(|_| ())
         });
+        true
     }
 
     pub fn forget_permission(&mut self, origin: &str, kind: Option<&str>) {
@@ -336,6 +344,18 @@ impl Core {
                 }
             }
         }
+    }
+
+    pub fn clear_permissions(&mut self) {
+        self.permissions.clear();
+    }
+
+    pub fn site_permissions(&self, origin: &str) -> Vec<permissions::SitePermission> {
+        permissions::for_origin(&self.permissions, origin)
+    }
+
+    pub fn permissions_summary(&self) -> permissions::PermissionSummary {
+        permissions::summary_counts(&self.permissions)
     }
 
     /// The web engine's processes with their roles and resource usage.

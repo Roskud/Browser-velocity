@@ -245,6 +245,14 @@ const CAPABILITIES: &[(&str, &[Who])] = &[
     // --- privacy -------------------------------------------------------------
     ("privacy.site_state", &[Who::Overlay, Who::Page(P::Privacy)]),
     (
+        "privacy.permission_set",
+        &[Who::Overlay, Who::Page(P::Privacy)],
+    ),
+    (
+        "privacy.permission_remove",
+        &[Who::Overlay, Who::Page(P::Privacy)],
+    ),
+    (
         "privacy.set_site_protection",
         &[Who::Overlay, Who::Page(P::Privacy)],
     ),

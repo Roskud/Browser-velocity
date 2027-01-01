@@ -1080,6 +1080,11 @@ const DISABLED_FEATURES: &[&str] = &[
 
 /// Switches of the browser process.
 const SWITCHES: &[&str] = &[
+    // Enable WebRTC media stream APIs (`getUserMedia`, `enumerateDevices`) so
+    // microphones, audio outputs/headphones and cameras are visible to sites
+    // like Discord, Google Meet and Telegram Web. Never pass
+    // `--use-fake-ui-for-media-stream`: Velocity prompts the user per site.
+    "enable-media-stream",
     // QUIC (UDP) cannot be carried by the gateway: never tried around it.
     "disable-quic",
     // Every window a page asks for comes to the browser (`on_before_popup`,
@@ -1461,5 +1466,12 @@ mod pump_tests {
     fn disabled_features_keep_alloy_crash_guards() {
         assert!(DISABLED_FEATURES.contains(&"GlicActorUi"));
         assert!(DISABLED_FEATURES.contains(&"FedCm"));
+    }
+
+    #[test]
+    fn media_stream_is_enabled_without_bypassing_prompts() {
+        assert!(SWITCHES.contains(&"enable-media-stream"));
+        assert!(!SWITCHES.contains(&"use-fake-ui-for-media-stream"));
+        assert!(!SWITCHES.contains(&"use-fake-device-for-media-stream"));
     }
 }

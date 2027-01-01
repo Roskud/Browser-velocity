@@ -4,6 +4,15 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.5.5
+
+<!-- highlight-ru: Микрофон, наушники, камера и управление разрешениями сайтов -->
+<!-- highlight-en: Microphone, headphones, camera and site permissions -->
+
+- **Поддержка микрофона, наушников (вывод аудио) и камеры (Discord, Google Meet, Telegram Web и др.):** в `SWITCHES` (`src/webview/cef/mod.rs`) добавлен флаг `--enable-media-stream` (без `--use-fake-ui-for-media-stream` — сайты по-прежнему явно запрашивают разрешение у пользователя). Исправлена критическая ошибка в `src/webview/host_cef.rs`, где для всех запросов CEF передавалось `user_initiated: false`, из-за чего браузер молча отклонял **все** запросы на уведомления (`notifications`). Также подключена реальная проверка настройки `block_notification_requests` в `src/browser/events.rs`.
+- **Полноценная логика разрешений сайтов на Rust:** в `src/privacy/permissions.rs` добавлены `MANAGEABLE_KINDS`, `is_valid_origin()`, `normalize_origin()`, `remember_kinds_for()`, `is_settable_kind()`, `for_origin()`, `summary_counts()` и `filter_and_sort()`. Комбинированный запрос `camera_and_microphone` теперь запоминает обе записи (`camera` и `microphone`), а демонстрация экрана (`screen` / `screen_and_microphone`) остаётся одноразовой. `Core::remember_permission()` / `cache_permission()` проверяют корректность origin и в памяти; добавлены команды `privacy.permissions_query`, `privacy.permission_set` и `privacy.permissions_clear` (с запретом сохранения/сброса из приватных окон), а `privacy.site_state` возвращает разрешения текущей вкладки.
+- **Управление разрешениями в Настройках, на странице Конфиденциальности и из адресной строки:** в `velocity://settings` (раздел «Конфиденциальность») добавлена прямая ссылка на «Разрешения сайтов». Страница `velocity://privacy/permissions` получила добавление правила вручную (например, `discord.com`), поиск и фильтрацию на стороне Rust, переключение «Разрешить / Запретить», сброс всех разрешений с подтверждением и подсказку о системных настройках микрофона/камеры Windows. В попапе замка в адресной строке (`site_info`) теперь сразу видны разрешения текущего сайта с быстрым переключением и отзывом. *Сборки по-прежнему выпускаются без подписи кода (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.5.4
 
 <!-- highlight-ru: Исправлен вылет при входе через Google / Pinterest -->

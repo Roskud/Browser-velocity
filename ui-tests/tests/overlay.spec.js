@@ -1747,6 +1747,37 @@ test("site information: the route in words, and nothing about a route on the bro
   await expect(page.locator(".bubble-actions")).toHaveCount(0);
 });
 
+test("site information: shows stored permissions with quick toggle and forget", async ({ page }) => {
+  const site = (changes) => ({ "privacy.site_state": Object.assign({}, defaults["privacy.site_state"], changes) });
+  await openPopup(
+    page,
+    "site_info",
+    {},
+    site({
+      host: "discord.com",
+      origin: "https://discord.com",
+      private: false,
+      permissions: [{ origin: "https://discord.com", kind: "microphone", allow: true, updated_at: 1 }],
+    })
+  );
+  const row = page.locator(".site-perm-row");
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".site-perm-name")).toHaveText("Microphone");
+  await row.getByRole("button", { name: "Allowed" }).click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("privacy.permission_set"))).toEqual({
+    origin: "https://discord.com",
+    kind: "microphone",
+    allow: false,
+  });
+  await expect(row.getByRole("button", { name: "Blocked" })).toBeVisible();
+  await row.getByRole("button", { name: "Forget" }).click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("privacy.permission_remove"))).toEqual({
+    origin: "https://discord.com",
+    kind: "microphone",
+  });
+  await expect(page.locator(".site-perm-row")).toHaveCount(0);
+});
+
 test("the shield on a browser page has nothing to switch or count", async ({ page }) => {
   await openPopup(page, "shield", {}, { "privacy.site_state": { host: "", security: "internal", protection: false, blocked: 0, tracking_level: "balanced", adblock_enabled: true, route: null } });
   await expect(page.locator(".bubble-note")).toHaveText("There is nothing to block on browser pages");

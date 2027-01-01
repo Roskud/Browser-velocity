@@ -121,9 +121,11 @@ pub struct PermissionAnswer {
     pub request: u64,
     /// Is the permission granted this time?
     pub allow: bool,
-    /// The origin and the permission to remember the answer for: only an
-    /// explicit "allow" or "block", not a dismissed bar.
-    pub remember: Option<(String, String)>,
+    /// The origin and permission kind(s) to remember the answer for: only an
+    /// explicit "allow" or "block", not a dismissed bar. Combined
+    /// `camera_and_microphone` expands to both `"camera"` and `"microphone"`;
+    /// screen sharing stays one-time.
+    pub remember: Vec<(String, String)>,
 }
 
 /// Reads what pressing `action` on `bar` answers, if `bar` is a permission
@@ -138,21 +140,19 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
     };
     let param = |name: &str| bar.params.get(name).and_then(Value::as_str).unwrap_or("");
     let (origin, kind) = (param("origin"), param("kind"));
+    let remember = if decided.is_some() && !origin.is_empty() && !kind.is_empty() {
+        crate::privacy::permissions::remember_kinds_for(kind)
+            .into_iter()
+            .map(|entry| (origin.to_string(), entry.to_string()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(PermissionAnswer {
         tab: tab.parse().ok()?,
         request: request.parse().ok()?,
         allow: decided == Some(true),
-        remember: decided
-            .filter(|_| {
-                !origin.is_empty()
-                    && !kind.is_empty()
-                    && !matches!(
-                        kind,
-                        "screen" | "camera_and_microphone" | "screen_and_microphone"
-                    )
-                    && crate::privacy::permissions::is_known_kind(kind)
-            })
-            .map(|_| (origin.to_string(), kind.to_string())),
+        remember,
     })
 }
 
@@ -785,10 +785,10 @@ mod tests {
         let popups: Vec<&Value> = bars.iter().skip(1).map(|bar| &bar.params["site"]).collect();
         assert_eq!(popups, ["пример.рф", "127.0.0.1:8080"]);
 
-        let remembered = Some((
+        let remembered = vec![(
             "https://xn--e1afmkfd.xn--p1ai".to_string(),
             "geolocation".to_string(),
-        ));
+        )];
         assert_eq!(
             permission_answer(&asked, "allow"),
             Some(PermissionAnswer {
@@ -814,7 +814,7 @@ mod tests {
                 tab: 4,
                 request: 9,
                 allow: false,
-                remember: None,
+                remember: Vec::new(),
             })
         );
         // Other bars are not permission bars.
@@ -938,11 +938,25 @@ mod tests {
     }
 
     #[test]
-    fn permission_answer_never_remembers_screen_combo_or_unknown_kinds() {
+    fn camera_and_microphone_persists_both_while_screen_stays_one_time() {
         let mut bars = Infobars::default();
+        bars.ask_permission(10, 10, "https://discord.com", "camera_and_microphone");
+        let combo = bars.iter().last().unwrap();
+        let allow = permission_answer(combo, "allow").unwrap();
+        assert!(allow.allow);
+        assert_eq!(
+            allow.remember,
+            vec![
+                ("https://discord.com".to_string(), "camera".to_string()),
+                ("https://discord.com".to_string(), "microphone".to_string()),
+            ]
+        );
+        let block = permission_answer(combo, "block").unwrap();
+        assert!(!block.allow);
+        assert_eq!(block.remember.len(), 2);
+
         for (req, kind) in [
             (1, "screen"),
-            (2, "camera_and_microphone"),
             (3, "screen_and_microphone"),
             (4, "not_a_real_kind"),
         ] {
@@ -950,7 +964,7 @@ mod tests {
             let bar = bars.iter().last().unwrap();
             let answer = permission_answer(bar, "allow").unwrap();
             assert!(answer.allow);
-            assert_eq!(answer.remember, None, "{kind} must not be persisted");
+            assert!(answer.remember.is_empty(), "{kind} must not be persisted");
         }
     }
 

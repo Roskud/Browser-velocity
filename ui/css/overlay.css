@@ -557,6 +557,27 @@ html[data-surfaces="on"] .popup {
   white-space: nowrap;
   text-align: right;
 }
+.site-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.site-perm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.site-perm-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-s);
+}
 
 /* Proxy switcher */
 /* The current route: its dot next to its name, the lines below as wide as

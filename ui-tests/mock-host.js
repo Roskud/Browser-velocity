@@ -220,7 +220,10 @@ const defaults = {
       { origin: "https://maps.example", kind: "geolocation", allow: false, updated_at: 2 },
     ],
   },
-  "privacy.site_state": { host: "www.rust-lang.org", security: "secure", protection: true, blocked: 3, tracking_level: "balanced", adblock_enabled: true, route: { kind: "proxy", why: null, name: "Frankfurt 1" } },
+  "privacy.site_state": { host: "www.rust-lang.org", origin: "https://www.rust-lang.org", private: false, permissions: [], security: "secure", protection: true, blocked: 3, tracking_level: "balanced", adblock_enabled: true, route: { kind: "proxy", why: null, name: "Frankfurt 1" } },
+  "privacy.permissions_query": { items: [], total: 0, allowed: 0, blocked: 0 },
+  "privacy.permission_set": { origin: "https://discord.com", kind: "microphone", allow: true },
+  "privacy.permissions_clear": { removed: 0 },
   "profiles.list": {
     profiles: [
       { id: "default", name: "Personal", color: "#7c5cff", running: true },

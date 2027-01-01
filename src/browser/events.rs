@@ -1838,7 +1838,7 @@ impl BrowserWindow {
             return;
         }
         let decision = match kind.as_str() {
-            "screen" => None,
+            "screen" | "screen_and_microphone" => None,
             "camera_and_microphone" => combined_capture_permission(
                 core.permission_for(&site, "camera"),
                 core.permission_for(&site, "microphone"),
@@ -1850,8 +1850,10 @@ impl BrowserWindow {
             self.resolve_permission(id, request, Some(allow));
             return;
         }
-        if !user_initiated && kind == "notifications" {
-            // Notification prompts without a user gesture are spam.
+        if kind == "notifications"
+            && auto_deny_notification(core.settings.block_notification_requests, user_initiated)
+        {
+            // Blocked globally in Settings, or requested without a user gesture.
             self.resolve_permission(id, request, Some(false));
             return;
         }
@@ -3324,6 +3326,10 @@ fn stale_error_page_for(tab_has_error: bool, tab_url: &str, download_url: &str) 
     !tab_host.is_empty() && tab_host == navigation::host_of(download_url)
 }
 
+fn auto_deny_notification(block_notification_requests: bool, user_initiated: bool) -> bool {
+    block_notification_requests || !user_initiated
+}
+
 fn combined_capture_permission(camera: Option<bool>, microphone: Option<bool>) -> Option<bool> {
     match (camera, microphone) {
         (Some(false), _) | (_, Some(false)) => Some(false),
@@ -3509,6 +3515,14 @@ fn home_url_or_default(homepage: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_auto_deny_respects_setting_and_gesture() {
+        assert!(!auto_deny_notification(false, true));
+        assert!(auto_deny_notification(false, false));
+        assert!(auto_deny_notification(true, true));
+        assert!(auto_deny_notification(true, false));
+    }
 
     #[test]
     fn combined_capture_respects_each_device_decision() {

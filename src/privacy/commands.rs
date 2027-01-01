@@ -261,8 +261,21 @@ pub fn handle(
             } else {
                 String::new()
             };
+            let origin = if navigation::is_web_url(url) {
+                navigation::origin_of(url).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let site_perms = if win.private || origin.is_empty() {
+                Vec::new()
+            } else {
+                core.site_permissions(&origin)
+            };
             Some(Ok(json!({
                 "host": host,
+                "origin": origin,
+                "private": win.private,
+                "permissions": site_perms,
                 "security": display.security,
                 "protection": !host.is_empty() && core.filter.protects(&host),
                 "blocked": tab.map(|t| t.blocked).unwrap_or(0),
@@ -315,6 +328,7 @@ pub fn handle(
                     "open": core.open_proxy_stores(),
                     "unused": core.unused_proxy_stores().len(),
                 },
+                "permissions_summary": core.permissions_summary(),
             });
             core.db_reply(responder, move |conn| {
                 let mut summary = summary;
@@ -326,6 +340,7 @@ pub fn handle(
                     .collect::<rusqlite::Result<_>>()?;
                 summary["sites_off"] = json!(sites);
                 summary["permissions"] = json!(permissions::list(conn)?);
+                summary["manageable_permissions"] = json!(permissions::MANAGEABLE_KINDS);
                 Ok(summary)
             });
             None
@@ -450,6 +465,68 @@ pub fn handle(
                 "total": after.len(),
             })))
         }
+        "privacy.permissions_query" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct Query {
+                query: String,
+                kind: Option<String>,
+                allow: Option<bool>,
+            }
+            let q = parse!(Query);
+            let summary = core.permissions_summary();
+            core.db_reply(responder, move |conn| {
+                let items = permissions::filter_and_sort(
+                    permissions::list(conn)?,
+                    &q.query,
+                    q.kind.as_deref(),
+                    q.allow,
+                );
+                Ok(json!({
+                    "items": items,
+                    "total": summary.total,
+                    "allowed": summary.allowed,
+                    "blocked": summary.blocked,
+                }))
+            });
+            None
+        }
+        "privacy.permission_set" => {
+            if win.private {
+                return Some(Err(CmdError::invalid(
+                    "cannot save site permissions in a private window",
+                )));
+            }
+            #[derive(Deserialize)]
+            struct SetPerm {
+                origin: String,
+                kind: String,
+                allow: bool,
+            }
+            let set = parse!(SetPerm);
+            let Some(origin) = permissions::normalize_origin(&set.origin) else {
+                return Some(Err(CmdError::invalid("invalid site origin")));
+            };
+            if !permissions::is_settable_kind(&set.kind) {
+                return Some(Err(CmdError::invalid("permission cannot be saved")));
+            }
+            core.cache_permission(&origin, &set.kind, set.allow);
+            let kind = set.kind;
+            let allow = set.allow;
+            let reply_origin = origin.clone();
+            let reply_kind = kind.clone();
+            core.db_reply(responder, move |conn| {
+                if !permissions::set(conn, &origin, &kind, allow)? {
+                    return Err(CmdError::invalid("invalid permission entry"));
+                }
+                Ok(json!({
+                    "origin": reply_origin,
+                    "kind": reply_kind,
+                    "allow": allow,
+                }))
+            });
+            None
+        }
         "privacy.permission_remove" => {
             #[derive(Deserialize)]
             struct Remove {
@@ -467,6 +544,19 @@ pub fn handle(
                     }
                 }
                 Ok(Value::Null)
+            });
+            None
+        }
+        "privacy.permissions_clear" => {
+            if win.private {
+                return Some(Err(CmdError::invalid(
+                    "cannot clear site permissions from a private window",
+                )));
+            }
+            core.clear_permissions();
+            core.db_reply(responder, move |conn| {
+                let removed = permissions::clear(conn)?;
+                Ok(json!({ "removed": removed }))
             });
             None
         }

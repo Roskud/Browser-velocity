@@ -2889,7 +2889,13 @@ const views = {
               ["disable_non_proxied_udp", t("set.webrtc.proxied")],
             ])
           ),
-          row(t("set.notifications"), "", bool("block_notification_requests"))
+          row(t("set.notifications"), "", bool("block_notification_requests")),
+          linkRow(
+            t("set.site_permissions"),
+            t("set.site_permissions.desc"),
+            "velocity://privacy/permissions",
+            t("set.privacy.keywords")
+          )
         )
       ),
       adblockListsSection(),
