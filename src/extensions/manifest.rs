@@ -266,7 +266,8 @@ fn strip_trailing_commas(text: &str) -> String {
     out
 }
 
-fn parse_json(bytes: &[u8]) -> Option<Map<String, Value>> {
+pub(crate) fn parse_json(bytes: &[u8]) -> Option<Map<String, Value>> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) {
         return Some(map);
     }

@@ -162,9 +162,12 @@ pub enum Equipped {
 /// nothing but Velocity's files, which it brings up to date.
 pub fn equip(dir: &Path) -> io::Result<Equipped> {
     let manifest_path = dir.join("manifest.json");
-    let text = fs::read_to_string(&manifest_path)?;
-    let mut manifest: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let bytes =
+        super::package::read_limited(&manifest_path, super::manifest::MAX_MANIFEST_BYTES as u64)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let mut manifest = super::manifest::parse_json(&bytes)
+        .map(Value::Object)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest is not JSON"))?;
     if is_wrapped(dir, &manifest) {
         write_own_files(dir)?;
         return Ok(Equipped::Yes);
@@ -235,10 +238,13 @@ fn write_own_files(dir: &Path) -> io::Result<()> {
 /// Is the extension at `dir` given windows: Velocity's bridge page there,
 /// and its background started through the shim?
 pub fn is_equipped(dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(dir.join("manifest.json")) else {
+    let Ok(bytes) = super::package::read_limited(
+        &dir.join("manifest.json"),
+        super::manifest::MAX_MANIFEST_BYTES as u64,
+    ) else {
         return false;
     };
-    let Ok(manifest) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+    let Some(manifest) = super::manifest::parse_json(&bytes).map(Value::Object) else {
         return false;
     };
     fs::symlink_metadata(dir.join(BRIDGE_PAGE)).is_ok_and(|meta| meta.file_type().is_file())

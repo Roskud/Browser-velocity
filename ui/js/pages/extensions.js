@@ -14,7 +14,7 @@ import { initPage, confirmDialog, dialog, emptyState, errorText, notice, select,
 // from one.
 const { private: inPrivate } = await initPage("page.extensions");
 
-let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 134217728 };
+let data = { supported: true, running: false, restart_needed: false, held: false, extensions: [], piece_bytes: 1048576, max_bytes: 268435456 };
 /**
  * Work in progress: `{text, id, inDialog, stop}`; `id` names the recommended
  * extension being fetched, `inDialog` says the dialog that started it shows

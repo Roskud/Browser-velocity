@@ -423,7 +423,7 @@ fn summary(installed: &[Installed], state: &ListState) -> Value {
 /// In that case the page revalidates the entire list before using the patch.
 fn enabled_delta(core: &Core, id: &str, enabled: bool, base: u64) -> Value {
     let revision = core.extension_rev;
-    if base.checked_add(1) != Some(revision) {
+    if base.wrapping_add(1) != revision {
         return json!({"stale":true});
     }
     let installed = &core.extensions_installed;
@@ -508,8 +508,7 @@ fn read_manifest_bounded(path: &std::path::Path, max_bytes: u64) -> Option<Value
         return None;
     }
     let bytes = super::package::read_limited(path, max_bytes).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+    super::manifest::parse_json(&bytes).map(Value::Object)
 }
 
 /// Adds to each extension of `list` the pages about it a person can open
@@ -553,6 +552,7 @@ struct ListState {
     missing: std::collections::HashSet<String>,
     allowed: bool,
     held: bool,
+    revision: u64,
     problems: std::collections::HashMap<String, String>,
 }
 
@@ -567,6 +567,7 @@ impl ListState {
             missing,
             allowed: core.extensions_allowed,
             held: core.extensions_held(),
+            revision: core.extension_rev,
             problems: core.extension_problems.clone(),
         }
     }
@@ -599,6 +600,7 @@ fn reply_with_list(app: &mut App, responder: Responder, extra: Value) {
         let state = state_after(app);
         app.core.db_reply(responder, move |conn| {
             let mut value = list_of(&store::list(conn)?, &state);
+            value["revision"] = state.revision.into();
             if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
                 for (key, entry) in extra {
                     target.insert(key.clone(), entry.clone());

@@ -270,7 +270,9 @@ impl Package {
         }
         let has_manifest = |prefix: &str| {
             archive.entries().iter().any(|entry| {
-                strip_dot_slash(&entry.name).strip_prefix(prefix) == Some("manifest.json")
+                strip_dot_slash(&entry.name)
+                    .strip_prefix(prefix)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("manifest.json"))
             })
         };
         let prefix = if has_manifest("") {
@@ -308,7 +310,8 @@ impl Package {
             if !seen.insert(path.to_lowercase()) {
                 return Err(PackageError::DuplicateName(clip(&path)));
             }
-            if path == "manifest.json" && entry.size > MAX_MANIFEST_BYTES as u64 {
+            if path.eq_ignore_ascii_case("manifest.json") && entry.size > MAX_MANIFEST_BYTES as u64
+            {
                 return Err(ManifestError::TooLarge.into());
             }
             files.push((path, archive.read(entry)?));
@@ -391,15 +394,14 @@ impl Package {
                 // reading up to max_file_bytes only to notice afterwards
                 // that it pushed the package's total over budget.
                 let remaining = LIMITS.max_total_bytes.saturating_sub(total);
-                let limit = if path == "manifest.json" {
+                let is_manifest = path.eq_ignore_ascii_case("manifest.json");
+                let limit = if is_manifest {
                     MAX_MANIFEST_BYTES as u64
                 } else {
                     LIMITS.max_file_bytes
                 };
                 let content = match read_limited(&entry.path(), limit.min(remaining)) {
-                    Err(PackageError::TooLarge)
-                        if path == "manifest.json" && remaining >= limit =>
-                    {
+                    Err(PackageError::TooLarge) if is_manifest && remaining >= limit => {
                         return Err(ManifestError::TooLarge.into())
                     }
                     result => result?,

@@ -173,6 +173,7 @@ fn read_pattern(pattern: &str) -> Pattern {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit() || b == b'*') => name,
         _ => &host,
     };
+    let host = host.trim_end_matches('.');
     match host {
         "" => Pattern::Other,
         "*" => Pattern::AllSites,
@@ -568,5 +569,23 @@ mod tests {
             value["optional_sites"],
             serde_json::json!({ "kind": "none" })
         );
+    }
+
+    #[test]
+    fn trailing_dot_wildcards_do_not_bypass_all_sites_warning() {
+        for pattern in [
+            "https://*.com./*",
+            "https://*.co.uk./*",
+            "https://*.github.io../*",
+        ] {
+            let assessment = assess(&manifest(serde_json::json!({
+                "host_permissions": [pattern],
+            })));
+            assert_eq!(
+                assessment.sites,
+                SiteAccess::All,
+                "pattern {pattern} must be classified as All"
+            );
+        }
     }
 }
