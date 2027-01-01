@@ -4,6 +4,7 @@
 
 pub mod commands;
 pub mod context_menu;
+pub mod engine_policy;
 pub mod infobars;
 pub mod layout;
 pub mod newtab;

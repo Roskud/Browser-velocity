@@ -16,8 +16,13 @@ use std::{
 
 use cef::*;
 
+use crate::browser::engine_policy::{
+    blob_download_allowed, can_adopt_popup, download_display_url, image_filename,
+    is_terminal_interrupt, starts_ascii_ci, PageSignals,
+};
 use crate::browser::layout::Rect;
 use crate::downloads::DownloadTarget;
+use crate::navigation::policy::resource_host as host_of;
 
 /// A rectangle in physical pixels of the parent window, as CEF takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -333,69 +338,6 @@ pub struct DownloadOffer {
     pub mime_type: String,
 }
 
-fn starts_ascii_ci(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-fn download_display_url(url: String) -> String {
-    if starts_ascii_ci(&url, "data:") {
-        "data:".into()
-    } else if starts_ascii_ci(&url, "blob:") {
-        "blob:".into()
-    } else {
-        url
-    }
-}
-
-/// Keep the suggested stem, but never let a redirect or Content-Disposition
-/// turn a Save Image operation into a suggested executable or shell shortcut.
-fn image_filename(suggested: &str, mime: &str) -> String {
-    let name = crate::downloads::sanitize_filename(suggested);
-    let mime = mime
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let (stem, suggested_ext) = name
-        .rsplit_once('.')
-        .map_or((name.as_str(), ""), |(stem, ext)| (stem, ext));
-    let extension = match mime.as_str() {
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/png" | "image/apng" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/avif" => "avif",
-        "image/bmp" => "bmp",
-        "image/svg+xml" => "svg",
-        "image/tiff" => "tif",
-        "image/x-icon" | "image/vnd.microsoft.icon" => "ico",
-        "image/jxl" => "jxl",
-        // Keep a known safe image extension when a CDN serves generic/empty MIME.
-        "" | "application/octet-stream" => match suggested_ext.to_ascii_lowercase().as_str() {
-            "jpg" | "jpeg" => "jpg",
-            "png" => "png",
-            "webp" => "webp",
-            "gif" => "gif",
-            "avif" => "avif",
-            "bmp" => "bmp",
-            "svg" => "svg",
-            "tif" | "tiff" => "tif",
-            "ico" => "ico",
-            "jxl" => "jxl",
-            _ => "bin",
-        },
-        _ => "bin",
-    };
-    let stem = if stem == "download" || stem.is_empty() {
-        "image"
-    } else {
-        stem
-    };
-    crate::downloads::sanitize_filename(&format!("{stem}.{extension}"))
-}
-
 /// What becomes of a download the page started.
 pub type DownloadPath = Box<dyn Fn(&DownloadOffer) -> DownloadDecision>;
 
@@ -450,61 +392,6 @@ pub struct NetPolicy {
     /// Every network request of the page is refused (it belongs to a route
     /// CEF cannot take: nothing of it may go any other way).
     pub refuse_network: bool,
-}
-
-/// The lowercase host of an address, borrowing directly from `url` for the
-/// common canonical HTTP(S)/WS(S)/FTP domain case and falling back to full
-/// WHATWG URL parsing for IP literals, credentials, non-ASCII/IDN, or unusual
-/// syntax.
-fn host_of(url: &str) -> Option<std::borrow::Cow<'_, str>> {
-    let rest = ["https://", "http://", "wss://", "ws://", "ftp://"]
-        .iter()
-        .find_map(|prefix| {
-            let head = url.get(..prefix.len())?;
-            head.eq_ignore_ascii_case(prefix)
-                .then(|| &url[prefix.len()..])
-        });
-    if let Some(rest) = rest {
-        let end = rest
-            .bytes()
-            .position(|b| matches!(b, b'/' | b'?' | b'#'))
-            .unwrap_or(rest.len());
-        let authority = &rest[..end];
-        if !authority.is_empty()
-            && authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
-        {
-            let host = match authority.split_once(':') {
-                Some((h, port)) => (!port.is_empty()
-                    && port.bytes().all(|b| b.is_ascii_digit())
-                    && port.parse::<u16>().is_ok())
-                .then_some(h),
-                None => Some(authority),
-            };
-            if let Some(host) = host.filter(|h| !h.is_empty()) {
-                let last_label = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
-                let domain_like = !last_label.is_empty()
-                    && last_label.as_bytes()[0].is_ascii_alphabetic()
-                    && !host.contains("..")
-                    && !host
-                        .as_bytes()
-                        .windows(4)
-                        .any(|w| w.eq_ignore_ascii_case(b"xn--"));
-                if domain_like {
-                    return if host.bytes().any(|b| b.is_ascii_uppercase()) {
-                        Some(std::borrow::Cow::Owned(host.to_ascii_lowercase()))
-                    } else {
-                        Some(std::borrow::Cow::Borrowed(host))
-                    };
-                }
-            }
-        }
-    }
-    url::Url::parse(url).ok().and_then(|url| {
-        url.host_str()
-            .map(|host| std::borrow::Cow::Owned(host.to_ascii_lowercase()))
-    })
 }
 
 impl NetPolicy {
@@ -686,19 +573,6 @@ enum CloseSource {
 // Limit pending URL storage while CEF resolves the response headers.
 const MAX_PENDING_IMAGE_SAVES: usize = 4;
 
-fn blob_download_allowed(source: &str, frame_url: &str) -> bool {
-    if !starts_ascii_ci(source, "blob:") {
-        return true;
-    }
-    let Ok(frame) = url::Url::parse(frame_url) else {
-        return false;
-    };
-    if starts_ascii_ci(source, "blob:null/") {
-        return matches!(frame.origin(), url::Origin::Opaque(_));
-    }
-    url::Url::parse(source).is_ok_and(|blob| blob.origin() == frame.origin())
-}
-
 // Only one native menu can be pending per browser. The serial prevents
 // a late dismissal from cancelling the next menu in the same frame.
 struct ImageMenu {
@@ -727,6 +601,7 @@ fn take_image_save(saves: &mut Vec<ImageSave>, original: &str, url: &str) -> boo
 }
 
 struct Shared {
+    signals: RefCell<PageSignals>,
     owner: Owner,
     image_menu: RefCell<Option<ImageMenu>>,
     image_saves: RefCell<Vec<ImageSave>>,
@@ -906,14 +781,6 @@ pub(super) fn retire_manager(view: ContentView) {
     }
 }
 
-/// Whether a Chromium download interrupt reason is terminal/non-resumable so
-/// the held manager window and download callbacks can be released.
-/// Network/server errors (20..=23, 30..=39) are kept resumable so cut-short
-/// downloads can continue in place (see `cut_short_download_can_be_resumed`).
-fn is_terminal_interrupt(reason: i32) -> bool {
-    matches!(reason, 1..=3 | 5..=7 | 11..=15 | 24 | 40 | 50)
-}
-
 fn revisit_manager() {
     if HELD_MANAGER.with_borrow(Option::is_some) {
         // Never close from inside a CEF callback. Recheck in case another
@@ -950,16 +817,25 @@ wrap_display_handler! {
             url: Option<&CefString>,
         ) {
             if is_main(frame) {
+                self.shared.signals.borrow_mut().reset();
                 self.shared.send(ViewEvent::Address(text(url)));
             }
         }
 
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            self.shared.send(ViewEvent::Title(text(title)));
+            let value = text(title);
+            let changed = self.shared.signals.borrow_mut().title_changed(&value);
+            if changed {
+                self.shared.send(ViewEvent::Title(value));
+            }
         }
 
         fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
-            self.shared.send(ViewEvent::Status(text(value)));
+            let value = text(value);
+            let changed = self.shared.signals.borrow_mut().status_changed(&value);
+            if changed {
+                self.shared.send(ViewEvent::Status(value));
+            }
         }
 
         fn on_media_access_change(
@@ -1059,6 +935,7 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             if frame.as_deref().is_some_and(|frame| frame.is_main() == 1) {
+                self.shared.signals.borrow_mut().reset();
                 self.shared.cancel_image_menu();
                 self.shared.find_serial.set(self.shared.find_serial.get().wrapping_add(1));
             }
@@ -1149,20 +1026,6 @@ fn open_mode_of(disposition: WindowOpenDisposition) -> crate::webview::events::O
     } else {
         crate::webview::events::OpenMode::Foreground
     }
-}
-
-/// Whether a CEF `on_before_popup` request is eligible to be adopted directly
-/// as a child browser preserving `window.opener` and `postMessage`.
-fn can_adopt_popup(
-    url: &str,
-    mode: crate::webview::events::OpenMode,
-    user_gesture: bool,
-    no_javascript_access: bool,
-) -> bool {
-    user_gesture
-        && !no_javascript_access
-        && mode != crate::webview::events::OpenMode::NewWindow
-        && (url.is_empty() || url == "about:blank" || crate::navigation::is_web_url(url))
 }
 
 wrap_life_span_handler! {
@@ -2463,6 +2326,7 @@ impl ContentView {
     /// Build callback state before CEF has produced a browser handle.
     pub(crate) fn prepare(owner: Owner, visible: bool) -> Self {
         let shared = Rc::new(Shared {
+            signals: RefCell::default(),
             owner,
             image_menu: RefCell::default(),
             image_saves: RefCell::default(),
@@ -2785,6 +2649,7 @@ impl ContentView {
         if self.shared.commands_ready.get() && self.shared.shown.get() == Some(visible) {
             return;
         }
+        self.shared.signals.borrow_mut().reset();
         self.ask(|pending| pending.visible = Some(visible));
     }
 

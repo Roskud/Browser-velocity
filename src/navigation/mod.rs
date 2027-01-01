@@ -5,6 +5,7 @@
 pub mod errors;
 pub mod internal;
 pub mod omnibox;
+pub mod policy;
 pub mod search;
 mod tld_data;
 

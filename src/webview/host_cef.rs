@@ -4,6 +4,7 @@
 //! of a tab, the kinds of data, cookies and downloads as the browser sees
 //! them, the network contexts - is `webview::common`'s.
 
+use crate::navigation::policy::{self, should_emit_address_change};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -1522,17 +1523,10 @@ fn page_owner(
                 if let Some(extension) = &nav_extension {
                     return extension_popup::navigate(extension, request, &nav_sink);
                 }
-                use crate::security::attribution::NavKind;
                 if !nav_shared.on_navigation(&nav_sink, request.url.clone()) {
                     return false;
                 }
-                let kind = if request.back_forward {
-                    NavKind::BackOrForward
-                } else if request.reload {
-                    NavKind::Reload
-                } else {
-                    NavKind::NewDocument
-                };
+                let kind = policy::navigation_kind(request.back_forward, request.reload);
                 nav_shared.confirm(&nav_sink, &request.url, kind, request.redirect)
             }),
             shortcuts: Box::new(move |press| {
@@ -1751,28 +1745,9 @@ fn download_update(download: &cef_view::DownloadState) -> super::events::Downloa
             total_bytes: download.total,
         };
     }
-    let interrupted = download.interrupted.map(|reason| {
-        // CEF uses Chromium's codes. Translate to the keys
-        // shared by the downloads page and toolbar popup.
-        match reason {
-            1 | 10 | 13..=15 => "file",
-            2 => "access_denied",
-            3 => "disk_full",
-            5 => "name_too_long",
-            6 => "too_large",
-            7 => "virus",
-            11 => "policy",
-            12 => "security_check",
-            20 | 22 | 24 => "network",
-            21 => "timeout",
-            23 | 30 | 31 => "server",
-            33 | 38 => "server_file",
-            34 | 36 => "no_permission",
-            35 => "certificate",
-            _ => return format!("cef_interrupt_reason_{reason}"),
-        }
-        .to_owned()
-    });
+    let interrupted = download
+        .interrupted
+        .map(crate::browser::engine_policy::interrupt_reason);
     DownloadEvent::Progress {
         key,
         received_bytes: download.received,
@@ -1780,21 +1755,6 @@ fn download_update(download: &cef_view::DownloadState) -> super::events::Downloa
         paused: download.paused,
         interrupted,
     }
-}
-
-/// Allow address-bar updates when idle, or for same-origin SPA history
-/// changes (`pushState`/`replaceState`) while subresources/beacons keep
-/// `loading == true`. Cross-origin pre-commit navigations still wait for
-/// `Committed`.
-fn should_emit_address_change(loading: bool, current: &str, next: &str) -> bool {
-    if current == next {
-        return false;
-    }
-    if !loading {
-        return true;
-    }
-    let cur_origin = crate::navigation::origin_of(current);
-    cur_origin.is_some() && cur_origin == crate::navigation::origin_of(next)
 }
 
 /// What a tab's page reports, as the browser takes it.
@@ -1956,14 +1916,7 @@ fn tab_event(
             // does not replace the current document.
             let denied = shared.denied_navigations.get();
             let refused = denied > state.denied_seen.replace(denied);
-            const ERR_ABORTED: i32 = -3;
-            const ERR_BLOCKED_BY_CLIENT: i32 = -20;
-            let error_status = if refused && (code == ERR_BLOCKED_BY_CLIENT || code == ERR_ABORTED)
-            {
-                crate::navigation::errors::web_error_status::OPERATION_CANCELED
-            } else {
-                crate::navigation::errors::web_error_status_of_net_error(code)
-            };
+            let error_status = policy::failure_status(refused, code);
             // A cancelled navigation leaves the displayed address unchanged.
             let url = if error_status
                 == crate::navigation::errors::web_error_status::OPERATION_CANCELED
