@@ -2169,159 +2169,32 @@ fn tab_event(
     }
 }
 
-/// The browser's name of a permission CEF asks for.
-/// The engine's part of a page's menu, by the stable names the browser's
-/// menu knows (`browser::context_menu`).
+use crate::browser::engine_menu::*;
+
 fn menu_items(
     target: &cef_view::MenuTarget,
     state: &TabState,
 ) -> Vec<super::events::ContextMenuItem> {
-    let item = |id: i32, name: &str, label: &str, enabled: bool| super::events::ContextMenuItem {
-        id,
-        name: name.into(),
-        label: label.into(),
-        kind: "command".into(),
-        enabled,
-        checked: false,
-        shortcut: String::new(),
-    };
-    let mut items = Vec::new();
-    if target.editable {
-        use ::cef::sys::cef_context_menu_edit_state_flags_t as Flags;
-        let can = |flag: Flags| target.edit_flags & flag.0 != 0;
-        for (id, name, key, flag, shortcut) in [
-            (
-                MENU_UNDO,
-                "undo",
-                "page_menu.undo",
-                Flags::CM_EDITFLAG_CAN_UNDO,
-                "Ctrl+Z",
-            ),
-            (
-                MENU_REDO,
-                "redo",
-                "page_menu.redo",
-                Flags::CM_EDITFLAG_CAN_REDO,
-                "Ctrl+Y",
-            ),
-            (
-                MENU_CUT,
-                "cut",
-                "page_menu.cut",
-                Flags::CM_EDITFLAG_CAN_CUT,
-                "Ctrl+X",
-            ),
-            (
-                MENU_COPY,
-                "copy",
-                "page_menu.copy",
-                Flags::CM_EDITFLAG_CAN_COPY,
-                "Ctrl+C",
-            ),
-            (
-                MENU_PASTE,
-                "paste",
-                "page_menu.paste",
-                Flags::CM_EDITFLAG_CAN_PASTE,
-                "Ctrl+V",
-            ),
-            (
-                MENU_PASTE_PLAIN,
-                "pasteAndMatchStyle",
-                "page_menu.paste_plain",
-                Flags::CM_EDITFLAG_CAN_PASTE,
-                "Ctrl+Shift+V",
-            ),
-            (
-                MENU_DELETE,
-                "delete",
-                "page_menu.delete",
-                Flags::CM_EDITFLAG_CAN_DELETE,
-                "Del",
-            ),
-            (
-                MENU_SELECT_ALL,
-                "selectAll",
-                "page_menu.select_all",
-                Flags::CM_EDITFLAG_CAN_SELECT_ALL,
-                "Ctrl+A",
-            ),
-        ] {
-            if id == MENU_PASTE_PLAIN && !can(Flags::CM_EDITFLAG_CAN_EDIT_RICHLY) {
-                continue;
-            }
-            let mut row = item(id, name, key, can(flag));
-            row.shortcut = shortcut.into();
-            items.push(row);
-        }
-    } else if !target.selection.is_empty() {
-        items.push(item(MENU_COPY, "copy", "page_menu.copy", true));
-    }
-    if !target.link_url.is_empty() {
-        items.push(item(
-            MENU_COPY_LINK,
-            "copyLinkLocation",
-            "page_menu.copy_link_address",
-            true,
-        ));
-    }
-    if target.image_serial.is_some() {
-        items.push(item(
-            MENU_COPY_IMAGE_LINK,
-            "copyImageLocation",
-            "page_menu.copy_image_address",
-            true,
-        ));
-    }
-    if target.image_serial.is_none() && crate::browser::context_menu::is_web_url(&target.source_url)
-    {
-        items.push(item(
-            MENU_COPY_IMAGE_LINK,
-            "copyMediaLocation",
-            "page_menu.copy_media_address",
-            true,
-        ));
-    }
-    if items.is_empty() {
-        items.push(item(
-            MENU_BACK,
-            "back",
-            "page_menu.back",
-            state.can_go_back.get(),
-        ));
-        items.push(item(
-            MENU_FORWARD,
-            "forward",
-            "page_menu.forward",
-            state.can_go_forward.get(),
-        ));
-        items.push(item(MENU_RELOAD, "reload", "page_menu.reload", true));
-        items.push(item(MENU_PRINT, "print", "page_menu.print", true));
-    }
-    items.push(item(
-        MENU_INSPECT,
-        "inspectElement",
-        "page_menu.inspect",
-        true,
-    ));
-    items
+    use ::cef::sys::cef_context_menu_edit_state_flags_t as Flags;
+    let can = |flag: Flags| target.edit_flags & flag.0 != 0;
+    crate::browser::engine_menu::items(MenuFacts {
+        source_url: &target.source_url,
+        selected: !target.selection.is_empty(),
+        link: !target.link_url.is_empty(),
+        image: target.image_serial.is_some(),
+        back: state.can_go_back.get(),
+        forward: state.can_go_forward.get(),
+        editable: target.editable,
+        undo: can(Flags::CM_EDITFLAG_CAN_UNDO),
+        redo: can(Flags::CM_EDITFLAG_CAN_REDO),
+        cut: can(Flags::CM_EDITFLAG_CAN_CUT),
+        copy: can(Flags::CM_EDITFLAG_CAN_COPY),
+        paste: can(Flags::CM_EDITFLAG_CAN_PASTE),
+        delete: can(Flags::CM_EDITFLAG_CAN_DELETE),
+        select_all: can(Flags::CM_EDITFLAG_CAN_SELECT_ALL),
+        edit_richly: can(Flags::CM_EDITFLAG_CAN_EDIT_RICHLY),
+    })
 }
-
-const MENU_BACK: i32 = 1;
-const MENU_FORWARD: i32 = 2;
-const MENU_RELOAD: i32 = 3;
-const MENU_PRINT: i32 = 4;
-const MENU_CUT: i32 = 10;
-const MENU_COPY: i32 = 11;
-const MENU_PASTE: i32 = 12;
-const MENU_SELECT_ALL: i32 = 13;
-const MENU_UNDO: i32 = 14;
-const MENU_REDO: i32 = 15;
-const MENU_DELETE: i32 = 16;
-const MENU_PASTE_PLAIN: i32 = 17;
-const MENU_COPY_LINK: i32 = 20;
-const MENU_COPY_IMAGE_LINK: i32 = 21;
-const MENU_INSPECT: i32 = 30;
 
 /// Puts text on the system clipboard (the menu's "copy ... address", the
 /// bar of a selection).

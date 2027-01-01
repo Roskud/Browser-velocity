@@ -3158,43 +3158,7 @@ fn zoom_level(factor: f64) -> f64 {
     factor.clamp(0.01, 10.0).ln() / 1.2f64.ln()
 }
 
-/// Converts CEF's parallel file-dialog filter lists into `(label, "*.ext;...")`
-/// pairs, rejecting malformed or wildcard-only extension patterns.
-fn file_dialog_accept(
-    filters: &[String],
-    extensions: &[String],
-    descriptions: &[String],
-) -> Vec<(String, String)> {
-    (0..filters.len().max(extensions.len()))
-        .filter_map(|index| {
-            let fallback = filters.get(index).map(String::as_str).unwrap_or("");
-            let source = extensions
-                .get(index)
-                .map(String::as_str)
-                .unwrap_or(fallback);
-            let patterns: Vec<String> = source
-                .split(';')
-                .filter_map(|extension| {
-                    let extension = extension.trim().trim_start_matches('*');
-                    (extension.len() > 1
-                        && extension.starts_with('.')
-                        && !extension.contains(['*', '?', ';', '\0'])
-                        && !extension.chars().any(char::is_whitespace))
-                    .then(|| format!("*{extension}"))
-                })
-                .collect();
-            (!patterns.is_empty()).then(|| {
-                let spec = patterns.join(";");
-                let label = descriptions
-                    .get(index)
-                    .filter(|label| !label.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| spec.clone());
-                (label, spec)
-            })
-        })
-        .collect()
-}
+use crate::browser::engine_policy::file_dialog_accept;
 
 fn requires_hidden_before_devtools(method: &str, params: &serde_json::Value) -> bool {
     method == "Page.setWebLifecycleState"

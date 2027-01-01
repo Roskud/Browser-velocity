@@ -587,3 +587,36 @@ YouTube, GitHub и Reddit. Запрос подтверждения личнос�
 с указанием сайта. Ошибка навигации, отсутствие ожидаемого содержимого, тайм-аут
 или зависание дают сбой даже при запросе подтверждения на другом сайте.
 Вход в аккаунт и воспроизведение защищённого видео этот шаг не проверяет.
+
+### Windows x64 device and consent checks
+
+Use a disposable profile, test hardware and an empty desktop. In separate
+terminals at the repository root run these loopback-only servers:
+
+```powershell
+py -3 -m http.server 8765 --bind 127.0.0.1 --directory scripts/media-qa
+py -3 -m http.server 8766 --bind 127.0.0.1 --directory scripts/media-qa
+```
+
+Open http://127.0.0.1:8765/media.html in Velocity. Use Stop after each check.
+Do not publish device names or identifiers. The page requests no devices on load.
+
+1. Compare Devices and Permissions before and after a microphone-only grant.
+   Empty labels before consent are valid. Camera must still require consent.
+   Request both and compare both tab indicators with live tracks and Stop.
+2. Disable access for desktop apps in Windows and repeat. Record the DOM
+   error name and verify no live indicator remains. Restore Windows settings.
+3. Unplug and reattach USB during capture, refresh the list on devicechange,
+   and verify exact selection. Compare Bluetooth Stereo and Hands-Free while
+   the microphone is open. Lower volume before sending the short output tone.
+   Compare the selected sink and actual output. Record missing picker support
+   separately from setSinkId failure.
+4. Compare the two iframe buttons (port 8766). A frame without delegation
+   must not capture. Remove the delegated frame during a pending prompt and
+   ensure a replacement cannot inherit the answer. Check private mode isolation.
+5. On builds with the desktop capture guard, Screen must fail without a
+   stream. Never accept automatic full-display selection as a successful test.
+   Check notifications after explicit allow, block, reset, reload and restart.
+
+The automated web-compat fixture only checks enumeration, API presence and
+synthetic SDP. It cannot certify hardware, audio routing or OS permission UI.

@@ -155,10 +155,68 @@ impl PageSignals {
     }
 }
 
+/// Converts CEF's parallel file-dialog filter lists into `(label, "*.ext;...")`
+/// pairs, rejecting malformed or wildcard-only extension patterns.
+pub fn file_dialog_accept(
+    filters: &[String],
+    extensions: &[String],
+    descriptions: &[String],
+) -> Vec<(String, String)> {
+    (0..filters.len().max(extensions.len()))
+        .filter_map(|index| {
+            let fallback = filters.get(index).map(String::as_str).unwrap_or("");
+            let source = extensions
+                .get(index)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback);
+            let patterns: Vec<String> = source
+                .split(';')
+                .filter_map(|extension| {
+                    let extension = extension.trim().trim_start_matches('*');
+                    (extension.len() > 1
+                        && extension.starts_with('.')
+                        && !extension.contains(['*', '?', ';', '\0'])
+                        && !extension
+                            .chars()
+                            .any(|c| c.is_whitespace() || c.is_control())
+                        && !extension.contains(['/', '\\', ':', '"', '<', '>', '|']))
+                    .then(|| format!("*{extension}"))
+                })
+                .collect();
+            (!patterns.is_empty()).then(|| {
+                let spec = patterns.join(";");
+                let label = descriptions
+                    .get(index)
+                    .filter(|label| !label.is_empty() && !label.chars().any(char::is_control))
+                    .cloned()
+                    .unwrap_or_else(|| spec.clone());
+                (label, spec)
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::webview::events::OpenMode;
+    #[test]
+    fn file_filters_fall_back_to_extensions_without_paths_or_controls() {
+        let rows = file_dialog_accept(
+            &[".txt".into()],
+            &["".into(), ".a/b;.png;.x:y;.bad*".into()],
+            &["bad\0name".into()],
+        );
+        assert_eq!(
+            rows,
+            [
+                ("*.txt".into(), "*.txt".into()),
+                ("*.png".into(), "*.png".into())
+            ]
+        );
+    }
+
     #[test]
     fn signals_do_not_suppress_new_documents_or_clears() {
         let mut state = PageSignals::default();

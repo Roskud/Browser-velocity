@@ -1,0 +1,67 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Velocity · Проверка мультимедиа</title>
+<style>body{font:17px/1.5 system-ui;max-width:960px;margin:auto;padding:1rem;background:#111827;color:#f1f5f9}button,select{font:inherit;margin:.25rem;padding:.45rem;background:#253659;color:white;border:1px solid #889cca;border-radius:6px;max-width:100%}button:focus-visible,select:focus-visible{outline:3px solid orange}#stop{background:#912e38}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}iframe{width:98%;height:520px}</style>
+<h1>Проверка мультимедиа</h1>
+<p>Только тестовые устройства и пустой экран. В 0.5.5 захват может начаться без вопроса. Дорожки останавливаются через 30 с либо по красной кнопке. Ничего не записывается и не отправляется. Перед тоном убавьте громкость.</p>
+<button id="ls">Устройства</button><button id="perm">Разрешения</button><button id="notify">Запрос уведомлений</button>
+<p><label>Микрофон <select id="mic"></select></label><label>Камера <select id="cam"></select></label></p>
+<button id="a">Микрофон</button><button id="v">Камера</button><button id="av">Оба</button><button id="display">Экран и запрос звука</button><button id="stop">Остановить всё</button>
+<p><label>Выход <select id="out"></select></label><button id="pick">Выбрать через API</button><button id="tone">Тон 0,4 с</button></p>
+<div id="frames" hidden><button id="deny">iframe без делегирования</button><button id="grant">iframe с делегированием</button><button id="remove">Убрать iframe</button></div>
+<pre id="log" role="log" aria-live="polite"></pre>
+<script>
+'use strict';
+const el=id=>document.getElementById(id), md=navigator.mediaDevices, log=(...x)=>{el('log').prepend(new Date().toISOString()+' '+x.join(' ')+'\n')};
+const on=(id,fn)=>el(id).onclick=async()=>{try{await fn()}catch(e){log(id,e.name,e.constraint||'')}};
+const tracks=new Set(), names={audioinput:'mic',videoinput:'cam',audiooutput:'out'};
+let epoch=0, player=null;
+function stop(){epoch++; for(const t of tracks)t.stop(); tracks.clear();player?.pause();player=null;document.querySelector('iframe')?.remove();log('STOP')}
+addEventListener('pagehide',stop);on('stop',stop);
+async function list(){
+ const all=await md.enumerateDevices();
+ for(const [kind,id] of Object.entries(names)){
+ const select=el(id),old=select.value, rows=all.filter(d=>d.kind===kind);
+ select.replaceChildren(new Option('По умолчанию',''));
+ rows.forEach((d,i)=>{const o=new Option((i+1)+' '+(d.label||'без названия'),d.deviceId);o.disabled=!d.deviceId;select.add(o)});
+ if(old&&rows.some(d=>d.deviceId===old))select.value=old;
+ log(kind,rows.length,'с названиями',rows.filter(d=>d.label).length,old&&old!==select.value?'выбор исчез':'');
+ }}
+on('ls',list);md?.addEventListener('devicechange',()=>log('devicechange → обновите список'));
+on('perm',async()=>{for(const name of ['camera','microphone','notifications','speaker-selection']){
+ try{log(name,(await navigator.permissions.query({name})).state)}catch(e){log(name,e.name)}}
+ log('Notification.permission',window.Notification?.permission)});
+on('notify',async()=>log('уведомления',await Notification.requestPermission()));
+const exact=id=>el(id).value?{deviceId:{exact:el(id).value}}:true;
+async function capture(type){
+ const start=epoch;
+ const s=await(type==='display'?md.getDisplayMedia({video:true,audio:true}):md.getUserMedia({audio:type.includes('a')&&exact('mic'),video:type.includes('v')&&exact('cam')}));
+ for(const t of s.getTracks()){
+ if(start!==epoch){t.stop();continue}
+ tracks.add(t);
+ const cfg=t.getSettings(),wanted=type==='display'?'':el(t.kind==='audio'?'mic':'cam').value;
+ log(type,t.kind,t.readyState,cfg.displaySurface||'',wanted?'exact совпал='+String(wanted===cfg.deviceId):'');
+ for(const ev of ['mute','unmute','ended'])t.addEventListener(ev,()=>{log(type,t.kind,ev);if(ev==='ended')tracks.delete(t)});
+ setTimeout(()=>{if(tracks.delete(t)){t.stop();log(type,t.kind,'остановлен по таймеру')}},30000)
+ }}
+for(const t of ['a','v','av','display'])on(t,()=>capture(t));
+on('pick',async()=>{const d=await md.selectAudioOutput();el('out').add(new Option(d.label||'Выбранный выход',d.deviceId));el('out').value=d.deviceId;log('selectAudioOutput OK')});
+on('tone',async()=>{
+ const audio=new Audio();player?.pause();player=audio;
+ const rate=16000,n=6400,buf=new ArrayBuffer(44+n*2),v=new DataView(buf);
+ const text=(i,s)=>[...s].forEach((c,j)=>v.setUint8(i+j,c.charCodeAt(0)));
+ text(0,'RIFF');text(8,'WAVEfmt ');text(36,'data');
+ for(const [i,x] of [[4,36+n*2],[16,16],[24,rate],[28,rate*2],[40,n*2]])v.setUint32(i,x,true);
+ for(const [i,x] of [[20,1],[22,1],[32,2],[34,16]])v.setUint16(i,x,true);
+ for(let i=0;i<n;i++)v.setInt16(44+2*i,1800*Math.sin(i*2*Math.PI*440/rate),true);
+ const url=URL.createObjectURL(new Blob([buf],{type:'audio/wav'}));audio.src=url;
+ setTimeout(()=>URL.revokeObjectURL(url),5000);
+ const target=el('out').value;if(target)await audio.setSinkId(target);
+ if(player!==audio)return;await audio.play();log('play OK','sinkId совпал='+String(audio.sinkId===target))
+});
+if(self===top&&location.port==='8765'){
+ el('frames').hidden=false;
+ for(const id of ['grant','deny'])on(id,()=>{stop();const f=document.createElement('iframe');f.title='Проверка другого origin';if(id==='grant')f.allow='camera; microphone; speaker-selection; display-capture';f.src='http://127.0.0.1:8766/media.html';el('frames').after(f)});
+ on('remove',stop)
+}
+log(location.origin,'secure='+isSecureContext,'sink='+typeof HTMLMediaElement.prototype.setSinkId,'picker='+typeof md?.selectAudioOutput,'display='+typeof md?.getDisplayMedia)
+</script></html>

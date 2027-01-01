@@ -127,12 +127,21 @@ async function exchangeWithFrame(token) {
 
 async function checkCalling() {
   document.title = "WebRTC capture APIs";
-  for (const method of ["getUserMedia", "getDisplayMedia"]) {
+  for (const method of ["getUserMedia", "getDisplayMedia", "enumerateDevices"]) {
     if (typeof navigator.mediaDevices?.[method] !== "function") {
       throw new Error(method + " unavailable");
     }
   }
-  // No devices, capture prompts, STUN servers or local ICE gathering. Exercise
+  if (typeof HTMLMediaElement.prototype.setSinkId !== "function") {
+    throw new Error("setSinkId unavailable");
+  }
+  // An empty list or empty labels before permission are normal. Never log IDs.
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  if (!Array.isArray(devices) || devices.some(d =>
+      !["audioinput", "audiooutput", "videoinput"].includes(d.kind))) {
+    throw new Error("Unexpected device list");
+  }
+  // No capture prompts, STUN servers or local ICE gathering. Exercise
   // the actual media track and SDP offer without setting a local description.
   document.title = "WebRTC offer";
   const peer = new RTCPeerConnection({iceServers: []});
