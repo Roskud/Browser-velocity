@@ -198,7 +198,7 @@ mod tests {
         tabs[0].favicon = Some("large image".into());
         let first = update(&mut cache, &tabs);
         let mut row = first["tabs"][0].clone();
-        assert_eq!(row.as_object().unwrap().len(), 9);
+        assert_eq!(row.as_object().unwrap().len(), 10);
         assert!(row.get("favicon").is_none());
         tabs[0].blocked += 1;
         tabs[0].zoom = 1.5;

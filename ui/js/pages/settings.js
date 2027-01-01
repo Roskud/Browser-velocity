@@ -1700,7 +1700,7 @@ async function clearSavedPasswords() {
 
 /** The card of the privacy page: the count, the search, the list. */
 function savedPasswordsSection() {
-  if (!savedPasswords.requested) {
+  if (!savedPasswords.requested && !indexingCatalog) {
     savedPasswords.requested = true;
     setTimeout(loadSavedPasswords, 0);
   }
@@ -2406,7 +2406,7 @@ function votRow() {
 }
 
 function extensionsView() {
-  if (extensions.list === null && !extensions.failure && !extensions.loading) loadExtensions().then(render);
+  if (extensions.list === null && !extensions.failure && !extensions.loading && !indexingCatalog) loadExtensions().then(render);
   const count = extensions.list ? (extensions.list.extensions || []).length : null;
   return [
     // Under the title "Extensions" the way to all of them needs no title of its own.
@@ -3115,6 +3115,7 @@ const sectionNodes = id => [views[id]()].flat(4).filter((node) => node instanceo
 // Upload those strings once. Further keystrokes send a revision and a query.
 let catalogRevision = 0;
 let registered = false;
+let indexingCatalog = false;
 let searchRequest = 0;
 let registration;
 async function indexedSearch(request) {
@@ -3127,7 +3128,12 @@ async function indexedSearch(request) {
   const args = { revision: catalogRevision, query };
   let initial = null;
   if (!registered) {
-    initial = SEARCHED.map(sectionNodes);
+    indexingCatalog = true;
+    try {
+      initial = SEARCHED.map(sectionNodes);
+    } finally {
+      indexingCatalog = false;
+    }
     args.catalog = initial.map((sections, i) => ({
       name: t("set.nav." + SEARCHED[i]),
       groups: sections.map(node => [
