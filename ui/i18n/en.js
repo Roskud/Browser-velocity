@@ -623,6 +623,7 @@ export default {
   "permission.block": "Block",
   "permission.ask.camera": "{site} wants to use your camera",
   "permission.ask.camera_and_microphone": "{site} wants to use your camera and microphone",
+  "permission.screen_unavailable": "Screen sharing is unavailable because this browser cannot safely select a window. No capture started.",
   "permission.ask.screen": "{site} wants to share your screen",
   "permission.ask.screen_and_microphone": "{site} wants to share your screen and use your microphone this time",
   "permission.kind.camera": "Camera",

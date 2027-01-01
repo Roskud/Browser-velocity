@@ -822,6 +822,10 @@ wrap_app! {
                     None => command_line.append_switch(Some(&CefString::from(switch))),
                 }
             }
+            // Also cover inherited process arguments and runtime overrides.
+            for name in FORBIDDEN_MEDIA_SWITCHES {
+                command_line.remove_switch(Some(&CefString::from(*name)));
+            }
             // Added to whatever was asked for (`DISABLED_FEATURES`).
             let feature_name = CefString::from("disable-features");
             let disabled = CefString::from(&command_line.switch_value(Some(&feature_name))).to_string();
@@ -1078,13 +1082,16 @@ const DISABLED_FEATURES: &[&str] = &[
     "OptimizationGuideOnDeviceModel",
 ];
 
+// In Alloy enable-media-stream grants the entire request before the
+// permission handler runs (CEF 8900448, media_access_query.cc:370).
+const FORBIDDEN_MEDIA_SWITCHES: &[&str] = &[
+    "enable-media-stream",
+    "use-fake-ui-for-media-stream",
+    "use-fake-device-for-media-stream",
+];
+
 /// Switches of the browser process.
 const SWITCHES: &[&str] = &[
-    // Enable WebRTC media stream APIs (`getUserMedia`, `enumerateDevices`) so
-    // microphones, audio outputs/headphones and cameras are visible to sites
-    // like Discord, Google Meet and Telegram Web. Never pass
-    // `--use-fake-ui-for-media-stream`: Velocity prompts the user per site.
-    "enable-media-stream",
     // QUIC (UDP) cannot be carried by the gateway: never tried around it.
     "disable-quic",
     // Every window a page asks for comes to the browser (`on_before_popup`,
@@ -1469,8 +1476,8 @@ mod pump_tests {
     }
 
     #[test]
-    fn media_stream_is_enabled_without_bypassing_prompts() {
-        assert!(SWITCHES.contains(&"enable-media-stream"));
+    fn media_stream_never_bypasses_site_prompts() {
+        assert!(!SWITCHES.contains(&"enable-media-stream"));
         assert!(!SWITCHES.contains(&"use-fake-ui-for-media-stream"));
         assert!(!SWITCHES.contains(&"use-fake-device-for-media-stream"));
     }

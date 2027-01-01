@@ -1837,8 +1837,25 @@ impl BrowserWindow {
             self.resolve_permission(id, request, Some(false));
             return;
         }
+        if matches!(kind.as_str(), "screen" | "screen_and_microphone") {
+            self.resolve_permission(id, request, Some(false));
+            if self
+                .infobars
+                .add(
+                    Some(id),
+                    "info",
+                    &format!("capture-unavailable:{id}"),
+                    "permission.screen_unavailable",
+                    serde_json::json!({}),
+                    Vec::new(),
+                )
+                .1
+            {
+                self.mark_dirty();
+            }
+            return;
+        }
         let decision = match kind.as_str() {
-            "screen" | "screen_and_microphone" => None,
             "camera_and_microphone" => combined_capture_permission(
                 core.permission_for(&site, "camera"),
                 core.permission_for(&site, "microphone"),

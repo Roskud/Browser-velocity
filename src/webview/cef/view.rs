@@ -2833,7 +2833,16 @@ impl ContentView {
                 None => PermissionRequestResult::DISMISS,
             }),
             Some(Waiting::Media(callback, kinds)) => match allow {
-                Some(true) => callback.cont(kinds),
+                // This callback accepts a mask, not a desktop source ID.
+                // Never let an Allow fall through to full-desktop capture.
+                Some(true)
+                    if matches!(
+                        super::permissions::media(kinds),
+                        Some("microphone" | "camera" | "camera_and_microphone")
+                    ) =>
+                {
+                    callback.cont(kinds)
+                }
                 _ => callback.cancel(),
             },
             Some(other) => {
