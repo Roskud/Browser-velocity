@@ -1017,8 +1017,8 @@ impl BrowserWindow {
                 request,
                 origin,
                 kind,
-                user_initiated,
-            } => self.on_permission_request(core, id, request, origin, kind, user_initiated),
+                context,
+            } => self.on_permission_request(core, id, request, origin, kind, context),
             ViewEvent::ExternalStarting { url } => {
                 let scheme = external_scheme_of(&url);
                 let meta = self.nav.entry(id).or_default();
@@ -1828,7 +1828,7 @@ impl BrowserWindow {
         request: u64,
         origin: String,
         kind: String,
-        user_initiated: bool,
+        context: crate::webview::events::PermissionContext,
     ) {
         let site = navigation::origin_of(&origin).unwrap_or_default();
         // Internal pages are never asked through this path, and requests from
@@ -1855,20 +1855,52 @@ impl BrowserWindow {
             }
             return;
         }
+        let capture = matches!(
+            kind.as_str(),
+            "camera"
+                | "microphone"
+                | "camera_and_microphone"
+                | "camera_and_ptz"
+                | "camera_pan_tilt_zoom"
+        );
+        let mut embedded = None;
+        if capture {
+            let Some(top) = context.top_origin.filter(|origin| {
+                self.strip
+                    .get(id)
+                    .and_then(|tab| navigation::origin_of(&tab.url))
+                    .as_ref()
+                    == Some(origin)
+            }) else {
+                self.resolve_permission(id, request, Some(false));
+                return;
+            };
+            if site != top {
+                embedded = Some(top);
+            }
+        }
         let decision = match kind.as_str() {
+            "camera_and_ptz" => combined_capture_permission(
+                core.permission_for(&site, "camera"),
+                core.permission_for(&site, "camera_pan_tilt_zoom"),
+            ),
             "camera_and_microphone" => combined_capture_permission(
                 core.permission_for(&site, "camera"),
                 core.permission_for(&site, "microphone"),
             ),
             _ => core.permission_for(&site, &kind),
         };
-        let stored = effective_stored_permission(decision, self.private);
+        let stored = effective_stored_permission(decision, self.private)
+            .filter(|allow| !*allow || embedded.is_none());
         if let Some(allow) = stored {
             self.resolve_permission(id, request, Some(allow));
             return;
         }
         if kind == "notifications"
-            && auto_deny_notification(core.settings.block_notification_requests, user_initiated)
+            && auto_deny_notification(
+                core.settings.block_notification_requests,
+                context.user_initiated,
+            )
         {
             // Blocked globally in Settings, or requested without a user gesture.
             self.resolve_permission(id, request, Some(false));
@@ -1879,7 +1911,13 @@ impl BrowserWindow {
         // screen. From a background tab the request waits (the engine holds
         // it) until the user comes to the tab; if the tab closes or loads
         // another document first, it is refused (`forget_tab_requests`).
-        if self.infobars.ask_permission(id, request, &site, &kind) {
+        let added = if let Some(top) = embedded {
+            self.infobars
+                .ask_embedded_permission(id, request, &site, &kind, &top)
+        } else {
+            self.infobars.ask_permission(id, request, &site, &kind)
+        };
+        if added {
             self.mark_dirty();
         }
     }
@@ -3343,8 +3381,8 @@ fn stale_error_page_for(tab_has_error: bool, tab_url: &str, download_url: &str) 
     !tab_host.is_empty() && tab_host == navigation::host_of(download_url)
 }
 
-fn auto_deny_notification(block_notification_requests: bool, user_initiated: bool) -> bool {
-    block_notification_requests || !user_initiated
+fn auto_deny_notification(block_notification_requests: bool, user_initiated: Option<bool>) -> bool {
+    block_notification_requests || user_initiated == Some(false)
 }
 
 fn combined_capture_permission(camera: Option<bool>, microphone: Option<bool>) -> Option<bool> {
@@ -3535,10 +3573,12 @@ mod tests {
 
     #[test]
     fn notification_auto_deny_respects_setting_and_gesture() {
-        assert!(!auto_deny_notification(false, true));
-        assert!(auto_deny_notification(false, false));
-        assert!(auto_deny_notification(true, true));
-        assert!(auto_deny_notification(true, false));
+        assert!(!auto_deny_notification(false, None));
+        assert!(auto_deny_notification(true, None));
+        assert!(!auto_deny_notification(false, Some(true)));
+        assert!(auto_deny_notification(false, Some(false)));
+        assert!(auto_deny_notification(true, Some(true)));
+        assert!(auto_deny_notification(true, Some(false)));
     }
 
     #[test]

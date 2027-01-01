@@ -14,6 +14,13 @@ pub fn next_view_id() -> ViewId {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermissionContext {
+    pub top_origin: Option<String>,
+    /// None when transient activation is unknown.
+    pub user_initiated: Option<bool>,
+}
+
 /// How a page or user gesture asked to open a URL outside the current tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpenMode {
@@ -256,7 +263,7 @@ pub enum ViewEvent {
         request: u64,
         origin: String,
         kind: String,
-        user_initiated: bool,
+        context: PermissionContext,
     },
     /// A top-level navigation to an external application protocol is about
     /// to start. It never shows a document, and ends as an aborted

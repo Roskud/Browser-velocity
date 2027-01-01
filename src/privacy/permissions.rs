@@ -118,6 +118,7 @@ pub fn normalize_origin(raw: &str) -> Option<String> {
 /// stored when the user clicks Allow or Block. Screen sharing stays one-time.
 pub fn remember_kinds_for(kind: &str) -> Vec<&str> {
     match kind {
+        "camera_and_ptz" => vec!["camera", "camera_pan_tilt_zoom"],
         "camera_and_microphone" => vec!["camera", "microphone"],
         "screen" | "screen_and_microphone" => Vec::new(),
         other if is_known_kind(other) => vec![other],

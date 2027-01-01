@@ -140,7 +140,11 @@ pub fn permission_answer(bar: &Infobar, action: &str) -> Option<PermissionAnswer
     };
     let param = |name: &str| bar.params.get(name).and_then(Value::as_str).unwrap_or("");
     let (origin, kind) = (param("origin"), param("kind"));
-    let remember = if decided.is_some() && !origin.is_empty() && !kind.is_empty() {
+    let remember = if bar.params.get("embedded").is_none()
+        && decided.is_some()
+        && !origin.is_empty()
+        && !kind.is_empty()
+    {
         crate::privacy::permissions::remember_kinds_for(kind)
             .into_iter()
             .map(|entry| (origin.to_string(), entry.to_string()))
@@ -299,6 +303,25 @@ impl Infobars {
             tab,
         });
         (self.last_id, true)
+    }
+
+    /// A frame in another site must never change a top-level grant.
+    pub fn ask_embedded_permission(
+        &mut self,
+        tab: TabId,
+        request: u64,
+        origin: &str,
+        kind: &str,
+        top: &str,
+    ) -> bool {
+        if !self.ask_permission(tab, request, origin, kind) {
+            return false;
+        }
+        if let Some(bar) = self.bars.last_mut() {
+            bar.params["site"] = json!(format!("{} ⟵ {}", origin, top));
+            bar.params["embedded"] = json!(true);
+        }
+        true
     }
 
     /// Asks whether the page in `tab`, of `origin`, may open an external
@@ -935,6 +958,22 @@ mod tests {
         assert_eq!(bars.forget_tab_keeping(10, true), (vec![55], true));
         assert_eq!(bars.len(), 1);
         assert_eq!(bars.iter().next().unwrap().tab, Some(10));
+    }
+
+    #[test]
+    fn embedded_media_does_not_change_top_level_grants() {
+        let mut bars = Infobars::default();
+        assert!(bars.ask_embedded_permission(
+            1,
+            2,
+            "https://b.example",
+            "microphone",
+            "https://a.example"
+        ));
+        let bar = bars.iter().next().unwrap();
+        for action in ["allow", "block"] {
+            assert!(permission_answer(bar, action).unwrap().remember.is_empty());
+        }
     }
 
     #[test]

@@ -68,7 +68,7 @@ pub(super) fn prompt(mask: u32) -> Option<&'static str> {
     let camera = Request::CAMERA_STREAM.get_raw() as u32;
     let ptz = Request::CAMERA_PAN_TILT_ZOOM.get_raw() as u32;
     if mask == (camera | ptz) {
-        return Some("camera_pan_tilt_zoom");
+        return Some("camera_and_ptz");
     }
     devices(mask, Request::MIC_STREAM.get_raw() as u32, camera).or_else(|| {
         SINGLE
@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn composite_media_and_camera_ptz_masks_are_explicitly_mapped() {
         let ptz = Request::CAMERA_PAN_TILT_ZOOM.get_raw() as u32;
-        assert_eq!(prompt(4 | ptz), Some("camera_pan_tilt_zoom"));
+        assert_eq!(prompt(4 | ptz), Some("camera_and_ptz"));
         assert_eq!(media(1 | 8), Some("screen_and_microphone"));
         assert_eq!(media(1 | 4 | 8), Some("screen_and_microphone"));
     }

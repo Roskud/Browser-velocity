@@ -628,6 +628,7 @@ export default {
   "permission.ask.camera": "{site} запрашивает доступ к камере",
   "permission.ask.camera_and_microphone": "{site} запрашивает доступ к камере и микрофону",
   "permission.screen_unavailable": "Демонстрация экрана недоступна. Браузер пока не может безопасно выбрать окно. Захват не начат.",
+  "permission.ask.camera_and_ptz": "{site} запрашивает доступ к камере и управлению её поворотом, наклоном и масштабом",
   "permission.ask.screen": "{site} запрашивает демонстрацию экрана",
   "permission.ask.screen_and_microphone": "{site} запрашивает разовый доступ к демонстрации экрана и микрофону",
   "permission.kind.camera": "Камера",

@@ -101,6 +101,7 @@ pub enum ViewEvent {
     /// notifications...): answered with [`ContentView::resolve_permission`].
     Permission {
         id: u64,
+        top_origin: Option<String>,
         origin: String,
         kind: &'static str,
     },
@@ -235,10 +236,36 @@ pub enum EditCommand {
     SelectAll,
 }
 
+fn frame_site(frame: &Frame) -> Option<String> {
+    if frame.is_valid() != 1 {
+        return None;
+    }
+    crate::navigation::origin_of(&CefString::from(&frame.url()).to_string())
+}
+
+struct MediaSource {
+    frame: Frame,
+    site: String,
+    top: String,
+}
+
+impl MediaSource {
+    fn current(&self) -> bool {
+        frame_site(&self.frame).as_ref() == Some(&self.site)
+            && self
+                .frame
+                .browser()
+                .and_then(|b| b.main_frame())
+                .and_then(|main| frame_site(&main))
+                .as_ref()
+                == Some(&self.top)
+    }
+}
+
 /// A question of the page's that waits for the browser's answer.
 enum Waiting {
     Permission(u64, PermissionPromptCallback),
-    Media(MediaAccessCallback, u32),
+    Media(MediaAccessCallback, u32, MediaSource),
     Dialog(JsdialogCallback),
     Files(FileDialogCallback),
     Login(AuthCallback),
@@ -821,7 +848,7 @@ impl Shared {
 fn refuse(waiting: Waiting) {
     match waiting {
         Waiting::Permission(_, callback) => callback.cont(PermissionRequestResult::DENY),
-        Waiting::Media(callback, _) => callback.cancel(),
+        Waiting::Media(callback, _, _) => callback.cancel(),
         Waiting::Dialog(callback) => callback.cont(0, None),
         Waiting::Files(callback) => callback.cancel(),
         Waiting::Login(callback) => callback.cancel(),
@@ -1421,8 +1448,8 @@ wrap_permission_handler! {
     impl PermissionHandler {
         fn on_request_media_access_permission(
             &self,
-            _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut MediaAccessCallback>,
@@ -1434,12 +1461,22 @@ wrap_permission_handler! {
                 callback.cancel();
                 return 1;
             };
-            let id = self
-                .shared
-                .wait(Waiting::Media(callback.clone(), requested_permissions));
+            let origin = text(requesting_origin);
+            let top_origin = browser.and_then(|b| b.main_frame()).and_then(|main| frame_site(&main));
+            let (Some(frame), Some(site), Some(top)) = (frame, crate::navigation::origin_of(&origin), top_origin.clone()) else {
+                callback.cancel();
+                return 1;
+            };
+            let source = MediaSource { frame: frame.clone(), site, top };
+            if !source.current() {
+                callback.cancel();
+                return 1;
+            }
+            let id = self.shared.wait(Waiting::Media(callback.clone(), requested_permissions, source));
             self.shared.send(ViewEvent::Permission {
                 id,
-                origin: text(requesting_origin),
+                origin,
+                top_origin,
                 kind,
             });
             1
@@ -1447,7 +1484,7 @@ wrap_permission_handler! {
 
         fn on_show_permission_prompt(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             prompt_id: u64,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
@@ -1464,6 +1501,7 @@ wrap_permission_handler! {
             self.shared.send(ViewEvent::Permission {
                 id,
                 origin: text(requesting_origin),
+                top_origin: browser.and_then(|b| b.main_frame()).and_then(|main| frame_site(&main)),
                 kind,
             });
             1
@@ -2832,14 +2870,15 @@ impl ContentView {
                 Some(false) => PermissionRequestResult::DENY,
                 None => PermissionRequestResult::DISMISS,
             }),
-            Some(Waiting::Media(callback, kinds)) => match allow {
+            Some(Waiting::Media(callback, kinds, source)) => match allow {
                 // This callback accepts a mask, not a desktop source ID.
                 // Never let an Allow fall through to full-desktop capture.
                 Some(true)
-                    if matches!(
-                        super::permissions::media(kinds),
-                        Some("microphone" | "camera" | "camera_and_microphone")
-                    ) =>
+                    if source.current()
+                        && matches!(
+                            super::permissions::media(kinds),
+                            Some("microphone" | "camera" | "camera_and_microphone")
+                        ) =>
                 {
                     callback.cont(kinds)
                 }

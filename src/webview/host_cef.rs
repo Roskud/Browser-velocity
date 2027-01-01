@@ -2028,16 +2028,20 @@ fn tab_event(
             }
             sink.send(ViewEvent::Download(update));
         }
-        Cef::Permission { id, origin, kind } => sink.send(ViewEvent::Permission {
+        Cef::Permission {
+            id,
+            origin,
+            kind,
+            top_origin,
+        } => sink.send(ViewEvent::Permission {
             request: id,
             origin,
             kind: kind.into(),
-            // CEF's `on_show_permission_prompt` and
-            // `on_request_media_access_permission` do not report a user-gesture
-            // flag. Passing `false` silently auto-denied every notification
-            // prompt on every site; Chromium already gates abusive prompts and
-            // Velocity enforces `block_notification_requests` separately.
-            user_initiated: true,
+            // Neither CEF callback reports transient activation.
+            context: super::events::PermissionContext {
+                top_origin,
+                user_initiated: None,
+            },
         }),
         Cef::ContextMenu(target) => {
             // The overlay is shared across tabs. A late choice from one
