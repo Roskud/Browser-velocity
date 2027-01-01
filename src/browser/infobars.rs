@@ -534,6 +534,37 @@ impl Infobars {
         );
     }
 
+    /// Withdraw prompts superseded by a settings edit in another window.
+    pub fn withdraw_permissions(
+        &mut self,
+        change: &crate::privacy::permissions::Change,
+    ) -> Vec<(TabId, u64)> {
+        let mut pending = Vec::new();
+        self.bars.retain(|bar| {
+            if !bar.tag.starts_with("permission:") {
+                return true;
+            }
+            let Some(origin) = bar.params["origin"].as_str() else {
+                return true;
+            };
+            let Some(kind) = bar.params["kind"].as_str() else {
+                return true;
+            };
+            if !crate::privacy::permissions::remember_kinds_for(kind)
+                .iter()
+                .any(|k| change.affects(origin, k))
+            {
+                return true;
+            }
+            if let Some(answer) = permission_answer(bar, "dismiss") {
+                pending.push((answer.tab, answer.request));
+                return false;
+            }
+            true
+        });
+        pending
+    }
+
     #[cfg(any(windows, test))]
     pub fn permission_gone(&mut self, tab: TabId, request: u64) -> bool {
         if self.bars.is_empty() {
@@ -958,6 +989,20 @@ mod tests {
         assert_eq!(bars.forget_tab_keeping(10, true), (vec![55], true));
         assert_eq!(bars.len(), 1);
         assert_eq!(bars.iter().next().unwrap().tab, Some(10));
+    }
+
+    #[test]
+    fn revoke_withdraws_only_matching_prompts_including_composites() {
+        let mut bars = Infobars::default();
+        bars.ask_permission(1, 2, "https://a.example", "camera_and_microphone");
+        bars.ask_permission(1, 3, "https://a.example", "notifications");
+        bars.ask_permission(2, 4, "https://b.example", "camera");
+        let change = crate::privacy::permissions::Change::Forget(
+            "https://a.example".into(),
+            Some("camera".into()),
+        );
+        assert_eq!(bars.withdraw_permissions(&change), vec![(1, 2)]);
+        assert_eq!(bars.len(), 2);
     }
 
     #[test]

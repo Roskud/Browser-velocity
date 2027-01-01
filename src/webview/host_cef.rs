@@ -47,6 +47,35 @@ thread_local! {
     static PRIVATE_TABS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    // Network contexts can first open after the user edits site settings.
+    // No grants are mirrored here: CEF must ask the Rust policy again.
+    static NOTIFICATION_RESETS: RefCell<std::collections::HashSet<String>> = RefCell::default();
+}
+
+pub fn reset_notification(origin: &str) {
+    if !crate::privacy::permissions::is_valid_origin(origin) {
+        return;
+    }
+    NOTIFICATION_RESETS.with_borrow_mut(|origins| origins.insert(origin.to_owned()));
+    let contexts = CONTEXTS.with_borrow(|contexts| {
+        contexts
+            .values()
+            .filter(|c| !c.private)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    for context in contexts {
+        let weak = Rc::downgrade(&context);
+        let origin = origin.to_owned();
+        context.when_ready(move |ready| {
+            if let (Ok(()), Some(context)) = (ready, weak.upgrade()) {
+                context.reset_notification(&origin);
+            }
+        });
+    }
+}
+
 /// Counts a private tab for as long as it lives.
 struct PrivateTab;
 
@@ -253,6 +282,15 @@ fn context_of(net: &NetContext, private: bool) -> Result<Rc<Context>> {
     );
     CONTEXTS.with_borrow_mut(|contexts| contexts.insert(key.clone(), context.clone()));
     if !private {
+        let weak = Rc::downgrade(&context);
+        context.when_ready(move |ready| {
+            if let (Ok(()), Some(context)) = (ready, weak.upgrade()) {
+                let origins = NOTIFICATION_RESETS.with_borrow(Clone::clone);
+                for origin in origins {
+                    context.reset_notification(&origin);
+                }
+            }
+        });
         if let Ok(folder) = folder_of(net) {
             move_webview2_cookies(&net.data_dir, &folder, key);
         }

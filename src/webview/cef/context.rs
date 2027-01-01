@@ -109,6 +109,21 @@ pub struct Context {
 }
 
 impl Context {
+    /// Only invalidate an exact site's cached notification decision.
+    /// Empty URLs here would change the entire browser's default policy.
+    pub fn reset_notification(&self, origin: &str) {
+        if self.private || !crate::privacy::permissions::is_valid_origin(origin) {
+            return;
+        }
+        let url = CefString::from(origin);
+        self.inner.set_content_setting(
+            Some(&url),
+            Some(&url),
+            ContentSettingTypes::NOTIFICATIONS,
+            ContentSettingValues::DEFAULT,
+        );
+    }
+
     /// Whether `other` is this context, or one sharing its storage.
     pub fn is(&self, other: &RequestContext) -> bool {
         let mut other = other.clone();

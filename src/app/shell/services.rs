@@ -7,13 +7,16 @@ use serde_json::{json, Value};
 use tao::window::WindowId;
 
 use super::{state::Responder, Core};
-use permissions::Change;
+use crate::{
+    browser::window::BrowserWindow,
+    privacy::permissions::{self, Change},
+    tabs::Tab,
+};
 
 pub enum PermissionReply {
     Prompt(WindowId),
     Command(Responder),
 }
-use crate::{browser::window::BrowserWindow, privacy::permissions, tabs::Tab};
 
 pub use crate::proxy::service::RouteSummary;
 
@@ -347,6 +350,34 @@ impl Core {
                 core.pending_permissions
                     .retain(|p| !Arc::ptr_eq(p, &change));
                 let success = result.is_ok();
+                // On an explicit settings edit, invalidate Chromium's old
+                // answer too, including a stored denial. Do not clear the
+                // answer to a successful live prompt (needed by workers).
+                #[cfg(all(windows, feature = "cef-engine"))]
+                if matches!(&reply, PermissionReply::Command(_)) || !success {
+                    use crate::webview::host::reset_notification;
+                    match change.as_ref() {
+                        Change::Decide(keys, _) => {
+                            for (origin, kind) in keys {
+                                if kind == "notifications" {
+                                    reset_notification(origin);
+                                }
+                            }
+                        }
+                        Change::Forget(origin, kind) => {
+                            if kind.as_deref().is_none_or(|k| k == "notifications") {
+                                reset_notification(origin);
+                            }
+                        }
+                        Change::Clear => {
+                            if let Some(sites) = core.permissions.get("notifications") {
+                                for origin in sites.keys() {
+                                    reset_notification(origin);
+                                }
+                            }
+                        }
+                    }
+                }
                 // The DB worker serializes commits and posts completions in order.
                 // Failed grants never enter memory. Failed revocations must not
                 // restore a cached Allow while the user is fixing storage.
@@ -373,6 +404,17 @@ impl Core {
                 }
                 if let Err(err) = &result {
                     tracing::warn!(%err, "could not save site permission changes");
+                }
+                if matches!(&reply, PermissionReply::Command(_)) {
+                    for win in app.windows.values_mut().filter(|w| !w.private) {
+                        let withdrawn = win.infobars.withdraw_permissions(&change);
+                        if !withdrawn.is_empty() {
+                            for (tab, request) in withdrawn {
+                                win.resolve_permission(tab, request, None);
+                            }
+                            win.mark_dirty();
+                        }
+                    }
                 }
                 match reply {
                     PermissionReply::Prompt(window) => {
