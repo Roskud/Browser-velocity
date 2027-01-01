@@ -405,7 +405,7 @@ impl Core {
                 if let Err(err) = &result {
                     tracing::warn!(%err, "could not save site permission changes");
                 }
-                if matches!(&reply, PermissionReply::Command(_)) {
+                if success && matches!(&reply, PermissionReply::Command(_)) {
                     for win in app.windows.values_mut().filter(|w| !w.private) {
                         let withdrawn = win.infobars.withdraw_permissions(&change);
                         if !withdrawn.is_empty() {
