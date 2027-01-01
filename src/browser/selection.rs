@@ -1183,22 +1183,20 @@ pub fn convert(text: &str) -> Vec<Conversion> {
     if source.is_empty() || source.encode_utf16().take(61).count() > 60 {
         return Vec::new();
     }
-    let mut chars = source.char_indices();
     let mut end_num = 0usize;
-    if let Some((i, c)) = chars.next() {
-        if matches!(c, '-' | '+' | '−') || c.is_ascii_digit() {
-            end_num = i + c.len_utf8();
-        } else {
+    if let Some((_, c)) = source.char_indices().next() {
+        if matches!(c, '-' | '+' | '−') {
+            end_num = c.len_utf8();
+            while end_num < source.len() {
+                let ws = source[end_num..].chars().next().unwrap();
+                if ws.is_whitespace() || ws == '\u{00a0}' || ws == '\u{202f}' {
+                    end_num += ws.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else if !c.is_ascii_digit() {
             return Vec::new();
-        }
-    }
-    // Skip spaces after optional sign
-    while end_num < source.len() {
-        let c = source[end_num..].chars().next().unwrap();
-        if c.is_whitespace() || c == '\u{00a0}' || c == '\u{202f}' {
-            end_num += c.len_utf8();
-        } else {
-            break;
         }
     }
     let first_digit = end_num;
