@@ -4,363 +4,259 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
-  <title>Velocity Browser — браузер со встроенным VPN и прокси для Windows</title>
-  <meta name="description" content="Выберите VPN для одной вкладки, настройте громкость до 300% и загляните по ссылке, оставаясь на странице. Бесплатно для Windows 10 и 11.">
-  <meta name="theme-color" content="#060819">
+  <title>Velocity Browser — VPN для одной вкладки</title>
+  <meta name="description" content="Бесплатный браузер для Windows. Выбирайте VPN и громкость для каждой вкладки, сохраняйте правила для сайтов. Подключите свой сервер или подписку.">
+  <meta name="theme-color" content="#05080b">
   <meta property="og:title" content="Velocity Browser">
-  <meta property="og:description" content="Браузер для Windows со встроенным VPN, прокси и правилами для каждого сайта.">
-  <meta property="og:image" content="logo.png">
+  <meta property="og:description" content="YouTube через VPN, почта напрямую. Выбирайте подключение для каждой вкладки в Velocity.">
+  <meta property="og:image" content="https://roskud.github.io/Browser-velocity/tide.webp">
   <link rel="icon" href="favicon.png" type="image/png">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preload" href="fonts/onest-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
 </head>
-<body>
-  <div class="bg-fallback" aria-hidden="true"></div>
-  <div class="grain" aria-hidden="true"></div>
-  <!-- Filters of the liquid glass are added here by the script. -->
-  <svg class="svg-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs></defs></svg>
-
-  <header class="nav-wrap">
-    <nav class="nav glass" data-liquid="18" aria-label="Velocity">
-      <a class="brand" href="#top" aria-label="Velocity Browser">
-        <img src="logo.png" alt="" width="30" height="30">
-        <span>Velocity</span>
-      </a>
-      <div class="nav-links">
-        <a href="#inside" data-i18n="nav.inside">Что внутри</a>
-        <a href="#vpn" data-i18n="nav.vpn">VPN</a>
-        <a href="#screens" data-i18n="nav.screens">Скриншоты</a>
-        <a href="#faq" data-i18n="nav.faq">Вопросы</a>
+<body id="top">
+  <svg width="0" height="0" class="icons" aria-hidden="true">
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="outside" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="win" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10v10H1zm12 0h10v10H13zM1 13h10v10H1zm12 0h10v10H13z"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19M12 2.5c-5.5 5-5.5 14 0 19 5.5-5 5.5-14 0-19Z"/></symbol>
+    <symbol id="sound" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13 0q3 3 0 6m3-9q6 6 0 12"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5"/></symbol>
+  </svg>
+  <a class="skip" href="#main" data-en="Skip to content">К содержанию</a>
+  <header class="mast">
+    <nav class="wrap" aria-label="Velocity">
+      <a class="brand" href="#top"><img src="logo.png" width="38" height="38" alt="">Velocity</a>
+      <div id="nav-links">
+        <a href="#demo" data-en="Demo">Демо</a>
+        <a href="#inside" data-en="Features">Возможности</a>
+        <a href="#screens" data-en="Gallery">Интерфейс</a>
+        <a href="#faq" data-en="FAQ">Вопросы</a>
       </div>
-      <div class="nav-end">
-        <div class="lang" role="group" aria-label="Language">
-          <button type="button" data-lang="ru">RU</button>
-          <button type="button" data-lang="en">EN</button>
-        </div>
-        <a class="gh-pill" href="https://github.com/Roskud/Browser-velocity" aria-label="GitHub">
+      <div class="actions">
+        <a class="github" href="https://github.com/Roskud/Browser-velocity" aria-label="GitHub">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-          <span>GitHub</span>
-          <b class="stars" hidden></b>
         </a>
-        <a class="btn btn-accent btn-sm" href="#download" data-i18n="nav.download">Скачать</a>
+        <button id="lang" aria-label="Switch to English"><svg aria-hidden="true"><use href="#globe"/></svg><span>RU</span></button>
+        <a class="small-btn" href="#download"><span data-en="Download">Скачать</span><svg aria-hidden="true"><use href="#down"/></svg></a>
+        <button id="menu" aria-label="Меню" data-label="Menu" aria-expanded="false" aria-controls="nav-links"><span></span><span></span></button>
       </div>
     </nav>
   </header>
-
-  <main id="top">
-    <!-- ------------------------------------------------------------ hero -->
-    <section class="hero">
-      <canvas class="silk" aria-hidden="true"></canvas>
-      <div class="hero-copy">
-        <a class="chip glass rise release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
-          <span class="chip-dot"></span>
-          <span class="release-tag">Velocity</span>
-          <span class="release-highlight" data-i18n="hero.badge">Что нового в этой версии</span>
-          <svg class="chip-arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="headline">
+      <div class="sea" aria-hidden="true"><img src="tide.webp" alt="" width="1536" height="1024" fetchpriority="high"></div>
+      <div class="intro">
+        <a class="release-chip" href="https://github.com/Roskud/Browser-velocity/releases/latest">
+          <span class="beacon"></span>Velocity Browser <span class="release-version"></span>
+          <svg aria-hidden="true"><use href="#outside"/></svg>
         </a>
-        <h1 class="rise">
-          <span class="line" data-i18n="hero.l1">VPN для одной</span>
-          <span class="line line-2" data-i18n="hero.l2">вкладки</span>
-        </h1>
-        <p class="lead rise" data-i18n="hero.lead">Смотрите YouTube через свой VPN, а почту открывайте напрямую. Velocity запомнит настройки каждого сайта.</p>
-        <div class="cta rise">
-          <a class="btn btn-accent btn-lg glass-btn download-installer" data-liquid="16" href="https://github.com/Roskud/Browser-velocity/releases/latest">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10 4.5v7H3zm8-1.1L21 3v8.5H11zM3 12.5h7v7l-7-1zm8 0h10V21l-10-1.4z"/></svg>
-            <span><b data-i18n="hero.cta">Скачать для Windows</b><small class="release-line" data-i18n="hero.cta_sub">последняя версия</small></span>
-          </a>
-          <a class="btn btn-glass btn-lg glass-btn" data-liquid="16" href="#demo">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18l15-9z"/></svg>
-            <span><b data-i18n="hero.demo">Попробовать</b><small data-i18n="hero.demo_sub">прямо на сайте</small></span>
-          </a>
+        <h1 id="headline"><span data-en="VPN for">VPN для одной</span><br><span data-en="a single tab">вкладки</span><i>.</i></h1>
+        <p data-en="Watch YouTube over your own VPN while your inbox connects directly. Velocity remembers the route for each site.">Смотрите YouTube через свой VPN, а почту открывайте напрямую. Velocity запомнит маршрут для каждого сайта.</p>
+        <div class="cta">
+          <a class="button download-installer" href="https://github.com/Roskud/Browser-velocity/releases/latest"><svg aria-hidden="true"><use href="#win"/></svg><span data-en="Download for Windows">Скачать для Windows</span></a>
+          <a class="play" href="#demo"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="M10 7.7v8.6l6.5-4.3z"/></svg><span data-en="Try the demo">Попробовать</span></a>
         </div>
-        <p class="meta rise" data-i18n="hero.meta">Бесплатно · Windows 10 и 11 · x64</p>
+        <small data-en="Free  ·  Windows 10 and 11  ·  x64">Бесплатно  ·  Windows 10 и 11  ·  x64</small>
       </div>
+      <div class="lights" role="group" aria-label="Цвет подсветки сайта" data-label="Page lighting">
+        <button data-tone="ice" aria-pressed="true" aria-label="Лёд" data-label="Ice"></button>
+        <button data-tone="mint" aria-pressed="false" aria-label="Мята" data-label="Mint"></button>
+        <button data-tone="amber" aria-pressed="false" aria-label="Янтарь" data-label="Amber"></button>
+      </div>
+    </section>
 
-      <div class="hero-art rise" aria-hidden="true">
-        <div class="orbit"><i></i><i></i></div>
-        <div class="orb glass" data-liquid="orb">
-          <div class="reflection"></div>
-          <i class="glint"></i>
-          <i class="caustic"></i>
-          <img class="orb-logo" src="logo.png" alt="" width="512" height="512">
+    <section id="demo" class="wrap" aria-label="Демонстрация вкладок" data-label="Tab demo">
+      <div class="browser">
+        <div class="tabstrip">
+          <div class="picker" role="group" aria-label="Выберите вкладку" data-label="Choose a tab">
+            <button aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="0" y="4" width="24" height="16" rx="5" fill="#ff1635"/><path fill="#fff" d="M10 8v8l6-4z"/></svg>YouTube</button>
+            <button aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path stroke="#4285f4" d="M2.5 20V6"/><path stroke="#34a853" d="M21.5 20V6"/><path stroke="#ea4335" d="m2.5 6 9.5 7 9.5-7"/><path stroke="#fbbc04" d="M21.5 5v4"/><path stroke="#b23121" d="M2.5 5v4"/></svg>Gmail</button>
+            <button aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><circle fill="#1ed760" cx="12" cy="12" r="12"/><path fill="none" stroke="#142119" stroke-width="2" d="M5 8q7-2 14 1.5M6 12q6-2 12 1.5M7 16q5-1.6 10 1.2"/></svg>Spotify</button>
+          </div>
+          <div class="window-icons" aria-hidden="true"><svg viewBox="0 0 110 16"><path d="M1 8h12M50 3h10v10H50zM96 3l10 10M106 3 96 13"/></svg></div>
         </div>
-        <i class="drop drop-a"></i><i class="drop drop-b"></i><i class="drop drop-c"></i>
-        <div class="float f1 glass">
-          <svg viewBox="0 0 24 24"><path d="M12 2.5 21 6v5c0 5-4 9-9 11-5-2-9-6-9-11V6Z"/><path d="m8 12 3 3 5-6"/></svg>
-          <div><b data-i18n="float.connection">Через VPN</b><small>VLESS · REALITY</small></div>
-          <span class="dot ok"></span>
+        <div class="toolbar">
+          <svg aria-hidden="true" viewBox="0 0 106 24"><path d="M20 12H4l7-7m-7 7 7 7M43 12h16l-7-7m7 7-7 7M101 8a8.6 8.6 0 1 0 .4 7m0-12v5h-5"/></svg>
+          <div class="location">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></svg>
+            <span>youtube.com</span>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 3.2 6.4 7.1 1-5.2 5 1.2 7L12 18l-6.3 3.4 1.2-7-5.2-5 7.1-1z"/></svg>
+          </div>
+          <svg aria-hidden="true"><use href="#shield"/></svg>
+          <button class="connection" aria-controls="panel" aria-expanded="true"><i class="flag" data-flag="de"></i><span>Германия</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v.1M12 12v.1M12 20v.1" stroke-width="3.6"/></svg>
         </div>
-        <div class="float f2 glass">
-          <svg viewBox="0 0 24 24"><rect x="1" y="4.5" width="22" height="15" rx="5"/><path d="m10 8.5 6 3.5-6 3.5z"/></svg>
-          <b>youtube.com</b>
-          <svg viewBox="0 0 24 24"><path d="M2 12h19m-6-6 6 6-6 6"/></svg>
-          <strong>VPN</strong>
+        <div class="scene" data-page="0">
+          <div class="scenery" aria-hidden="true"></div>
+          <div class="scenecopy">
+            <div class="caption">
+              <small data-en="NATURE IN 4K   /   01">ПРИРОДА В 4К   /   01</small>
+              <strong data-en="Above the clouds">Выше облаков</strong>
+            </div>
+            <div class="caption itinerary" hidden>
+              <small data-en="INBOX   /   02">ВХОДЯЩИЕ   /   02</small>
+              <strong data-en="Flight confirmed">Билет в Исландию</strong>
+              <div class="ticket" aria-hidden="true">AMS <i></i><svg viewBox="0 0 24 24"><path d="m3 10 5 1L4 3l3-1 8 9h5a2 2 0 0 1 0 4h-5l-8 7-3-1 4-6-5 1-2-3z"/></svg><i></i> KEF</div>
+              <p data-en="Friday, 09:30  ·  Reykjavík">Пятница, 09:30  ·  Рейкьявик</p>
+            </div>
+            <div class="caption playlist" hidden>
+              <div class="vinyl" aria-hidden="true"></div>
+              <small data-en="PLAYLIST   /   03">ПЛЕЙЛИСТ   /   03</small>
+              <strong>Northern lights</strong>
+              <div class="levels" aria-hidden="true"></div>
+            </div>
+          </div>
+          <div id="panel" class="glass">
+            <div class="panel-top"><span data-en="Tab connection">Подключение вкладки</span><button class="reset" data-en="Reset">Сбросить</button></div>
+            <div class="servers" role="group" aria-label="Маршрут" data-label="Route">
+              <button data-server="direct" aria-pressed="false"><svg aria-hidden="true"><use href="#globe"/></svg><span data-en="Direct">Напрямую</span></button>
+              <button data-server="de" aria-pressed="true"><i class="flag" data-flag="de"></i><span data-en="Germany">Германия</span></button>
+              <button data-server="nl" aria-pressed="false"><i class="flag" data-flag="nl"></i><span data-en="Netherlands">Нидерланды</span></button>
+              <button data-server="fi" aria-pressed="false"><i class="flag" data-flag="fi"></i><span data-en="Finland">Финляндия</span></button>
+            </div>
+            <div id="volume"><svg aria-hidden="true"><use href="#sound"/></svg><span data-en="Volume">Громкость</span><output for="vol">100%</output></div>
+            <input id="vol" type="range" min="0" max="300" step="5" value="100" aria-label="Громкость вкладки" data-label="Tab volume">
+          </div>
+        </div>
+      </div>
+      <div class="under">
+        <p data-en="Try a different route and volume for each tab.">Переключайте вкладки, меняйте сервер и громкость.</p>
+        <span data-en="Demo only. Your connection stays the same.">Это демо. Ваше подключение не меняется.</span>
+      </div>
+    </section>
+
+    <section class="wrap section" id="inside">
+      <div class="section-head">
+        <h2 data-en="Everyday shortcuts">На каждый день</h2>
+        <span class="counter" aria-hidden="true">01 / 04</span>
+      </div>
+      <div class="workbench">
+        <div class="tools">
+          <details id="rules" name="tool" open>
+            <summary data-en="A route for each site">Правила для сайтов</summary>
+            <p data-en="Choose VPN, direct access or blocking. Try changing a route next to a domain. A saved rule also applies in a new tab.">Выберите VPN, прямое соединение или блокировку. Нажмите на маршрут рядом с доменом. Сохранённое правило сработает и в новой вкладке.</p>
+          </details>
+          <details id="find" name="tool">
+            <summary data-en="Find a page by a few letters">Поиск по нескольким буквам</summary>
+            <p data-en="Ctrl + Shift + A searches tabs, bookmarks and history. Type “gthb” to find GitHub.">Ctrl + Shift + A ищет по вкладкам, закладкам и истории. Введите «гтхб», чтобы найти GitHub.</p>
+          </details>
+          <details id="calc" name="tool">
+            <summary data-en="Calculate on selection">Вычисления при выделении</summary>
+            <p data-en="Select a measurement or an expression in Velocity to get an instant result. Choose an example to see how it works.">Выделите на странице величину или выражение. Velocity покажет результат рядом с текстом. Выберите пример.</p>
+          </details>
+          <details id="look" name="tool">
+            <summary data-en="Make it yours">Оформление и ярлыки</summary>
+            <p data-en="Choose a light or dark theme, pin your own sites and add widgets for weather, notes and exchange rates. Try the theme switch and the plus button.">Выберите тему, добавьте любимые сайты и виджеты погоды, заметок или валют. В примере можно сменить тему и добавить ярлык кнопкой «+».</p>
+          </details>
+        </div>
+        <div class="workarea" id="example">
+          <div class="sample routes glass">
+            <div class="sample-title"><svg aria-hidden="true"><use href="#globe"/></svg><span data-en="Site rules">Правила для сайтов</span></div>
+            <div class="rule"><span>youtube.com</span><i></i><button data-route="vpn">VPN</button></div>
+            <div class="rule"><span>bank.example</span><i></i><button data-route="direct">Напрямую</button></div>
+            <div class="rule"><span>ads.example</span><i></i><button data-route="block">Блокировать</button></div>
+            <label class="lock"><input type="checkbox" checked><span data-en="Require proxy">Обязательный прокси</span></label>
+            <p class="lock-result" aria-live="polite"></p>
+          </div>
+          <div class="sample finder glass" hidden>
+            <label><svg aria-hidden="true"><use href="#search"/></svg><input type="search" maxlength="60" aria-label="Поиск по вкладкам" data-label="Tab search" autocomplete="off" spellcheck="false"><kbd>Ctrl ⇧ A</kbd></label>
+            <div class="results" aria-live="polite"></div>
+          </div>
+          <div class="sample math glass" hidden>
+            <output class="result" aria-live="polite"></output>
+            <div><button aria-pressed="true">125 × 4</button><button aria-pressed="false">68 °F</button><button aria-pressed="false" data-en="5 km">5 км</button></div>
+          </div>
+          <div class="sample appearance glass" hidden>
+            <button class="switch" aria-pressed="false" data-en="Light theme">Светлая тема</button>
+            <time>09:41</time>
+            <div class="shortcuts"><span>G</span><span>Y</span><button aria-pressed="false" aria-label="Ярлык Wikipedia" data-label="Wikipedia shortcut">+</button></div>
+          </div>
         </div>
       </div>
     </section>
 
-    <nav class="features glass" aria-label="Возможности" data-i18n-label="strip.label">
-      <a href="#demo">
-        <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="4"/><path d="M2 10h8l2-3h10M6 7h1"/></svg>
-        <span data-i18n="strip.0">Прокси для вкладки</span>
-      </a>
-      <a href="#volume">
-        <svg viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-11v14m4-9v4"/></svg>
-        <span data-i18n="strip.1">Громкость до 300%</span>
-      </a>
-      <a href="#find">
-        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 6 6M7 10.5h7"/></svg>
-        <span data-i18n="strip.3">Поиск по части слова</span>
-      </a>
-      <a href="#rules">
-        <svg viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
-        <span data-i18n="strip.5">Правила для сайтов</span>
-      </a>
-    </nav>
-
-    <!-- --------------------------------------------------------- screens -->
-    <section class="section" id="screens">
-      <header class="head rise">
-        <h2 id="gallery-title" data-i18n="screens.title">Velocity изнутри</h2>
-      </header>
-      <div class="gallery rise">
-        <div class="shot-controls glass">
-          <button type="button" class="previous" aria-label="Предыдущий скриншот" data-i18n-label="shot.prev">‹</button>
+    <section class="wrap section split" id="screens">
+      <div class="gallery-menu">
+        <h2 id="gallery-title" data-en="Inside Velocity">Velocity изнутри</h2>
+        <div class="seg" role="tablist" aria-labelledby="gallery-title">
+          <button type="button" role="tab" data-shot="newtab" id="shot-newtab" aria-controls="preview"><span data-en="New tab">Новая вкладка</span></button>
+          <button type="button" role="tab" data-shot="proxy" id="shot-proxy" aria-controls="preview"><span data-en="Proxies">Прокси</span></button>
+          <button type="button" role="tab" data-shot="countries" id="shot-countries" aria-controls="preview"><span data-en="Countries">Страны</span></button>
+          <button type="button" role="tab" data-shot="rules" id="shot-rules" aria-controls="preview"><span data-en="Site rules">Правила сайтов</span></button>
+          <button type="button" role="tab" data-shot="search" id="shot-search" aria-controls="preview"><span data-en="Tab search">Поиск по вкладкам</span></button>
+          <button type="button" role="tab" data-shot="privacy" id="shot-privacy" aria-controls="preview"><span data-en="Privacy">Приватность</span></button>
+          <button type="button" role="tab" data-shot="extensions" id="shot-extensions" aria-controls="preview"><span data-en="Extensions">Расширения</span></button>
+          <button type="button" role="tab" data-shot="settings" id="shot-settings" aria-controls="preview"><span data-en="Settings">Настройки</span></button>
+          <button type="button" role="tab" data-shot="performance" id="shot-performance" aria-controls="preview"><span data-en="Performance">Производительность</span></button>
+        </div>
+        <div class="shot-controls">
+          <button type="button" class="previous" aria-label="Назад" data-label="Previous"><svg aria-hidden="true"><use href="#arrow"/></svg></button>
           <div class="shot-current" aria-live="polite"></div>
-          <button type="button" class="next" aria-label="Следующий скриншот" data-i18n-label="shot.next">›</button>
+          <button type="button" class="next" aria-label="Далее" data-label="Next"><svg aria-hidden="true"><use href="#arrow"/></svg></button>
         </div>
-        <div class="seg glass" role="tablist" aria-labelledby="gallery-title">
-          <button type="button" role="tab" data-shot="newtab" id="shot-newtab" aria-controls="preview"><span data-i18n="shot.newtab">Новая вкладка</span></button>
-          <button type="button" role="tab" data-shot="proxy" id="shot-proxy" aria-controls="preview"><span data-i18n="shot.proxy">Прокси</span></button>
-          <button type="button" role="tab" data-shot="rules" id="shot-rules" aria-controls="preview"><span data-i18n="shot.rules">Правила сайтов</span></button>
-          <button type="button" role="tab" data-shot="privacy" id="shot-privacy" aria-controls="preview"><span data-i18n="shot.privacy">Приватность</span></button>
-          <button type="button" role="tab" data-shot="extensions" id="shot-extensions" aria-controls="preview"><span data-i18n="shot.extensions">Расширения</span></button>
-          <button type="button" role="tab" data-shot="settings" id="shot-settings" aria-controls="preview"><span data-i18n="shot.settings">Настройки</span></button>
-          <button type="button" role="tab" data-shot="performance" id="shot-performance" aria-controls="preview"><span data-i18n="shot.performance">Производительность</span></button>
-        </div>
-        <div id="preview" class="gallery-preview" role="tabpanel">
-          <div class="frame glass">
-            <div class="frame-bar"><span></span><span></span><span></span><em class="frame-url">velocity://newtab</em></div>
-            <a class="frame-body" draggable="false" href="img/screenshot-newtab.png" target="_blank" rel="noopener"><img class="gallery-img" draggable="false" src="img/screenshot-newtab.png" alt="Новая вкладка" width="1180" height="760"></a>
-          </div>
-          <div class="gallery-info">
-            <p aria-live="polite" class="shot-note">Выберите город, валюты и сайты для быстрого доступа.</p>
-            <a class="full-size" href="img/screenshot-newtab.png" target="_blank" rel="noopener" data-i18n="shot.zoom">Увеличить</a>
-          </div>
+      </div>
+      <div id="preview" class="gallery-preview" role="tabpanel" aria-labelledby="shot-newtab">
+        <a class="frame-body" draggable="false" href="img/screenshot-newtab.png" target="_blank" rel="noopener">
+          <img class="gallery-img" draggable="false" loading="lazy" src="img/screenshot-newtab.png" alt="Новая вкладка" width="1180" height="760">
+        </a>
+        <div class="under">
+          <p aria-live="polite" class="shot-note">Выберите город, валюты и сайты для быстрого доступа.</p>
+          <a class="full-size" href="img/screenshot-newtab.png" target="_blank" rel="noopener"><span data-en="Zoom in">Увеличить</span><svg aria-hidden="true"><use href="#outside"/></svg></a>
         </div>
       </div>
     </section>
 
-    <!-- ----------------------------------------------------------- bento -->
-    <section class="section" id="inside">
-      <header id="demo" class="head rise">
-        <h2 data-i18n="inside.title">Попробуйте на сайте</h2>
-        <p data-i18n="inside.lead">Смените сервер и громкость, затем переключите вкладку. Это демо не меняет ваше подключение.</p>
-      </header>
-
-      <div class="demo-picker glass rise" role="group" data-i18n-label="demo.choose" aria-label="Выберите вкладку">
-        <button type="button" aria-pressed="true">YouTube</button>
-        <button type="button" aria-pressed="false" data-i18n="demo.mail">Почта</button>
-        <button type="button" aria-pressed="false" data-i18n="demo.music">Музыка</button>
+    <section class="wrap section split" id="vpn">
+      <div>
+        <h2 data-en="Connect your VPN">Как подключить VPN</h2>
+        <a class="text-link" href="https://github.com/Roskud/Browser-velocity/blob/main/docs/PROXY.md"><span data-en="Proxy guide">Инструкция по прокси</span><svg aria-hidden="true"><use href="#outside"/></svg></a>
       </div>
-      <div class="bento">
-        <!-- Servers: pick one -->
-        <article class="tile glass t-servers rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 16a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM7 6.5h1m-1 11h1"/></svg></span>
-            <h3 data-i18n="b.servers.t">Подключение вкладки</h3><p data-i18n="b.servers.d">В браузере щёлкните правой кнопкой по вкладке и выберите «Прокси для вкладки». Здесь просто нажмите на сервер.</p></div>
-          <div class="route-now"><span class="pulse"></span><span data-i18n="b.servers.via">Выбрано</span> <b class="via">Германия</b></div>
-          <ul class="servers" role="listbox" data-i18n-label="demo.servers" aria-label="Серверы">
-            <li role="option" aria-selected="true" tabindex="0" data-server="de"><span class="flag">DE</span><b data-i18n="srv.de">Германия</b><em>VLESS · REALITY</em><span class="ms">84 ms</span></li>
-            <li role="option" aria-selected="false" tabindex="-1" data-server="nl"><span class="flag">NL</span><b data-i18n="srv.nl">Нидерланды</b><em>Hysteria 2</em><span class="ms">121 ms</span></li>
-            <li role="option" aria-selected="false" tabindex="-1" data-server="fi"><span class="flag">FI</span><b data-i18n="srv.fi">Финляндия</b><em>VLESS · XHTTP</em><span class="ms">96 ms</span></li>
-            <li role="option" aria-selected="false" tabindex="-1" data-server="direct"><span class="flag">—</span><b data-i18n="srv.direct">Напрямую</b><em data-i18n="srv.direct_d">без прокси</em><span class="ms"></span></li>
-          </ul>
-        </article>
-
-        <!-- Volume -->
-        <article id="volume" class="tile glass t-volume rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4"/></svg></span>
-            <h3 data-i18n="b.vol.t">Громкость до 300%</h3></div>
-          <div class="vol"><b class="vol-value">100%</b><div class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
-          <input class="vol-range" type="range" min="0" max="300" value="100" step="5" data-i18n-label="demo.volume" aria-label="Громкость">
-        </article>
-
-        <!-- Kill switch -->
-        <article class="tile glass t-kill rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2.5 21 6v5c0 5-4 9-9 11-5-2-9-6-9-11V6ZM8 12l3 3 5-6"/></svg></span>
-            <h3 data-i18n="b.kill.t">Если сервер недоступен</h3></div>
-          <label class="switch-row"><span data-i18n="b.kill.label">Обязательный прокси</span><input class="kill-toggle" type="checkbox" checked><span class="switch" aria-hidden="true"></span></label>
-          <p class="kill-note ok" data-i18n="b.kill.on">Сайты с этим правилом подождут восстановления связи.</p>
-        </article>
-
-        <!-- Subscription -->
-        <article class="tile glass t-sub rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9v9ZM16 2.5A8 8 0 0 1 22 9h-6Z"/></svg></span>
-            <h3 data-i18n="b.sub.t">Сколько осталось трафика?</h3><p data-i18n="b.sub.d">Если провайдер передаёт эти данные, вы увидите расход и срок подписки рядом с сервером.</p></div>
-          <div class="ring-row">
-            <svg class="ring" viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" cx="60" cy="60" r="52"/></svg>
-            <div class="ring-text"><b>27</b><span data-i18n="b.sub.days">дней осталось</span></div>
-            <div class="ring-facts"><span>259 MB / ∞</span><span data-i18n="b.sub.updated">обновлено только что</span><span data-i18n="b.sub.keys">3 ключа · 1 новый</span></div>
-          </div>
-        </article>
-
-        <!-- Rules -->
-        <article id="rules" class="tile glass t-rules rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4v14a3 3 0 1 0 3-3H5m0-4h8a4 4 0 0 0 4-4V3m-4 4 4-4 4 4"/></svg></span>
-            <h3 data-i18n="b.rules.t">VPN только для нужных сайтов</h3><p data-i18n="b.rules.d">Для каждого сайта можно выбрать сервер или группу с автоматическим переключением. Нажмите на кнопку рядом с адресом.</p></div>
-          <ul class="rules">
-            <li><span class="host">youtube.com</span><span class="arrow"></span><button type="button" class="to vpn" data-route="vpn">VPN</button></li>
-            <li><span class="host">bank.ru</span><span class="arrow"></span><button type="button" class="to direct" data-route="direct">напрямую</button></li>
-            <li><span class="host">ads.net</span><span class="arrow"></span><button type="button" class="to block" data-route="block">блок</button></li>
-          </ul>
-        </article>
-
-        <article id="find" class="tile glass t-find rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l6 6"/></svg></span>
-            <h3 data-i18n="find.title">Поиск по нескольким буквам</h3>
-            <p data-i18n="find.note">Ctrl + Shift + A ищет по вкладкам, закладкам и истории. Попробуйте «гтхб» или «rust».</p>
-          </div>
-          <input type="search" class="find-input" value="гтхб" data-i18n-label="find.label" aria-label="Поиск по вкладкам">
-          <div class="find-results" aria-live="polite"></div>
-        </article>
-        <article class="tile glass t-calc rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 3h14a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM8 7h8M8 12h.2m4 0h.2m4 0h.2M8 16h.2m4 0h.2m4 0h.2"/></svg></span>
-            <h3 data-i18n="calc.title">Вычисления при выделении</h3>
-            <p data-i18n="calc.note">В браузере выделите выражение или величину, чтобы увидеть результат. Здесь выберите пример.</p>
-          </div>
-          <div class="chips calculations"><button aria-pressed="true">125 * 4</button><button aria-pressed="false">68 °F</button><button aria-pressed="false">5 km</button></div>
-          <output class="calc-value">500</output>
-        </article>
-
-        <!-- Import -->
-        <article class="tile glass t-import rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-5ZM12 6v7m-3-3 3 3 3-3"/></svg></span>
-            <h3 data-i18n="b.import.t">Закладки из другого браузера</h3><p data-i18n="b.import.d">Выберите браузер, из которого хотите перенести данные.</p></div>
-          <div class="chips import-chips"><button type="button" aria-pressed="false">Chrome</button><button type="button" aria-pressed="false">Edge</button><button type="button" aria-pressed="false" data-i18n="b.import.yandex">Яндекс Браузер</button><button type="button" aria-pressed="false">Opera</button><button type="button" aria-pressed="false">Brave</button><button type="button" aria-pressed="false">Vivaldi</button><button type="button" aria-pressed="false">Firefox</button></div>
-          <p class="import-note" aria-live="polite"></p>
-        </article>
-
-        <!-- Theme -->
-        <article class="tile glass t-theme rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 0-9 9c6 0-3-7 5-7 2 0 4 0 4-2ZM7 11h.3M10 7h.3M15 8h.3"/></svg></span>
-            <h3 data-i18n="b.theme.t">Ваш внешний вид</h3><p data-i18n="b.theme.d">Тёмная, светлая или как в Windows. Шесть акцентов.</p></div>
-          <div class="mini-ui" aria-hidden="true"><span class="mini-tab"></span><span class="mini-tab on"></span><span class="mini-bar"></span></div>
-          <button type="button" class="theme-flip" data-i18n="b.theme.flip">Сменить тему</button>
-        </article>
-
-        <!-- Tabs -->
-        <article class="tile glass t-tabs rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 14A9 9 0 1 1 10 3a8 8 0 0 0 11 11ZM17 3v6m-3-3h6"/></svg></span>
-            <h3 data-i18n="b.tabs.t">Вкладки засыпают</h3><p data-i18n="b.tabs.d">Фоновые вкладки освобождают память. Время ожидания можно настроить.</p></div>
-          <div class="tabs-demo" role="group" aria-label="Вкладки"><button type="button" class="tab-live" aria-pressed="true">●</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button><button type="button" class="tab-zz" aria-pressed="false">z</button></div>
-        </article>
-
-        <!-- Extensions -->
-        <article class="tile glass t-ext rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 8h6a3 3 0 1 1 6 0h3v4a3 3 0 1 1 0 6v3h-5a3 3 0 1 0-6 0H3Z"/></svg></span>
-            <h3 data-i18n="b.ext.t">Расширения Chrome и Edge</h3><p data-i18n="b.ext.d">Из Chrome Web Store и Edge Add-ons — с разрешениями до установки.</p></div>
-          <div class="chips"><span>Chrome Web Store</span><span>Edge Add-ons</span><span>.crx · .zip</span></div>
-        </article>
-
-        <!-- Start page -->
-        <article class="tile glass t-start rise">
-          <div class="tile-head">
-            <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 17.5h7m-3.5-3.5v7"/></svg></span>
-            <h3 data-i18n="b.start.t">Свои ярлыки и виджеты</h3><p data-i18n="b.start.d">Добавьте избранные сайты, погоду, курсы валют или заметку.</p></div>
-          <div class="start-demo"><span aria-hidden="true">G</span><span aria-hidden="true">D</span><span aria-hidden="true">Y</span><button type="button" class="plus" aria-label="Добавить сайт" data-i18n-label="b.start.add">+</button></div>
-        </article>
-      </div>
+      <ol class="steps">
+        <li><div><h3 data-en="Add your subscription">Добавьте подписку</h3><p data-en="Press Alt + P and paste a key or subscription link from your provider. Velocity does not include VPN servers.">Нажмите Alt + P и вставьте ключ или ссылку на подписку от провайдера. У Velocity нет своих VPN-серверов.</p>
+          <a class="example-link" data-slide="proxy" href="img/screenshot-proxy.png"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 16 5-5 4 4 3-3 5 5"/><circle cx="15" cy="9" r="1"/></svg><span data-en="Proxy Manager">Менеджер прокси</span></a>
+        </div></li>
+        <li><div><h3 data-en="Choose a server for the tab">Выберите сервер для вкладки</h3><p data-en="Right-click a tab and choose “Proxy for tab”. To set a country for the whole browser, use the proxy menu.">Щёлкните правой кнопкой по вкладке и выберите «Прокси для вкладки». Чтобы выбрать страну для всего браузера, откройте меню прокси.</p>
+          <a class="example-link" data-slide="countries" href="img/screenshot-countries.png"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 16 5-5 4 4 3-3 5 5"/><circle cx="15" cy="9" r="1"/></svg><span data-en="Choosing a country">Выбор страны</span></a>
+        </div></li>
+        <li><div><h3 data-en="Save a rule">Сохраните правило</h3><p data-en="Set a permanent route in Proxy Manager. It includes templates for YouTube, Discord and ChatGPT.">Задайте постоянный маршрут в менеджере прокси. Для YouTube, Discord и ChatGPT там уже есть шаблоны с адресами.</p>
+          <a class="example-link" data-slide="rules" href="img/screenshot-rules.png"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m4 16 5-5 4 4 3-3 5 5"/><circle cx="15" cy="9" r="1"/></svg><span data-en="Example rule">Пример правила</span></a>
+        </div></li>
+      </ol>
     </section>
 
-    <!-- ------------------------------------------------------------- vpn -->
-    <section class="section split" id="vpn">
-      <div class="split-copy rise">
-        <h2 data-i18n="vpn.title">Как подключить свой VPN</h2>
-        <ol class="steps">
-          <li><b data-i18n="vpn.s1.t">Откройте менеджер прокси</b><span data-i18n="vpn.s1.d">Нажмите Alt + P и вставьте ключ или ссылку на подписку. Их выдаёт ваш провайдер. У Velocity нет своих серверов.</span></li>
-          <li><b data-i18n="vpn.s2.t">Выберите сервер</b><span data-i18n="vpn.s2.d">Проверьте доступность серверов и добавьте подходящие в избранное. Они появятся в быстром меню.</span></li>
-          <li><b data-i18n="vpn.s3.t">Добавьте правило для сайта</b><span data-i18n="vpn.s3.d">Для YouTube, Discord и ChatGPT уже есть списки адресов. При обновлении подписки ваши правила сохранятся.</span></li>
-        </ol>
-      </div>
-      <div class="device glass rise" data-liquid="24" aria-hidden="true">
-        <div class="device-head">
-          <img src="logo.png" alt="" width="36" height="36">
-          <div class="grow"><b>My VPN</b><small data-i18n="demo.facts">Осталось 27 дн. · 259 МБ из ∞ · 3 ключа</small></div>
-          <span class="refresh"><span class="spin"></span><span data-i18n="demo.refresh">Обновить</span></span>
-        </div>
-        <div class="bar"><span></span></div>
-        <div class="keys">
-          <div class="key"><span class="dot ok"></span><b data-i18n="srv.de">Германия</b><em>VLESS · REALITY</em><span class="ms">84 ms</span><small data-i18n="demo.left">⏱ осталось 27 дн. · 259 МБ из ∞</small></div>
-          <div class="key"><span class="dot ok"></span><b data-i18n="srv.nl">Нидерланды</b><em>Hysteria 2</em><span class="ms">121 ms</span><small data-i18n="demo.left">⏱ осталось 27 дн. · 259 МБ из ∞</small></div>
-          <div class="key key-new"><span class="dot violet"></span><b data-i18n="srv.fi">Финляндия</b><em>VLESS · XHTTP</em><span class="new" data-i18n="demo.new">новый</span><small data-i18n="demo.left">⏱ осталось 27 дн. · 259 МБ из ∞</small></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- --------------------------------------------------------- honesty -->
-    <section class="section">
-      <div class="honest glass rise">
-        <h2 data-i18n="honest.title">Что видят сайты</h2>
-        <p data-i18n="honest.text">Сайт видит адрес выбранного сервера. Если вы вошли в аккаунт или сохранили cookie, сайт всё равно может вас узнать.</p>
-      </div>
-    </section>
-
-    <!-- -------------------------------------------------------- download -->
-    <section class="section" id="download">
-      <div class="dock glass rise" data-liquid="34">
-        <div class="dock-main">
-          <img class="dock-logo" src="logo.png" alt="" width="88" height="88">
-          <h2><span>Velocity</span> <span class="release-version"></span></h2>
-          <p class="release-date muted" data-i18n="dl.loading">Последняя версия на GitHub</p>
-          <div class="dock-buttons">
-            <a class="btn btn-accent btn-lg download-installer" href="https://github.com/Roskud/Browser-velocity/releases/latest">
-              <span><b data-i18n="dl.installer">Установщик</b><small class="installer-meta">.exe</small></span>
-            </a>
-            <a class="btn btn-glass btn-lg download-portable" href="https://github.com/Roskud/Browser-velocity/releases/latest">
-              <span><b data-i18n="dl.portable">Портативная версия</b><small class="portable-meta">ZIP</small></span>
-            </a>
-          </div>
-          <p class="links muted">
-            <a class="sums-link" href="https://github.com/Roskud/Browser-velocity/releases/latest" data-i18n="dl.sums">SHA256</a> ·
-            <a href="https://github.com/Roskud/Browser-velocity/releases" data-i18n="dl.all">Все версии</a> ·
-            <a href="https://github.com/Roskud/Browser-velocity/blob/main/CHANGELOG.md" data-i18n="dl.changes">Что нового</a> ·
-            <a href="https://github.com/Roskud/Browser-velocity" data-i18n="dl.github">Исходный код</a>
-          </p>
-        </div>
-        <ol class="steps install">
-          <li><b data-i18n="dl.s1.t">Скачайте установщик</b><span data-i18n="dl.s1.d">Для Windows 10 и 11 (x64). Если выбрали ZIP, распакуйте архив целиком и запустите velocity.exe.</span></li>
-          <li><b data-i18n="dl.s2.t">Проверьте файл</b><span data-i18n="dl.s2.d">Если Windows предупреждает о неизвестном издателе, сверьте контрольную сумму с SHA256SUMS.txt на странице выпуска.</span></li>
-          <li><b data-i18n="dl.s3.t">Пройдите короткую настройку</b><span data-i18n="dl.s3.d">При первом запуске мастер предложит тему и базовые параметры подключения — пропустить и вернуться к нему можно в любой момент.</span></li>
-        </ol>
-      </div>
-    </section>
-
-    <!-- ------------------------------------------------------------- faq -->
-    <section class="section faq" id="faq">
-      <header class="head rise"><h2 data-i18n="faq.title">Частые вопросы</h2></header>
+    <section class="wrap section split" id="faq">
+      <h2 data-en="Questions">Вопросы</h2>
       <div class="faq-list">
-        <details class="glass rise"><summary data-i18n="faq.q1">Это бесплатно?</summary><p data-i18n="faq.a1">Да. Velocity бесплатен, исходный код открыт на GitHub. Прокси и VPN-ключи вы используете свои — браузер не продаёт подписок.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.country">Можно выбрать страну вместо сервера?</summary><p data-i18n="faq.countryAnswer">Да. Если в подписке указаны страны, выберите одну в меню прокси. Velocity проверит серверы и выберет доступный с наименьшей задержкой. При сбое он попробует другой сервер той же страны и подписки. Ручной выбор остаётся в менеджере прокси.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q2">Какие VPN и прокси поддерживаются?</summary><p data-i18n="faq.a2">HTTP, HTTPS и SOCKS5 с логином и паролем; VLESS с REALITY, TLS, gRPC и XHTTP; Hysteria 2. Подписки — в Base64 и текстом, Xray JSON и Clash YAML, с названием и остатком трафика.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q3">Почему Windows предупреждает при установке?</summary><p data-i18n="faq.a3">Файлы пока не подписаны платным сертификатом, поэтому SmartScreen показывает «неизвестный издатель». Сверить файл можно по контрольной сумме из SHA256SUMS.txt на странице релиза.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q4">Что будет, если VPN перестанет работать?</summary><p data-i18n="faq.a4">По умолчанию сайты не откроются напрямую: включён обязательный прокси (kill switch). Браузер попробует резервный сервер и сообщит о проблеме. Прямое подключение — только если вы сами это разрешили.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q5">Как обновляется браузер?</summary><p data-i18n="faq.a5">Velocity сам сообщает о новой версии и обновляется по кнопке «Обновить сейчас». Можно поставить новую версию поверх старой — данные профиля сохраняются.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q6">Есть ли версия для macOS или Linux?</summary><p data-i18n="faq.a6">Основная версия рассчитана на Windows 10 и 11 (x64).</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q7">Собирает ли Velocity данные обо мне?</summary><p data-i18n="faq.a7">Нет: в браузере нет телеметрии и статистики использования. Сам он выходит в сеть, только чтобы узнать о новой версии на GitHub и обновить ваши подписки; перевод страниц, проверки утечек, магазины расширений и отчёт об ошибке — только по вашему действию, а отчёт вы видите целиком до отправки. Фоновые службы Chromium, которые сами ходят в сеть, в Velocity выключены.</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q8">Не утекают ли DNS-запросы и WebRTC мимо VPN?</summary><p data-i18n="faq.a8">При обязательном прокси действуют ограничения для DNS и WebRTC. Проверьте своё подключение в разделе «Приватность».</p></details>
-        <details class="glass rise"><summary data-i18n="faq.q9">Где хранятся мои пароли?</summary><p data-i18n="faq.a9">Только на вашем компьютере, в профиле браузера, зашифрованные средствами Windows: прочитать их может лишь ваша учётная запись. Никуда они не отправляются, а сайту пароль подставляется, только когда вы сами выбрали логин.</p></details>
+        <details><summary data-en="Is Velocity free?">Velocity бесплатный?</summary><p data-en="Yes. The browser is free and open source. If you want to use a VPN, bring a subscription or server of your own.">Да. Браузер бесплатный, исходный код открыт на GitHub. Для VPN нужна своя подписка или сервер.</p></details>
+        <details><summary data-en="Can I bring my bookmarks and extensions?">Как перенести закладки и расширения?</summary><p data-en="Choose your previous browser during setup to import bookmarks and history. You can install extensions from the Chrome Web Store or Edge Add-ons.">При первом запуске выберите свой предыдущий браузер, чтобы перенести закладки и историю. Расширения можно установить из Chrome Web Store и Edge Add-ons.</p></details>
+        <details><summary data-en="Can I choose a country?">Можно выбрать страну вместо сервера?</summary><p data-en="Yes, if your provider lists countries. Velocity checks available servers and picks one with the lowest latency. If it fails, it tries another in the same country and subscription.">Да, если в подписке указаны страны. Velocity проверит доступные серверы и выберет тот, у которого меньше задержка. При сбое попробует другой сервер той же страны и подписки.</p></details>
+        <details><summary data-en="Which protocols can I use?">Какие протоколы поддерживаются?</summary><p data-en="You can use HTTP, HTTPS, SOCKS5, VLESS with REALITY, TLS, gRPC or XHTTP, and Hysteria 2. Subscription formats include plain text, Base64, Xray JSON and Clash YAML.">Можно подключить HTTP, HTTPS, SOCKS5, VLESS с REALITY, TLS, gRPC или XHTTP и Hysteria 2. Подписки можно импортировать в виде текста, Base64, Xray JSON или Clash YAML.</p></details>
+        <details><summary data-en="What if a VPN server goes offline?">Что будет при обрыве VPN?</summary><p data-en="With mandatory proxy enabled, affected sites cannot fall back to a direct connection. Check your route and DNS and WebRTC settings in Privacy.">Если включён обязательный прокси, сайты с этим маршрутом не откроются напрямую. Проверить подключение, DNS и WebRTC можно в разделе «Приватность».</p></details>
+        <details><summary data-en="How do I free up memory?">Как освободить память?</summary><p data-en="Open Settings and search for “Memory”. Set how long Velocity should wait before suspending background tabs. A discarded tab reloads when you return to it.">Найдите «Память» в настройках и задайте время ожидания для фоновых вкладок. Приостановленная вкладка продолжит работу с того же места, а выгруженная загрузится заново.</p></details>
+        <details><summary data-en="What can sites see?">Что видят сайты?</summary><p data-en="A site sees the IP address of your selected server. Cookies and signing in can still identify you. Saved passwords are stored in your profile and encrypted by Windows.">Сайт видит IP-адрес выбранного сервера. По cookie или входу в аккаунт он всё равно может вас узнать. Сохранённые пароли хранятся в профиле в зашифрованном виде средствами Windows.</p></details>
+        <details><summary data-en="What if Windows displays a warning?">Почему Windows предупреждает при установке?</summary><p data-en="SmartScreen may show an unknown publisher warning for unsigned files. Use the official GitHub release and compare your download with SHA256SUMS.txt. Do not run it if the values differ.">Для файлов без цифровой подписи SmartScreen может показать предупреждение о неизвестном издателе. Скачивайте файлы из официального релиза на GitHub и сверяйте контрольную сумму с SHA256SUMS.txt. При несовпадении не запускайте файл.</p></details>
+        <details><summary data-en="How do I update Velocity?">Как обновить браузер?</summary><p data-en="Use “Update now” in Velocity or install the latest version over your current one. Your profile is preserved. Official builds are for Windows 10 and 11 x64.">Нажмите «Обновить сейчас» в Velocity или установите последнюю версию поверх старой. Данные профиля сохранятся. Официальные сборки выходят для Windows 10 и 11 x64.</p></details>
+      </div>
+    </section>
+    <section id="download">
+      <div class="wrap split">
+        <div>
+          <h2>Velocity <span class="release-version"></span></h2>
+          <p>Windows 10 / 11 · x64</p>
+          <a class="release-chip text-link" href="https://github.com/Roskud/Browser-velocity/releases/latest"><span data-en="Release notes">Что нового</span><svg aria-hidden="true"><use href="#outside"/></svg></a>
+        </div>
+        <div class="packages">
+          <a class="download-installer" href="https://github.com/Roskud/Browser-velocity/releases/latest"><svg aria-hidden="true"><use href="#win"/></svg><b data-en="Installer">Установщик</b><span class="installer-meta">EXE</span><svg aria-hidden="true"><use href="#down"/></svg></a>
+          <a class="download-portable" href="https://github.com/Roskud/Browser-velocity/releases/latest"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 2h9v13H3zm0 6h18"/></svg><b data-en="Portable">Портативная версия</b><span class="portable-meta">ZIP</span><svg aria-hidden="true"><use href="#down"/></svg></a>
+          <p data-en="For the portable version, extract the entire ZIP and run velocity.exe.">Для запуска без установки распакуйте ZIP целиком и откройте velocity.exe.</p>
+          <div class="links"><a class="sums-link" href="https://github.com/Roskud/Browser-velocity/releases/latest">SHA256</a><a href="https://github.com/Roskud/Browser-velocity/releases" data-en="All releases">Все версии</a></div>
+        </div>
       </div>
     </section>
   </main>
@@ -371,10 +267,10 @@
         <b id="viewer-title"></b>
         <span class="viewer-index"></span>
       </div>
-      <button class="viewer-zoom" type="button" aria-pressed="false" aria-label="Увеличение" data-i18n-label="shot.magnify">
+      <button class="viewer-zoom" type="button" aria-pressed="false" aria-label="Увеличение" data-label="Zoom">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5M7 10.5h7"/><path class="zoom-plus" d="M10.5 7v7"/></svg>
       </button>
-      <button class="viewer-close" type="button" aria-label="Закрыть" data-i18n-label="shot.close" autofocus>
+      <button class="viewer-close" type="button" aria-label="Закрыть" data-label="Close" autofocus>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
       </button>
     </div>
@@ -383,23 +279,22 @@
       <p class="viewer-caption"></p>
     </div>
     <div class="viewer-controls">
-      <button class="viewer-prev" type="button" aria-label="Предыдущий скриншот" data-i18n-label="shot.prev">
+      <button class="viewer-prev" type="button" aria-label="Предыдущий скриншот" data-label="Previous screenshot">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>
       </button>
       <div class="viewer-dots"></div>
-      <button class="viewer-next" type="button" aria-label="Следующий скриншот" data-i18n-label="shot.next">
+      <button class="viewer-next" type="button" aria-label="Следующий скриншот" data-label="Next screenshot">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5 7 7-7 7"/></svg>
       </button>
     </div>
   </dialog>
 
-  <footer class="footer">
-    <a class="brand" href="#top" aria-label="Velocity Browser"><img src="logo.png" alt="" width="28" height="28"><span>Velocity Browser</span></a>
-    <p class="muted">
-      <a href="https://github.com/Roskud/Browser-velocity" data-i18n="footer.source">Исходный код на GitHub</a> ·
-      <a href="https://github.com/Roskud/Browser-velocity/issues" data-i18n="footer.issues">Сообщить о проблеме</a> ·
-      <a href="https://github.com/Roskud/Browser-velocity/blob/main/THIRD-PARTY-NOTICES.md" data-i18n="footer.notices">Сторонние компоненты</a>
-    </p>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="logo.png" width="32" height="32" alt="">Velocity</a>
+    <a href="https://github.com/Roskud/Browser-velocity">GitHub</a>
+    <a href="https://github.com/Roskud/Browser-velocity/issues" data-en="Report a problem">Сообщить о проблеме</a>
+    <a href="https://github.com/Roskud/Browser-velocity/blob/main/THIRD-PARTY-NOTICES.md" data-en="Credits">Компоненты</a>
+    <a class="up" href="#top" aria-label="Наверх" data-label="Back to top"><svg aria-hidden="true"><use href="#arrow"/></svg></a>
   </footer>
 </body>
 </html>
