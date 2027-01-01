@@ -26,10 +26,12 @@ pub use crate::proxy::service::RouteSummary;
 /// Profile metadata loaded in the single startup database batch so the UI
 /// thread does not wait on three extra worker round-trips before opening the
 /// first window.
+type SitePrefs = (HashMap<String, f64>, HashMap<String, u16>, HashSet<String>);
+
 pub(super) struct StartupServices {
     permissions: HashMap<String, HashMap<String, bool>>,
     filter: Option<(String, Vec<String>, Option<String>)>,
-    site_prefs: Option<(HashMap<String, f64>, HashMap<String, u16>, HashSet<String>)>,
+    site_prefs: Option<SitePrefs>,
 }
 
 fn read_permissions(conn: &rusqlite::Connection) -> HashMap<String, HashMap<String, bool>> {
@@ -72,9 +74,7 @@ fn read_filter(
     Ok((rules.unwrap_or_default(), sites, lists))
 }
 
-fn read_site_preferences(
-    conn: &rusqlite::Connection,
-) -> crate::storage::Result<(HashMap<String, f64>, HashMap<String, u16>, HashSet<String>)> {
+fn read_site_preferences(conn: &rusqlite::Connection) -> crate::storage::Result<SitePrefs> {
     use crate::browser::{volume::SITE_VOLUME_KEY, SITE_MUTE_KEY, SITE_ZOOM_KEY};
     let mut stmt =
         conn.prepare("SELECT host, key, value FROM site_settings WHERE key IN (?1, ?2, ?3)")?;
