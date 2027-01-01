@@ -4,6 +4,15 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.5.8
+
+<!-- highlight-ru: Видимые микрофоны в Discord и таблица разрешений -->
+<!-- highlight-en: Real microphones in Discord and permissions table fix -->
+
+- **Микрофоны и камеры в Discord Web / WebRTC:** исправлена причина, по которой после нажатия «Разрешить» сайт видел только `Default` без реальных микрофонов (`Fifine`, гарнитуры и др.). Ранее постоянные решения `microphone` и `camera` сохранялись только в `velocity.db` и не зеркалились в `HostContentSettingsMap` (`MEDIASTREAM_MIC` / `MEDIASTREAM_CAMERA`) Chromium/CEF, из-за чего `navigator.mediaDevices.enumerateDevices()` скрывал реальные устройства и их названия. Теперь постоянные решения синхронизируются с не-приватными `RequestContext` CEF при запуске (подхватывая уже сохранённые правила) и при каждом изменении (`Разрешить` / `Запретить` / `Забыть` / `Сбросить`), не затрагивая приватные окна и одноразовые запросы.
+- **Диагностика медиаразрешений:** в `webview/cef/view.rs` добавлено debug-логирование `requested_permissions` и `origin` в `on_request_media_access_permission`.
+- **Страница `velocity://privacy/permissions`:** исправлено наложение зелёного бейджа «Разрешено» под кнопками «Запретить» и «Забыть» (`display: flex` перенесён с `<td>` на внутренний `<div class="perm-actions">`, для `.table-wrap` включён `overflow-x: auto`). Добавлен регрессионный тест геометрии в `ui-tests/tests/privacy.spec.js`. *Демонстрация экрана в CEF 158.0.7 Alloy по-прежнему безопасно отклоняется из-за отсутствия выбора источника окна/экрана в публичном API CEF; сборки не подписаны (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.5.7
 
 <!-- highlight-ru: Устойчивые прокси, быстрый sync и защита PiP -->
