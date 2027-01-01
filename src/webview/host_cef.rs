@@ -1491,6 +1491,7 @@ fn page_owner(
                     child_state.scheme.set(popup_state.scheme.get());
                     child_state.set_document(url);
                     let child_view = cef_view::ContentView::prepare(child_owner, false);
+                    child_view.set_chrome_style(bp.options.chrome_style);
                     *child_state.page.borrow_mut() = child_view.downgrade();
                     let host_view = ContentView {
                         id: child_id,

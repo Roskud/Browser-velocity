@@ -636,6 +636,9 @@ struct Shared {
     /// Whether the page is loading, as the engine last said: counted while
     /// so (`cef::page_loading`).
     loading: Cell<bool>,
+    /// Whether this view runs with `RuntimeStyle::CHROME`, which provides
+    /// Chromium's native `DesktopMediaPicker` for `getDisplayMedia`.
+    chrome_style: Cell<bool>,
 }
 
 impl Shared {
@@ -1307,6 +1310,20 @@ wrap_download_handler! {
     }
 }
 
+fn should_delegate_screen_share(
+    chrome_style: bool,
+    kind: &str,
+    source_current: bool,
+    same_origin: bool,
+    origin: &str,
+) -> bool {
+    chrome_style
+        && source_current
+        && same_origin
+        && matches!(kind, "screen" | "screen_and_microphone")
+        && crate::navigation::is_web_url(origin)
+}
+
 wrap_permission_handler! {
     struct Permissions {
         shared: Rc<Shared>,
@@ -1344,6 +1361,21 @@ wrap_permission_handler! {
             if !source.current() {
                 callback.cancel();
                 return 1;
+            }
+            if should_delegate_screen_share(
+                self.shared.chrome_style.get(),
+                kind,
+                true,
+                source.site == source.top,
+                &origin,
+            ) {
+                tracing::info!(
+                    requested_permissions,
+                    kind,
+                    %origin,
+                    "delegating screen share request to Chrome DesktopMediaPicker"
+                );
+                return 0;
             }
             let id = self.shared.wait(Waiting::Media(callback.clone(), requested_permissions, source));
             self.shared.send(ViewEvent::Permission {
@@ -2367,6 +2399,7 @@ impl ContentView {
             placed: Cell::new(None),
             shown: Cell::new(None),
             loading: Cell::new(false),
+            chrome_style: Cell::new(false),
         });
         // A page of Chrome's runtime is shown by CEF once it is made, however
         // its window was made: one made hidden is hidden again then (unless
@@ -2376,6 +2409,10 @@ impl ContentView {
             shared.pending.borrow_mut().visible = Some(false);
         }
         Self { shared }
+    }
+
+    pub(crate) fn set_chrome_style(&self, chrome_style: bool) {
+        self.shared.chrome_style.set(chrome_style);
     }
 
     /// Makes the view in `parent` (a window handle of the browser's) and
@@ -2400,6 +2437,7 @@ impl ContentView {
         options: Options,
     ) -> ContentView {
         let view = Self::prepare(owner, options.visible);
+        view.shared.chrome_style.set(options.chrome_style);
         // Made once the context is set up - its proxy above all - and never
         // if it could not be: then nothing of the page goes out at all.
         let made = view.shared.clone();
@@ -3829,5 +3867,58 @@ mod tests {
         });
         assert_eq!(*dt_out.borrow(), Some(Err("the page closed".into())));
         assert!(view.shared.devtools_observer.borrow().is_none());
+    }
+
+    #[test]
+    fn screen_share_delegates_only_for_chrome_style_same_origin_web_pages() {
+        assert!(should_delegate_screen_share(
+            true,
+            "screen",
+            true,
+            true,
+            "https://discord.com"
+        ));
+        assert!(should_delegate_screen_share(
+            true,
+            "screen_and_microphone",
+            true,
+            true,
+            "https://meet.google.com"
+        ));
+        assert!(!should_delegate_screen_share(
+            false,
+            "screen",
+            true,
+            true,
+            "https://discord.com"
+        ));
+        assert!(!should_delegate_screen_share(
+            true,
+            "screen",
+            true,
+            false,
+            "https://discord.com"
+        ));
+        assert!(!should_delegate_screen_share(
+            true,
+            "screen",
+            false,
+            true,
+            "https://discord.com"
+        ));
+        assert!(!should_delegate_screen_share(
+            true,
+            "microphone",
+            true,
+            true,
+            "https://discord.com"
+        ));
+        assert!(!should_delegate_screen_share(
+            true,
+            "screen",
+            true,
+            true,
+            "velocity://settings"
+        ));
     }
 }
