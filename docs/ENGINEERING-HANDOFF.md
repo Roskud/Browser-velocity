@@ -2,9 +2,9 @@
 
 ## Snapshot
 - **Repository:** `https://github.com/Roskud/Browser-velocity` (`main`)
-- **Latest published stable release:** `v0.5.5` (`96657fa3`, published `2027-01-01T15:21:39Z`)
+- **Target release being published:** `v0.5.6` (previous stable: `v0.5.5` / `96657fa3`)
 - **Starting HEAD (audited):** `b8d6bd48de7eb5bf8826bced0725317233754e33`
-- **Previous green fast-CI HEAD:** `2158d8af` (`CI 53160437108`: Linux Core PASS, Windows clippy/unit PASS, UI Playwright PASS; `CEF 53160437189`: probe + engine check PASS)
+- **Previous green CI HEAD:** `83f62644` (`CI 53162378154`: Linux Core PASS 1m35s, Windows clippy/unit PASS 4m22s, UI Playwright PASS 4m42s)
 - **Environment:** Windows x64, Rust `1.100.1`, Node `v26.15.1`, Python `3.12.10`, Playwright Chromium `153.0.8010.12`
 
 ## Completed Fixes
