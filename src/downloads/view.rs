@@ -153,6 +153,7 @@ fn row_exposes_copyable_url_without_credentials_and_finalizing_flag() {
         error: None,
         started_at: 1,
         ended_at: None,
+        context: "default".into(),
         private: false,
     };
     let cred = row(&item);

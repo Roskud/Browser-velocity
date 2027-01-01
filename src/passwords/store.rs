@@ -3,7 +3,6 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-#[cfg(test)]
 use zeroize::Zeroizing;
 
 use super::{Error, Result};

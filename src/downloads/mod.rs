@@ -2594,9 +2594,9 @@ mod tests {
         )
         .unwrap();
         let c = insert(&conn, "https://dl.example/c", "/d/other.gz", "", 1, false).unwrap();
-        finish(&conn, a, DownloadState::Completed, 10, None).unwrap();
-        finish(&conn, b, DownloadState::Completed, 10, None).unwrap();
-        finish(&conn, c, DownloadState::Completed, 10, None).unwrap();
+        finish(&conn, a, DownloadState::Completed, None, None).unwrap();
+        finish(&conn, b, DownloadState::Completed, None, None).unwrap();
+        finish(&conn, c, DownloadState::Completed, None, None).unwrap();
 
         let found = list_filtered(
             &conn,

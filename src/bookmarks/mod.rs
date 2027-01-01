@@ -314,7 +314,7 @@ pub fn edit(
 }
 
 /// Snapshot of a deleted bookmark or folder subtree for undo restore.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeletedBookmark {
     pub parent_id: i64,
     pub position: i64,
@@ -364,7 +364,7 @@ pub fn remove_with_snapshot(conn: &Connection, id: i64) -> Result<DeletedBookmar
 /// ID of its root row. If the original parent folder no longer exists, falls
 /// back to [`OTHER_ID`].
 pub fn restore_snapshot(conn: &Connection, snapshot: &DeletedBookmark) -> Result<i64> {
-    let Some(root) = snapshot.entries.first() else {
+    let Some(_root) = snapshot.entries.first() else {
         return Err(BookmarkError::NotFound);
     };
     with_savepoint(conn, "bookmark_restore", || {
@@ -409,7 +409,6 @@ pub fn restore_snapshot(conn: &Connection, snapshot: &DeletedBookmark) -> Result
                 root_id = new_id;
             }
         }
-        let _ = root;
         Ok(root_id)
     })
 }

@@ -1539,6 +1539,7 @@ test("downloads: clear explains the scope and waits for explicit confirmation", 
   const errors = await open(page, "downloads", { "downloads.clear": null });
   const clear = page.locator('[data-action="clear"]');
   await clear.click();
+  await page.locator('.page-menu [data-action="clear-all"]').click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Files will stay on disk");
   await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
@@ -1546,6 +1547,7 @@ test("downloads: clear explains the scope and waits for explicit confirmation", 
   await expect(dialog).toHaveCount(0);
   expect(await count(page, "downloads.clear")).toBe(0);
   await clear.click();
+  await page.locator('.page-menu [data-action="clear-all"]').click();
   await dialog.getByRole("button", { name: "Clear all" }).click();
   await expect.poll(() => count(page, "downloads.clear")).toBe(1);
   expect(errors).toEqual([]);
