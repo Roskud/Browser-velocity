@@ -179,11 +179,23 @@ test.describe("settings", () => {
   test("reset puts back only what differs", async ({ page }) => {
     await openSettings(page, { ui_font_size: "large", tinted_chrome: true, floating_tabs: false, newtab_background: "glow" });
     await page.locator('[data-action="look-reset"]').click();
-    await expect.poll(() => sets(page)).toEqual([
-      ["floating_tabs", true],
-      ["ui_font_size", "medium"],
-      ["tinted_chrome", false],
-    ]);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__mock.calls
+            .filter((call) => call.cmd === "settings.set_many")
+            .map((call) => call.args)
+        )
+      )
+      .toEqual([
+        {
+          values: {
+            floating_tabs: true,
+            ui_font_size: "medium",
+            tinted_chrome: false,
+          },
+        },
+      ]);
   });
 });
 

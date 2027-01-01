@@ -437,9 +437,7 @@ pub fn merge_ids(ids: &[String]) -> Vec<String> {
         }
     }
     let text = unique_domains(domains).join("\n");
-    rules::parse_patterns(&text)
-        .map(|patterns| patterns.into_iter().map(|p| p.canonical()).collect())
-        .unwrap_or_default()
+    rules::parse_patterns(&text).unwrap_or_default()
 }
 
 #[cfg(test)]
