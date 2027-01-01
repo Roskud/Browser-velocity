@@ -959,14 +959,25 @@ impl Router {
         let mut dynamic = self.dynamic();
         let now = Instant::now();
         let mut due = Vec::new();
-        for (id, health) in dynamic.health.iter_mut() {
-            if !health.down || members.is_some_and(|members| !members.contains(id)) {
-                continue;
+        let mut check_one = |id: i64, health: &mut Health| {
+            if !health.down {
+                return;
             }
             let last = health.last_retest.or(health.down_at);
             if last.is_none_or(|last| now.duration_since(last) >= Self::DEMAND_RETEST) {
                 health.last_retest = Some(now);
-                due.push(*id);
+                due.push(id);
+            }
+        };
+        if let Some(members) = members {
+            for &id in members {
+                if let Some(health) = dynamic.health.get_mut(&id) {
+                    check_one(id, health);
+                }
+            }
+        } else {
+            for (&id, health) in dynamic.health.iter_mut() {
+                check_one(id, health);
             }
         }
         due.sort_unstable();

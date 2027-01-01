@@ -83,12 +83,13 @@ const CHUNK: usize = 16 * 1024;
 const MAX_RECORD: usize = 5 + 16384 + 256;
 
 /// Resolves the HTTP `Host`/`:authority` value for inner VLESS transports,
-/// bracketing bare IPv6 fallback literals so `https://[::1]/...` stays valid.
+/// bracketing bare IPv6 fallback literals so `https://[::1]/...` stays valid
+/// while leaving `host:port` authorities intact.
 fn authority_or_host(explicit: Option<&str>, config: &VlessConfig) -> String {
     let raw = explicit
         .or_else(|| config.server_name())
         .unwrap_or(&config.host);
-    if raw.contains(':') && !raw.starts_with('[') {
+    if raw.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{raw}]")
     } else {
         raw.to_string()
@@ -1606,6 +1607,14 @@ mod tests {
         assert_eq!(
             authority_or_host(Some("[2001:db8::2]"), &v6_cfg),
             "[2001:db8::2]"
+        );
+        assert_eq!(
+            authority_or_host(Some("example.com:8443"), &v6_cfg),
+            "example.com:8443"
+        );
+        assert_eq!(
+            authority_or_host(Some("[2001:db8::2]:8443"), &v6_cfg),
+            "[2001:db8::2]:8443"
         );
     }
 }

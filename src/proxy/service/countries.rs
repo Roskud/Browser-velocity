@@ -491,24 +491,28 @@ impl ProxyService {
             return;
         }
         let is_pool = key.1.starts_with("pool:");
-        let pool = is_pool.then(|| self.find_pool(key.0, &key.1)).flatten();
-        if is_pool && pool.is_none() {
-            return;
-        }
-        let belongs = |p: &ProxyProfile| {
-            p.subscription_id == Some(key.0)
-                && match pool {
-                    Some(pool) => pool.members.binary_search(&p.id).is_ok(),
-                    None => region(&p.name).as_ref() == Some(&key.1),
-                }
+        let has_id = if is_pool {
+            let Some(pool) = self.find_pool(key.0, &key.1) else {
+                return;
+            };
+            pool.members.binary_search(&id).is_ok()
+                && !self
+                    .checking
+                    .iter()
+                    .any(|cid| pool.members.binary_search(cid).is_ok())
+        } else {
+            let members = self.region_members();
+            let Some(indices) = members.get(&(key.0, key.1.clone())) else {
+                return;
+            };
+            let is_member = |target: i64| {
+                indices
+                    .iter()
+                    .any(|&at| self.profiles.get(at).is_some_and(|p| p.id == target))
+            };
+            is_member(id) && !self.checking.iter().any(|&cid| is_member(cid))
         };
-        if self.profile(id).is_some_and(belongs)
-            && !self
-                .checking
-                .iter()
-                .filter_map(|&cid| self.profile(cid))
-                .any(belongs)
-        {
+        if has_id {
             self.apply_settings(settings);
         }
     }

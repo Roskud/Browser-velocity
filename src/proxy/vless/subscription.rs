@@ -393,8 +393,12 @@ async fn fetch_within(
     extended: bool,
 ) -> Result<FetchedSubscription, FetchError> {
     let started = tokio::time::Instant::now();
-    let mut first =
-        fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser").await;
+    let mut first = tokio::time::timeout(
+        FALLBACK_AGENT_TIMEOUT,
+        fetch_with_agent(address, route, tls, trusted, device, "Velocity-Browser"),
+    )
+    .await
+    .unwrap_or(Err(FetchError::Timeout));
     if !worth_another_agent(&first, device.is_some()) {
         if let Ok(base) = &mut first {
             // Some panels return ordinary links to generic clients and
