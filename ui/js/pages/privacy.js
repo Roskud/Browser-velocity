@@ -565,7 +565,7 @@ function permissionsView() {
                 if (event.key === "Enter") addSite(true);
               },
             }),
-            select(permUi.addKind, manageable.map((k) => [k, permissionLabel(k)]), (val) => {
+            select(manageable.map((k) => [k, permissionLabel(k)]), permUi.addKind, (val) => {
               permUi.addKind = val;
             }),
             h("button.btn.primary", { text: t("pv.perm.add.allow"), onclick: () => addSite(true) }),
@@ -585,11 +585,11 @@ function permissionsView() {
           schedulePermissionFilter();
         },
       }),
-      select(permUi.kind, kindOptions, (val) => {
+      select(kindOptions, permUi.kind, (val) => {
         permUi.kind = val;
         refreshFilteredPermissions();
       }),
-      select(permUi.decision, decisionOptions, (val) => {
+      select(decisionOptions, permUi.decision, (val) => {
         permUi.decision = val;
         refreshFilteredPermissions();
       }),
