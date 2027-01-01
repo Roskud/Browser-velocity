@@ -2452,6 +2452,9 @@ impl ContentView {
         let browser = self.shared.browser.borrow().clone()?;
         let context = browser.host()?.request_context()?;
         let raw = ImplRequestContext::get_raw(&context);
+        if raw.is_null() {
+            return None;
+        }
         // SAFETY: the live context owns this CEF method table; only its
         // inherited preference-manager prefix is inspected, without calls.
         let (get, set, size) = unsafe {

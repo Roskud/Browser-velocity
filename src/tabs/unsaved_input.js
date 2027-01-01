@@ -115,7 +115,7 @@
           } catch (_) {}
         }
       }
-      if (walked >= MAX_WALKED_ELEMENTS) break;
+      if (walked >= MAX_WALKED_ELEMENTS) return true;
     }
     return false;
   } catch (_) {

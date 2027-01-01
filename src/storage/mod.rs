@@ -527,9 +527,19 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         D: FnOnce(Result<T>) + Send + 'static,
     {
-        let job = Job::Run(Box::new(move |conn| done(f(conn))));
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+        let cb = std::sync::Arc::clone(&done);
+        let job = Job::Run(Box::new(move |conn| {
+            let result = f(conn);
+            if let Some(finish) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                finish(result);
+            }
+        }));
         if self.tx.send(job).is_err() {
-            tracing::error!("database worker is gone; dropping job");
+            tracing::error!("database worker is gone; failing job with Error::Closed");
+            if let Some(finish) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                finish(Err(Error::Closed));
+            }
         }
     }
 

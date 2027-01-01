@@ -310,6 +310,13 @@ pub async fn fetch_delta(
         .await
         .map_err(|_| UpdateError::NoDelta)?
     };
+    if planned.is_empty() {
+        return Ok(DeltaFiles {
+            version: release.version,
+            files: Vec::new(),
+            fetched_bytes: 0,
+        });
+    }
 
     let range = |start: u64, len: u64| {
         let archive_url = archive_url.clone();

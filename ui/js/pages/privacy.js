@@ -669,25 +669,35 @@ async function checkBrowserAddress() {
   render();
 }
 
+let directProbe = null;
 async function checkDirectAddress() {
-  if (checks.direct && checks.direct.running) return;
-  if (state.diagnostics.kill_switch) {
-    const ok = await confirmDialog({
-      title: t("pm.tools.direct.confirm_title"),
-      text: t("pm.tools.direct.confirm"),
-      confirmLabel: t("pm.tools.direct.check"),
-      danger: true,
-    });
-    if (!ok) return;
-  }
-  checks.direct = { running: true };
-  render();
+  if (directProbe) return;
+  const mine = {};
+  directProbe = mine;
   try {
-    checks.direct = { result: await call("privacy.check_direct") };
-  } catch (error) {
-    checks.direct = { error: errorText(error) };
+    if (state.diagnostics.kill_switch) {
+      const ok = await confirmDialog({
+        title: t("pm.tools.direct.confirm_title"),
+        text: t("pm.tools.direct.confirm"),
+        confirmLabel: t("pm.tools.direct.check"),
+        danger: true,
+      });
+      if (!ok || directProbe !== mine) return;
+    }
+    checks.direct = { running: true };
+    if (current === "diagnostics") render();
+    try {
+      const result = await call("privacy.check_direct");
+      if (directProbe !== mine) return;
+      checks.direct = { result };
+    } catch (error) {
+      if (directProbe !== mine) return;
+      checks.direct = { error: errorText(error) };
+    }
+    if (current === "diagnostics") render();
+  } finally {
+    if (directProbe === mine) directProbe = null;
   }
-  render();
 }
 
 /** Collects the addresses WebRTC would expose to a page. */

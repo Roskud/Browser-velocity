@@ -3325,11 +3325,16 @@ function paint(plan, initial) {
   restoreFocus(spot);
 }
 
+let reloadSeq = 0;
 async function reload() {
+  const seq = ++reloadSeq;
   try {
-    data = await call("settings.get");
+    const next = await call("settings.get");
+    if (seq !== reloadSeq) return;
+    data = next;
     render();
   } catch (error) {
+    if (seq !== reloadSeq) return;
     showError(error);
   }
 }

@@ -1189,7 +1189,7 @@ function scheduleFitToolbar() {
 
 function fitToolbar(force) {
   const pins = els.extPins.hidden ? [] : Array.from(els.extPins.children);
-  const sig = `${els.chrome.clientWidth}|${pins.length}|${els.siteInfo.dataset.sig || ""}|${els.proxy.dataset.sig || ""}|${els.downloads.classList.contains("busy") ? 1 : 0}|${els.home.classList.contains("hidden") ? 1 : 0}|${els.zoom.classList.contains("hidden") ? 1 : 0}|${els.extensions.hidden ? 1 : 0}`;
+  const sig = `${els.chrome.clientWidth}|${pins.length}|${els.siteInfo.dataset.sig || ""}|${els.proxy.dataset.sig || ""}|${els.downloads.classList.contains("busy") ? 1 : 0}|${els.home.classList.contains("hidden") ? 1 : 0}|${els.zoom.classList.contains("hidden") ? 1 : 0}|${els.zoom.textContent}|${els.shield.textContent}|${els.extensions.hidden ? 1 : 0}`;
   if (!force && sig === lastFitSig) return;
   lastFitSig = sig;
   const optional = [els.home, els.extensions, els.downloads, els.shield];
@@ -1607,7 +1607,7 @@ const TOAST_LEAST_WIDTH = 160;
 function toastDuration(toast) {
   if (toast.duration_ms) return toast.duration_ms;
   if (toast.text_key === "toast.zoom") return 2000;
-  return toast.kind === "warn" || toast.kind === "danger" ? 4000 : 3000;
+  return toast.kind === "warn" || toast.kind === "danger" || toast.kind === "error" ? 4000 : 3000;
 }
 
 // The user's click or key ends a notice at once; one whose time is up
@@ -1634,11 +1634,12 @@ function hideToast(event) {
 
 function showToast(toast) {
   clearTimeout(toastTimer);
-  const urgent = toast.kind === "danger" || toast.kind === "warn";
-  els.toast.className = "toast " + (toast.kind || "info");
+  const urgent = toast.kind === "danger" || toast.kind === "warn" || toast.kind === "error";
+  const kind = toast.kind === "error" ? "danger" : toast.kind || "info";
+  els.toast.className = "toast " + kind;
   els.toast.setAttribute("role", urgent ? "alert" : "status");
   els.toast.setAttribute("aria-live", urgent ? "assertive" : "polite");
-  const iconName = { ok: "check", warn: "alert", danger: "alert" }[toast.kind] || "info";
+  const iconName = { ok: "check", warn: "alert", danger: "alert" }[kind] || "info";
   const text = toast.text_key ? t(toast.text_key, toast.params) : toast.text || "";
   // One line; a long name ends in an ellipsis.
   mount(els.toast, icon(iconName), h("span", { text }));
@@ -1697,7 +1698,7 @@ function placeToast(force) {
     lastToastSig = "";
     return;
   }
-  const sig = `${toast.textContent}|${els.chrome.clientWidth}|${els.url.textContent}|${shown(els.bookmarks) ? 1 : 0}|${state ? state.tabs.length : 0}`;
+  const sig = `${toast.textContent}|${els.chrome.clientWidth}|${els.url.textContent}|${els.zoom.textContent}|${els.siteInfo.dataset.sig || ""}|${els.proxy.dataset.sig || ""}|${shown(els.bookmarks) ? 1 : 0}|${state ? state.tabs.length : 0}`;
   if (!force && sig === lastToastSig) return;
   lastToastSig = sig;
   toast.style.maxWidth = "";

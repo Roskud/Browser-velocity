@@ -680,11 +680,7 @@ pub fn suggest(
     let typed_prefix = strip_url_prefix(&needle);
     let mut suggestions = Vec::with_capacity(rows.len());
     for (url, title, visits, typed, last_visit) in rows {
-        let url_lower = if url.is_ascii() {
-            folded(&url)
-        } else {
-            std::borrow::Cow::Owned(url.to_lowercase())
-        };
+        let url_lower = folded(&url);
         let stripped = strip_url_prefix(&url_lower);
         let host_prefix_match =
             word_count == 1 && !typed_prefix.is_empty() && stripped.starts_with(typed_prefix);
@@ -1260,20 +1256,19 @@ pub fn favicons_of(
         .filter(|host| !host.is_empty() && seen.insert(*host))
         .collect();
     let mut out = HashMap::with_capacity(unique.len());
+    let mut stmt = conn.prepare_cached(
+        "SELECT j.value, COALESCE(
+            (SELECT data FROM favicons WHERE host = j.value),
+            (SELECT data FROM favicons WHERE host = CASE
+                WHEN j.value = 'www.' THEN NULL
+                WHEN substr(j.value, 1, 4) = 'www.' THEN substr(j.value, 5)
+                ELSE 'www.' || j.value END))
+         FROM json_each(?1) j",
+    )?;
     for chunk in unique.chunks(BATCH) {
-        let pairs = "(?),".repeat(chunk.len() - 1);
-        let sql = format!(
-            "WITH wanted(host) AS (VALUES {pairs}(?))
-             SELECT w.host, COALESCE(
-                (SELECT data FROM favicons WHERE host = w.host),
-                (SELECT data FROM favicons WHERE host = CASE
-                    WHEN w.host = 'www.' THEN NULL
-                    WHEN substr(w.host, 1, 4) = 'www.' THEN substr(w.host, 5)
-                    ELSE 'www.' || w.host END))
-             FROM wanted w"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+        let json_hosts = serde_json::to_string(chunk)
+            .map_err(|err| crate::storage::Error::Invalid(err.to_string()))?;
+        let mut rows = stmt.query([json_hosts])?;
         while let Some(row) = rows.next()? {
             if let Some((host, data)) = cached_icon(row)? {
                 out.insert(host, data);

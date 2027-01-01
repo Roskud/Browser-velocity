@@ -760,7 +760,7 @@ pub fn migrate_with_backup(
             // Retain lock errors for the bounded open retry, but never run a
             // schema upgrade after a failed write or sync.
             let backup = create_pre_migration_backup(conn, path, current).map_err(|err| {
-                if super::is_database_busy(&err) {
+                if super::is_database_busy(&err) || super::is_corruption_error(&err) {
                     err
                 } else {
                     Error::Io(std::io::Error::other(format!(

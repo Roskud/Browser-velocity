@@ -3,9 +3,9 @@
 <style>body{font:17px/1.5 system-ui;max-width:960px;margin:auto;padding:1rem;background:#111827;color:#f1f5f9}button,select{font:inherit;margin:.25rem;padding:.45rem;background:#253659;color:white;border:1px solid #889cca;border-radius:6px;max-width:100%}button:focus-visible,select:focus-visible{outline:3px solid orange}#stop{background:#912e38}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}iframe{width:98%;height:520px}</style>
 <h1>Проверка мультимедиа</h1>
 <p>Только тестовые устройства и пустой экран. В 0.5.5 захват может начаться без вопроса. Дорожки останавливаются через 30 с либо по красной кнопке. Ничего не записывается и не отправляется. Перед тоном убавьте громкость.</p>
-<button id="ls">Устройства</button><button id="perm">Разрешения</button><button id="notify">Запрос уведомлений</button>
+<button id="ls">Устройства</button><button id="constraints">Constraints</button><button id="perm">Разрешения</button><button id="notify">Запрос уведомлений</button>
 <p><label>Микрофон <select id="mic"></select></label><label>Камера <select id="cam"></select></label></p>
-<button id="a">Микрофон</button><button id="v">Камера</button><button id="av">Оба</button><button id="display">Экран и запрос звука</button><button id="stop">Остановить всё</button>
+<button id="a">Микрофон</button><button id="v">Камера</button><button id="av">Оба</button><button id="ptz">PTZ камеры</button><button id="display">Экран и запрос звука</button><button id="stop">Остановить всё</button>
 <p><label>Выход <select id="out"></select></label><button id="pick">Выбрать через API</button><button id="tone">Тон 0,4 с</button></p>
 <div id="frames" hidden><button id="deny">iframe без делегирования</button><button id="grant">iframe с делегированием</button><button id="remove">Убрать iframe</button></div>
 <pre id="log" role="log" aria-live="polite"></pre>
@@ -27,6 +27,8 @@ async function list(){
  log(kind,rows.length,'с названиями',rows.filter(d=>d.label).length,old&&old!==select.value?'выбор исчез':'');
  }}
 on('ls',list);md?.addEventListener('devicechange',()=>log('devicechange → обновите список'));
+on('constraints',()=>{const c=md?.getSupportedConstraints?.()||{};log('supportedConstraints',Object.keys(c).length,'pan='+Boolean(c.pan),'tilt='+Boolean(c.tilt),'zoom='+Boolean(c.zoom),'deviceId='+Boolean(c.deviceId))});
+on('ptz',async()=>{const start=epoch;const s=await md.getUserMedia({video:{...((el('cam').value?{deviceId:{exact:el('cam').value}}:{} )),pan:true,tilt:true,zoom:true}});for(const t of s.getTracks()){if(start!==epoch){t.stop();continue}tracks.add(t);const cap=t.getCapabilities?.()||{},set=t.getSettings?.()||{};log('ptz',t.readyState,'cap pan/tilt/zoom=',Boolean(cap.pan),Boolean(cap.tilt),Boolean(cap.zoom),'set=',set.pan,set.tilt,set.zoom);setTimeout(()=>{if(tracks.delete(t)){t.stop();log('ptz','остановлен по таймеру')}},30000)}});
 on('perm',async()=>{for(const name of ['camera','microphone','notifications','speaker-selection']){
  try{log(name,(await navigator.permissions.query({name})).state)}catch(e){log(name,e.name)}}
  log('Notification.permission',window.Notification?.permission)});

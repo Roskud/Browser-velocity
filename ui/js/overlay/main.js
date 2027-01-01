@@ -3067,6 +3067,7 @@ function teardown() {
   mount(popup);
   popup.className = "popup";
   popup.style.width = "";
+  popup.removeAttribute("aria-activedescendant");
 }
 
 on("overlay.show", async (payload) => {
