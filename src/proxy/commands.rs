@@ -516,6 +516,17 @@ pub fn handle(
         };
     }
     match command {
+        "proxy.parse_line" => {
+            #[derive(Deserialize)]
+            struct Line {
+                text: String,
+            }
+            let line = parse!(Line);
+            Some(Ok(
+                json!({ "proxy": import::parse_single_line(&line.text) }),
+            ))
+        }
+        "proxy.presets" => Some(Ok(super::presets::catalog_payload())),
         "proxy.group_status" => {
             #[derive(Deserialize)]
             struct Changed {

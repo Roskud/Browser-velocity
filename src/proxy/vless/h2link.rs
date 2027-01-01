@@ -135,15 +135,20 @@ where
 }
 
 /// Signals `downlink` as soon as the browser stops writing (EOF, reset, or drop).
+/// Disarmed on server-side write failures so `downlink` still reads an early
+/// HTTP error response (e.g. 403/404) and fires `on_fault`.
 struct CancelOnDrop {
     notify: Arc<tokio::sync::Notify>,
     flag: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.flag.store(true, std::sync::atomic::Ordering::Release);
-        self.notify.notify_waiters();
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -157,13 +162,15 @@ async fn uplink(
     cancelled: Arc<tokio::sync::Notify>,
     flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let _cancel = CancelOnDrop {
+    let mut cancel = CancelOnDrop {
         notify: cancelled,
         flag,
+        armed: true,
     };
     let encoded = framing.encode(&header);
     drop(header);
     if send_bytes(&mut send, encoded).await.is_err() {
+        cancel.armed = false;
         return;
     }
     let mut buffer = vec![0u8; CHUNK];
@@ -175,6 +182,7 @@ async fn uplink(
                     .await
                     .is_err()
                 {
+                    cancel.armed = false;
                     return;
                 }
             }

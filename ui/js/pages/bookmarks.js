@@ -588,8 +588,8 @@ function applyFavicon(page, site, data, visible) {
 on("bookmarks.changed", () => load());
 on("favicons.changed", (payload) => {
   if (!payload || typeof payload.host !== "string" || typeof payload.data !== "string") return;
-  const { host, data } = payload;
-  const site = siteKey(host);
+  const { host, data, site_key } = payload;
+  const site = typeof site_key === "string" && site_key ? site_key : siteKey(host);
   if (!site) return;
   applyFavicon(view, site, data, !found);
   applyFavicon(found, site, data, !!found);

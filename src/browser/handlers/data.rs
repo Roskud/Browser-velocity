@@ -573,6 +573,7 @@ fn settings_payload(core: &Core) -> Value {
         "accents": crate::settings::ACCENTS,
         "languages": crate::settings::LANGUAGES,
         "search_engines": SearchEngine::all_builtin(),
+        "newtab_widgets": crate::settings::NEWTAB_WIDGETS,
         "download_dir": core.download_dir().to_string_lossy(),
         "language": core.language,
         // What "the language of Windows" means for translations here.
@@ -651,6 +652,54 @@ pub fn handle(
                 set_setting(win, core, &set.key, set.value)
                     .map(|restart| json!({ "restart_required": restart })),
             )
+        }
+        "settings.set_many" => {
+            #[derive(Deserialize)]
+            struct SetMany {
+                values: serde_json::Map<String, Value>,
+            }
+            let body: SetMany = parse!(raw);
+            if body.values.is_empty() {
+                return Some(Ok(json!({ "restart_required": false, "changed": [] })));
+            }
+            for key in body.values.keys() {
+                if !may_set_setting(caller.principal, key) {
+                    return Some(Err(CmdError::forbidden()));
+                }
+            }
+            let entries: Vec<(String, Value)> = body.values.into_iter().collect();
+            let (updated, changed_keys) = match core.settings.with_many(entries) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Some(Err(match err {
+                        crate::settings::SettingsError::InvalidValue { .. } => {
+                            CmdError::new("setting_invalid", err.to_string())
+                        }
+                        other => CmdError::invalid(other.to_string()),
+                    }));
+                }
+            };
+            if changed_keys.is_empty() {
+                return Some(Ok(json!({ "restart_required": false, "changed": [] })));
+            }
+            let noted_restart = changed_keys
+                .iter()
+                .any(|key| RESTART_KEYS.contains(&key.as_str()));
+            let changed = changed_keys.clone();
+            let restart = commit_settings_batch(
+                win,
+                core,
+                SettingsBatch {
+                    updated,
+                    changed_keys,
+                    noted_restart,
+                },
+                "save settings batch",
+                "settings_set_many",
+            );
+            Some(Ok(
+                json!({ "restart_required": restart, "changed": changed }),
+            ))
         }
         "settings.reset" => {
             // Appearance and behaviour only: proxy configuration and the
@@ -1025,6 +1074,7 @@ pub fn handle(
                         "id": p.id,
                         "name": p.name,
                         "kind": p.kind,
+                        "is_vpn_key": p.kind.is_key(),
                         "host": p.host,
                         "port": p.port,
                     })

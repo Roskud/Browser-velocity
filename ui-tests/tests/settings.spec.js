@@ -419,11 +419,15 @@ test.describe("modes of memory", () => {
     await expect(page.locator(".row", { has: modes })).toContainText("Свои значения");
     await modes.getByRole("radio", { name: "Экономия памяти" }).click();
     await expect
-      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set").map((call) => call.args)))
+      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set_many").map((call) => call.args)))
       .toEqual([
-        { key: "tab_sleep_minutes", value: 5 },
-        { key: "tab_discard_minutes", value: 30 },
-        { key: "preload_new_tab", value: false },
+        {
+          values: {
+            tab_sleep_minutes: 5,
+            tab_discard_minutes: 30,
+            preload_new_tab: false,
+          },
+        },
       ]);
     expect(errors).toEqual([]);
   });
@@ -437,10 +441,14 @@ test.describe("modes of memory", () => {
     await expect(page.locator(".row", { has: modes })).toContainText("выгружаются через 2 часа");
     await modes.getByRole("radio", { name: "Скорость" }).click();
     await expect
-      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set").map((call) => call.args)))
+      .poll(() => page.evaluate(() => window.__mock.calls.filter((call) => call.cmd === "settings.set_many").map((call) => call.args)))
       .toEqual([
-        { key: "tab_sleep_minutes", value: 30 },
-        { key: "tab_discard_minutes", value: 480 },
+        {
+          values: {
+            tab_sleep_minutes: 30,
+            tab_discard_minutes: 480,
+          },
+        },
       ]);
     expect(errors).toEqual([]);
   });
@@ -448,13 +456,13 @@ test.describe("modes of memory", () => {
   test("a value the host refuses stops the rest of a mode", async ({ page }) => {
     const errors = await open(
       page,
-      { "settings.set": { __error: { code: "setting_invalid", message: "tab timeout is out of range" } } },
+      { "settings.set_many": { __error: { code: "setting_invalid", message: "tab timeout is out of range" } } },
       { section: "tabs" }
     );
     await page.getByRole("radiogroup", { name: "Режим", exact: true }).getByRole("radio", { name: "Скорость" }).click();
-    await expect.poll(() => count(page, "settings.set")).toBe(1);
+    await expect.poll(() => count(page, "settings.set_many")).toBe(1);
     await page.waitForTimeout(150);
-    expect(await count(page, "settings.set")).toBe(1);
+    expect(await count(page, "settings.set_many")).toBe(1);
     await expect(page.locator(".page-toast")).toBeVisible();
     expect(errors.filter((error) => !/out of range/.test(error))).toEqual([]);
   });

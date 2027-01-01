@@ -170,61 +170,14 @@ function accessList(assessment) {
   return h("ul.ext-access", lines);
 }
 
-// What an optional permission would let the extension do, in the words of
-// the warnings: the table of src/extensions/permissions.rs (WARNINGS).
-const OPTIONAL_WARNINGS = {
-  debugger: "debugger",
-  nativeMessaging: "native_messaging",
-  desktopCapture: "capture",
-  tabCapture: "capture",
-  pageCapture: "capture",
-  contentSettings: "content_settings",
-  privacy: "privacy",
-  management: "management",
-  webRequest: "web_request",
-  webRequestBlocking: "web_request",
-  declarativeNetRequest: "web_request",
-  declarativeNetRequestWithHostAccess: "web_request",
-  declarativeNetRequestFeedback: "web_request",
-  declarativeWebRequest: "web_request",
-  cookies: "cookies",
-  history: "history",
-  topSites: "history",
-  sessions: "history",
-  browsingData: "browsing_data",
-  tabs: "tabs",
-  webNavigation: "tabs",
-  activeTab: "active_tab",
-  scripting: "scripting",
-  userScripts: "scripting",
-  downloads: "downloads",
-  "downloads.open": "downloads",
-  clipboardRead: "clipboard",
-  bookmarks: "bookmarks",
-  geolocation: "geolocation",
-  identity: "identity",
-  "identity.email": "identity",
-};
-
 /**
  * What the extension may ask for while it runs, beyond what it already has,
- * as lines of the list. Permissions that need no warning are left out.
- * Which sites it may ask for later - a plain wildcard told apart from one
- * under a public suffix such as "*.co.uk" or "*.github.io", same as the
- * sites it already has are - is the host's own judgement
- * (`optional_sites`/`optional_files`, `src/extensions/permissions.rs`),
- * not read again here from the raw patterns.
+ * as lines of the list. Permissions and site judgements come directly from
+ * Rust (`src/extensions/permissions.rs`, `optional_warnings`/`optional_sites`).
  */
 function askedLater(assessment) {
   const hadAll = assessment.sites && assessment.sites.kind === "all";
   const warnings = assessment.optional_warnings || [];
-  if (!assessment.optional_warnings) {
-    const granted = new Set(assessment.warnings || []);
-    for (const entry of assessment.optional || []) {
-      const code = Object.hasOwn(OPTIONAL_WARNINGS, entry) ? OPTIONAL_WARNINGS[entry] : null;
-      if (code && !granted.has(code) && !warnings.includes(code)) warnings.push(code);
-    }
-  }
   const optionalSites = assessment.optional_sites || { kind: "none" };
   const lines = [];
   if (optionalSites.kind === "all" && !hadAll) {

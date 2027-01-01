@@ -2175,10 +2175,18 @@ impl ProxyService {
                 },
             ),
         };
-        let pool = rule
-            .and_then(|id| self.rules.iter().find(|rule| rule.id == id))
+        let matched_rule = rule.and_then(|id| self.rules.iter().find(|r| r.id == id));
+        let pool = matched_rule
             .and_then(|rule| rule.proxy_pool.as_ref())
             .map(|pool| json!({ "label": self.rule_pool_label(pool.subscription_id, &pool.code) }));
+        let (pattern_first, pattern_count) = matched_rule
+            .map(|r| {
+                let mut iter = rules::rule_patterns(&r.pattern);
+                let first = iter.next().map(str::to_owned);
+                let count = usize::from(first.is_some()) + iter.count();
+                (first, count)
+            })
+            .unwrap_or((None, 0));
         json!({
             "host": normalized,
             "route": kind,
@@ -2186,6 +2194,8 @@ impl ProxyService {
             "proxy_pool": pool,
             "why": why,
             "rule_id": rule,
+            "pattern_first": pattern_first,
+            "pattern_count": pattern_count,
         })
     }
 

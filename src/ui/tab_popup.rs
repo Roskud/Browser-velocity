@@ -93,7 +93,10 @@ pub fn search(strip: &TabStrip, private: bool) -> Value {
             .iter()
             .map(|tab| {
                 json!({
-                    "id": tab.id, "title": tab.title, "url": tab.url
+                    "id": tab.id,
+                    "title": tab.title,
+                    "url": tab.url,
+                    "host": crate::navigation::host_of(&tab.url),
                 })
             })
             .collect(),
@@ -104,7 +107,10 @@ pub fn search(strip: &TabStrip, private: bool) -> Value {
             .take(if private { 0 } else { 10 })
             .map(|(id, tab)| {
                 json!({
-                    "closed_id":id,"title":tab.title,"url":tab.url
+                    "closed_id": id,
+                    "title": tab.title,
+                    "url": tab.url,
+                    "host": crate::navigation::host_of(&tab.url),
                 })
             })
             .collect(),

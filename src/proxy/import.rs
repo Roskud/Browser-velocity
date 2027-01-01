@@ -259,6 +259,143 @@ fn parse_line(line: &str, options: &ImportOptions) -> Result<ProxyDraft, LineErr
     })
 }
 
+/// Result of parsing a single pasted proxy line (`host:port`,
+/// `user:pass@host:port`, `host:port@user:pass`, `host:port:user:pass`,
+/// `user:pass:host:port`, `[IPv6]:port`, optionally prefixed with a scheme).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ParsedSingleLine {
+    pub scheme: Option<String>,
+    pub kind: Option<ProxyKind>,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+fn surely_host(host: &str) -> bool {
+    host.contains('.') || host.contains(':') || host.eq_ignore_ascii_case("localhost")
+}
+
+fn parse_single_host_port(text: &str) -> Option<(String, u16)> {
+    let (raw_host, raw_port, tail) = split_host_port(text.trim())?;
+    if tail.is_some() {
+        return None;
+    }
+    let port = parse_port(raw_port).ok()?;
+    let host = super::model::normalize_host(raw_host).ok()?;
+    Some((host, port))
+}
+
+fn parse_single_auth(text: &str) -> Option<(String, String)> {
+    let (raw_user, raw_pass) = match text.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (text, ""),
+    };
+    if raw_user.is_empty() {
+        return None;
+    }
+    Some((decode(raw_user).into_owned(), decode(raw_pass).into_owned()))
+}
+
+/// Parses one pasted proxy line using the same canonical host, port, scheme
+/// and credential rules as batch import (`model::normalize_host`, `ProxyKind::parse`).
+/// Rejects unsupported schemes (`socks4`/`socks4a`), IPv6 zone IDs and all-numeric hosts.
+pub fn parse_single_line(text: &str) -> Option<ParsedSingleLine> {
+    let mut non_empty = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let line = non_empty.next()?;
+    if non_empty.next().is_some() || line.len() > MAX_LINE_BYTES {
+        return None;
+    }
+    if line.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, kind, rest) = match line.split_once("://") {
+        Some((raw_scheme, after)) => {
+            let lower = raw_scheme.to_ascii_lowercase();
+            let parsed_kind = ProxyKind::parse(&lower)?;
+            if parsed_kind.is_key() {
+                return None;
+            }
+            (Some(lower), Some(parsed_kind), after.trim_end_matches('/'))
+        }
+        None => (None, None, line.trim_end_matches('/')),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let build = |(host, port): (String, u16), auth: Option<(String, String)>| {
+        let (username, password) = match auth {
+            Some((u, p)) => (Some(u), Some(p)),
+            None => (None, None),
+        };
+        ParsedSingleLine {
+            scheme: scheme.clone(),
+            kind,
+            host,
+            port,
+            username,
+            password,
+        }
+    };
+
+    if let Some((before, after)) = rest.rsplit_once('@') {
+        let address = parse_single_host_port(after);
+        let first = (!before.contains('@'))
+            .then(|| parse_single_host_port(before))
+            .flatten();
+        if let Some(first_addr) = first {
+            if address.is_none()
+                || (surely_host(&first_addr.0)
+                    && address.as_ref().is_some_and(|a| !surely_host(&a.0)))
+            {
+                if let Some(auth) = parse_single_auth(after) {
+                    return Some(build(first_addr, Some(auth)));
+                }
+            }
+        }
+        if let Some(addr) = address {
+            if let Some(auth) = parse_single_auth(before) {
+                return Some(build(addr, Some(auth)));
+            }
+        }
+    }
+
+    if let Some(plain) = parse_single_host_port(rest) {
+        return Some(build(plain, None));
+    }
+
+    if rest.starts_with('[') {
+        let close = rest.find(']')?;
+        let after_bracket = rest.get(close + 2..)?;
+        let port_rel = after_bracket.find(':')?;
+        let port_end = close + 2 + port_rel;
+        let addr = parse_single_host_port(&rest[..port_end])?;
+        let auth = parse_single_auth(&rest[port_end + 1..])?;
+        return Some(build(addr, Some(auth)));
+    }
+
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let addr = parse_single_host_port(&format!("{}:{}", parts[0], parts[1]));
+    let swapped = (parts.len() == 4)
+        .then(|| parse_single_host_port(&format!("{}:{}", parts[2], parts[3])))
+        .flatten();
+    if let Some(swapped_addr) = swapped {
+        if addr.is_none()
+            || (surely_host(&swapped_addr.0) && addr.as_ref().is_some_and(|a| !surely_host(&a.0)))
+        {
+            if let Some(auth) = parse_single_auth(&format!("{}:{}", parts[0], parts[1])) {
+                return Some(build(swapped_addr, Some(auth)));
+            }
+        }
+    }
+    let addr = addr?;
+    let auth = parse_single_auth(&parts[2..].join(":"))?;
+    Some(build(addr, Some(auth)))
+}
+
 /// Parses a pasted or loaded list. Blank lines and lines starting with `#`
 /// are skipped. Nothing is stored by this function.
 pub fn parse_list(text: &str, options: &ImportOptions) -> ImportReport {
@@ -836,5 +973,32 @@ mod tests {
         assert_eq!(report.accepted.len(), MAX_LINES - 1);
         assert_eq!(report.truncated, 5);
         assert_eq!(report.accepted[0].group, "EU");
+    }
+
+    #[test]
+    fn parse_single_line_uses_canonical_model_rules() {
+        let p = parse_single_line("socks5://user:p%40ss@198.51.100.4:1080").unwrap();
+        assert_eq!(p.kind, Some(ProxyKind::Socks5));
+        assert_eq!(p.host, "198.51.100.4");
+        assert_eq!(p.port, 1080);
+        assert_eq!(p.username.as_deref(), Some("user"));
+        assert_eq!(p.password.as_deref(), Some("p@ss"));
+
+        let swapped = parse_single_line("dc03.example.com:3072@alice:s3cr:et").unwrap();
+        assert_eq!(swapped.host, "dc03.example.com");
+        assert_eq!(swapped.port, 3072);
+        assert_eq!(swapped.username.as_deref(), Some("alice"));
+        assert_eq!(swapped.password.as_deref(), Some("s3cr:et"));
+
+        let v6 = parse_single_line("[2001:db8::1]:8080:u:p").unwrap();
+        assert_eq!(v6.host, "2001:db8::1");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.username.as_deref(), Some("u"));
+        assert_eq!(v6.password.as_deref(), Some("p"));
+
+        assert_eq!(parse_single_line("socks4://1.2.3.4:1080"), None);
+        assert_eq!(parse_single_line("[fe80::1%eth0]:8080"), None);
+        assert_eq!(parse_single_line("1234:8080"), None);
+        assert_eq!(parse_single_line("a:1\nb:2"), None);
     }
 }

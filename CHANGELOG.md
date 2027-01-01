@@ -4,6 +4,23 @@
 скрытые строки в его начале — `<!-- highlight-ru: … -->` и
 `<!-- highlight-en: … -->` — главное изменение версии: его показывает сайт.
 
+## 0.6.0
+
+<!-- highlight-ru: Демонстрация экрана и крупный перенос ядра на Rust -->
+<!-- highlight-en: Screen sharing picker and major Rust core migration -->
+
+- **Демонстрация экрана (`getDisplayMedia`):** ранее перехватчик в `webview/cef/view.rs` отклонял **все** запросы `screen` / `screen_and_microphone`, даже на обычных вкладках в стиле Chrome (когда включены расширения — они работают в `RuntimeStyle::CHROME`). Теперь для `RuntimeStyle::CHROME` (включая popup-окна через `set_chrome_style`) на `http`/`https` вкладках при `same_origin` запрос передаётся штатному пикеру Chromium **`DesktopMediaPicker`** с выбором монитора, окна или вкладки, опцией системного звука, отменой и кнопкой остановки. На вкладках Alloy (`!chrome_style`) и в cross-origin `iframe` сохраняется безопасный отказ с уведомлением `permission.screen_unavailable`.
+- **Крупный перенос логики прокси и маршрутизации на Rust (`src/proxy/`):**
+  - Добавлен новый модуль **`src/proxy/presets.rs`** и команда `proxy.presets` — единый каталог готовых списков (`PRESET_GROUPS`), список `GEMINI_SHARED`, `site_key`, `split_sites`, `unique_domains`, `gemini_shared_hosts` и `merge_ids` с проверкой через `rules::parse_patterns`.
+  - В **`src/proxy/import.rs`** добавлен канонический парсер одиночных строк **`parse_single_line`** и команда `proxy.parse_line`, переиспользующие `model::normalize_host` и `ProxyKind::parse` (отклоняют `socks4`/`socks4a`, IPv6 zone-ID и чисто числовые хосты).
+  - **`proxy/service.rs::explain`** теперь возвращает `pattern_first` и `pattern_count` через `rules::rule_patterns`, убирая клиентский поиск и разбор `\n` в `ui/js/pages/proxy.js`.
+  - **`proxy/service/countries.rs::country_state`** отдаёт структурированное поле `pool_target: { subscription_id, code }` для пулов провайдера.
+  - **`proxy/vless/h2link.rs`**: исправлена гонка при раннем серверном отказе (`CancelOnDrop.armed = false` при ошибке `send_bytes`), чтобы `downlink` всегда дочитал HTTP 403/404/502 и передал `on_fault` роутеру для failover.
+- **Атомарные пакеты настроек, очистка JS и единые источники истины:**
+  - Добавлена команда **`settings.set_many`** (`src/browser/handlers/data.rs`, `src/security/ipc.rs`) поверх `Settings::with_many` и единого SQLite savepoint с проверкой прав на каждый ключ; **`resetLook()`** (14 ключей) и **`setMemoryMode()`** (3 ключа) в `settings.js` переведены на атомарный вызов с обратной совместимостью.
+  - В `settings_payload` добавлен `newtab_widgets` (`NEWTAB_WIDGETS`), в `onboarding.state` — `is_vpn_key` (`kind.is_key()`), в `privacy.state` — `diagnostics.is_proxied` (`ProxyMode::is_proxied()`), в `tab_popup::search` — заранее распарсенный `host` (`navigation::host_of`, убирает `new URL()` в поиске по вкладкам), в `favicons.changed` — канонический `site_key` (используется в `bookmarks.js` и `newtab.js`).
+  - Из `ui/js/pages/extensions.js` удалена дублирующая таблица `OPTIONAL_WARNINGS` (-49 строк; предупреждения приходят напрямую из `src/extensions/permissions.rs::project`). Обновлён `docs/RUST-MIGRATION.md` (раздел 14). *Сборки по-прежнему выпускаются без подписи кода (`RELEASE_SIGNING_PUBLIC_KEY = None`, Authenticode отсутствует).*
+
 ## 0.5.8
 
 <!-- highlight-ru: Видимые микрофоны в Discord и таблица разрешений -->

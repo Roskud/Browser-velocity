@@ -90,7 +90,7 @@ const extensionList = {
     {
       id: "aaaabbbbccccddddeeeeffffgggghhhh", name: "Notes helper", version: "1.0",
       description: "", enabled: false, origin: "zip", source: "", verified: false, manifest_version: 3,
-      assessment: { blockers: [], sites: { kind: "listed", hosts: ["*.example.com", "mail.example"] }, files: false, warnings: ["tabs"], other: ["storage"], optional: ["history"], old_manifest: false, overrides_pages: false },
+      assessment: { blockers: [], sites: { kind: "listed", hosts: ["*.example.com", "mail.example"] }, files: false, warnings: ["tabs"], other: ["storage"], optional: ["history"], optional_warnings: ["history"], old_manifest: false, overrides_pages: false },
       options_page: null, popup_page: null, icon: null, installed_at: 1, updated_at: 1, problem: null, pinned: false,
       store_url: null, homepage_url: null,
     },

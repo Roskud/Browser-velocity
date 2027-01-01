@@ -299,6 +299,28 @@ These are UTF-8 bytes from serialized JSON fixtures, excluding the bridge envelo
 
 `navigation::policy` owns resource host normalization (borrowing canonical domains), same-origin address publication, navigation kind and mapping policy refusals to cancellations. `browser::engine_policy` owns popup eligibility, blob origin checks, image filenames, display URLs, interrupt labels and resumability. Consecutive identical title/status callbacks are suppressed per view. The cache resets on a main-frame address or load and visibility changes. Strings over 4 KiB bypass caching. CEF still supplies the transition bits, owns handles and completion callbacks, and applies the decisions in the correct browser context. Physical resize deduplication remains beside DPI conversion and layout epochs in the native host.
 
+## 14. Major Rust migration wave (`v0.6.0`)
+
+Builds directly on section 13 across proxy, settings, privacy, extensions, tab search, bookmarks and CEF media handling:
+
+- **Proxy core & single source of truth (`src/proxy/`)**:
+  - New module `src/proxy/presets.rs`: centralizes the full service preset catalog (`PRESET_GROUPS`), `GEMINI_SHARED` companion hosts, `site_key`, `split_sites`, `unique_domains`, `gemini_shared_hosts`, and `merge_ids` backed by `rules::parse_patterns`; exposed via `proxy.presets`.
+  - `src/proxy/import.rs::parse_single_line`: canonical single-line proxy paste parser reusing `split_host_port`, `parse_port`, `decode`, `ProxyKind::parse`, and `model::normalize_host` (rejects `socks4`/`socks4a`, IPv6 zone IDs, and all-numeric hosts); exposed via `proxy.parse_line`.
+  - `src/proxy/service.rs::explain`: returns `pattern_first` and `pattern_count` computed via `rules::rule_patterns`, removing client-side `state.rules.find(...)` + `.pattern.split("\n")` lookup in `ui/js/pages/proxy.js`.
+  - `src/proxy/service/countries.rs::country_state`: emits structured `pool_target: { subscription_id, code }` on provider-pool rows.
+  - `src/proxy/vless/h2link.rs`: fixed early server-rejection race (`CancelOnDrop.armed = false` on server-side `send_bytes` error) so `downlink` always reads HTTP 403/404/502 and reports `on_fault`.
+- **Atomic settings batches & privacy/onboarding projections**:
+  - `src/browser/handlers/data.rs` + `src/security/ipc.rs`: added `settings.set_many` backed by `Settings::with_many` and `commit_settings_batch` (single atomic SQLite savepoint, per-key capability guard); added `newtab_widgets` (`NEWTAB_WIDGETS`) to `settings_payload` and `is_vpn_key` (`kind.is_key()`) to `onboarding.state`.
+  - `ui/js/pages/settings.js`: switched `resetLook()` (14 keys) and `setMemoryMode()` (3 keys) to atomic `saveMany()` with backward-compatible `unknown_command` fallback.
+  - `src/privacy/commands.rs` + `ui/js/pages/privacy.js`: added `diagnostics.is_proxied` (`ProxyMode::is_proxied()`) instead of duplicating mode lists in JS.
+- **UI/overlay deduplication & pre-parsed hosts**:
+  - `src/ui/tab_popup.rs::search`: emits pre-parsed `host` (`navigation::host_of`) on open and closed tab rows, eliminating per-row `new URL()` calls in `overlay/main.js`.
+  - `src/browser/events.rs`: `favicons.changed` emits pre-normalized `site_key` (lowercase, leading `www.` stripped) consumed directly by `bookmarks.js`.
+  - `ui/js/pages/extensions.js`: deleted the 52-line duplicated `OPTIONAL_WARNINGS` JS fallback table (authoritative warnings come from `src/extensions/permissions.rs::project`).
+- **Native Chrome-style screen sharing (`src/webview/cef/view.rs`, `host_cef.rs`)**:
+  - Stored `chrome_style` on `Shared` (including popups via `set_chrome_style`). On `RuntimeStyle::CHROME` same-origin `http`/`https` tabs, `on_request_media_access_permission` returns `0` for `screen`/`screen_and_microphone` so Chromium opens its native `DesktopMediaPicker` (monitor / window / tab / system audio / cancel / stop). Alloy tabs and cross-origin iframes keep safe denial + `permission.screen_unavailable`.
+- **Remaining future candidates (documented, not silently faked)**: native Rust file pickers for `extensions.upload_*` (256 MiB packages) and `bookmarks.import` (HTML icon stripping beyond 2 MiB IPC), plus Smart Selection (`smart.js`) math/unit parsing in `browser::selection`.
+
 Windows x64 local verification used CEF 158. Workspace formatting and Clippy on all targets with warnings denied passed. Rust library tests passed (2,171 passed, two ignored), as did all 939 Playwright cases with four workers, including new mock-host coverage for settings registration, history counts, shortcut reuse and active download patches. IPC audit found zero suspicious commands among 177. Packaging and performance harness tests passed (31 and 25). No native long-session performance run, DRM playback, extension store or camera/microphone hardware test was performed.
 
 ### Follow-up on main after 1bf62484 (verification interrupted)

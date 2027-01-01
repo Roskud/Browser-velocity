@@ -3327,17 +3327,19 @@ function explainLine(result) {
       : result.route === "direct"
         ? t("pm.explain.direct")
         : t("pm.explain.block");
+  const hasRustPattern = typeof result.pattern_first === "string" || typeof result.pattern_count === "number";
   const rule = result.rule_id === null ? null : state.rules.find((candidate) => candidate.id === result.rule_id);
-  // A rule may list many domains: the first one names it.
-  const domains = rule ? rule.pattern.split("\n").filter(Boolean) : [];
+  // Prefer Rust's canonical pattern summary; fall back to local lookup on older hosts.
+  const firstPattern = hasRustPattern ? (result.pattern_first || "") : (rule ? (rule.pattern.split("\n").find(Boolean) || "") : "");
+  const patternCount = hasRustPattern ? (result.pattern_count || 0) : (rule ? rule.pattern.split("\n").filter(Boolean).length : 0);
   const pattern =
-    domains.length > 1 ? t("pm.explain.rule_many", { first: domains[0], n: domains.length - 1 }) : domains[0] || "";
+    patternCount > 1 ? t("pm.explain.rule_many", { first: firstPattern, n: patternCount - 1 }) : firstPattern;
   return notice(
     result.route === "block" ? "danger" : result.route === "proxy" ? "ok" : "",
     h(
       "div",
       h("div", h("b.mono", { text: result.host }), " → ", h("b", { text: route })),
-      h("div.muted", { text: rule ? t("pm.explain.by_rule", { why, pattern }) : why }),
+      h("div.muted", { text: (rule || result.rule_id !== null) ? t("pm.explain.by_rule", { why, pattern }) : why }),
       result.proxy_pool
         ? h("div.muted", { text: result.proxy_pool.label
           ? t("pm.explain.pool", { name: result.proxy_pool.label })

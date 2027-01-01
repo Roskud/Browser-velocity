@@ -786,7 +786,9 @@ function directResult() {
   }
   const direct = result.external_ip;
   const browser = checks.browser && checks.browser.v4 && checks.browser.v4.ip;
-  const proxied = ["fixed", "rotation", "pac"].includes(state.diagnostics.proxy_mode);
+  const proxied = typeof state.diagnostics.is_proxied === "boolean"
+    ? state.diagnostics.is_proxied
+    : ["fixed", "rotation", "pac"].includes(state.diagnostics.proxy_mode);
   let verdict = null;
   if (direct && browser && proxied) {
     verdict = direct === browser ? notice("danger", t("pv.diag.same")) : notice("ok", t("pv.diag.different"));

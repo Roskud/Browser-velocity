@@ -3282,9 +3282,12 @@ impl BrowserWindow {
         tab.favicon = Some(data.clone());
         if changed {
             let host_owned = host;
+            let lower = host_owned.to_lowercase();
+            let site_key = lower.strip_prefix("www.").unwrap_or(&lower).to_owned();
             let data_owned = data.clone();
             core.post(move |app| {
-                let payload = json!({ "host": host_owned, "data": data_owned });
+                let payload =
+                    json!({ "host": host_owned, "site_key": site_key, "data": data_owned });
                 for win in app.windows.values_mut() {
                     if bar_changed {
                         win.mark_dirty();

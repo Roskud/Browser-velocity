@@ -463,6 +463,7 @@ impl ProxyService {
                 &pool.label
             };
             let mut row = json!({"country":key,"provider_pool":true,"pool_name":name,
+                "pool_target":{"subscription_id":pool.subscription,"code":pool.key},
                 "id":best.map(|p|p.id),"title":title,"suffix":title,"count":members.len(),"selected":selected,
                 "checking":members.iter().any(|p|self.checking.contains(&p.id)),"ms":ms});
             if quick {

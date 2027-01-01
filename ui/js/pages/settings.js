@@ -180,11 +180,34 @@ const LOOK_DEFAULTS = {
   newtab_clock: true,
 };
 
-/** Puts the look back as it was, saving only what differs. */
-async function resetLook() {
-  for (const [key, initial] of Object.entries(LOOK_DEFAULTS)) {
-    if (key in data.values && data.values[key] !== initial) await save(key, initial);
+/** Saves a batch of keys atomically via `settings.set_many`, with fallback for older hosts. */
+async function saveMany(values) {
+  const keys = Object.keys(values);
+  if (!keys.length) return false;
+  try {
+    const answer = await call("settings.set_many", { values });
+    if (answer && answer.restart_required) toast(t("set.restart_needed"));
+    for (const [key, val] of Object.entries(values)) data.values[key] = val;
+    return true;
+  } catch (error) {
+    if (error && error.code === "unknown_command") {
+      for (const [key, val] of Object.entries(values)) {
+        if (await save(key, val)) return false;
+      }
+      return true;
+    }
+    showError(error);
+    return false;
   }
+}
+
+/** Puts the look back as it was, saving only what differs in one transaction. */
+async function resetLook() {
+  const patch = {};
+  for (const [key, initial] of Object.entries(LOOK_DEFAULTS)) {
+    if (key in data.values && data.values[key] !== initial) patch[key] = initial;
+  }
+  await saveMany(patch);
   await reload();
 }
 
@@ -341,13 +364,15 @@ function memoryMode() {
   return found ? found[0] : "custom";
 }
 
-/** Saves what differs of a mode, in order; a refusal stops the rest. */
+/** Saves what differs of a mode atomically in one transaction. */
 async function setMemoryMode(mode) {
   const values = Object.fromEntries(MEMORY_MODES)[mode];
   if (!values) return;
+  const patch = {};
   for (const [key, wanted] of Object.entries(values)) {
-    if (value(key) !== wanted && (await save(key, wanted))) break;
+    if (value(key) !== wanted) patch[key] = wanted;
   }
+  await saveMany(patch);
   await reload();
 }
 

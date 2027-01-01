@@ -28,6 +28,7 @@ pub mod model;
 pub mod pac;
 pub mod peer;
 pub mod portable;
+pub mod presets;
 pub mod router;
 pub mod rules;
 pub mod service;
