@@ -165,8 +165,14 @@ pub fn audit(conn: &Connection, vault: &dyn SecretVault) -> Result<HealthReport>
         reused_entries: 0,
         unreadable: 0,
     };
-    let mut seen: std::collections::HashMap<Zeroizing<Vec<u8>>, usize> =
-        std::collections::HashMap::new();
+    #[derive(PartialEq, Eq)]
+    struct SecretKey(Zeroizing<Vec<u8>>);
+    impl std::hash::Hash for SecretKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.0.as_slice().hash(state);
+        }
+    }
+    let mut seen: std::collections::HashMap<SecretKey, usize> = std::collections::HashMap::new();
     visit_secrets(conn, |_, _, blob| {
         report.total += 1;
         match vault.unprotect(blob) {
@@ -175,7 +181,7 @@ pub fn audit(conn: &Connection, vault: &dyn SecretVault) -> Result<HealthReport>
                 if super::assist::strength_score(text) <= 1 {
                     report.weak += 1;
                 }
-                let key = Zeroizing::new(text.as_bytes().to_vec());
+                let key = SecretKey(Zeroizing::new(text.as_bytes().to_vec()));
                 *seen.entry(key).or_insert(0) += 1;
             }
             Err(_) => {

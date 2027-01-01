@@ -729,7 +729,7 @@ pub fn handle(
             } else {
                 let (updated, changed_keys) = match core.settings.with_many(pairs) {
                     Ok(res) => res,
-                    Err(err) => return Some(Err(settings_error(err))),
+                    Err(err) => return Some(Err(CmdError::invalid(err.to_string()))),
                 };
                 if changed_keys.is_empty() {
                     false
