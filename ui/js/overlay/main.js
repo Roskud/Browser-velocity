@@ -2427,60 +2427,65 @@ const views = {
     const route = site.host ? routeText(site.route) : "";
     const perms = Array.isArray(site.permissions) ? site.permissions : [];
     const permList = h("div.site-perms");
-    const redrawPerms = (items, notify = false) => {
-      if (!site.host || site.private) {
-        mount(permList);
-        return;
-      }
+    const feedback = h("div.bubble-note.hidden", { attrs: { role: "alert" } });
+    const manage = h("button.btn.small", { text: t("site.permissions"), onclick: () => openPage("velocity://privacy/permissions") });
+    let busy = false;
+    const redrawPerms = (items) => {
+      if (!site.host || site.private) return;
       if (!items.length) {
         mount(permList, h("div.bubble-note", { text: t("site.permissions.none") }));
-        if (notify) reportSize();
         return;
       }
-      mount(
-        permList,
-        items.map((item) => {
-          const label = t(has(`permission.kind.${item.kind}`) ? `permission.kind.${item.kind}` : "permission.kind.other");
-          const canToggle = item.kind !== "other" && !item.kind.startsWith("external:");
-          return h(
-            "div.site-perm-row",
-            h("span.site-perm-name", { text: label }),
-            canToggle
-              ? h("button.btn.small", {
-                  class: item.allow ? "" : "danger",
-                  text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked"),
-                  onclick: async () => {
-                    try {
-                      await call("privacy.permission_set", { origin: item.origin, kind: item.kind, allow: !item.allow });
-                      redrawPerms(
-                        items.map((p) => (p.kind === item.kind ? { ...p, allow: !p.allow } : p)),
-                        true
-                      );
-                    } catch {}
-                  },
-                })
-              : h("span.bubble-note", { text: t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked") }),
-            h(
-              "button.icon-btn",
-              {
-                title: t("pv.perm.forget"),
-                attrs: { "aria-label": t("pv.perm.forget") },
-                onclick: async () => {
-                  try {
-                    await call("privacy.permission_remove", { origin: item.origin, kind: item.kind });
-                    redrawPerms(
-                      items.filter((p) => p.kind !== item.kind),
-                      true
-                    );
-                  } catch {}
-                },
-              },
-              icon("close")
-            )
-          );
-        })
-      );
-      if (notify) reportSize();
+      async function change(index, forget, trigger) {
+        if (busy) return;
+        busy = true;
+        feedback.classList.add("hidden");
+        permList.setAttribute("aria-busy", "true");
+        const { origin, kind, allow } = items[index];
+        try {
+          if (forget) await call("privacy.permission_remove", { origin, kind });
+          else await call("privacy.permission_set", { origin, kind, allow: !allow });
+          if (!permList.isConnected) return;
+          const restore = permList.contains(document.activeElement);
+          const next = items.slice();
+          if (forget) next.splice(index, 1);
+          else next[index] = { ...items[index], allow: !allow };
+          redrawPerms(next);
+          if (restore) {
+            const row = permList.children[Math.min(index, next.length - 1)];
+            (row?.querySelector("button") || manage).focus({ preventScroll: true });
+          }
+        } catch {
+          if (!permList.isConnected) return;
+          feedback.textContent = t("permission.save_failed");
+          feedback.classList.remove("hidden");
+          if (permList.contains(document.activeElement)) trigger.focus();
+        } finally {
+          busy = false;
+          permList.removeAttribute("aria-busy");
+          if (permList.isConnected) reportSize();
+        }
+      }
+      mount(permList, items.map((item, index) => {
+        const label = t(has(`permission.kind.${item.kind}`) ? `permission.kind.${item.kind}` : "permission.kind.other");
+        const canToggle = item.kind !== "other" && !item.kind.startsWith("external:");
+        const status = t(item.allow ? "pv.perm.allowed" : "pv.perm.blocked");
+        const action = t(item.allow ? "pv.perm.block" : "pv.perm.allow");
+        return h("div.site-perm-row",
+          h("span.site-perm-name", { text: label, title: label }),
+          canToggle ? h("button.btn.small", {
+            class: item.allow ? "" : "danger",
+            text: status, title: action,
+            attrs: { "aria-label": [status, label, site.host, action].join(" · ") },
+            onclick: event => change(index, false, event.currentTarget),
+          }) : h("span.bubble-note", { text: status }),
+          h("button.icon-btn", {
+            title: t("pv.perm.forget"),
+            attrs: { "aria-label": [t("pv.perm.forget"), label, site.host].join(" · ") },
+            onclick: event => change(index, true, event.currentTarget),
+          }, icon("close"))
+        );
+      }));
     };
     redrawPerms(perms);
     return h(
@@ -2493,11 +2498,11 @@ const views = {
       ),
       h("div.bubble-note", { text: t(`security.${security}_long`) }),
       route ? h("dl.kv", h("dt", { text: t("site.route") }), h("dd", { text: route, title: route })) : null,
-      site.host && !site.private ? permList : null,
+      site.host && !site.private ? [permList, feedback] : null,
       site.host
         ? h(
             "div.bubble-actions",
-            h("button.btn.small", { text: t("site.permissions"), onclick: () => openPage("velocity://privacy/permissions") })
+            manage
           )
         : null
     );

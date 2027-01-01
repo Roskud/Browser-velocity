@@ -2092,6 +2092,7 @@ export default {
   "pv.perm.forget.hint": "Сайт запитає знову",
   "pv.perm.allow": "Дозволити",
   "pv.perm.block": "Заборонити",
+  "pv.perm.results": "Знайдено: {count}",
   "pv.perm.filter.placeholder": "Пошук за сайтом або дозволом",
   "pv.perm.filter.all_kinds": "Усі дозволи",
   "pv.perm.filter.all_decisions": "Усі рішення",

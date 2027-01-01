@@ -446,31 +446,40 @@ async function refreshFilteredPermissions() {
     permUi.filtered = Array.isArray(res?.items) ? res.items : [];
     const holder = main.querySelector(".perm-results");
     if (holder) mount(holder, permissionsResultsNode());
+    const live = main.querySelector(".perm-count");
+    if (live) live.textContent = t("pv.perm.results", { count: permUi.filtered.length });
   } catch (error) {
     if (seq === permUi.reqSeq) showError(error);
   }
 }
 
 function schedulePermissionFilter() {
+  ++permUi.reqSeq;
   clearTimeout(permFilterTimer);
   permFilterTimer = setTimeout(() => refreshFilteredPermissions(), 100);
 }
 
-async function setSitePermission(origin, kind, allow) {
+let permissionSaving = false;
+async function editDecision(trigger, item, forget) {
+  if (permissionSaving) return;
+  permissionSaving = true;
+  const row = trigger.closest("tr");
+  const index = row.sectionRowIndex;
+  const { origin, kind } = item;
   try {
-    await call("privacy.permission_set", { origin, kind, allow });
+    if (forget) await call("privacy.permission_remove", { origin, kind });
+    else await call("privacy.permission_set", { origin, kind, allow: !item.allow });
+    const restore = row.contains(document.activeElement);
     await reload();
+    if (!restore || current !== "permissions" || (document.activeElement !== document.body && document.activeElement !== trigger)) return;
+    const rows = main.querySelectorAll(".perm-table tbody tr");
+    const same = Array.from(rows).find(r => r.dataset.origin === origin && r.dataset.kind === kind);
+    const target = same || rows[Math.min(index, rows.length - 1)];
+    (target?.querySelector("button") || main.querySelector(".perm-search"))?.focus({ preventScroll: true });
   } catch (error) {
     showError(error);
-  }
-}
-
-async function removeSitePermission(origin, kind) {
-  try {
-    await call("privacy.permission_remove", { origin, kind });
-    await reload();
-  } catch (error) {
-    showError(error);
+  } finally {
+    permissionSaving = false;
   }
 }
 
@@ -494,6 +503,7 @@ function permissionsResultsNode() {
         items.map((item) =>
           h(
             "tr",
+            { dataset: { origin: item.origin, kind: item.kind } },
             // A secure site is named without its scheme, like in the
             // address bar; "http://" stays as a warning.
             h("td.perm-site", { text: item.origin.replace(/^https:\/\//, ""), title: item.origin }),
@@ -504,13 +514,15 @@ function permissionsResultsNode() {
               !state.private && item.kind !== "other" && !item.kind.startsWith("external:")
                 ? h("button.btn.small", {
                     text: t(item.allow ? "pv.perm.block" : "pv.perm.allow"),
-                    onclick: () => setSitePermission(item.origin, item.kind, !item.allow),
+                    attrs: { "aria-label": [t(item.allow ? "pv.perm.block" : "pv.perm.allow"), permissionLabel(item.kind), item.origin].join(" · ") },
+                    onclick: event => editDecision(event.currentTarget, item, false),
                   })
                 : null,
               h("button.btn.small", {
                 text: t("pv.perm.forget"),
                 title: t("pv.perm.forget.hint"),
-                onclick: () => removeSitePermission(item.origin, item.kind),
+                attrs: { "aria-label": [t("pv.perm.forget"), permissionLabel(item.kind), item.origin].join(" · ") },
+                onclick: event => editDecision(event.currentTarget, item, true),
               })
             )
           )
@@ -578,6 +590,7 @@ function permissionsView() {
       "div.perm-toolbar",
       h("input.input.perm-search", {
         type: "search",
+        attrs: { "aria-label": t("pv.perm.filter.placeholder") },
         placeholder: t("pv.perm.filter.placeholder"),
         value: permUi.query,
         dataset: { keep: "perm-query" },
@@ -614,6 +627,10 @@ function permissionsView() {
           })
         : null
     ),
+    h("div.perm-count.section-note", {
+      attrs: { role: "status", "aria-live": "polite" },
+      text: t("pv.perm.results", { count: state.private ? 0 : (permUi.filtered?.length ?? total) }),
+    }),
     h("div.perm-results", permissionsResultsNode()),
   ];
 }

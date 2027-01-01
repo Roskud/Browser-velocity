@@ -2095,6 +2095,7 @@ export default {
   "pv.perm.forget.hint": "Сайт спросит снова",
   "pv.perm.allow": "Разрешить",
   "pv.perm.block": "Запретить",
+  "pv.perm.results": "Найдено: {count}",
   "pv.perm.filter.placeholder": "Поиск по сайту или разрешению",
   "pv.perm.filter.all_kinds": "Все разрешения",
   "pv.perm.filter.all_decisions": "Все решения",

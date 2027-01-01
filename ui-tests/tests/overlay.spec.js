@@ -3229,3 +3229,19 @@ test("page menu: type-ahead cycles labels safely and guards missing .label", asy
   expect(source).toContain('row.querySelector(".label")?.textContent');
   expect(errors).toEqual([]);
 });
+
+test("site permission failure leaves the decision unchanged and retry accessible", async ({ page }) => {
+  await openPopup(page, "site_info", {}, {
+    "privacy.site_state": {
+      ...defaults["privacy.site_state"], host: "meet.example", origin: "https://meet.example",
+      private: false, permissions: [{ origin: "https://meet.example", kind: "camera", allow: true }],
+    },
+    "privacy.permission_set": { __error: { code: "storage", message: "disk full" } },
+  });
+  const button = page.getByRole("button", { name: /Allowed.*Camera.*meet\.example.*Block/ });
+  await button.focus();
+  await button.press("Enter");
+  await expect(page.getByRole("alert")).toContainText("Could not save");
+  await expect(button).toBeFocused();
+  await expect(button).toBeEnabled();
+});

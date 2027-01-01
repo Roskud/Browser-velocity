@@ -389,3 +389,11 @@ test("data: private cleanup does not offer normal history or unused proxy stores
   await page.locator(".dialog").getByRole("button", { name: "Clear selected data" }).click();
   await expect.poll(() => last(page, "privacy.clear_data")).toEqual({ downloads: true, cookies: true, cache: true });
 });
+
+test("private permissions never render normal profile decisions or remove actions", async ({ page }) => {
+  await open(page, state(s => { s.private = true; }), "permissions");
+  await expect(page.locator(".perm-results")).toHaveCount(1);
+  await expect(page.locator(".perm-table, .perm-add")).toHaveCount(0);
+  await expect(page.locator(".perm-count")).toHaveText("Results: 0");
+  expect(await count(page, "privacy.permission_remove")).toBe(0);
+});

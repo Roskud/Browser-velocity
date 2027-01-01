@@ -2085,6 +2085,7 @@ export default {
   "pv.perm.forget.hint": "The site will ask again",
   "pv.perm.allow": "Allow",
   "pv.perm.block": "Block",
+  "pv.perm.results": "Results: {count}",
   "pv.perm.filter.placeholder": "Search by site or permission",
   "pv.perm.filter.all_kinds": "All permissions",
   "pv.perm.filter.all_decisions": "All decisions",
