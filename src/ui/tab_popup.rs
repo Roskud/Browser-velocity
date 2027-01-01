@@ -259,13 +259,13 @@ mod tests {
         assert_eq!(data["active"], 1);
         assert_eq!(
             data["tabs"][0],
-            json!({"id":1,"title":"Page 1","url":"https://example.org/1"})
+            json!({"id":1,"title":"Page 1","url":"https://example.org/1","host":"example.org"})
         );
         assert_eq!(data["closed"].as_array().unwrap().len(), 10);
         let latest = strip.closed_entries().next().unwrap().0;
         assert_eq!(
             data["closed"][0],
-            json!({"closed_id":latest,"title":"Page 14","url":"https://example.org/14"})
+            json!({"closed_id":latest,"title":"Page 14","url":"https://example.org/14","host":"example.org"})
         );
         assert_eq!(search(&strip, true)["closed"], json!([]));
     }
