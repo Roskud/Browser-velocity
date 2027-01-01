@@ -173,6 +173,7 @@ function tick() {
 
 const WEB_URL = /^https?:\/\//i;
 let siteList = [];
+let siteRevision = null;
 let dragged = null;
 
 async function copyAddress(site) {
@@ -396,7 +397,7 @@ function scheduleSites() {
     loadSites().catch(() => {});
   });
 }
-async function loadSites() {
+async function loadSites(full = false) {
   if (info.private) {
     mount(sites);
     return;
@@ -404,18 +405,42 @@ async function loadSites() {
   if (sitesFrame) cancelAnimationFrame(sitesFrame);
   sitesFrame = 0;
   const request = ++sitesRequest;
-  const cached = new Map(siteList.filter(site => site.cache_key).map(site => [site.id, site]));
   const args = { grouped_icons: true };
-  if (cached.size) args.known = Object.fromEntries(Array.from(cached, ([id, site]) => [id, site.cache_key]));
+  if (!full && siteRevision !== null) args.base = siteRevision;
+  else if (!full && siteList.some(site => site.cache_key)) {
+    args.known = Object.fromEntries(siteList.filter(site => site.cache_key).map(site => [site.id, site.cache_key]));
+  }
   const list = await call("newtab.sites", args);
   if (request !== sitesRequest) return;
+  if (list?.unchanged && args.base != null && args.base === list.revision) return;
   const focused = sites.contains(document.activeElement) ? document.activeElement : null;
   const previous = siteList;
-  siteList = Array.isArray(list) ? list : (list?.items || []).map(site => {
-    if (typeof site === "number") return cached.get(site);
-    if (list.icons) site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
-    return site;
-  });
+  const rows = Array.isArray(list) ? list : list?.items;
+  if (!Array.isArray(rows)) {
+    if (!full) return loadSites(true);
+    throw new Error("Missing shortcut baseline");
+  }
+  let byId, byHost;
+  const next = [];
+  for (const row of rows) {
+    let site = row;
+    if (typeof row === "number") {
+      byId ??= new Map(previous.map(s => [s.id, s]));
+      site = byId.get(row);
+    } else if (row.reuse_icon) {
+      byHost ??= new Map(previous.map(s => [s.host, s.favicon]));
+      site.favicon = byHost.get(site.host);
+    } else if (list.icons) {
+      site.favicon = Object.hasOwn(list.icons, site.host) ? list.icons[site.host] : null;
+    }
+    if (!site || (row.reuse_icon && !site.favicon)) {
+      if (!full) return loadSites(true);
+      throw new Error("Invalid shortcut reference");
+    }
+    next.push(site);
+  }
+  siteRevision = Number.isSafeInteger(list.revision) ? list.revision : null;
+  siteList = next;
   // Event handlers capture the index. Reuse tiles only while the same
   // shortcut occupies the same slot, and leave the add button in place.
   if (previous.length === siteList.length && sites.childElementCount === siteList.length + 1) {

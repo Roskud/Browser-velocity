@@ -448,11 +448,27 @@ fn enabled_delta(core: &Core, id: &str, enabled: bool, base: u64) -> Value {
 
 /// The list of extensions as the page shows it.
 fn list_of(installed: &[Installed], core_state: &ListState) -> Value {
+    project_list(installed, core_state, None)
+}
+
+fn project_list(
+    installed: &[Installed],
+    core_state: &ListState,
+    expanded: Option<&std::collections::HashSet<String>>,
+) -> Value {
     let extensions: Vec<Value> = installed
         .iter()
         .map(|extension| {
             let mut value = serde_json::to_value(extension).unwrap_or(Value::Null);
-            super::permissions::project(&mut value["assessment"]);
+            if expanded.is_some_and(|ids| !ids.contains(&extension.id)) {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("assessment");
+                    object.remove("sites");
+                    object.insert("details_pending".into(), true.into());
+                }
+            } else {
+                super::permissions::project(&mut value["assessment"]);
+            }
             value["files_missing"] = json!(core_state.missing.contains(&extension.id));
             value["problem"] = core_state
                 .problems
@@ -726,7 +742,7 @@ pub fn handle(
                         state.missing.contains(id) || state.problems.contains_key(id)
                     })?;
                     if problems_first {
-                        ids.sort_by_key(|id| {
+                        ids.sort_by_cached_key(|id| {
                             if state.missing.contains(id) {
                                 0
                             } else if state.problems.contains_key(id) {
@@ -774,18 +790,7 @@ pub fn handle(
                     Some(ids) => store::list_cards(conn, ids)?,
                     None => store::list(conn)?,
                 };
-                let mut list = list_of(&installed, &state);
-                if let (Some(ids), Some(entries)) = (expanded, list["extensions"].as_array_mut()) {
-                    for (entry, ext) in entries.iter_mut().zip(&installed) {
-                        if !ids.contains(&ext.id) {
-                            if let Some(object) = entry.as_object_mut() {
-                                object.remove("assessment");
-                                object.remove("sites");
-                                object.insert("details_pending".into(), true.into());
-                            }
-                        }
-                    }
-                }
+                let mut list = project_list(&installed, &state, expanded.as_ref());
                 with_pages(&mut list, &installed, &root);
                 list["revision"] = revision.into();
                 Ok(list)
@@ -1581,7 +1586,14 @@ mod tests {
         st.missing.insert("b".into());
 
         let list = [pending, disabled];
+        let expanded = std::collections::HashSet::from(["b".to_string()]);
+        let cards = project_list(&list, &st, Some(&expanded));
+        assert_eq!(cards["extensions"][0]["details_pending"], true);
+        assert!(cards["extensions"][0].get("assessment").is_none());
+        assert!(cards["extensions"][0].get("sites").is_none());
         let mut value = list_of(&list, &st);
+        assert_eq!(cards["extensions"][1], value["extensions"][1]);
+        assert_eq!(cards["stats"], value["stats"]);
         // Same extension both missing and errored counts once in stats.problem.
         assert_eq!(
             value["stats"],

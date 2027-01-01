@@ -105,3 +105,55 @@ pub fn history_reply_with<'a>(
     }
     Value::Object(reply)
 }
+
+/// Opt-in, page-local references only. Never collapse distinct visits,
+/// bookmark positions, titles or deletion stamps. Owners are always literal.
+pub fn compact_urls(reply: &mut Value) {
+    let Some(rows) = reply["items"].as_array() else {
+        return;
+    };
+    let mut owners = std::collections::HashMap::with_capacity(rows.len());
+    let mut refs = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(url) = row["url"].as_str().filter(|url| url.len() >= 24) else {
+            continue;
+        };
+        let owner = *owners.entry(url).or_insert(i);
+        if owner != i {
+            refs.push((i, owner));
+        }
+    }
+    if refs.is_empty() {
+        return;
+    }
+    for &(i, _) in &refs {
+        reply["items"][i].as_object_mut().unwrap().remove("url");
+    }
+    reply["url_refs"] = json!(refs);
+}
+
+#[test]
+fn url_refs_keep_original_owners_and_ids() {
+    let url = "https://example.org/a/long/path?q=12345678";
+    let mut page =
+        json!({"items":(0..150).map(|id| json!({"id":id,"url":url})).collect::<Vec<_>>()});
+    let original = page.clone();
+    compact_urls(&mut page);
+    eprintln!(
+        "150 rows: {} -> {} bytes",
+        original.to_string().len(),
+        page.to_string().len()
+    );
+    assert!(page.to_string().len() < original.to_string().len() / 2);
+    let refs: Vec<(usize, usize)> =
+        serde_json::from_value(page.as_object_mut().unwrap().remove("url_refs").unwrap()).unwrap();
+    for (i, owner) in refs {
+        assert_eq!(owner, 0);
+        page["items"][i]["url"] = page["items"][owner]["url"].clone();
+    }
+    assert_eq!(page, original);
+    let mut folders = json!({"items":[{},{"url":null},{"url":"x"},{"url":"x"}]});
+    let copy = folders.clone();
+    compact_urls(&mut folders);
+    assert_eq!(folders, copy);
+}

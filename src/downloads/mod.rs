@@ -1697,6 +1697,19 @@ mod tests {
             .map(|id| retryable(&get(&conn, *id).unwrap().unwrap()))
             .collect();
         assert_eq!(retryable, [true, true, false, false, false, false]);
+        for (id, allowed) in ids.iter().zip(retryable) {
+            let item = get(&conn, *id).unwrap().unwrap();
+            assert_eq!(view::row(&item)["retryable"], allowed);
+        }
+        let mut item = get(&conn, ids[0]).unwrap().unwrap();
+        for scheme in ["DATA", "blob"] {
+            item.url = format!("{scheme}:{}", "x".repeat(65536));
+            let row = view::row(&item);
+            assert_eq!(row["url"], format!("{}:", scheme.to_lowercase()));
+            assert_eq!(row["retryable"], false);
+            assert!(row.to_string().len() < 512);
+            assert!(row.get("context").is_none());
+        }
     }
 
     #[test]

@@ -307,8 +307,8 @@ function render(focusFolder = false) {
           moreBtn.disabled = true;
           try {
             const next = found
-              ? await call("bookmarks.search", { text: source.query, grouped: true, mode: source.mode, before: [tail.created_at, tail.id] })
-              : await call("bookmarks.view", { id: folder, offset: items.length, after: tail.id });
+              ? await call("bookmarks.search", { text: source.query, grouped: true, url_refs: true, mode: source.mode, before: [tail.created_at, tail.id] })
+              : await call("bookmarks.view", { id: folder, url_refs: true, offset: items.length, after: tail.id });
             if (!footer.isConnected || latestView !== viewRevision || latestSearch !== searchRevision) return;
             if (!found && (next.stale || next.path.at(-1)?.id !== folder)) return load();
             if (next.items.some(row => visibleRows.has(row.id))) return load();
@@ -368,7 +368,7 @@ async function runSearch() {
   const current = () => revision === searchRevision && text === search.value.trim();
   try {
     const mode = searchMode.value;
-    const results = text ? await call("bookmarks.search", { text, grouped: true, ...(searchMode.hidden ? {} : { mode }) }) : null;
+    const results = text ? await call("bookmarks.search", { text, grouped: true, ...(searchMode.hidden ? {} : { mode, url_refs: true }) }) : null;
     if (!current()) return;
     found = results && Object.assign(indexSites(results), { query: text, mode });
     render();
@@ -388,7 +388,7 @@ function navigate(id, trigger) {
 async function load(trigger = null) {
   const revision = ++viewRevision;
   try {
-    const next = await call("bookmarks.view", searchMode.hidden ? { id: folder } : { id: folder, offset: 0 });
+    const next = await call("bookmarks.view", searchMode.hidden ? { id: folder } : { id: folder, offset: 0, url_refs: true });
     if (revision !== viewRevision) return;
     searchMode.hidden = typeof next.more !== "boolean";
     folder = next.path.at(-1).id;
@@ -398,7 +398,7 @@ async function load(trigger = null) {
     const target = focusAfterLoad;
     let batch = next.items;
     while (target != null && !search.value.trim() && loaded.more && batch.length && !batch.some(row => row.id === target)) {
-      const page = await call("bookmarks.view", { id: folder, offset: loaded.items.length, after: batch.at(-1).id });
+      const page = await call("bookmarks.view", { id: folder, url_refs: true, offset: loaded.items.length, after: batch.at(-1).id });
       if (revision !== viewRevision) return;
       if (page.stale || page.path.at(-1)?.id !== folder) {
         focusAfterLoad = null;
@@ -540,6 +540,7 @@ function indexSites(page, target = { path: page.path, items: [], sites: new Map(
   const { sites } = target;
   const aliases = page.aliases || {};
   const icons = page.icons || {};
+  for (const [i, owner] of page.url_refs || []) page.items[i].url = page.items[owner].url;
   target.items.push(...page.items);
   const attach = (rows, row) => {
     rows.push(row);

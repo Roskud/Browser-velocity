@@ -3116,7 +3116,14 @@ const sectionNodes = id => [views[id]()].flat(4).filter((node) => node instanceo
 let catalogRevision = 0;
 let registered = false;
 let searchRequest = 0;
+let registration;
 async function indexedSearch(request) {
+  // While the catalog is in flight, only the newest keystroke needs a
+  // follow-up query. A settings change invalidates this wait immediately.
+  if (registration?.revision === catalogRevision) {
+    await registration.done;
+    if (request !== searchRequest) return;
+  }
   const args = { revision: catalogRevision, query };
   let initial = null;
   if (!registered) {
@@ -3130,14 +3137,15 @@ async function indexedSearch(request) {
     }));
     args.elsewhere = ELSEWHERE.map(item => [t(item.label), item.desc ? t(item.desc) : "", t(item.words)].join(" "));
   }
-  let plan;
-  try {
-    plan = await call("settings.search", args);
-  } catch {
-    // Older hosts and oversized catalogs use the compatibility renderer.
-  }
+  const done = call("settings.search", args).catch(() => null);
+  if (initial) registration = { revision: catalogRevision, done };
+  const plan = await done;
+  if (registration?.done === done) registration = null;
+  if (args.revision !== catalogRevision) return;
+  const valid = plan?.revision === catalogRevision && Array.isArray(plan?.sections);
+  if (initial && valid) registered = true;
   if (request !== searchRequest || args.query !== query) return;
-  if (plan?.revision !== catalogRevision || !Array.isArray(plan?.sections)) {
+  if (!valid) {
     registered = false;
     if (!initial) return indexedSearch(request);
     paint(null, initial);

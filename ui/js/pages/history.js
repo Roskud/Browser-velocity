@@ -295,12 +295,13 @@ async function load(reset, summary = false) {
       before: end ? end.visit_time : null,
       before_id: end ? end.visit_id : null,
       limit: PAGE,
-      grouped_icons: true, ...(mode.hidden ? {} : { mode: mode.value }),
+      grouped_icons: true, ...(mode.hidden ? {} : { mode: mode.value, url_refs: true }),
     });
     if (!isCurrent()) return;
     const page = Array.isArray(reply) ? reply : reply?.items || [];
     const icons = !Array.isArray(reply) && reply?.icons && typeof reply.icons === "object" ? reply.icons : null;
     mode.hidden = !Array.isArray(reply?.days);
+    for (const [i, owner] of reply?.url_refs || []) page[i].url = page[owner].url;
     const days = reply?.days || [];
     const aliases = reply?.aliases || {};
     let at = 0, day;

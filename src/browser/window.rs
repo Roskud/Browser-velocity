@@ -362,6 +362,7 @@ pub struct BrowserWindow {
     pub page_fullscreen: bool,
     pub find: FindState,
     recent_find: find::Recent,
+    pub(crate) shortcut_snapshot: crate::browser::newtab::Snapshot,
     pub(crate) settings_index: Option<(TabId, u64, crate::settings::search::Index)>,
     pub infobars: Infobars,
     /// The toolbar needs a fresh state snapshot.
@@ -580,6 +581,7 @@ impl BrowserWindow {
             page_fullscreen: false,
             find: FindState::default(),
             recent_find: Default::default(),
+            shortcut_snapshot: Default::default(),
             settings_index: None,
             infobars: Infobars::default(),
             dirty: true,

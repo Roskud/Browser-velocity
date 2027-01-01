@@ -34,9 +34,21 @@ fn badge(path: &str) -> (&'static str, String) {
 }
 
 pub fn row(item: &Download) -> Value {
-    let mut value = json!(item);
-    value["badge"] = json!(badge(&item.path));
-    value
+    // Never clone a data payload into the display model. Keep the scheme
+    // for older renderers. The actual retry operation reads the original DB row.
+    let url = match item.url.trim_start().split_once(':') {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("data") => "data:",
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("blob") => "blob:",
+        _ => item.url.as_str(),
+    };
+    json!({
+        "id": item.id, "url": url, "path": item.path, "mime": item.mime,
+        "total_bytes": item.total_bytes, "received_bytes": item.received_bytes,
+        "state": item.state, "danger": item.danger, "error": item.error,
+        "started_at": item.started_at, "ended_at": item.ended_at,
+        "badge": badge(&item.path),
+        "retryable": url.len() == item.url.len() && super::retryable(item)
+    })
 }
 
 /// Counts for this result window, including any look-ahead row.

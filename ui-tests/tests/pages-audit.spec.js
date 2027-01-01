@@ -1344,3 +1344,74 @@ test("Velocity Core progress patches keep file details and use the latest byte c
   expect((await last(page, "downloads.list")).known).toEqual([[8, "p1"]]);
   expect(errors).toEqual([]);
 });
+
+test("shortcut revisions omit unchanged icons and recover missing references", async ({ page }) => {
+  const tile = { id: 8, host: "example.org", title: "First", url: "https://example.org/" };
+  const full = { revision: 17, items: [tile], icons: { "example.org": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" } };
+  const errors = await open(page, "newtab", { overrides: { "newtab.sites": full } });
+  const image = page.locator(".nt-site img.favicon");
+  await expect(image).toHaveCount(1);
+  await page.evaluate(site => {
+    window.__mock.fixtures["newtab.sites"] = { revision: 18, items: [{ ...site, title: "Renamed", reuse_icon: true }], icons: {} };
+    window.__mock.emit("newtab.changed", {});
+  }, tile);
+  await expect(page.locator(".nt-site[data-site-id='8']")).toContainText("Renamed");
+  expect(await last(page, "newtab.sites")).toEqual({ grouped_icons: true, base: 17 });
+  await expect(image).toHaveAttribute("src", full.icons["example.org"]);
+  const before = await count(page, "newtab.sites");
+  await page.evaluate(() => {
+    window.__mock.fixtures["newtab.sites"] = { revision: 19, items: [999], icons: {} };
+    window.__mock.emit("newtab.changed", {});
+  });
+  await expect.poll(() => count(page, "newtab.sites")).toBe(before + 2);
+  expect(await last(page, "newtab.sites")).toEqual({ grouped_icons: true });
+  await expect(image).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test("settings typing during registration shares the label upload", async ({ page }) => {
+  const errors = await open(page, "settings", { overrides: {
+    "settings.get": { ...defaults["settings.get"], search_index: 1 },
+  }, init: () => {
+    const post = window.ipc.postMessage.bind(window.ipc);
+    window.uploads = 0;
+    window.ipc.postMessage = text => {
+      const { cmd, args } = JSON.parse(text);
+      if (cmd === "settings.search") {
+        window.__mock.fixtures[cmd] = { revision: args.revision, terms: [], sections: [], links: [] };
+        if (args.catalog && ++window.uploads === 1) {
+          window.releaseCatalog = () => post(text);
+          return;
+        }
+      }
+      return post(text);
+    };
+  } });
+  const input = page.locator(".settings-search input");
+  await input.fill("xyz");
+  await page.waitForFunction(() => !!window.releaseCatalog);
+  await input.fill("xyzz");
+  await page.evaluate(() => window.releaseCatalog());
+  await expect.poll(async () => (await last(page, "settings.search"))?.query).toBe("xyzz");
+  expect(await page.evaluate(() => window.uploads)).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("history and bookmarks expand page-local URL owners without merging rows", async ({ page }) => {
+  const url = "https://example.org/a/long/path?q=12345678";
+  const items = [1, 2].map(id => ({
+    id, visit_id: id, url_id: 1, title: "", host: "example.org",
+    visit_time: Date.now() - 60000 * id, ...(id === 1 ? { url } : {}),
+  }));
+  const reply = { items, icons: {}, url_refs: [[1, 0]] };
+  const errors = await open(page, "history", { overrides: {
+    "history.query": { ...reply, days: [[0, "2026-12-29"]], stats: { urls: 1, visits: 2 } },
+  } });
+  await expect(page.locator(".title").filter({ hasText: url })).toHaveCount(2);
+  expect(errors).toEqual([]);
+  const bookmarkErrors = await open(page, "bookmarks", { overrides: {
+    "bookmarks.view": { ...reply, path: [{ id: 1 }], more: false, site_groups: { "example.org": [0, 1] } },
+  } });
+  await expect(page.locator(".sub").filter({ hasText: url })).toHaveCount(2);
+  expect(bookmarkErrors).toEqual([]);
+});

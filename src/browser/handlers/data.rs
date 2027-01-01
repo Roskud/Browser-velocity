@@ -860,6 +860,8 @@ pub fn handle(
             None
         }
         "newtab.sites" => {
+            let window = win.id();
+            let base = raw.get("base").and_then(Value::as_u64);
             let grouped = raw.get("grouped_icons").and_then(Value::as_bool) == Some(true);
             let known = raw.get("known").cloned().unwrap_or_default();
             // Only what the user added by hand: never sites from the history.
@@ -873,10 +875,19 @@ pub fn handle(
                 move |app, result| {
                     responder.send(result.map_err(CmdError::from).map(|(sites, icons)| {
                         let mut missing = MissingFavicons::default();
-                        let reply =
-                            crate::browser::newtab::project(sites, grouped, &known, |site| {
-                                let icon = app
-                                    .core
+                        let cache = app
+                            .windows
+                            .get_mut(&window)
+                            .map(|w| &mut w.shortcut_snapshot);
+                        let core = &app.core;
+                        let reply = crate::browser::newtab::project_versioned(
+                            sites,
+                            grouped,
+                            &known,
+                            cache,
+                            base,
+                            |site| {
+                                let icon = core
                                     .favicon_for_host(&site.host)
                                     .map(AsRef::as_ref)
                                     .or_else(|| icons.get(&site.host).map(String::as_str));
@@ -884,7 +895,8 @@ pub fn handle(
                                     missing.push(&site.host, &site.url);
                                 }
                                 icon
-                            });
+                            },
+                        );
                         if !missing.urls.is_empty() {
                             app.core.prefetch_missing_favicons(missing.urls);
                         }
@@ -1104,6 +1116,7 @@ pub fn handle(
                 /// When true, return `{ items, icons }` with unique host
                 /// favicons stored once instead of repeating `favicon` per row.
                 grouped_icons: bool,
+                url_refs: bool,
                 mode: Option<String>,
             }
             let query: Query = parse!(raw);
@@ -1171,6 +1184,9 @@ pub fn handle(
                             compact,
                             window.days,
                         );
+                        if compact && query.url_refs {
+                            history::view::compact_urls(&mut reply);
+                        }
                         if let Some(stats) = window.stats {
                             reply["stats"] = stats;
                         }
@@ -1265,6 +1281,7 @@ pub fn handle(
                 offset: Option<u32>,
                 after: Option<i64>,
             }
+            let refs = raw.get("url_refs").and_then(Value::as_bool) == Some(true);
             let folder: Folder = parse!(raw);
             core.db_then(
                 move |conn| {
@@ -1322,6 +1339,9 @@ pub fn handle(
                                     view["more"] = more.into();
                                     compact_icons(&mut view);
                                     bookmarks::view::index_sites(&mut view);
+                                    if refs {
+                                        history::view::compact_urls(&mut view);
+                                    }
                                 }
                                 view
                             })
@@ -1587,6 +1607,7 @@ pub fn handle(
                 mode: Option<String>,
                 before: Option<(i64, i64)>,
             }
+            let refs = raw.get("url_refs").and_then(Value::as_bool) == Some(true);
             let search: Search = parse!(raw);
             core.db_then(
                 move |conn| {
@@ -1614,6 +1635,9 @@ pub fn handle(
                                         view["more"] = more.into();
                                         compact_icons(&mut view);
                                         bookmarks::view::index_sites(&mut view);
+                                        if refs {
+                                            history::view::compact_urls(&mut view);
+                                        }
                                     }
                                     view
                                 })

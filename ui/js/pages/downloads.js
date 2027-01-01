@@ -225,7 +225,7 @@ function itemRow(item) {
       active ? h("button.icon-btn", { title: t("common.cancel"), attrs: { "aria-label": t("common.cancel"), "data-action": "cancel" }, onclick: () => act("downloads.cancel", item.id) }, icon("close")) : null,
       done ? h("button.icon-btn", { title: t("dl.show"), attrs: { "aria-label": t("dl.show"), "data-action": "show" }, onclick: () => act("downloads.show", item.id) }, icon("folder")) : null,
       // A failed or cancelled download from the web can be started again.
-      !active && !done && /^https?:/i.test(item.url || "")
+      !active && !done && (item.retryable ?? /^https?:/i.test(item.url || ""))
         ? h(
             "button.icon-btn",
             { title: t("dl.retry"), attrs: { "aria-label": t("dl.retry"), "data-action": "retry" }, onclick: retryHandler(item.id, () => act("downloads.retry", item.id)) },
