@@ -588,6 +588,9 @@ pub fn apply_with_pools(
     let truncated = matches!(feed, Feed::Truncated);
     let refresh = matches!(feed, Feed::Refresh(_));
     let pools = match feed {
+        // A partial response must not shrink a saved group even if some
+        // of its members did parse and can be individually refreshed.
+        Feed::Refresh(_) if rejected != 0 => None,
         Feed::Complete(pools) | Feed::Refresh(pools) => pools,
         Feed::Truncated => None,
     };
@@ -1357,6 +1360,23 @@ mod tests {
             [shared, proxy_id(&conn, "EU")]
         );
         assert!(!member_ids(&conn, "EU Auto").contains(&other_uuid));
+        apply_with_pools(
+            &mut conn,
+            &vault,
+            id,
+            &batch[..1],
+            1,
+            &meta(100),
+            "VPN",
+            16,
+            Feed::Refresh(Some(&pools)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            member_ids(&conn, "Server for AI"),
+            [shared, proxy_id(&conn, "AI")]
+        );
         apply(&mut conn, &vault, id, &batch, 0, &meta(100), "VPN", 20)
             .unwrap()
             .unwrap();
