@@ -14,6 +14,8 @@ const { installMockHost, defaults } = require("./mock-host");
 
 const port = Number(process.env.PORT || 4175);
 const outDir = path.resolve(__dirname, "..", "docs");
+const accent = "arctic";
+const demoTime = new Date("2026-12-15T14:17:00");
 const viewport = { width: 1180, height: 760 };
 
 // `ready` is a selector that appears once the page has its data; `page` holds
@@ -31,7 +33,9 @@ const PAGES = [
     } },
   },
   { name: "privacy", file: "privacy.html", ready: ".page-header h1" },
-  { name: "extensions", file: "extensions.html", ready: ".ext-card" },
+  { name: "extensions", file: "extensions.html", ready: ".ext-card",
+    fixtures: { "extensions.list": { ...defaults["extensions.list"], stats: { total: 2, enabled: 1, disabled: 1, problem: 0 } } },
+  },
   { name: "settings", file: "settings.html", init: { section: "appearance" }, ready: ".page-header h1" },
   { name: "newtab", file: "newtab.html", ready: ".nt-rate",
     fixtures: {
@@ -45,8 +49,21 @@ const PAGES = [
       "newtab.rates": { base: "RUB", rates: [["USD", 80], ["EUR", 92.5], ["CNY", 11.1]], updated: "" },
     },
   },
-  { name: "history", file: "history.html", ready: ".history-list .title" },
-  { name: "bookmarks", file: "bookmarks.html", ready: ".list-item" },
+  { name: "history", file: "history.html", ready: ".history-list .title",
+    fixtures: { "history.query": {
+      items: defaults["history.query"].map((visit, index) => ({
+        ...visit, visit_time: demoTime.getTime() - [60_000, 3_600_000, 172_800_000][index],
+      })),
+      days: [[0, 1], [2, 2]],
+    } },
+  },
+  { name: "bookmarks", file: "bookmarks.html", ready: ".list-item",
+    fixtures: { "bookmarks.view": {
+      path: [{ id: 1, title: "Панель закладок", depth: 0 }],
+      items: defaults["bookmarks.tree"][0].children.map(({ children, ...row }) => ({ ...row, child_count: children.length })),
+      more: false,
+    } },
+  },
   { name: "performance", file: "performance.html", ready: ".tile" },
 ];
 
@@ -66,7 +83,7 @@ async function shootChrome(browser, theme = "dark") {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
   await installMockHost(page, {});
   await page.goto(
-    `http://127.0.0.1:${port}/chrome.html?theme=${theme}&accent=violet&lang=ru&frame=custom&platform=windows`,
+    `http://127.0.0.1:${port}/chrome.html?theme=${theme}&accent=${accent}&lang=ru&frame=custom&platform=windows`,
   );
   await page.locator(".tab").first().waitFor();
   await settleLayout(page);
@@ -87,10 +104,16 @@ async function shootChrome(browser, theme = "dark") {
 async function shootPage(browser, target) {
   const outFile = path.join(outDir, `screenshot-${target.name}.png`);
   const page = await browser.newPage({ viewport, colorScheme: "dark" });
-  const pageInit = { ...defaults["page.init"], ...(target.init || {}) };
-  if (target.name === "newtab") await page.clock.setFixedTime(new Date("2026-12-15T14:17:00"));
-  await installMockHost(page, { "page.init": pageInit, ...target.fixtures });
-  await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=violet&lang=ru`);
+  const init = defaults["page.init"];
+  const settings = defaults["settings.get"];
+  const pageInit = { ...init, ui: { ...init.ui, accent }, ...target.init };
+  if (target.name === "newtab" || target.name === "history") await page.clock.setFixedTime(demoTime);
+  await installMockHost(page, {
+    "page.init": pageInit,
+    "settings.get": { ...settings, values: { ...settings.values, accent } },
+    ...target.fixtures,
+  });
+  await page.goto(`http://127.0.0.1:${port}/pages/${target.file}?theme=dark&accent=${accent}&lang=ru`);
   if (target.section) await page.locator(".nav-item", { hasText: target.section }).click();
   await page.locator(target.ready).first().waitFor();
   await settleLayout(page);
@@ -121,6 +144,45 @@ async function shootPage(browser, target) {
   console.log(`wrote ${outFile}`);
 }
 
+// Keep the three close-ups in USAGE and the site gallery reproducible.
+// Only fixture IDs and .example hosts, never credentials or real profiles.
+async function shootProxyDetails(browser) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" });
+  const state = structuredClone(defaults["proxy.state"]);
+  const codes = ["GB", "DE", "KZ", "NL", "US", "FR", "SE", "JP"];
+  state.countries = codes.map((code, index) => {
+    const id = 100 + index;
+    state.proxies.push({ ...state.proxies[0], id, name: code, host: code.toLowerCase() + ".example",
+      kind: "vless", subscription_id: 1, favorite: false, username: "", group: "", last_check: null });
+    return { id, country: [1, code, 1], ids: [id], count: 1, ms: 23 + index * 6, selected: code === "DE" };
+  });
+  const ids = state.countries.map(region => region.id);
+  state.active_id = state.current_id = ids[1];
+  state.subscriptions = [{ id: 1, title: "My VPN", host: "vpn.example", auto_update: true, interval_hours: 1,
+    updated_at: Date.now(), keys: ids.length, key_ids: ids, missing: 0, missing_ids: [] }];
+  const init = defaults["page.init"];
+  await installMockHost(page, { "page.init": { ...init, ui: { ...init.ui, accent } }, "proxy.state": state });
+  await page.goto(`http://127.0.0.1:${port}/pages/proxy.html?theme=dark&accent=${accent}&lang=ru`);
+  async function capture(name, selector) {
+    await page.locator(selector).waitFor();
+    await page.mouse.move(0, 0);
+    await settleLayout(page);
+    await page.locator(selector).screenshot({ animations: "disabled", path: path.join(outDir, `screenshot-${name}.png`) });
+  }
+  await capture("countries", ".country-picker");
+  await page.locator('.page-header [data-action="more"]').click();
+  await page.locator('.page-menu [data-action="export"]').click();
+  for (const code of ["DE", "FR"]) await page.locator(`[data-source="1"] [data-region="${code}"]`).check();
+  await capture("vpn-transfer", ".dialog");
+  await page.keyboard.press("Escape");
+  await page.locator('.nav-item[data-section="rules"]').click();
+  await page.locator('[data-action="add-rule"]').click();
+  await page.locator('[data-action="preset-insert"]').click();
+  await page.locator(".rule-choice-option").first().waitFor();
+  await capture("rule-templates", ".dialog");
+  await page.close();
+}
+
 async function shootSearch(browser) {
   const page = await browser.newPage({ viewport, colorScheme: "dark", reducedMotion: "reduce" });
   await installMockHost(page, {
@@ -139,7 +201,7 @@ async function shootSearch(browser) {
       { title: "Новости Rust", url: "https://blog.rust-lang.org/" },
     ],
   });
-  await page.goto(`http://127.0.0.1:${port}/overlay.html?theme=dark&accent=violet&lang=ru`);
+  await page.goto(`http://127.0.0.1:${port}/overlay.html?theme=dark&accent=${accent}&lang=ru`);
   await page.waitForFunction(() => window.__mock.count("overlay.ready"));
   await page.evaluate(() => window.__mock.emit("overlay.show", {
     kind: "tab_search", generation: 1, max_width: 640, max_height: 620, data: {},
@@ -160,6 +222,7 @@ async function main() {
     await shootChrome(browser);
     await shootChrome(browser, "light");
     for (const target of PAGES) await shootPage(browser, target);
+    await shootProxyDetails(browser);
   } finally {
     await browser.close();
     srv.close();
