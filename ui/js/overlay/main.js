@@ -2145,7 +2145,7 @@ const views = {
           .filter(Boolean)
           .join(" · ");
       }
-      return stateLine(item, true);
+      return stateLine(item, "popup");
     };
     // Started again from its address (a page's own data: or blob: address is
     // gone with the page).

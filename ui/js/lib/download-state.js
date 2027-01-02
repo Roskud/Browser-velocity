@@ -115,6 +115,8 @@ export function rateExpiry(expire) {
   };
 }
 
+// Full byte counts by default, true for the compact percentage line,
+// "popup" when a separate label already displays progress.
 export function stateLine(item, compact = false) {
   if (item.state === "cancelled") return t("dl.state.cancelled");
   if (item.state === "completed") {
@@ -149,7 +151,10 @@ export function stateLine(item, compact = false) {
   }
   // The popup already shows the percentage by the filename. Keep rate
   // and ETA on the second line, with full byte counts in the tooltip.
-  if (compact && parts.length > 1) parts.shift();
+  if (compact && parts.length > 1) {
+    if (size && compact !== "popup") parts[0] = transferPercent(item) + "%";
+    else parts.shift();
+  }
   return parts.join(" · ");
 }
 
