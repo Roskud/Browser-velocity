@@ -29,7 +29,7 @@ import {
   saveTextFile,
   pickTextFile,
 } from "../lib/page.js";
-import { countryRows } from "../lib/route.js";
+import { countryRows, ruleGroups } from "../lib/route.js";
 import { parseProxyLine } from "../lib/proxy-line.js";
 import { PRESET_GROUPS, presetName, appendDomains, geminiSharedHosts, rulesForPresets, mergePresets } from "../lib/presets.js";
 
@@ -841,6 +841,7 @@ async function refreshSubscription(subscription) {
     const result = await call("proxy.subscription_refresh", { id: subscription.id });
     const changes = result.added + result.updated;
     if (result.truncated) toast(t("pm.sub.partial"), "warn");
+    else if (result.rejected) toast(t("pm.sub.invalid_keys"), "warn");
     else toast(
       changes || result.missing
         ? t("pm.sub.refreshed_changes", { added: result.added, updated: result.updated, missing: result.missing })
@@ -2824,15 +2825,6 @@ async function removeRules(all) {
   }
 }
 
-// A provider pool is not a particular proxy: its current server may change.
-function providerRulePools() {
-  return countryRows(state.countries).flatMap((pool) => {
-    const [subscription_id, code] = pool.country || [];
-    if (!pool.provider_pool || !Number.isSafeInteger(subscription_id) || typeof code !== "string" || !code.startsWith("pool:")) return [];
-    return [{ ...pool, target: { subscription_id, code } }];
-  });
-}
-
 function poolTargetKey(target) {
   return target ? `${target.subscription_id}:${target.code}` : null;
 }
@@ -2850,11 +2842,12 @@ function updateRule(rule, changes) {
   });
 }
 
-/**
- * The quick switch of a rule's route: every proxy and VPN key with its
- * state (the working ones first), "direct", and the full editor. A rule
- * whose proxy was deleted is switched on again by the choice of a new one.
- */
+// Keep a pinned server visible, but leave the other individual members
+// to the explicit manual choice in the full editor.
+function groupedRuleMembers(pools) {
+  return new Set(pools.flatMap(pool => pool.ids || []));
+}
+
 function openRuleSwitch(anchor, rule) {
   const current = rule.action === "proxy" ? rule.proxy_id : null;
   const proxy = current === null ? null : proxyById(current);
@@ -2863,7 +2856,8 @@ function openRuleSwitch(anchor, rule) {
   if (proxy && proxy.enabled === false) {
     items.push({ label: t("pm.rule.switch_on", { name: proxy.name }), icon: "power", action: "proxy-on", onclick: () => setEnabled([proxy.id], true) });
   }
-  for (const pool of providerRulePools()) {
+  const pools = ruleGroups(countryRows(state.countries));
+  for (const pool of pools) {
     const selected = poolTargetKey(pool.target) === currentPool;
     items.push({
       label: pool.name,
@@ -2876,7 +2870,9 @@ function openRuleSwitch(anchor, rule) {
       },
     });
   }
-  for (const candidate of replacements(null, 12).ranked) {
+  const omitted = groupedRuleMembers(pools);
+  omitted.delete(current);
+  for (const candidate of replacements(omitted, 12).ranked) {
     items.push({
       label: proxyOptionLabel(candidate),
       icon: candidate.id === current ? "check" : isKeyKind(candidate.kind) ? "shield-check" : "proxy",
@@ -2901,7 +2897,7 @@ function ruleTarget(rule) {
   if (rule.action === "block") return h("span.rule-target.block", icon("close"), h("span", { text: t("pm.rule.action.block") }));
   if (rule.proxy_pool) {
     const key = poolTargetKey(rule.proxy_pool);
-    const pool = providerRulePools().find((item) => poolTargetKey(item.target) === key);
+    const pool = ruleGroups(countryRows(state.countries)).find((item) => poolTargetKey(item.target) === key);
     const name = pool?.name || t("pm.rule.pool_missing");
     const unavailable = !pool || pool.count === 0;
     const message = unavailable ? t("pm.rule.pool_unavailable") : "";
@@ -3071,6 +3067,7 @@ function ruleChoice({ label, action, groups, value, onPick }) {
     type: "search", placeholder: t("common.search"), attrs: { "aria-label": t("common.search") },
   });
   const searchable = options.length > 10;
+  let manual = false;
   const list = h("div.rule-choice-results");
   const items = [];
   panel.append(list);
@@ -3091,10 +3088,12 @@ function ruleChoice({ label, action, groups, value, onPick }) {
     items.length = 0;
     const fragment = document.createDocumentFragment();
     const hasText = (text) => !!text && text.toLowerCase().includes(query);
-    for (const { heading, options } of groups) {
+    for (const { heading, options, automatic } of groups) {
+      if (automatic && manual && !query) continue;
       const headingMatch = query && hasText(heading);
       const group = h("div.rule-choice-group", heading ? { attrs: { role: "group", "aria-label": heading } } : {});
       for (const option of options) {
+        if (option.member && !manual && !query && option.value !== value) continue;
         if (query && !headingMatch && !hasText(option.label) && !hasText(option.keywords)) continue;
         if (!group.childElementCount && heading) group.append(h("div.preset-group-title", { text: heading, attrs: { "aria-hidden": "true" } }));
         const row = h("button.rule-choice-option", {
@@ -3117,6 +3116,20 @@ function ruleChoice({ label, action, groups, value, onPick }) {
     list.replaceChildren(fragment);
     list.scrollTop = 0;
   };
+  if (options.some(option => option.member)) {
+    const toggle = h("button.btn.small", {
+      type: "button", text: t("pm.countries.manual"), attrs: { "aria-pressed": "false" },
+      onclick: () => {
+        manual = !manual;
+        toggle.setAttribute("aria-pressed", String(manual));
+        toggle.textContent = t(manual ? "pm.countries_and_profiles" : "pm.countries.manual");
+        search.value = "";
+        renderChoices();
+        if (searchable) search.focus();
+      },
+    });
+    panel.prepend(toggle);
+  }
   const open = () => {
     if (!panel.hidden) return;
     search.value = "";
@@ -3159,15 +3172,24 @@ function ruleChoice({ label, action, groups, value, onPick }) {
 
 /** The action and route chosen in the rule editor and preset dialog. */
 function routeFields(rule, proxyExtra = null) {
-  const pools = providerRulePools();
+  const pools = ruleGroups(countryRows(state.countries));
   let action = rule?.action ?? (state.proxies.length || pools.length ? "proxy" : "direct");
   const { ranked } = replacements();
   const poolByKey = new Map(pools.map((pool) => [poolTargetKey(pool.target), pool.target]));
   const storedPool = poolTargetKey(rule?.proxy_pool);
-  let selected = storedPool ?? proxyById(rule?.proxy_id)?.id ?? state.replacements.recommended ?? poolByKey.keys().next().value ?? null;
-  const options = ranked.map((proxy) => ({ value: proxy.id, label: proxyOptionLabel(proxy), keywords: proxy.host }));
+  const members = groupedRuleMembers(pools);
+  const recommended = state.replacements.recommended;
+  // A member can belong to several special-purpose groups. Don't infer a
+  // service from a shared endpoint when there is no unique recommendation.
+  const matches = pools.filter(pool => pool.ids?.includes(recommended));
+  let suggested = recommended ?? poolByKey.keys().next().value ?? null;
+  if (matches.length) suggested = matches.length === 1 ? poolTargetKey(matches[0].target) : null;
+  let selected = storedPool ?? proxyById(rule?.proxy_id)?.id ?? suggested;
+  const options = ranked.map(proxy => ({
+    value: proxy.id, label: proxyOptionLabel(proxy), keywords: proxy.host, member: members.has(proxy.id),
+  }));
   const poolOptions = pools.map((pool) => ({
-    value: poolTargetKey(pool.target), label: pool.name,
+    value: poolTargetKey(pool.target), label: pool.name, keywords: [pool.code, pool.title].join(" "),
     meta: pool.count ? tn("proxy.pool", pool.count) : t("pm.rule.pool_unavailable"),
   }));
   if (storedPool && !poolByKey.has(storedPool)) {
@@ -3179,7 +3201,7 @@ function routeFields(rule, proxyExtra = null) {
   const picker = ruleChoice({
     label,
     action: "rule-proxy",
-    groups: poolOptions.length ? [{ heading: t("pm.rule.pool_group"), options: poolOptions }, { options }] : [{ options }],
+    groups: poolOptions.length ? [{ heading: t("pm.countries_and_profiles"), options: poolOptions, automatic: true }, { options }] : [{ options }],
     value: selected,
     onPick: (value) => { selected = value; },
   });

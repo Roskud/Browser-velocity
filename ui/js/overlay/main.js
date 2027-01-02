@@ -10,7 +10,7 @@ import { h, icon, mount, favicon } from "../lib/dom.js";
 import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
-import { routeName, routeText, countryRows } from "../lib/route.js";
+import { routeName, routeText, countryRows, ruleGroups } from "../lib/route.js";
 import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine, transferPercent } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
@@ -641,6 +641,94 @@ function zoomControls(initial, withFullscreen) {
       ? h("button.icon-btn", { title: t("menu.fullscreen"), attrs: { "aria-label": t("menu.fullscreen") }, onclick: () => runCommand("toggle_fullscreen") }, icon("fullscreen"))
       : h("button.btn.small", { text: t("zoom.reset"), onclick: reset })
   );
+}
+
+// Pick a stable subscription target. The best member is only a preview,
+// never a fixed server ID for a site rule.
+function siteRoutePicker(choices, preferred, submit) {
+  let selected = preferred;
+  const label = t("proxy.site.choose");
+  const trigger = h("button.btn.small.site-trigger", {
+    attrs: { "aria-controls": "site-picker", "aria-expanded": "false" },
+    onclick: () => toggle(panel.hidden),
+  });
+  const search = h("input.input", {
+    type: "search", placeholder: t("proxy.site.search"), attrs: { "aria-label": t("proxy.site.search") },
+    oninput: render,
+  });
+  const list = h("div.site-results", { attrs: { role: "group", "aria-label": label } });
+  const panel = h("div.site-picker", { id: "site-picker", hidden: true },
+    h("div.site-search", icon("search"), search), list);
+  const add = h("button.btn.small.primary", {
+    attrs: { "data-action": "site-proxy" }, text: t("proxy.site.add"), onclick: () => submit(selected),
+  });
+  const control = h("div.site-control", h("div.proxy-site-row", trigger, add), panel);
+
+  function caption(item) {
+    const emblem = item.code
+      ? h("span.country-emblem", { text: item.code, dataset: { code: item.code }, attrs: { "aria-hidden": "true" } })
+      : icon(item.target ? "shield-check" : "proxy");
+    return [emblem, h("span.site-label", { text: item.name, title: item.name })];
+  }
+  function update() {
+    trigger.replaceChildren(...caption(selected), icon("chevron-down"));
+    trigger.setAttribute("aria-label", label + ": " + selected.name);
+  }
+  function render() {
+    const query = search.value.trim().toLowerCase();
+    const rows = document.createDocumentFragment();
+    for (const item of choices) {
+      if (query && ![item.name, item.code, item.title].some(text => text?.toLowerCase().includes(query))) continue;
+      const row = h("button.site-choice", {
+        attrs: { "aria-pressed": String(item === selected) },
+        onclick: () => {
+          selected = item;
+          update();
+          toggle(false);
+        },
+      }, caption(item),
+      item.count ? h("span.site-count", { text: item.count, title: tn("proxy.pool", item.count) }) : null,
+      item.ms != null ? h("span.site-ms", { text: formatMs(item.ms) }) : null,
+      item === selected ? icon("check") : null);
+      rows.append(row);
+    }
+    if (!rows.childElementCount) rows.append(h("div.bubble-note", { text: t("pm.no_match"), attrs: { role: "status" } }));
+    list.replaceChildren(rows);
+    list.scrollTop = 0;
+    reportSize();
+  }
+  function toggle(open) {
+    panel.hidden = !open;
+    add.disabled = open;
+    trigger.setAttribute("aria-expanded", String(open));
+    if (open) {
+      search.value = "";
+      render();
+      search.focus();
+      list.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
+    } else {
+      trigger.focus();
+      reportSize();
+    }
+  }
+  control.addEventListener("keydown", event => {
+    if (event.isComposing || panel.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      toggle(false);
+    } else if (event.key === "Enter" && event.target === search) {
+      event.preventDefault();
+      list.querySelector("button")?.click();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const items = [search, ...list.querySelectorAll("button")];
+      const index = Math.max(0, items.indexOf(event.target));
+      items[(index + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+    }
+  });
+  update();
+  return control;
 }
 
 const views = {
@@ -1959,16 +2047,18 @@ const views = {
     const siteBlock = (() => {
       const site = state.site;
       if (!site || site.bound) return null;
-      const usable = state.choices;
+      const groups = ruleGroups(countries);
       const head = h("div.proxy-site-head", icon("globe"), h("span.proxy-site-name", { text: site.site, title: site.host }));
       if (!site.rules_apply) {
         return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.not_in_mode") }));
       }
       const rule = site.rule;
       if (rule) {
+        const match = rule.proxy_pool && groups.find(({ target }) =>
+          target.subscription_id === rule.proxy_pool.subscription_id && target.code === rule.proxy_pool.code);
         const words =
           rule.action === "proxy"
-            ? t("proxy.site.rule_proxy", { name: state.rule_name ?? "—" })
+            ? t("proxy.site.rule_proxy", { name: match?.name ?? state.rule_name ?? "—" })
             : rule.action === "direct"
               ? t("proxy.site.rule_direct")
               : t("proxy.site.rule_block");
@@ -1988,10 +2078,18 @@ const views = {
           )
         );
       }
+      const available = groups.filter(group => group.id != null && group.count > 0);
+      const usable = [...state.choices, ...available];
       if (!usable.length) {
         return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.no_proxies") }));
       }
-      const preferred = usable.find((proxy) => proxy.id === current?.id) || usable[0];
+      const preferred = available.find(group => group.selected) || usable.find(proxy => proxy.id === current?.id) || usable[0];
+      if (available.length || usable.length > 5) {
+        return h("div.proxy-site", head, h("div.bubble-note", { text: t("proxy.site.via") }),
+          siteRoutePicker(usable, preferred, item => apply("proxy.site_route", {
+            site: site.site, ...(item.target ? { proxy_pool: item.target } : { proxy_id: item.id }),
+          })));
+      }
       const chooser =
         usable.length > 1
           ? h(

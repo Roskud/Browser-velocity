@@ -410,6 +410,72 @@ test("proxy switcher has nothing to add for a page on the default route", async 
   await expect(page.locator(".proxy-page")).toHaveCount(0);
 });
 
+function groupedRoutes() {
+  return {
+    mode: "direct", status: "ok", favorites: [], others: [], choices: [{ id: 7, name: "Manual" }],
+    countries: [
+      { country: [1, "DE", 100], id: 11, suffix: "First", count: 40, ms: 26 },
+      { country: [2, "DE", 200], id: 12, suffix: "Second", count: 9, ms: 21 },
+      { country: [1, "pool:ai", 100], id: 14, provider_pool: true, pool_name: "AI", count: 12, ms: 30 },
+      { country: [2, "pool:gone", 200], id: null, provider_pool: true, pool_name: "Missing", count: 0 },
+    ],
+    site: { host: "github.com", site: "github.com", rule: null, bound: false, rules_apply: true },
+  };
+}
+
+test("site picker groups servers and preserves the chosen subscription across equal countries", async ({ page }) => {
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": groupedRoutes(), "proxy.site_route": { changed: 1 } }, "ru");
+  const trigger = page.locator(".site-trigger");
+  await trigger.click();
+  await expect(page.locator(".proxy-list")).toBeHidden();
+  const search = page.locator(".site-picker input");
+  await expect(search).toBeFocused();
+  await expect(page.locator(".site-choice")).toHaveCount(4);
+  await expect(page.locator(".site-choice", { hasText: "First" })).toContainText("40");
+  await search.fill("DE");
+  await expect(page.locator(".site-choice")).toHaveCount(2);
+  await search.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expect(page.locator(".proxy-list")).toBeVisible();
+  await trigger.click();
+  await search.fill("Second");
+  await search.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(trigger).toContainText("Германия · Second");
+  expect(await page.evaluate(() => window.__mock.count("proxy.site_route"))).toBe(0);
+  await page.locator('[data-action="site-proxy"]').click();
+  expect(await page.evaluate(() => window.__mock.last("proxy.site_route"))).toEqual({
+    site: "github.com", proxy_pool: { subscription_id: 2, code: "DE" },
+  });
+  expect(await page.evaluate(() => window.__mock.count("proxy.activate") + window.__mock.count("proxy.set_mode"))).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("site picker targets the provider profile rather than its current server", async ({ page }) => {
+  const state = groupedRoutes();
+  state.choices = [];
+  const errors = await openPopup(page, "proxy", {}, { "proxy.state": state, "proxy.site_route": { changed: 1 } });
+  await page.locator(".site-trigger").click();
+  const search = page.locator(".site-picker input");
+  await search.fill("Missing");
+  await expect(page.locator(".site-choice")).toHaveCount(0);
+  await search.fill("ai");
+  await search.press("Enter");
+  await page.locator('[data-action="site-proxy"]').click();
+  expect(await page.evaluate(() => window.__mock.last("proxy.site_route"))).toEqual({
+    site: "github.com", proxy_pool: { subscription_id: 1, code: "pool:ai" },
+  });
+  expect(errors).toEqual([]);
+});
+
+test("site picker shows localized saved country and keeps standalone proxies separate", async ({ page }) => {
+  const state = groupedRoutes();
+  state.site.rule = { action: "proxy", proxy_pool: { subscription_id: 1, code: "DE" }, own: true };
+  await openPopup(page, "proxy", {}, { "proxy.state": state }, "ru");
+  await expect(page.locator(".proxy-site")).toContainText("Германия · First");
+  await expect(page.locator(".site-trigger")).toHaveCount(0);
+});
+
 test("route popup sends the open site through a proxy with a rule of its own", async ({ page }) => {
   const state = Object.assign({}, defaults["proxy.state"], {
     site: { host: "www.github.com", site: "github.com", rule: null, bound: false, rules_apply: true },

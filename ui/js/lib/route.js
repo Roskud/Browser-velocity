@@ -57,3 +57,13 @@ export function countryRows(groups = []) {
     return { ...group, code: group.provider_pool ? "" : code, name: group.suffix ? label + " · " + group.suffix : label };
   }).sort((a, b) => a.name.localeCompare(b.name, locale));
 }
+
+// Both the manager and the toolbar use the same Rust-scoped rule identity.
+export function ruleGroups(countries) {
+  return countries.flatMap(group => {
+    const [subscription_id, code] = group.country;
+    if (!Number.isSafeInteger(subscription_id) || subscription_id <= 0 || typeof code !== "string") return [];
+    if (group.provider_pool ? !code.startsWith("pool:") : !/^[A-Z]{2}$/.test(code)) return [];
+    return [{ ...group, target: { subscription_id, code } }];
+  });
+}

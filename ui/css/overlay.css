@@ -741,6 +741,132 @@ html[data-surfaces="on"] .popup {
   height: 28px;
   font-size: var(--font-size-s);
 }
+/* Keep site-specific choices inside the bubble. Hide the browser-wide
+   controls while picking, so a click cannot change every tab's route. */
+.bubble.wide:has(.site-control) {
+  width: min(410px, var(--inner-w));
+}
+.bubble:has(.site-picker:not([hidden])) > :is(.proxy-list, .proxy-list + .bubble-note) {
+  display: none;
+}
+.site-control .proxy-site-row {
+  flex-wrap: wrap;
+}
+.site-control .primary {
+  flex: 1 0 auto;
+}
+.site-control .site-trigger {
+  flex: 1 1 135px;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 7px;
+  padding-inline: 8px;
+}
+.site-trigger[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.site-trigger[aria-expanded="true"] > .icon:last-child {
+  transform: rotate(180deg);
+}
+.site-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
+}
+.site-trigger .country-emblem {
+  width: 18px;
+  height: 18px;
+}
+.site-picker {
+  margin-top: 10px;
+}
+.site-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.site-search .icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.site-search .input {
+  width: 100%;
+  min-width: 0;
+  padding-left: 32px;
+  font-size: var(--font-size-s);
+}
+.site-results {
+  max-height: 208px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 6px -4px -4px;
+  padding: 4px;
+}
+.site-choice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 40px;
+  border: none;
+  padding: 5px 9px;
+  border-radius: var(--radius-s);
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--font-size-s);
+  scroll-margin-block: 4px;
+}
+.site-choice:hover {
+  background: var(--bg-3);
+}
+.site-choice[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.site-choice > .icon:first-child {
+  width: 26px;
+  color: var(--accent-text);
+}
+.site-ms, .site-count {
+  flex: none;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+.site-count {
+  padding: 2px 6px;
+  background: var(--bg-3);
+  border-radius: 12px;
+}
+.site-results .bubble-note {
+  padding: 10px;
+}
+@supports (appearance: base-select) {
+  .proxy-site .select.small, .proxy-site .select.small::picker(select) {
+    appearance: base-select;
+  }
+  .proxy-site .select.small::picker(select) {
+    padding: 4px;
+    background: var(--bg-2);
+    color: var(--text-1);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-m);
+  }
+  .proxy-site .select.small option {
+    padding: 7px 9px;
+    border-radius: var(--radius-s);
+  }
+  .proxy-site .select.small option:is(:hover, :checked, :focus-visible) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+}
 .proxy-flag {
   display: flex;
   align-items: center;

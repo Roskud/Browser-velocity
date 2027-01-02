@@ -2252,3 +2252,38 @@ test("clear filters restores all rows and keyboard focus without changing a prox
   expect(await count(page, "proxy.activate")).toBe(0);
   expect(errors).toEqual([]);
 });
+
+test("site rule editor offers one country and keeps manual members behind an explicit choice", async ({ page }) => {
+  const state = subscriptionState();
+  state.countries = [{ id: 12, country: [1, "DE", 100], ids: [12, 13], count: 2, ms: 22 }];
+  state.replacements.recommended = 12;
+  const errors = await open(page, { "proxy.state": state, "proxy.rule_add": { id: 34 } });
+  await page.locator(".nav-item", { hasText: "Site rules" }).click();
+  await page.getByRole("button", { name: "Add rule" }).click();
+  const dialog = page.locator(".dialog");
+  await dialog.locator("textarea").fill("example.com");
+  await dialog.locator('[data-action="rule-proxy"]').click();
+  const group = dialog.locator('.rule-choice-option[data-value="1:DE"]');
+  const member = dialog.locator('.rule-choice-option[data-value="12"]');
+  await expect(group).toHaveAttribute("aria-pressed", "true");
+  await expect(member).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Choose a server manually" }).click();
+  await expect(member).toBeVisible();
+  await dialog.getByRole("button", { name: "Countries and automatic profiles" }).click();
+  await group.click();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  expect(await last(page, "proxy.rule_add")).toMatchObject({
+    rule: { proxy_id: null, proxy_pool: { subscription_id: 1, code: "DE" } },
+  });
+  expect(errors).toEqual([]);
+});
+
+test("rejected keys during subscription refresh explain why previous servers were kept", async ({ page }) => {
+  const errors = await open(page, {
+    "proxy.state": subscriptionState(),
+    "proxy.subscription_refresh": { added: 0, updated: 1, missing: 0, rejected: 2, truncated: false },
+  });
+  await page.locator('.sub-card [data-action="sub-refresh"]').click();
+  await expect(page.locator(".page-toast")).toContainText("Previous servers were kept");
+  expect(errors).toEqual([]);
+});
