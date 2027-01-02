@@ -40,19 +40,21 @@ function setRange(visit, checked, extend) {
 const list = h("div.history-list");
 const more = h("button.btn", { text: t("hist.more"), hidden: true, onclick: () => load(false) });
 const summary = h("span.muted");
-const cancelSearch = debounce(() => {
-  load(true);
-}, 180);
+const delayedSearch = debounce(() => load(true), 180);
 const search = h("input.input", {
   type: "search",
   placeholder: t("hist.search"),
   attrs: { "aria-label": t("hist.search") },
-  oninput: cancelSearch,
+  oninput: () => {
+    syncTopSites();
+    delayedSearch();
+  },
 });
 
 const mode = select([["all", t("common.all")], ["url", t("bm.url")], ["host", t("perf.col.site")],
   ["fuzzy", t("common.fuzzy")]], "all", () => {
-  cancelSearch.cancel?.();
+  delayedSearch.cancel();
+  syncTopSites();
   load(true);
 });
 mode.setAttribute("aria-label", t("common.search_mode"));
@@ -79,9 +81,19 @@ mount(
   )
 );
 
+function syncTopSites() {
+  const host = mode.value === "host" ? search.value.trim().toLowerCase() : "";
+  for (const chip of topBar.querySelectorAll("[data-host]")) {
+    chip.setAttribute("aria-pressed", String(chip.dataset.host.toLowerCase() === host));
+  }
+}
+
+let topRevision = 0;
 async function loadTopSites() {
+  const revision = ++topRevision;
   try {
     const res = await call("history.top_sites", { limit: 8 });
+    if (revision !== topRevision) return;
     const sites = Array.isArray(res) ? res : Array.isArray(res?.sites) ? res.sites : [];
     if (!sites.length) {
       topBar.hidden = true;
@@ -97,9 +109,12 @@ async function loadTopSites() {
           {
             title: `${site.host} (${site.visits})`,
             attrs: { "data-action": "top-site", "data-host": site.host },
-            onclick: () => {
-              search.value = site.host;
-              mode.value = "host";
+            onclick: event => {
+              delayedSearch.cancel();
+              const clear = event.currentTarget.getAttribute("aria-pressed") === "true";
+              search.value = clear ? "" : site.host;
+              mode.value = clear ? "all" : "host";
+              syncTopSites();
               load(true);
             },
           },
@@ -108,8 +123,9 @@ async function loadTopSites() {
         )
       )
     );
+    syncTopSites();
   } catch {
-    topBar.hidden = true;
+    if (revision === topRevision) topBar.hidden = true;
   }
 }
 
@@ -133,6 +149,7 @@ function visitRow(visit) {
   });
   const row = h(
     "div.list-item",
+    { dataset: { visit: visit.visit_id } },
     check,
     h("span.time", { text: formatTime(visit.visit_time) }),
     favicon(visit.favicon, visit.host),
@@ -211,26 +228,41 @@ async function forget(command, args, keep) {
 let deletingSelection = false;
 const removed = new Set();
 
+const selectedCount = h("span", { attrs: { role: "status" } });
+const removeSelected = h("button.btn.small.danger", {
+  text: t("hist.delete_selected"),
+  onclick: () => deleteSelected([...selected.keys()], [...selected.values()]),
+});
+const clearSelection = h("button.linkish", {
+  title: t("hist.clear_selection"),
+  attrs: { "aria-label": t("hist.clear_selection") },
+  onclick: () => {
+    const current = visitNodes.get(visits[positions.get(anchor)])?.querySelector(".check");
+    deselect();
+    (current || search).focus();
+  },
+}, icon("close"), h("span", { text: t("hist.clear_selection") }));
+bulkBar.hidden = true;
+bulkBar.append(selectedCount, removeSelected, clearSelection);
+
+function deselect() {
+  selected.clear();
+  anchor = null;
+  for (const box of list.querySelectorAll(".check:checked")) box.checked = false;
+  renderBulkBar();
+}
+
+list.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || !selected.size || deletingSelection || event.defaultPrevented) return;
+  event.preventDefault();
+  deselect();
+});
+
 function renderBulkBar() {
-  if (!selected.size) {
-    bulkBar.hidden = true;
-    return;
-  }
-  bulkBar.hidden = false;
-  mount(
-    bulkBar,
-    h("span", { text: tn("hist.selected", selected.size) }),
-    h("button.btn.small.danger", { text: t("hist.delete_selected"), disabled: deletingSelection, onclick: () => deleteSelected([...selected.keys()], [...selected.values()]) }),
-    h("button.linkish", {
-      text: t("hist.clear_selection"),
-      onclick: () => {
-        selected.clear();
-        anchor = null;
-        for (const box of list.querySelectorAll(".check:checked")) box.checked = false;
-        renderBulkBar();
-      },
-    })
-  );
+  bulkBar.hidden = !selected.size;
+  if (!selected.size) return;
+  selectedCount.textContent = tn("hist.selected", selected.size);
+  removeSelected.disabled = deletingSelection;
 }
 
 async function deleteSelected(ids, stamps) {
@@ -243,23 +275,29 @@ async function deleteSelected(ids, stamps) {
     danger: true,
   });
   if (!ok || gen !== latest || !selected.size) return;
+  // Chromium can blur the disabled button immediately or on the next frame.
+  const restoreFocus = document.activeElement === removeSelected || document.activeElement === document.body;
   deletingSelection = true;
   renderBulkBar();
   try {
     await call("history.delete_selected", { ids, stamps });
     for (const id of ids) removed.add(id);
-    try { afterRemoval(visit => !removed.has(visit.visit_id)); }
+    try { afterRemoval(visit => !removed.has(visit.visit_id), restoreFocus); }
     finally { removed.clear(); }
   } catch (error) {
     removalFailed(error);
   } finally {
     deletingSelection = false;
     renderBulkBar();
+    if (restoreFocus && document.activeElement === document.body && !bulkBar.hidden) removeSelected.focus();
   }
 }
 
-function afterRemoval(keep) {
+function afterRemoval(keep, restoreFocus = false) {
   // Retain every unaffected node, including focus and any open menu.
+  const active = document.activeElement;
+  const fromBulk = restoreFocus && (active === document.body || active === removeSelected);
+  let focusIndex = -1;
   let write = 0;
   for (const visit of visits) {
     if (keep(visit)) {
@@ -271,6 +309,7 @@ function afterRemoval(keep) {
     positions.delete(visit.visit_id);
     if (anchor === visit.visit_id) anchor = null;
     const node = visitNodes.get(visit);
+    if (node?.contains(active) || (fromBulk && focusIndex < 0)) focusIndex = write;
     const group = node?.parentElement;
     node?.remove();
     if (group && !group.childElementCount) {
@@ -282,6 +321,10 @@ function afterRemoval(keep) {
   visits.length = write;
   if (visits.length) renderBulkBar();
   else render();
+  if (focusIndex >= 0) {
+    const next = visits[Math.min(focusIndex, visits.length - 1)];
+    (visitNodes.get(next)?.querySelector("a.title") || search).focus();
+  }
   refreshStats();
   // An outstanding query may still contain the deleted visits. Supersede
   // its snapshot, or restart if deleting the last loaded row lost the cursor.
@@ -289,10 +332,19 @@ function afterRemoval(keep) {
 }
 
 function render(start = 0) {
+  // A change broadcast from the host can follow a local removal. Preserve
+  // the same visit across that refresh, even if its day group changed.
+  const active = document.activeElement;
+  const previous = !start && list.contains(active) ? active.closest("[data-visit]") : null;
   if (!start) { positions.clear(); renderBulkBar(); }
   if (visits.length === 0) {
     const state = query
-      ? emptySearch(t("hist.no_match"), search, () => load(true))
+      ? emptySearch(t("hist.no_match"), search, () => {
+          delayedSearch.cancel();
+          mode.value = "all";
+          syncTopSites();
+          load(true);
+        })
       : emptyState("history", t("hist.empty.title"), t("hist.empty.text"));
     mount(list, state);
   } else {
@@ -326,6 +378,11 @@ function render(start = 0) {
     } else {
       mount(list, nodes);
     }
+  }
+  if (previous) {
+    const row = list.querySelector(`[data-visit="${CSS.escape(previous.dataset.visit)}"]`);
+    const control = active.matches(".check") ? ".check" : active.matches("button") ? "button" : "a.title";
+    (row?.querySelector(control) || search).focus({ preventScroll: true });
   }
   more.hidden = exhausted;
   showStats();
@@ -484,7 +541,6 @@ function resetList() {
 
 on("history.cleared", () => {
   resetList();
-  loadTopSites();
 });
 on("history.changed", () => {
   load(true, true);

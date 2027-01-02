@@ -75,7 +75,7 @@ const statusFilter = select([
 ], "", applySearch);
 statusFilter.setAttribute("aria-label", t("perf.col.state"));
 const extension = h("input.input", { placeholder: ".pdf", title: t("dl.file_extension"), attrs: { "aria-label": t("dl.file_extension"), maxlength: "32" },
-  style: { width: "6em" }, oninput: () => { clear.hidden = more.hidden = true; delayedSearch(); } });
+  oninput: () => { clear.hidden = more.hidden = true; delayedSearch(); } });
 const direction = select([
   ["newest", t("common.newest")], ["oldest", t("common.oldest")],
 ], "newest", applySearch);
@@ -87,6 +87,7 @@ let appliedFilters = "";
 const delayedSearch = debounce(applySearch, 180);
 
 function applySearch() {
+  delayedSearch.cancel();
   depth = 1;
   return load();
 }
@@ -132,7 +133,7 @@ mount(
           )
         )
       ),
-      h("div.tools", { style: { flexWrap: "wrap" } }, h("div.search-box.grow", icon("search"), search), extension, statusFilter, direction),
+      h("div.tools.download-filters", h("div.search-box.grow", icon("search"), search), extension, statusFilter, direction),
       list,
       h("div.tools.center", more)
     )
@@ -330,6 +331,12 @@ function rowFor(item, focus) {
 const headings = new Map();
 let renderedMinute = -1;
 function render(hasFinished) {
+  // Retain a safe keyboard target when the selected download disappears.
+  // Read focus after the IPC reply so typing in another field wins.
+  const active = document.activeElement;
+  const removing = list.contains(active) && active.dataset.action === "remove"
+    ? active.closest(".download") : null;
+  const removedIndex = removing ? Array.prototype.indexOf.call(list.getElementsByClassName("download"), removing) : -1;
   if (items.length === 0) {
     rows.clear();
     headings.clear();
@@ -370,6 +377,11 @@ function render(hasFinished) {
       const present = new Set(items.map((item) => item.id));
       for (const id of rows.keys()) if (!present.has(id)) rows.delete(id);
     }
+  }
+  if (removing && !removing.isConnected && document.activeElement === document.body) {
+    const remaining = list.getElementsByClassName("download");
+    const target = remaining[Math.min(removedIndex, remaining.length - 1)];
+    (target?.querySelector("button.title, [data-action='copy-source']") || search).focus();
   }
   // Show "Retry all failed" when any retryable failed/cancelled download is visible.
   retryFailedBtn.hidden = !items.some(

@@ -1367,3 +1367,95 @@ html[data-surfaces="on"] .download .row-actions .icon-btn:not(:hover) {
   background: var(--menu-glint);
   font-family: var(--font-display);
 }
+
+/* Centre the selected text next to the custom arrow in Chromium. */
+@supports (appearance: base-select) {
+  :is(.page-history, .page-bookmarks, .page-downloads) .tools > select.select {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+/* Library pages: use the whole row to show which records will be removed. */
+.page-history .history-list .list-item:has(> .check:checked) {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--glint);
+}
+.page-history .top-sites-bar .chip[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-ring);
+  box-shadow: var(--rim);
+}
+.page-history .top-sites-bar .chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page-history .bulk-bar {
+  background: linear-gradient(var(--accent-softer), var(--accent-softer)), var(--bg-1);
+  box-shadow: var(--panel-shadow);
+}
+.page-history .bulk-bar > span { margin-right: auto; }
+.page-history .bulk-bar .linkish > .icon { display: none; }
+@media (min-height: 460px) {
+  .page-history .bulk-bar {
+    position: sticky;
+    top: 8px;
+    z-index: 1;
+  }
+  .page-history .main:has(.bulk-bar:not([hidden])) { scroll-padding-top: 82px; }
+}
+:is(.page-history, .page-bookmarks, .page-downloads) .list-item:has(:focus-visible) {
+  background-color: var(--accent-softer);
+}
+:is(.page-history, .page-bookmarks, .page-downloads) .list-item .title {
+  unicode-bidi: isolate;
+}
+.page-bookmarks .crumbs > :is(button, strong) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.download-filters > .input { width: 6em; }
+@media (max-width: 640px) {
+  .page-history .bulk-bar .linkish {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-s);
+    color: var(--text-2);
+  }
+  .page-history .bulk-bar .linkish:hover { background: var(--bg-4); }
+  .page-history .bulk-bar .linkish > .icon { display: block; }
+  .page-history .bulk-bar .linkish > span { display: none; }
+  :is(.page-bookmarks, .page-downloads) .page-header .actions {
+    width: 100%;
+    align-items: stretch;
+  }
+  :is(.page-bookmarks, .page-downloads) .page-header .actions .btn {
+    flex: 1 1 112px;
+    min-width: 0;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 6px 8px;
+    line-height: 1.25;
+  }
+  .page-bookmarks .page-header .actions .btn.primary { flex-grow: 2; }
+  .page-bookmarks .page-header .actions .icon-btn { align-self: center; }
+  .page-downloads .download-filters:has(select:not([hidden])) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .download-filters:has(select:not([hidden])) > .search-box { grid-column: span 3; }
+  .download-filters .select {
+    grid-column: span 2;
+    width: 100%;
+    min-width: 0;
+    text-overflow: ellipsis;
+  }
+  .download-filters > .input { min-width: 0; width: 100%; }
+}

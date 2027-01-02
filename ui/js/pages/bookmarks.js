@@ -27,8 +27,15 @@ let folder = 1;
 let searchRevision = 0;
 let viewRevision = 0;
 let found = null;
+// A change during a search refreshes just the matches. Invalidate the
+// hidden folder until it is actually needed again.
+let folderStale = false;
 
-const searchMode = select([["all", t("common.all")], ["url", t("bm.url")], ["fuzzy", t("common.fuzzy")]], "all", () => runSearch());
+const delayedSearch = debounce(runSearch, 180);
+const searchMode = select([["all", t("common.all")], ["url", t("bm.url")], ["fuzzy", t("common.fuzzy")]], "all", () => {
+  delayedSearch.cancel();
+  runSearch();
+});
 searchMode.setAttribute("aria-label", t("common.search_mode"));
 const crumbs = h("div.crumbs");
 const list = h("div.list");
@@ -36,7 +43,7 @@ const search = h("input.input", {
   type: "search",
   placeholder: t("bm.search"),
   attrs: { "aria-label": t("bm.search") },
-  oninput: debounce(runSearch, 180),
+  oninput: delayedSearch,
 });
 
 mount(
@@ -219,7 +226,7 @@ function itemRow(item) {
     h(
       "div.grow",
       title,
-      h("div.sub", { text: item.is_folder ? tn("bm.items", item.child_count) : item.url })
+      h("div.sub", { text: item.is_folder ? tn("bm.items", item.child_count) : item.url, title: item.url || "" })
     ),
     ROOTS.has(item.id)
       ? null
@@ -273,6 +280,7 @@ function render(focusFolder = false) {
   // The link to the other root is navigation, never a reorder destination.
   const siblings = items.at(-1)?.id === 2 ? items.slice(0, -1) : items;
   if (!items.length) {
+    focusAfterLoad = null;
     mount(list, found ? emptySearch(t("bm.no_match"), search, runSearch) : emptyState("bookmark", t("bm.empty.title"), t("bm.empty.text")));
   } else {
     const buildRow = (item) => {
@@ -355,11 +363,12 @@ function render(focusFolder = false) {
         bookmarkMoreObserver.observe(footer);
       }
     }
+    const restoreFocus = list.contains(document.activeElement) || document.activeElement === document.body;
     mount(list, nodes);
     if (focusAfterLoad != null) {
       const again = list.querySelector(`.list-item[data-id="${CSS.escape(String(focusAfterLoad))}"]`);
       focusAfterLoad = null;
-      if (again) again.focus();
+      if (restoreFocus && again) (found ? again.querySelector(".title") : again).focus();
     }
   }
   if (focusFolder || keepFolderFocus) {
@@ -370,6 +379,7 @@ function render(focusFolder = false) {
 async function runSearch() {
   const revision = ++searchRevision;
   const text = search.value.trim();
+  if (!text && folderStale) return load();
   const current = () => revision === searchRevision && text === search.value.trim();
   try {
     const mode = searchMode.value;
@@ -383,6 +393,7 @@ async function runSearch() {
 }
 
 function navigate(id, trigger) {
+  delayedSearch.cancel();
   searchRevision++;
   search.value = "";
   found = null;
@@ -446,6 +457,7 @@ async function load(trigger = null) {
   const revision = ++viewRevision;
   const queryNow = search.value.trim();
   if (!trigger && found && queryNow && found.query === queryNow && view.path.length) {
+    folderStale = true;
     await runSearch();
     return;
   }
@@ -471,6 +483,7 @@ async function load(trigger = null) {
       indexSites(page, loaded);
     }
     view = loaded;
+    folderStale = false;
     // Typing already schedules a search. The initial folder has no old
     // results to refresh, and must not wait on a second copy of that query.
     // Navigation removes the focused row or parent crumb. Move focus only
@@ -563,7 +576,10 @@ async function remove(item) {
   const focusable = index >= 0 ? [items[index + 1], items[index - 1]].find((entry) => entry && !ROOTS.has(entry.id)) : null;
   try {
     const res = await call("bookmarks.remove", { id: item.id });
-    if (focusable) focusAfterLoad = focusable.id;
+    if (hadFocus && rowNode.contains(document.activeElement)) {
+      if (focusable) focusAfterLoad = focusable.id;
+      else search.focus();
+    }
     if (res && typeof res.undo_id === "number") {
       const undoId = res.undo_id;
       toast(

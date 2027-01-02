@@ -2115,3 +2115,139 @@ test("downloads: named sort options send the order together with the active filt
   await expect.poll(async () => (await last(page, "downloads.list")).filter.oldest).toBe(false);
   expect(errors).toEqual([]);
 });
+
+test("history: a frequent site toggles off and clears its host filter", async ({ page }) => {
+  const errors = await open(page, "history", {
+    "history.top_sites": [{ host: "docs.rs", visits: 4 }],
+    "history.query": { items: defaults["history.query"], days: [] },
+  });
+  const chip = page.locator('[data-action="top-site"]');
+  await chip.click();
+  await expect(page.getByRole("searchbox")).toHaveValue("docs.rs");
+  await expect(chip).toHaveAttribute("aria-pressed", "true");
+  await chip.click();
+  await expect(chip).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByRole("searchbox")).toHaveValue("");
+  await expect.poll(() => last(page, "history.query")).toMatchObject({ text: "", mode: "all" });
+  expect(errors).toEqual([]);
+});
+
+test("history: deleting a visit focuses the next link and keeps other rows intact", async ({ page }) => {
+  const errors = await open(page, "history", { "history.delete_visit": null });
+  const rows = page.locator(".list-item");
+  await rows.first().getByTitle("More").press("Enter");
+  await page.locator('[data-action="delete-visit"]').press("Enter");
+  await expect(rows).toHaveCount(2);
+  expect(await rows.first().locator("a.title").evaluate(el => el === document.activeElement)).toBe(true);
+  await rows.first().locator(".check").check();
+  await page.locator(".bulk-bar .linkish").press("Enter");
+  await expect(rows.first().locator(".check")).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("downloads: removing a row focuses the next file, never another remove button", async ({ page }) => {
+  const done = defaults["downloads.list"][1];
+  const errors = await open(page, "downloads", {
+    "downloads.list": [done, { ...done, id: 8, path: "other.pdf" }], "downloads.remove": null,
+  });
+  const rows = page.locator(".download");
+  await expect(rows).toHaveCount(2);
+  await page.evaluate(() => window.__mock.fixtures["downloads.list"].shift());
+  await rows.first().locator('[data-action="remove"]').press("Enter");
+  await expect(rows).toHaveCount(1);
+  expect(await rows.first().locator("button.title").evaluate(el => el === document.activeElement)).toBe(true);
+  await page.evaluate(() => window.__mock.fixtures["downloads.list"].shift());
+  await rows.first().locator('[data-action="remove"]').press("Enter");
+  await expect(page.getByRole("searchbox")).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("bookmarks: clearing search after deletion never resurrects the cached row", async ({ page }) => {
+  const original = defaults["bookmarks.tree"][0].children[0];
+  const other = { ...original, id: 42, title: "Docs 2", url: "https://example.test/" };
+  const errors = await open(page, "bookmarks", {
+    "bookmarks.view": { path: [{ id: 1 }], items: [original, other], more: false },
+    "bookmarks.search": { items: [original, other] }, "bookmarks.remove": {},
+  });
+  const field = page.getByRole("searchbox");
+  await field.fill("Docs");
+  await expect.poll(() => count(page, "bookmarks.search")).toBe(1);
+  await page.evaluate(() => {
+    for (const cmd of ["bookmarks.view", "bookmarks.search"]) window.__mock.fixtures[cmd].items.shift();
+  });
+  const rows = page.locator(".list-item");
+  await rows.first().getByTitle("Delete").press("Enter");
+  await expect(rows).toHaveCount(1);
+  const focused = await rows.first().locator("a.title").evaluate(el => el === document.activeElement);
+  await field.fill("");
+  await expect(page.locator('[aria-current="location"]')).toBeVisible();
+  expect(await rows.count()).toBe(1);
+  expect(focused).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("history: the selection stays reachable while scrolling and a refresh preserves the active link", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 600 });
+  const visits = Array.from({ length: 60 }, (_, i) => ({
+    ...defaults["history.query"][0], visit_id: i + 1, title: "Page " + (i + 1),
+  }));
+  const errors = await open(page, "history", { "history.query": visits }, "ru");
+  await page.locator(".list-item .check").first().check();
+  const link = page.getByRole("link", { name: "Page 48", exact: true });
+  await link.focus();
+  await expect(page.locator(".bulk-bar")).toBeInViewport({ ratio: 1 });
+  await page.evaluate(() => {
+    // A real IPC response contains new objects, unlike a reused fixture.
+    const fresh = structuredClone(window.__mock.fixtures["history.query"]);
+    fresh[47].title = "Renamed";
+    window.__mock.fixtures["history.query"] = fresh;
+    window.__mock.emit("history.changed", {});
+  });
+  await expect(page.getByRole("link", { name: "Renamed" })).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("downloads: compact search and filter controls align without clipping at narrow widths", async ({ page }) => {
+  const errors = await open(page, "downloads", { "downloads.list": { items: defaults["downloads.list"] } }, "ru");
+  const controls = page.locator(".download-filters > *");
+  await expect(controls).toHaveCount(4);
+  for (const width of [320, 390, 600]) {
+    await page.setViewportSize({ width, height: 640 });
+    const [query, suffix, state, sort] = await controls.evaluateAll(items => items.map(el => el.getBoundingClientRect().toJSON()));
+    expect(query.top).toBe(suffix.top);
+    expect(query.width).toBeGreaterThan(suffix.width * 2);
+    expect(state.top).toBe(sort.top);
+    expect(state.top).toBeGreaterThanOrEqual(query.bottom);
+    expect(sort.right).toBeCloseTo(suffix.right);
+    expect(sort.right).toBeLessThan(width);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("history: Escape in a row cancels the selection but Escape in the menu only closes the menu", async ({ page }) => {
+  const errors = await open(page, "history");
+  const row = page.locator(".list-item").first();
+  const checkbox = row.locator(".check");
+  await checkbox.check();
+  await row.getByTitle("More").press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(checkbox).toBeChecked();
+  await checkbox.press("Escape");
+  await expect(checkbox).not.toBeChecked();
+  await expect(checkbox).toBeFocused();
+  await expect(page.locator(".bulk-bar")).toBeHidden();
+  expect(await count(page, "history.delete_selected")).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("history: bulk removal keeps the keyboard on a surviving visit", async ({ page }) => {
+  const errors = await open(page, "history", { "history.delete_selected": null });
+  await page.locator(".list-item .check").first().check();
+  await page.locator(".bulk-bar .danger").press("Enter");
+  await page.locator(".dialog .danger").press("Enter");
+  await expect(page.locator(".list-item")).toHaveCount(2);
+  await expect(page.getByRole("link", { name: "Docs.rs" })).toBeFocused();
+  expect(errors).toEqual([]);
+});

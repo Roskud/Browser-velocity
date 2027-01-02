@@ -188,10 +188,12 @@ export function brandLogo(className) {
 /** Debounces `fn` by `ms`. */
 export function debounce(fn, ms) {
   let timer = 0;
-  return (...args) => {
+  const schedule = (...args) => {
     clearTimeout(timer);
     timer = setTimeout(() => fn(...args), ms);
   };
+  schedule.cancel = () => clearTimeout(timer);
+  return schedule;
 }
 
 /** Reads a query parameter of the document URL. */
