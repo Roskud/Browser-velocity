@@ -506,7 +506,9 @@ pub const RESTART_KEYS: &[&str] = &[
     "tracking_prevention",
 ];
 
-pub const ACCENTS: &[&str] = &["violet", "blue", "cyan", "emerald", "amber", "rose", "arctic"];
+pub const ACCENTS: &[&str] = &[
+    "violet", "blue", "cyan", "emerald", "amber", "rose", "arctic",
+];
 pub const LANGUAGES: &[&str] = &["auto", "en", "ru", "uk"];
 
 impl Settings {
