@@ -23,7 +23,6 @@ html[data-surfaces="on"] body.page:not(.page-newtab) {
     var(--canvas);
 }
 html[data-theme="dark"][data-surfaces="on"] body.page:not(.page-newtab) {
-  --field-bg: #101822;
   --canvas: linear-gradient(140deg, #121b25, #0e141c 75%);
 }
 
@@ -1287,7 +1286,19 @@ select.select {
   .dialog-head, .dialog-body, .dialog-foot { padding-inline: 14px; }
   .dialog .form-row { flex-wrap: wrap; }
   .dialog .form-row > :not(.fixed) { flex-basis: min(174px, 100%); }
-  .dialog .btn, .page-header .btn, .row .control .btn, .import-actions .btn {
+  .segmented button {
+    max-width: 100%;
+    height: auto;
+    min-height: 26px;
+    padding-block: 4px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .notice { flex-wrap: wrap; }
+  .notice > .grow { flex: 1 1 min(140px, 70%); overflow-wrap: anywhere; }
+  .notice > .btn { margin-inline-start: auto; }
+  .tools > .btn, .notice > .btn, .dialog .btn, .page-header .btn,
+  .row .control .btn, .import-actions .btn {
     height: auto;
     min-height: 32px;
     max-width: 100%;

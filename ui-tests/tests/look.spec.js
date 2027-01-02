@@ -413,7 +413,7 @@ for (const lang of ["en", "ru", "uk"]) {
         await button.click();
         await expect(button).toHaveAttribute("aria-current", "page");
         await page.evaluate(() => document.fonts.ready);
-        const overflow = await page.locator(".main, .group, .row, .tools, .page-header, .btn, .notice, .content, .section, .check-row, .checklist")
+        const overflow = await page.locator(".main, .group, .row, .tools, .page-header, .btn, .notice, .content, .section, .check-row, .checklist, .segmented")
           .evaluateAll(nodes => nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 2)
             .map(el => [el.className, el.scrollWidth - el.clientWidth, el.textContent.slice(0, 40)]));
         expect(overflow, name + "/" + section).toEqual([]);
