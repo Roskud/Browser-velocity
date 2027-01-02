@@ -2764,3 +2764,18 @@ test("capture remains distinct from playback mute on pinned and background tabs"
   }
   expect(errors).toEqual([]);
 });
+
+test("the sound cue runs once and respects both motion settings", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const errors = await open(page, {}, "theme=dark&lang=en&accent=arctic&frame=custom&platform=windows");
+  const sound = page.locator(".tab.active .tab-audio");
+  await expect(sound).toHaveCSS("animation-name", "audio-on");
+  await expect(sound).toHaveCSS("animation-iteration-count", "1");
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await expect(sound).toHaveCSS("animation-name", "none");
+  await page.evaluate(() => window.__mock.emit("ui.config", { tab_animations: false }));
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await expect(sound).toHaveCSS("animation-name", "none");
+  await expect(sound).toBeVisible();
+  expect(errors).toEqual([]);
+});

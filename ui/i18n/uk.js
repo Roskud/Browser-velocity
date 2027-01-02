@@ -2535,6 +2535,8 @@ export default {
   "hist.top_sites": "Найчастіше відвідувані:",
   "dl.retry_failed": "Повторити невдалі",
   "dl.retry_failed.done": "Перезапущено завантажень: {count}",
+  "tab_search.confirm_clear": "Очистити список закритих вкладок?",
+  "tab_search.choose": "Вибір",
   "tab_search.clear_closed": "Очистити закриті",
   "set.backup.title": "Резервна копія налаштувань",
   "set.backup.export": "Експортувати налаштування",

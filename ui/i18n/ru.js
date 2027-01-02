@@ -2539,6 +2539,8 @@ export default {
   "hist.top_sites": "Часто посещаемые:",
   "dl.retry_failed": "Повторить неудачные",
   "dl.retry_failed.done": "Перезапущено загрузок: {count}",
+  "tab_search.confirm_clear": "Очистить список закрытых вкладок?",
+  "tab_search.choose": "Выбор",
   "tab_search.clear_closed": "Очистить закрытые",
   "set.backup.title": "Резервная копия настроек",
   "set.backup.export": "Экспортировать настройки",

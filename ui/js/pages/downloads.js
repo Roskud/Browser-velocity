@@ -2,7 +2,7 @@
 import { call, on } from "../lib/bridge.js";
 import { h, icon, mount, debounce } from "../lib/dom.js";
 import { t } from "../lib/i18n.js";
-import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine, transferPercent } from "../lib/download-state.js";
 import { dayLabel } from "../lib/format.js";
 import { select, initPage, confirmDialog, emptyState, emptySearch, retryList, showError, toast, popupMenu } from "../lib/page.js";
 
@@ -175,8 +175,7 @@ function stopped(item) {
 
 function updateProgress(bar, item) {
   if (!bar || !(item.total_bytes > 0)) return;
-  const percent = Math.max(0, Math.min(100, 100 * item.received_bytes / item.total_bytes));
-  const value = String(Math.floor(percent));
+  const value = String(transferPercent(item));
   if (bar.getAttribute("aria-valuenow") === value) return;
   bar.setAttribute("aria-valuenow", value);
   bar.firstElementChild.style.width = value + "%";

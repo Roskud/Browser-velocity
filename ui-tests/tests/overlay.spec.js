@@ -3245,3 +3245,102 @@ test("site permission failure leaves the decision unchanged and retry accessible
   await expect(button).toBeFocused();
   await expect(button).toBeEnabled();
 });
+
+test("secondary mouse button never opens an address suggestion", async ({ page }) => {
+  const errors = await openPopup(page, "omnibox", { text: "rust" });
+  const result = page.locator(".suggestion").nth(1);
+  await result.click({ button: "right" });
+  expect(await page.evaluate(() => window.__mock.count("nav.go"))).toBe(0);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  await result.click({ button: "middle" });
+  expect(await page.evaluate(() => window.__mock.last("nav.go"))).toMatchObject({
+    input: "https://www.rust-lang.org/", disposition: "foreground",
+  });
+  expect(errors).toEqual([]);
+});
+
+test("clearing recently closed tabs needs confirmation and returns focus", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { ...defaults["tabs.list"], closed: [{ closed_id: 57, title: "Work", url: "https://example.test/" }] },
+  });
+  const field = page.locator(".tab-search-input");
+  const clear = page.locator('[data-action="clear-closed"]');
+  await clear.click();
+  expect(await page.evaluate(() => window.__mock.count("tabs.clear_closed"))).toBe(0);
+  await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(field).toBeFocused();
+  await expect(page.getByRole("option", { name: /Work/ })).toHaveCount(1);
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(0);
+  await clear.click();
+  await page.locator('[data-action="confirm-clear-closed"]').click();
+  await expect(field).toBeFocused();
+  await expect(page.getByRole("option", { name: /Work/ })).toHaveCount(0);
+  expect(await page.evaluate(() => window.__mock.count("tabs.clear_closed"))).toBe(1);
+  await expect(clear).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("downloads popup never rounds an unfinished transfer to 100 percent", async ({ page }) => {
+  const running = { ...defaults["downloads.list"][0], id: 33, total_bytes: 1000, received_bytes: 999, bytes_per_second: 250 };
+  await openPopup(page, "downloads", {}, { "downloads.list": [running] });
+  const bar = page.getByRole("progressbar");
+  await expect(bar).toHaveCount(1);
+  expect(await bar.getAttribute("aria-valuenow")).toBe("99");
+  await expect(page.locator(".dl-percent")).toHaveText("99%");
+  await expect(page.locator(".dl-item .sub")).not.toContainText("%");
+  await expect(page.locator(".dl-item .sub")).toContainText("250");
+  await page.evaluate(() => window.__mock.emit("downloads.progress", { id: 33, total_bytes: 1000, received_bytes: 1000 }));
+  await expect(bar).toHaveAttribute("aria-valuenow", "100");
+  await expect(page.locator(".dl-percent")).toHaveText("100%");
+});
+
+test("paging the tab picker keeps focus, selection and position in sync", async ({ page }) => {
+  const tabs = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, title: "Article " + i, url: "https://example.test/" + i }));
+  await openPopup(page, "tab_search", {}, { "tabs.list": { tabs } });
+  const input = page.locator(".tab-search-input");
+  await input.press("PageDown");
+  const index = await page.locator('[aria-selected="true"]').evaluate(el => Number(el.id.split("-").pop()));
+  expect(index).toBeGreaterThan(1);
+  await expect(input).toHaveAttribute("aria-activedescendant", "tab-search-opt-" + index);
+  await expect(page.locator(".search-position")).toHaveText((index + 1) + " / 60");
+  await input.press("PageUp");
+  await expect(page.locator(".search-position")).toHaveText("1 / 60");
+  await expect(input).toBeFocused();
+  await input.fill("Article 59");
+  await expect(page.locator(".search-position")).toHaveText("1 / 1");
+});
+
+test("literal address matches preserve the original text and Escape closes once", async ({ page }) => {
+  const title = '<img src=x> A+B <b>text</b>';
+  const errors = await openPopup(page, "omnibox", { text: "a+b" }, {
+    "omnibox.query": { items: [{ type: "history", title, url: "https://example.test/a+b" }] },
+  });
+  const row = page.locator(".suggestion .title");
+  await expect(row).toHaveText(title);
+  await expect(row.locator("mark")).toHaveText("A+B");
+  await expect(row.locator("img, b")).toHaveCount(0);
+  await page.locator(".palette-input").press("Escape");
+  expect(await page.evaluate(() => window.__mock.count("overlay.close"))).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("narrow tab search keeps the full accessible name and active filter tooltip", async ({ page }) => {
+  const errors = await openPopup(page, "tab_search", {}, {
+    "tabs.list": { ...defaults["tabs.list"], filters: { recent: [1, 2] } },
+  }, "ru");
+  await page.evaluate(() => window.__mock.emit("overlay.show", {
+    kind: "tab_search", generation: 8, max_width: 310, max_height: 400, data: {},
+  }));
+  const field = page.getByRole("combobox", { name: "Поиск по вкладкам, закладкам и истории" });
+  await expect(page.locator(".search-shortcuts")).toHaveCount(0);
+  await expect(field).toHaveAttribute("placeholder", "Поиск");
+  const filter = page.locator(".tab-search-filter");
+  await filter.selectOption("recent");
+  await expect(filter).toHaveAttribute("title", "Недавно использованные");
+  await expect(field).toBeFocused();
+  await page.locator('[data-scope="all"]').click();
+  await expect(filter).toHaveValue("");
+  await expect(filter).toHaveAttribute("title", "Фильтр открытых вкладок");
+  expect(errors).toEqual([]);
+});

@@ -2529,6 +2529,8 @@ export default {
   "hist.top_sites": "Most visited:",
   "dl.retry_failed": "Retry failed",
   "dl.retry_failed.done": "Restarted {count} download(s)",
+  "tab_search.confirm_clear": "Clear recently closed tabs?",
+  "tab_search.choose": "Select",
   "tab_search.clear_closed": "Clear closed",
   "set.backup.title": "Settings backup",
   "set.backup.export": "Export settings",

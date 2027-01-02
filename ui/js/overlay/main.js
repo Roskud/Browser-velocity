@@ -11,7 +11,7 @@ import { t, tn, has, localize, lang } from "../lib/i18n.js";
 import { formatBytes, formatMs, relativeTime } from "../lib/format.js";
 import { applyUi } from "../lib/appearance.js";
 import { routeName, routeText, countryRows } from "../lib/route.js";
-import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine } from "../lib/download-state.js";
+import { fileBadge, finalizing, patchBytes, rateExpiry, reconcileDownloads, retryHandler, stateLine, transferPercent } from "../lib/download-state.js";
 import { rankEntries, searchWords } from "../lib/tab-search.js";
 import { profileName, profileInitial, profileContrastColor } from "../lib/profile.js";
 import { evaluate, convert, formatNumber } from "../lib/smart.js";
@@ -1244,6 +1244,10 @@ const views = {
       ["same_host", "tab_search.same_host"], ["recent", "tab_search.recent"], ["audible", "tab_search.audible"], ["muted", "tab_search.muted"],
       ["pinned", "tab_search.pinned"], ["dormant", "tab_search.dormant"], ["duplicates", "tab_search.duplicates"],
     ].filter(([key]) => filters[key]?.length);
+    if (mine.limits.max_width < 390 || (groups.length && !isPrivate)) {
+      input.placeholder = t("common.search");
+      input.title = label;
+    }
     const filter = h("select.select.tab-search-filter", {
       title: t("tab_search.filter"), attrs: { "aria-label": t("tab_search.filter") },
       onchange: () => changeScope("tabs", filter.value),
@@ -1261,23 +1265,54 @@ const views = {
     if (!isPrivate) {
       for (const [value, key] of [["all", "tab_search.all"], ["tabs", "set.tabs"], ["bookmarks", "menu.bookmarks"], ["history", "menu.history"]]) {
         scopes.append(h("button.search-scope", {
-          text: t(key), dataset: { scope: value }, attrs: { "aria-pressed": String(value === scope) },
+          text: t(key), title: t(key), dataset: { scope: value }, attrs: { "aria-pressed": String(value === scope) },
           onclick: () => changeScope(value, ""),
         }));
       }
     }
+    const confirmation = h("div.search-confirm", { hidden: true, attrs: { role: "group", "aria-label": t("tab_search.confirm_clear") } });
     if (!isPrivate && closedEntries.length) {
-      const clearClosedBtn = h("button.search-scope", {
-        text: t("tab_search.clear_closed"),
+      function finishClear() {
+        confirmation.hidden = true;
+        scopes.hidden = false;
+        input.focus({ preventScroll: true });
+        reportSize();
+      }
+      const cancel = h("button.btn.small", { text: t("common.cancel"), onclick: finishClear });
+      const clearClosedBtn = h("button.search-clear", {
+        title: t("tab_search.clear_closed"),
+        attrs: { "aria-label": t("tab_search.clear_closed") },
         dataset: { action: "clear-closed" },
         onclick: () => {
+          scopes.hidden = true;
+          confirmation.hidden = false;
+          cancel.focus({ preventScroll: true });
+          reportSize();
+        },
+      }, icon("trash"));
+      const confirm = h("button.btn.small.danger", {
+        text: t("common.delete"),
+        dataset: { action: "confirm-clear-closed" },
+        onclick: () => {
+          if (current !== mine || confirmation.hidden || !closedEntries.length) return;
           send("tabs.clear_closed");
           closedEntries.length = 0;
           closedById.clear();
           clearClosedBtn.remove();
+          finishClear();
           resetResults();
         },
       });
+      confirmation.append(h("span", { text: t("tab_search.confirm_clear") }), confirm, cancel);
+      confirmation.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          finishClear();
+        }
+      });
+      // Moving back to the search field abandons the destructive action.
+      input.addEventListener("focus", () => { if (!confirmation.hidden) finishClear(); });
       scopes.append(clearClosedBtn);
     }
     function changeScope(value, key) {
@@ -1285,8 +1320,9 @@ const views = {
       if (value === scope && !filterIds && !key) return;
       scope = value;
       filter.value = key;
+      filter.title = key ? filter.selectedOptions[0].text : t("tab_search.filter");
       filterIds = key ? new Set(filters[key]) : null;
-      for (const button of scopes.children) button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
+      for (const button of scopes.querySelectorAll("[data-scope]")) button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
       resetResults();
     }
     function closeResult(entry) {
@@ -1340,7 +1376,7 @@ const views = {
         },
         lead,
         h("span.label", { text: data.title || data.url || t("tab.untitled") }),
-        hintText ? h("span.hint", { text: hintText }) : null
+        hintText ? h("span.hint", { class: isCurrent ? "current" : "", text: hintText }) : null
       );
       button.addEventListener("click", (event) => pick(entry, event));
       if (entry.item || entry.kind === "open") {
@@ -1354,12 +1390,23 @@ const views = {
       buttons.set(entry, button);
       return button;
     };
+    const position = h("span.search-position");
+    const shortcuts = mine.limits.max_height >= 280 && mine.limits.max_width >= 390
+      ? h("div.search-shortcuts", { attrs: { "aria-hidden": "true" } },
+          h("kbd", { text: "↑" }), h("kbd", { text: "↓" }), h("span", { text: t("tab_search.choose") }),
+          h("kbd", { text: "Enter" }), h("span", { text: t("common.open") }), position)
+      : null;
+    function showPosition() {
+      if (!shortcuts) return;
+      position.textContent = found.length ? (selected + 1) + " / " + found.length : "";
+    }
     const selectOption = (index) => {
       if (index === selected || !options[index]) return;
       const previous = options[selected];
       previous.classList.remove("selected");
       previous.setAttribute("aria-selected", "false");
       selected = index;
+      showPosition();
       const next = options[index];
       next.classList.add("selected");
       next.setAttribute("aria-selected", "true");
@@ -1413,6 +1460,7 @@ const views = {
         found = [...openMatches, ...closedMatches, ...savedEntries];
       }
       selected = Math.min(selected, Math.max(0, found.length - 1));
+      showPosition();
       const next = found.slice(start).map(row);
       const unchanged = !start && next.length > 0 && next.length === options.length &&
         next.every((button, index) => button === options[index]);
@@ -1544,9 +1592,11 @@ const views = {
     });
     input.addEventListener("keydown", (event) => {
       if (event.isComposing || composing) return;
+      if ((event.key === "PageUp" || event.key === "PageDown") &&
+          (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)) return;
       // Immediate keyboard actions must use the current text even if a
       // worker reply has not arrived yet.
-      if (ranking && ["ArrowDown", "ArrowUp", "Home", "End", "Enter", "Delete"].includes(event.key)) {
+      if (ranking && ["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End", "Enter", "Delete"].includes(event.key)) {
         ++rankRequest;
         list.inert = ranking = false;
         reflectBusy();
@@ -1556,6 +1606,11 @@ const views = {
         event.preventDefault();
         if (!found.length) return;
         selectOption((selected + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length);
+      } else if (event.key === "PageDown" || event.key === "PageUp") {
+        if (!found.length) return;
+        event.preventDefault();
+        const page = Math.max(1, Math.floor(list.clientHeight / Math.max(1, options[selected].offsetHeight)) - 1);
+        selectOption(event.key === "PageDown" ? Math.min(found.length - 1, selected + page) : Math.max(0, selected - page));
       } else if (event.key === "Home" || event.key === "End") {
         if (!found.length) return;
         event.preventDefault();
@@ -1577,8 +1632,8 @@ const views = {
         }
       }
     });
-    const searchBar = groups.length ? h("div.tab-search-bar", {}, input, filter) : input;
-    mount(box, [searchBar, isPrivate ? null : scopes, failure, list]);
+    const searchBar = h("div.tab-search-bar", h("div.tab-search-field", icon("search"), input), groups.length ? filter : null);
+    mount(box, [searchBar, isPrivate ? null : scopes, confirmation, failure, list, shortcuts]);
     draw();
     shown = true;
     requestAnimationFrame(() => {
@@ -2092,12 +2147,6 @@ const views = {
       }
       return stateLine(item, true);
     };
-    const percentOf = (item) =>
-      item.state === "completed"
-        ? 100
-        : item.total_bytes > 0
-          ? Math.min(100, Math.round((Math.max(0, item.received_bytes) / item.total_bytes) * 100))
-          : 0;
     // Started again from its address (a page's own data: or blob: address is
     // gone with the page).
     const retry = async (item) => {
@@ -2125,14 +2174,19 @@ const views = {
       // and says so.
       const risky = done && item.danger === "executable";
       const line = lineOf(item);
-      const percent = percentOf(item);
+      const percent = transferPercent(item);
       const node = h(
         "div.dl-item",
         { class: item.state, dataset: { id: item.id }, attrs: { role: "listitem", "aria-label": name } },
         risky ? icon("alert", "risky") : fileBadge(item.path, item.badge),
         h(
           "div.info",
-          h("div.name", { text: name, title: item.path }),
+          h("div.dl-title",
+            h("div.name", { text: name, title: item.path }),
+            known && (running || paused)
+              ? h("span.dl-percent", { text: percent + "%", attrs: { "aria-hidden": "true" } })
+              : null
+          ),
           h("div.sub", {
             // Failed, or stopped by the engine and waiting to be resumed.
             class: note || item.state === "interrupted" || (paused && item.error) ? "failed" : "",
@@ -2212,11 +2266,14 @@ const views = {
       const element = Array.isArray(node) ? node[0] : node;
       const bar = element.querySelector(".dl-bar");
       if (bar) {
-        const value = String(percentOf(item));
+        const value = String(transferPercent(item));
         const width = value + "%";
         if (bar.firstChild.style.width !== width) {
           bar.firstChild.style.width = width;
-          if (item.total_bytes > 0) bar.setAttribute("aria-valuenow", value);
+          if (item.total_bytes > 0) {
+            bar.setAttribute("aria-valuenow", value);
+            element.querySelector(".dl-percent").textContent = width;
+          }
         }
         bar.classList.toggle("indeterminate", item.state === "in_progress" && !(item.total_bytes > 0 && item.received_bytes > 0));
       }
@@ -2843,6 +2900,15 @@ const views = {
       input.setAttribute("aria-expanded", String(items.length > 0));
       if (items.length > 0) input.setAttribute("aria-activedescendant", `omnibox-opt-${selected}`);
       else input.removeAttribute("aria-activedescendant");
+      // Single literal match. Build text nodes even for untrusted titles and URLs.
+      const needle = typed.trim();
+      const pattern = items.length && needle && needle.length <= 128 && RegExp.escape
+        ? new RegExp(RegExp.escape(needle), "iu") : null;
+      const highlight = text => {
+        const match = pattern?.exec(text);
+        if (!match || match[0].length === text.length) return text;
+        return [text.slice(0, match.index), h("mark", { text: match[0] }), text.slice(match.index + match[0].length)];
+      };
       mount(
         list,
         items.map((item, index) => {
@@ -2857,8 +2923,8 @@ const views = {
             item.favicon ? favicon(item.favicon, item.title) : icon(ICON[item.type] || "globe"),
             h(
               "span.text",
-              h("span.title", { text: item.title || item.url || "" }),
-              item.detail ? h("span.detail", { text: item.detail }) : null
+              h("span.title", {}, highlight(item.title || item.url || "")),
+              item.detail ? h("span.detail", {}, highlight(item.detail)) : null
             ),
             item.type === "tab" ? h("span.kind", { text: t("omnibox.switch_tab") }) : null,
             // The engine under the name the settings give it (Яндекс).
@@ -2867,6 +2933,7 @@ const views = {
               : null
           );
           row.addEventListener("mousedown", (event) => {
+            if (event.button !== 0 && event.button !== 1) return;
             event.preventDefault();
             commit(item, event.ctrlKey || event.button === 1);
           });
@@ -3000,9 +3067,6 @@ const views = {
         };
         Promise.resolve().then(() => navigator.clipboard.readText())
           .then(clip => finishPaste(clip, false), () => finishPaste("", true));
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        close();
       }
     });
 

@@ -45,6 +45,15 @@ export function failureReason(error) {
   return reason && has(`dl.error.${reason}`) ? t(`dl.error.${reason}`) : "";
 }
 
+// Use the same whole percentage in both download views. A partial final
+// percent is still in progress, even when only one byte remains.
+export function transferPercent(item) {
+  if (!(item.total_bytes > 0)) return 0;
+  if (item.received_bytes >= item.total_bytes) return 100;
+  const received = Math.max(0, item.received_bytes || 0);
+  return Math.min(99, Math.floor(100 * received / item.total_bytes));
+}
+
 // CEF may report all bytes before it confirms the final file is ready.
 export function finalizing(item) {
   return item.state === "in_progress" && item.total_bytes > 0 && item.received_bytes >= item.total_bytes;
@@ -138,11 +147,9 @@ export function stateLine(item, compact = false) {
       parts.push(t("dl.time_left", { time: formatDuration(item.seconds_left) }));
     }
   }
-  if (compact && parts.length > 1) {
-    // The full byte counts remain available in the tooltip.
-    if (size) parts[0] = Math.max(0, Math.min(99, Math.floor(100 * (item.received_bytes || 0) / item.total_bytes))) + "%";
-    else parts.shift();
-  }
+  // The popup already shows the percentage by the filename. Keep rate
+  // and ETA on the second line, with full byte counts in the tooltip.
+  if (compact && parts.length > 1) parts.shift();
   return parts.join(" · ");
 }
 

@@ -166,8 +166,10 @@ html[data-surfaces="on"] .popup {
 }
 /* The search over the window's tabs. */
 .tab-search {
-  width: min(480px, var(--max-w, 800px));
-  gap: 6px;
+  width: min(510px, calc(var(--max-w, 800px) - 2px));
+  min-width: 0;
+  gap: 7px;
+  padding: 9px;
   overflow: hidden;
 }
 /* Only the results scroll when there is little room below the toolbar. */
@@ -178,12 +180,28 @@ html[data-surfaces="on"] .popup {
   gap: 6px;
   min-width: 0;
 }
-.tab-search-bar .tab-search-input {
+.tab-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
   flex: 1;
   min-width: 0;
 }
+.tab-search-field > .icon {
+  position: absolute;
+  left: 11px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.tab-search-field:focus-within > .icon { color: var(--glint); }
+.tab-search-field .tab-search-input {
+  width: 100%;
+  min-width: 0;
+  padding-left: 35px;
+  text-overflow: ellipsis;
+}
 .tab-search-filter {
-  max-width: 42%;
+  max-width: min(48%, 192px);
   min-width: 0;
   height: 34px;
   text-overflow: ellipsis;
@@ -224,11 +242,11 @@ html[data-surfaces="on"] .popup {
   flex-shrink: 0;
 }
 .tab-search-list > .menu-item {
-  height: 34px;
+  height: 36px;
 }
 .tab-search-list > .menu-item.selected {
-  box-shadow: inset 3px 0 var(--accent);
-  background: color-mix(in srgb, var(--accent) 15%, var(--bg-3));
+  box-shadow: inset 3px 0 var(--glint);
+  background: var(--menu-choice);
 }
 .tab-search-list > .menu-item.selected .hint {
   color: var(--text-2);
@@ -246,6 +264,15 @@ html[data-surfaces="on"] .popup {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.tab-search-list .menu-item .hint.current {
+  flex-shrink: 0;
+  max-width: 42%;
+  border-radius: var(--radius-xs);
+  color: var(--accent-text);
+  padding: 2px 6px;
+  background: var(--accent-soft);
+}
+.tab-search-list .menu-title { color: var(--text-2); }
 .tab-search-list .empty {
   padding: 10px;
   color: var(--text-3);
@@ -374,6 +401,8 @@ html[data-surfaces="on"] .popup {
 .palette-input-row .icon {
   color: var(--text-3);
 }
+.palette-input-row:focus-within .icon { color: var(--glint); }
+.palette-input-row:focus-within { box-shadow: inset 0 -1px var(--accent-ring); }
 .palette-input {
   flex: 1 1 auto;
   min-width: 0;
@@ -426,13 +455,17 @@ html[data-surfaces="on"] .popup {
   white-space: nowrap;
 }
 .suggestion .title {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  max-width: 68%;
+  unicode-bidi: isolate;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.suggestion .title:only-child { max-width: 100%; }
 .suggestion .detail {
-  flex: 1 1 0;
+  flex: 1 1 30%;
+  unicode-bidi: isolate;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -440,13 +473,23 @@ html[data-surfaces="on"] .popup {
   font-size: var(--font-size-s);
 }
 .suggestion .kind {
-  flex: none;
+  flex: 0 0 auto;
+  max-width: 36%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-3);
   font-size: var(--font-size-xs);
 }
-.suggestion.selected,
-.suggestion:hover {
-  background: var(--accent-soft);
+.suggestion:hover { background: var(--menu-hover); }
+.suggestion.selected {
+  box-shadow: inset 3px 0 var(--glint);
+  background: var(--menu-choice);
+}
+.suggestion mark {
+  color: var(--accent-text);
+  background: transparent;
+  font-weight: 650;
 }
 .suggestion.selected .icon {
   color: var(--accent-text);
@@ -729,6 +772,7 @@ html[data-surfaces="on"] .popup {
   overflow-y: auto;
 }
 .dl-item {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -757,7 +801,21 @@ html[data-surfaces="on"] .popup {
 .dl-item .icon-btn + .icon-btn {
   margin-left: -8px;
 }
+.dl-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.dl-percent {
+  flex: none;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-size: var(--font-size-xs);
+  color: var(--accent-text);
+}
+.paused .dl-percent { color: var(--text-2); }
 .dl-item .name {
+  font-weight: 550;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -774,7 +832,7 @@ html[data-surfaces="on"] .popup {
   color: var(--danger);
 }
 .dl-bar {
-  height: 3px;
+  height: 4px;
   margin-top: 5px;
   border-radius: 3px;
   background: var(--bg-4);
@@ -785,6 +843,9 @@ html[data-surfaces="on"] .popup {
   height: 100%;
   border-radius: 3px;
   background: var(--accent-fill);
+}
+html[data-surfaces="on"] .dl-item.in_progress .dl-bar > span {
+  background-image: linear-gradient(90deg, transparent, rgb(255 255 255 / 28%));
 }
 .dl-item.paused .dl-bar > span {
   background: var(--text-3);
@@ -1481,4 +1542,58 @@ html[data-animations="on"][data-popup-motion="on"] .popup.entering > .menu > :nt
   color: var(--text-1);
   background: color-mix(in srgb, var(--accent) 18%, var(--bg-3));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+/* Separate the destructive action from the mutually exclusive scopes. */
+.search-clear {
+  display: grid;
+  place-items: center;
+  flex: 0 0 30px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-s);
+  color: var(--text-2);
+}
+.search-clear:is(:hover, :focus-visible) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.search-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 3px 6px;
+  gap: 6px;
+  font-size: var(--font-size-s);
+}
+.search-confirm > span { flex: 1 1 140px; overflow-wrap: anywhere; }
+.search-shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-top: 1px solid var(--line);
+  padding: 8px 7px 1px;
+  font-size: var(--font-size-xs);
+  color: var(--text-2);
+}
+.search-shortcuts kbd {
+  padding: 0 5px;
+  font: inherit;
+  line-height: 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-1);
+}
+.search-shortcuts kbd + span { margin-inline: 3px 10px; }
+.search-position { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+html[data-surfaces="on"] :is(.tab-search-list .menu-item, .suggestion).selected {
+  background-image: linear-gradient(110deg, var(--accent-soft), transparent 80%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-animations="on"][data-popup-motion="on"] .search-scope {
+    transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+  }
+  html[data-animations="on"][data-popup-motion="on"] .dl-bar:not(.indeterminate) > span {
+    transition: width 150ms linear;
+  }
 }

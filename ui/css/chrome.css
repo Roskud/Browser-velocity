@@ -324,6 +324,10 @@ body.chrome {
   color: var(--text-2);
   flex: none;
 }
+.tab-audio[data-muted="0"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
 .tab-audio:hover {
   color: var(--text-1);
   background: var(--bg-4);
@@ -1174,6 +1178,19 @@ html[data-animations="on"] .infobar {
 }
 html[data-animations="on"] .icon-btn:active {
   background: var(--bg-4);
+}
+/* The sound cue runs once on activation, without moving the tab. */
+@keyframes audio-on {
+  from { box-shadow: 0 0 0 0 var(--accent-ring); }
+  to { box-shadow: 0 0 0 5px transparent; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-animations="on"][data-tab-motion="on"] .tab-audio[data-muted="0"]:not(.hidden) {
+    animation: audio-on 360ms var(--ease-out);
+  }
+  html[data-animations="on"] .omnibox {
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+  }
 }
 /* Bookmarked: the star pops, a turn of its points and back. */
 @keyframes star-pop {
