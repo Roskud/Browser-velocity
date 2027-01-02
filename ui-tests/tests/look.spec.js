@@ -392,3 +392,33 @@ for (const theme of ["dark", "light"]) {
     }
   });
 }
+
+for (const lang of ["en", "ru", "uk"]) {
+  test(`every sidebar section keeps controls inside a 320px window in ${lang}`, async ({ page }) => {
+    const errors = collectErrors(page);
+    await page.setViewportSize({ width: 320, height: 680 });
+    await installMockHost(page, {
+      "page.init": {
+        ...defaults["page.init"],
+        ui: { ...defaults["page.init"].ui, lang, accent: "arctic", ui_font_size: "large" },
+      },
+    });
+    for (const name of ["settings", "proxy", "privacy"]) {
+      await page.goto(`/pages/${name}.html?theme=dark&lang=${lang}&font=large`);
+      await expect(page.locator(".page-header h1").first()).toBeVisible();
+      const sections = page.locator(".nav-item[data-section]");
+      await expect(sections.first()).toBeVisible();
+      for (const button of await sections.all()) {
+        const section = await button.getAttribute("data-section");
+        await button.click();
+        await expect(button).toHaveAttribute("aria-current", "page");
+        await page.evaluate(() => document.fonts.ready);
+        const overflow = await page.locator(".main, .group, .row, .tools, .page-header, .btn, .notice, .content, .section, .check-row, .checklist")
+          .evaluateAll(nodes => nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 2)
+            .map(el => [el.className, el.scrollWidth - el.clientWidth, el.textContent.slice(0, 40)]));
+        expect(overflow, name + "/" + section).toEqual([]);
+      }
+    }
+    expect(errors).toEqual([]);
+  });
+}

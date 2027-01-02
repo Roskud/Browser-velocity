@@ -1054,6 +1054,28 @@ function proxiesView() {
       scheduleFilter();
     },
   });
+  const groups = [["", t("pm.all_groups")], ...state.groups.map(group => [group, state.group_counts?.[group] ? `${group} (${state.group_counts[group]})` : group])];
+  const groupFilter = state.groups.length ? select(groups, filter.group, value => {
+    filter.group = value;
+    renderTable();
+  }) : null;
+  groupFilter?.setAttribute("aria-label", t("pm.field.group"));
+  const favorites = h("input.check", {
+    type: "checkbox",
+    checked: filter.favorites,
+    onchange: () => {
+      filter.favorites = favorites.checked;
+      renderTable();
+    },
+  });
+  function resetFilters() {
+    filter.text = search.value = "";
+    filter.group = "";
+    if (groupFilter) groupFilter.value = "";
+    filter.favorites = favorites.checked = false;
+    search.focus();
+    renderTable();
+  }
   const table = h("div.table-wrap");
   const scheduleFilter = debounce(() => {
     if (table.isConnected) renderTable();
@@ -1114,7 +1136,9 @@ function proxiesView() {
     } else if (!rows.length && groupedIds.size && !showServers && !filter.text.trim() && !filter.favorites && !filter.group) {
       mount(table, null);
     } else if (rows.length === 0) {
-      mount(table, emptyState("search", t("pm.no_match"), ""));
+      const empty = emptyState("search", t("pm.no_match"), "");
+      empty.append(h("button.btn.small", { text: t("common.reset_filters"), onclick: resetFilters }));
+      mount(table, empty);
     } else {
       const picked = rows.reduce((total, proxy) => total + (selected.has(proxy.id) ? 1 : 0), 0);
       const all = h("input.check", {
@@ -1219,7 +1243,6 @@ function proxiesView() {
   selectionTotal = 0;
   renderTable();
   renderBulkBar();
-  const groups = [["", t("pm.all_groups")], ...state.groups.map(group => [group, state.group_counts?.[group] ? `${group} (${state.group_counts[group]})` : group])];
   // Only the main actions sit beside the title; the rest are in a menu.
   const more = menuButton(t("common.more"), () => [
     { label: t("pm.import.open"), icon: "upload", action: "import", onclick: () => importDialog() },
@@ -1260,24 +1283,8 @@ function proxiesView() {
     !showServers && groupedIds.size && !displayedProfiles.length && !filter.text && !filter.group && !filter.favorites ? null : h(
       "div.tools",
       h("div.search-box", icon("search"), search),
-      state.groups.length
-        ? select(groups, filter.group, (value) => {
-            filter.group = value;
-            renderTable();
-          })
-        : null,
-      h(
-        "label.check-row",
-        h("input.check", {
-          type: "checkbox",
-          checked: filter.favorites,
-          onchange: (event) => {
-            filter.favorites = event.target.checked;
-            renderTable();
-          },
-        }),
-        h("span", { text: t("pm.only_favorites") })
-      ),
+      groupFilter,
+      h("label.check-row", favorites, h("span", { text: t("pm.only_favorites") })),
       h("div.spacer"),
       count
     ),

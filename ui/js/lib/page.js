@@ -710,6 +710,24 @@ export function sidebar(title, items, initial, onSelect, top) {
       return button;
     })
   );
+  // Keep native Tab and Enter. Browsing the list must not discard a form
+  // or navigate until the user actually activates the focused section.
+  node.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!event.target.classList.contains("nav-item")) return;
+    const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const visible = [...buttons.values()].filter(button => !button.disabled && button.offsetParent !== null);
+    const at = visible.indexOf(event.target);
+    if (at < 0) return;
+    event.preventDefault();
+    let next = at;
+    if (event.key === "Home") next = 0;
+    if (event.key === "End") next = visible.length - 1;
+    if (event.key === "ArrowDown") next = (at + 1) % visible.length;
+    if (event.key === "ArrowUp") next = (at + visible.length - 1) % visible.length;
+    visible[next].focus();
+  });
   // A narrow window shows the icons alone: then the name comes up under the
   // pointer. Beside the words it would only repeat them.
   const narrow = window.matchMedia(NARROW);

@@ -51,11 +51,11 @@ const search = h("input.input", {
 });
 
 const mode = select([["all", t("common.all")], ["url", t("bm.url")], ["host", t("perf.col.site")],
-  ["fuzzy", "≈ " + t("common.search")]], "all", () => {
+  ["fuzzy", t("common.fuzzy")]], "all", () => {
   cancelSearch.cancel?.();
   load(true);
 });
-mode.setAttribute("aria-label", t("hist.search"));
+mode.setAttribute("aria-label", t("common.search_mode"));
 const topBar = h("div.top-sites-bar", { hidden: true });
 const bulkBar = h("div.bulk-bar");
 

@@ -28,8 +28,8 @@ let searchRevision = 0;
 let viewRevision = 0;
 let found = null;
 
-const searchMode = select([["all", t("common.all")], ["url", t("bm.url")], ["fuzzy", "≈ " + t("common.search")]], "all", () => runSearch());
-searchMode.setAttribute("aria-label", t("bm.search"));
+const searchMode = select([["all", t("common.all")], ["url", t("bm.url")], ["fuzzy", t("common.fuzzy")]], "all", () => runSearch());
+searchMode.setAttribute("aria-label", t("common.search_mode"));
 const crumbs = h("div.crumbs");
 const list = h("div.list");
 const search = h("input.input", {

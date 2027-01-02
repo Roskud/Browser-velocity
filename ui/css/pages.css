@@ -23,6 +23,7 @@ html[data-surfaces="on"] body.page:not(.page-newtab) {
     var(--canvas);
 }
 html[data-theme="dark"][data-surfaces="on"] body.page:not(.page-newtab) {
+  --field-bg: #101822;
   --canvas: linear-gradient(140deg, #121b25, #0e141c 75%);
 }
 
@@ -211,6 +212,26 @@ html[data-surfaces="on"] .nav-item.active::before {
   padding-left: 34px;
   min-width: 0;
   border-radius: var(--radius-s);
+}
+/* Only advertise the page shortcut on the primary search field. */
+@media (min-width: 900px) and (hover: hover) {
+  :is(.settings-search, .tools > .search-box.grow):has(> input[type="search"]:placeholder-shown:not(:focus))::after {
+    content: "/";
+    position: absolute;
+    right: 7px;
+    width: 18px;
+    line-height: 18px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    color: var(--text-2);
+    font-size: 12px;
+    text-align: center;
+    pointer-events: none;
+  }
+  :is(.settings-search, .tools > .search-box.grow) > input[type="search"]:placeholder-shown:not(:focus) {
+    padding-right: 32px;
+    text-overflow: ellipsis;
+  }
 }
 .search-box:focus-within .icon {
   color: var(--glint);
@@ -709,8 +730,7 @@ html[data-surfaces="on"] .tile {
   color: var(--text-3);
   font-size: var(--font-size-xs);
   font-weight: 650;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
 }
 .tile .tile-value {
   font-family: var(--font-display);
@@ -1153,7 +1173,7 @@ html[data-animations="off"] .bar.indeterminate > span {
 }
 .checklist {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 6px 18px;
 }
 .list-item .row-actions.always {
@@ -1225,17 +1245,6 @@ html[data-animations="off"] .bar.indeterminate > span {
   color: var(--accent-text);
 }
 
-/* Cards lift a little under the pointer (Settings > Appearance > Browser
-   page animations). */
-.tile {
-  transition: transform var(--fast) var(--ease);
-}
-html[data-animations="on"][data-page-motion="on"] .tile:hover {
-  transform: translateY(-2px);
-  border-color: var(--line-strong);
-  box-shadow: 0 6px 18px rgb(0 0 0 / 0.16);
-}
-
 .download-meter {
   display: flex;
   align-items: center;
@@ -1273,17 +1282,20 @@ select.select {
   overflow: hidden;
 }
 @media (max-width: 520px) {
+  .page-header h1 { font-size: clamp(18px, 5.75vw, 22px); }
   .dialog-backdrop { padding: 10px; }
   .dialog-head, .dialog-body, .dialog-foot { padding-inline: 14px; }
   .dialog .form-row { flex-wrap: wrap; }
   .dialog .form-row > :not(.fixed) { flex-basis: min(174px, 100%); }
-  .dialog .btn, .page-header .btn {
+  .dialog .btn, .page-header .btn, .row .control .btn, .import-actions .btn {
     height: auto;
     min-height: 32px;
     max-width: 100%;
     white-space: normal;
     overflow-wrap: anywhere;
   }
+  .row .control { flex-wrap: wrap; }
+  .row .tools > .input.wide { flex: 1 1 200px; min-width: 0; max-width: 100%; }
   .row .control :is(.input, .select) { min-width: 0; max-width: 100%; }
   .list-item { gap: 8px; padding-inline: 10px; }
   .list-item.download { flex-wrap: wrap; }

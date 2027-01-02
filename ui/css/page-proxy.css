@@ -645,7 +645,7 @@ button.rule-target.interactive:hover {
 /* One proxy per line, in the order of the list: name, then address. */
 .checklist {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0;
   max-height: 260px;
   overflow: auto;

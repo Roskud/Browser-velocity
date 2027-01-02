@@ -51,8 +51,10 @@ const search = h("input.input", { type: "search", placeholder: t("common.search"
 const labels = [["all", "common.all"], ["enabled", "common.enabled"], ["disabled", "common.disabled"], ["problem", "extmenu.problem"]];
 const statusFilter = select(labels.map(([value, key]) => [value, t(key)]), "all", filterCards);
 statusFilter.setAttribute("aria-label", t("perf.col.state"));
-const sortOrder = select([["name", "A → Z"], ["recent", "📅 ↓"], ["problems", t("extmenu.problem") + " ↑"]], "name", filterCards);
-sortOrder.setAttribute("aria-label", t("page.extensions") + " A → Z");
+const sortOrder = select([
+  ["name", t("ext.sort_name")], ["recent", t("ext.sort_recent")], ["problems", t("ext.sort_errors")],
+], "name", filterCards);
+sortOrder.setAttribute("aria-label", t("common.sort"));
 const filters = h("div.tools", { hidden: true, style: { flexWrap: "wrap" } },
   h("div.search-box.grow", icon("search"), search), statusFilter, sortOrder);
 

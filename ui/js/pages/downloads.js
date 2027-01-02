@@ -69,21 +69,20 @@ const search = h("input.input", {
   },
 });
 const statusFilter = select([
-  ["", t("common.all")], ["completed", t("common.done")],
+  ["", t("common.all")], ["completed", t("dl.completed_filter")],
   ["interrupted", t("dl.state.interrupted")], ["cancelled", t("dl.state.cancelled")],
-  ["in_progress", t("common.loading")], ["paused", t("dl.pause")],
+  ["in_progress", t("dl.active_filter")], ["paused", t("dl.paused_filter")],
 ], "", applySearch);
 statusFilter.setAttribute("aria-label", t("perf.col.state"));
-const extension = h("input.input", { placeholder: ".pdf", attrs: { "aria-label": t("dl.search") + " (.pdf)", maxlength: "32" },
+const extension = h("input.input", { placeholder: ".pdf", title: t("dl.file_extension"), attrs: { "aria-label": t("dl.file_extension"), maxlength: "32" },
   style: { width: "6em" }, oninput: () => { clear.hidden = more.hidden = true; delayedSearch(); } });
-let oldest = false;
-const direction = h("button.btn", { text: "↓", attrs: { "aria-label": t("page.downloads") + " ↓↑", "aria-pressed": "false" }, onclick: () => {
-  oldest = !oldest;
-  direction.setAttribute("aria-pressed", String(oldest));
-  direction.textContent = oldest ? "↑" : "↓";
-  applySearch();
-} });
-function filters() { return { state: statusFilter.value, extension: extension.value.trim(), oldest }; }
+const direction = select([
+  ["newest", t("common.newest")], ["oldest", t("common.oldest")],
+], "newest", applySearch);
+direction.setAttribute("aria-label", t("common.sort"));
+function filters() {
+  return { state: statusFilter.value, extension: extension.value.trim(), oldest: direction.value === "oldest" };
+}
 let appliedFilters = "";
 const delayedSearch = debounce(applySearch, 180);
 

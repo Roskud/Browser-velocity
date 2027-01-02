@@ -149,6 +149,23 @@
   gap: 10px;
   margin: 14px 0;
 }
+.import-actions input[type="file"] {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (max-width: 520px) {
+  .import-sources .import-source, .import-kinds .check-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 2px;
+    overflow-wrap: anywhere;
+  }
+  .import-sources .import-source .grow { white-space: normal; }
+  .import-sources .import-source .muted, .import-kinds .check-row > .muted {
+    grid-column: 2;
+    padding-left: 0;
+  }
+}
 .cookie-paste-wrap {
   display: flex;
   flex-direction: column;

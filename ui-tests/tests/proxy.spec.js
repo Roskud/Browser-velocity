@@ -2234,3 +2234,21 @@ test("narrow proxy rows keep their name, last check and every action reachable",
   }
   expect(errors).toEqual([]);
 });
+
+test("clear filters restores all rows and keyboard focus without changing a proxy", async ({ page }) => {
+  const errors = await open(page);
+  const search = page.getByPlaceholder("Search proxies");
+  await page.locator(".tools select").selectOption("EU");
+  await page.getByText("Favorites only").click();
+  await search.fill("missing proxy");
+  const clear = page.getByRole("button", { name: "Clear filters" });
+  await clear.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".proxy-table tbody tr")).toHaveCount(3);
+  await expect(search).toHaveValue("");
+  await expect(search).toBeFocused();
+  await expect(page.locator(".tools select")).toHaveValue("");
+  await expect(page.locator(".tools .check")).not.toBeChecked();
+  expect(await count(page, "proxy.activate")).toBe(0);
+  expect(errors).toEqual([]);
+});

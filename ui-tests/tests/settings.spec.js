@@ -991,3 +991,24 @@ test("the default startup opens previous tabs and the switch selects a fresh tab
   expect(await last(page, "settings.set")).toEqual({ key: "startup_mode", value: "new_tab" });
   expect(errors).toEqual([]);
 });
+
+test("sidebar arrows move focus without leaving the current section", async ({ page }) => {
+  const errors = await open(page);
+  const general = page.locator('[data-section="general"].nav-item');
+  const appearance = page.locator('[data-section="appearance"].nav-item');
+  await general.focus();
+  await page.keyboard.press("ArrowUp");
+  await expect(page.locator(".nav-item").last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(general).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(appearance).toBeFocused();
+  await expect(general).toHaveAttribute("aria-current", "page");
+  await page.keyboard.press("Enter");
+  await expect(appearance).toHaveAttribute("aria-current", "page");
+  await page.keyboard.press("/");
+  await expect(page.locator(".settings-search input")).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(page.locator(".settings-search input")).toBeFocused();
+  expect(errors).toEqual([]);
+});

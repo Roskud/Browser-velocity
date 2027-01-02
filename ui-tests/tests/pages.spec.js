@@ -2101,3 +2101,17 @@ test("download-state: patchBytes rejects non-finite rates/ETAs and clamps compac
   expect(result.expired).toBe(false);
   expect(errors).toEqual([]);
 });
+
+test("downloads: named sort options send the order together with the active filters", async ({ page }) => {
+  const errors = await open(page, "downloads", { "downloads.list": { items: defaults["downloads.list"] } });
+  const sort = page.getByRole("combobox", { name: "Sort order" });
+  await expect(sort).toHaveValue("newest");
+  await page.getByLabel("File extension").fill(".pdf");
+  await page.locator(".tools select").first().selectOption("paused");
+  await sort.selectOption({ label: "Oldest first" });
+  await expect.poll(async () => (await last(page, "downloads.list")).filter)
+    .toMatchObject({ extension: ".pdf", state: "paused", oldest: true });
+  await sort.selectOption({ label: "Newest first" });
+  await expect.poll(async () => (await last(page, "downloads.list")).filter.oldest).toBe(false);
+  expect(errors).toEqual([]);
+});
