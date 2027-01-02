@@ -6,9 +6,10 @@
   gap: 6px;
   margin: 10px 0;
   padding: 12px 14px;
-  box-shadow: var(--shadow-1);
+  box-shadow: var(--panel-shadow);
   border-radius: var(--radius-m);
-  background: var(--bg-1);
+  background: var(--panel);
+  border: 1px solid var(--panel-line);
 }
 .diag-line {
   display: flex;
@@ -73,10 +74,11 @@
 
 /* Site permissions: a table in a box, like the lists of the other sections. */
 .page-privacy .table-wrap {
-  border: 1px solid var(--line);
+  border: 1px solid var(--panel-line);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: var(--panel);
   overflow-x: auto;
+  box-shadow: var(--panel-shadow);
 }
 .perm-table .perm-site {
   overflow-wrap: anywhere;

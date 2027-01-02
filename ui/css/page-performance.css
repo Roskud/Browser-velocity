@@ -1,11 +1,12 @@
 /* velocity://performance */
 .marks {
   display: grid;
-  gap: 8px;
-  padding: 14px 16px;
-  box-shadow: var(--shadow-1);
+  gap: 12px;
+  padding: 18px 20px;
+  box-shadow: var(--panel-shadow);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: var(--panel);
+  border: 1px solid var(--panel-line);
 }
 .mark {
   display: grid;
@@ -88,4 +89,26 @@
 /* The memory of the system; in the warning colour while it is short. */
 .perf-memory.is-short {
   color: var(--warn);
+}
+
+/* Only the data table scrolls sideways. Its title and explanatory text
+   keep the width of the window, including at high display scaling. */
+.perf-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  background: var(--panel);
+  border: 1px solid var(--panel-line);
+  border-radius: var(--radius-l);
+  box-shadow: var(--panel-shadow);
+}
+.perf-table-wrap:has(> table[hidden]) { display: none; }
+.perf-table-wrap .table { min-width: 540px; }
+.perf-table-wrap .table thead { background-color: var(--menu-glint); }
+.perf-table-wrap .table td { overflow-wrap: anywhere; }
+.page-performance .mark .bar { height: 6px; }
+.page-performance .mark .bar > span {
+  background: linear-gradient(90deg, var(--accent), var(--glint));
+}
+@media (max-width: 440px) {
+  .tiles.counters, .tiles.gpu-facts { grid-template-columns: 1fr; }
 }

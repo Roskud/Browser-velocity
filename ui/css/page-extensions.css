@@ -10,11 +10,12 @@
 }
 .ext-card {
   display: flex;
-  gap: 14px;
-  padding: 14px 16px;
-  box-shadow: var(--shadow-1);
+  gap: 16px;
+  padding: 18px;
+  box-shadow: var(--panel-shadow);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: var(--panel);
+  border: 1px solid var(--panel-line);
 }
 /* Keep disabled extensions subdued without losing text contrast. */
 .ext-card.off .ext-icon { opacity: 0.55; }
@@ -26,11 +27,13 @@
   width: 40px;
   height: 40px;
   place-items: center;
-  border-radius: calc(10px * var(--round));
+  border-radius: var(--radius-l);
   background: var(--bg-2);
   color: var(--text-2);
   font-size: calc(17px + var(--font-delta));
   font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--panel-line);
+  font-family: var(--font-display);
 }
 /* On a dialog the icon's square still shows. */
 .dialog .ext-icon {
@@ -54,6 +57,9 @@
 .ext-name {
   font-weight: 600;
   overflow-wrap: anywhere;
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+  font-size: var(--font-size-l);
 }
 .ext-version,
 .ext-meta {
@@ -68,9 +74,10 @@
   user-select: all;
 }
 .ext-description {
-  margin-top: 2px;
+  margin-top: 5px;
   color: var(--text-2);
   overflow-wrap: anywhere;
+  line-height: 1.55;
 }
 .ext-badge {
   padding: 1px 7px;
@@ -138,7 +145,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 14px;
 }
 .ext-foot .btn.active {
   background: var(--bg-4);
@@ -151,8 +158,9 @@
   margin-left: auto;
   color: var(--text-2);
   font-size: var(--font-size-s);
-  white-space: nowrap;
+  white-space: normal;
   cursor: pointer;
+  overflow-wrap: anywhere;
 }
 .ext-on-toolbar:has(input:disabled) {
   color: var(--text-3);
@@ -205,19 +213,21 @@
 .ext-subhead {
   margin: 0 0 10px 2px;
   color: var(--text-2);
-  font-size: var(--font-size-s);
+  font-size: var(--font-size);
   font-weight: 650;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: 0;
+  text-transform: none;
+  font-family: var(--font-display);
 }
 .ext-recommended {
   display: flex;
   gap: 16px;
   align-items: center;
   padding: 14px 16px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--panel-line);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: var(--panel);
+  box-shadow: var(--panel-shadow);
 }
 .ext-recommended .grow {
   flex: 1;
@@ -347,6 +357,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--text-1);
   font-size: var(--font-size-s);
+  flex-wrap: wrap;
 }
 .ext-update > span {
   flex: 1;
@@ -355,4 +366,32 @@
 }
 .ext-update .icon {
   color: var(--accent-text);
+}
+
+.ext-card:focus-within { border-color: var(--accent-ring); }
+.ext-foot [data-action="remove"]:enabled:hover {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+@media (max-width: 610px) {
+  /* Put the switch beside the icon. Keep the whole width for permissions
+     and actions, including translated names on narrow windows. */
+  .ext-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    padding: 14px;
+  }
+  .ext-card > .grow { grid-column: 1 / -1; grid-row: 2; }
+  .ext-card .ext-actions { grid-area: 1 / 2; align-self: center; }
+  .ext-on-toolbar { margin-left: 0; }
+  .ext-recommended { flex-wrap: wrap; }
+  .ext-recommended .grow { flex-basis: 210px; }
+  .ext-foot .btn, .ext-recommended .btn {
+    max-width: 100%;
+    height: auto;
+    min-height: 28px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

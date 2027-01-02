@@ -2212,3 +2212,25 @@ test("legacy proxy.state without wire or display_ids filters locally without cal
   await expect(page.locator(".bulk-bar")).toContainText("1 selected");
   expect(errors).toEqual([]);
 });
+
+test("narrow proxy rows keep their name, last check and every action reachable", async ({ page }) => {
+  const errors = await open(page, {}, "theme=dark&lang=ru&font=large");
+  const row = page.locator(".proxy-table tbody tr", { hasText: "Amsterdam SOCKS" });
+  await expect(row.locator(".actions button")).toHaveCount(5);
+  for (const width of [320, 360, 480, 658, 768, 900, 1280]) {
+    await page.setViewportSize({ width, height: 720 });
+    const overlap = await row.evaluate(el => {
+      const area = el.closest(".table-wrap");
+      const targets = [...el.querySelectorAll(".star, .cell-name, .history-open, .actions button")]
+        .map(button => button.getBoundingClientRect()).filter(box => box.width);
+      return area.scrollWidth > area.clientWidth || targets.some((a, i) => targets.slice(i + 1).some(b =>
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+      ));
+    });
+    expect(overlap, width + "px").toBe(false);
+    await expect(row.locator(".cell-name")).toBeVisible();
+    await expect(row.locator(".probe-cell")).toBeVisible();
+    await expect(row.locator(".actions button").last()).toBeVisible();
+  }
+  expect(errors).toEqual([]);
+});

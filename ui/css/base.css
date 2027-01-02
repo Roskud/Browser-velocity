@@ -393,10 +393,26 @@ html[data-surfaces="on"] .btn:not(.ghost, .danger, .primary):enabled {
   background: transparent;
   cursor: pointer;
 }
-.check:checked {
+.check:checked,
+.check:indeterminate {
   border-color: transparent;
-  background: var(--accent) center / 12px 12px no-repeat
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E");
+  background: var(--accent-fill);
+}
+.check:checked::after,
+.check:indeterminate::after {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--text-on-accent);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+.check:indeterminate::after {
+  mask: linear-gradient(black, black) center / 9px 2px no-repeat;
+}
+@media (forced-colors: active) {
+  .check { appearance: auto; }
+  .check::after { display: none; }
 }
 /* A box that cannot be changed now looks it, as the switches do. */
 .check:disabled {
@@ -566,10 +582,13 @@ html[data-animations="on"][data-page-motion="on"] body > #app {
   height: 34px;
   border-radius: calc(9px * var(--round));
   background: color-mix(in srgb, var(--kind, var(--text-3)) 16%, transparent);
-  color: var(--kind, var(--text-2));
+  color: color-mix(in srgb, var(--kind, var(--text-2)) 46%, var(--text-1));
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.02em;
+}
+html[data-surfaces="on"] .file-badge {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kind, var(--text-3)) 22%, transparent);
 }
 .file-badge .icon {
   width: 17px;

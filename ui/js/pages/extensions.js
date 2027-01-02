@@ -125,7 +125,7 @@ mount(
       "div.content",
       h(
         "div.page-header",
-        h("h1", { text: t("page.extensions") }),
+        h("h1", icon("puzzle"), t("page.extensions")),
         h("div.actions", checkUpdates, fromFile, fromStore)
       ),
       h("p.page-sub", { text: t("ext.intro") }),

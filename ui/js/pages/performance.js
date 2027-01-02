@@ -8,7 +8,7 @@
 // few seconds: rebuilding it would take the focus from a button, lose a
 // press that spans a refresh and close a column's tooltip while it is read.
 import { call } from "../lib/bridge.js";
-import { h, mount } from "../lib/dom.js";
+import { h, icon, mount } from "../lib/dom.js";
 import { t, tn, has } from "../lib/i18n.js";
 import { formatBytes, formatDuration, formatMs, formatNumber } from "../lib/format.js";
 import { pollWhileVisible, initPage, section, showError, toast } from "../lib/page.js";
@@ -141,7 +141,7 @@ const graphicsSection = section(
   t("perf.gpu.title"),
   h("p.section-note", { text: t("perf.gpu.note") }),
   h("div.tiles.gpu-facts", Object.values(graphics).map((fact) => fact.node)),
-  gpuTable,
+  tablePanel(gpuTable),
   gpuNone
 );
 graphicsSection.hidden = true;
@@ -163,42 +163,50 @@ const navNone = h("p.section-note", { text: t("perf.nav.none") });
 const memoryNote = h("p.section-note.perf-memory", { hidden: true, attrs: { role: "status" } });
 let timelineRevision = null;
 
+function tablePanel(table) {
+  return h("div.perf-table-wrap", table);
+}
+
 function build() {
   mount(
     main,
-    h("div.page-header", h("h1", { text: t("page.performance") })),
+    h("div.page-header", h("h1", icon("zap"), t("page.performance"))),
     h("p.page-sub", { text: t("perf.intro") }),
     h("div.tiles", tiles.uptime.node, tiles.host.node, tiles.engine.node, tiles.tabs.node),
     section(t("perf.startup"), h("p.section-note", { text: t("perf.startup.note") }), marks),
     section(
       t("perf.processes.title"),
-      h(
-        "table.table",
+      tablePanel(
         h(
-          "thead",
+          "table.table",
           h(
-            "tr",
-            h("th", { text: t("perf.col.process") }),
-            h("th.num", { text: t("perf.col.pid") }),
-            h("th.num", { text: t("perf.col.memory"), title: t("perf.col.memory.hint") }),
-            h("th.num", { text: t("perf.col.private"), title: t("perf.col.private.hint") }),
-            h("th.num", { text: t("perf.col.cpu"), title: t("perf.col.cpu.hint") })
-          )
-        ),
-        processBody
+            "thead",
+            h(
+              "tr",
+              h("th", { text: t("perf.col.process") }),
+              h("th.num", { text: t("perf.col.pid") }),
+              h("th.num", { text: t("perf.col.memory"), title: t("perf.col.memory.hint") }),
+              h("th.num", { text: t("perf.col.private"), title: t("perf.col.private.hint") }),
+              h("th.num", { text: t("perf.col.cpu"), title: t("perf.col.cpu.hint") })
+            )
+          ),
+          processBody
+        )
       )
     ),
     section(
       t("perf.tabs.title"),
       h("p.section-note", { text: t("perf.tabs.note") }),
       memoryNote,
-      h(
-        "table.table.perf-tabs",
-        h("thead", h("tr", h("th", { text: t("perf.col.tab") }), h("th.state", { text: t("perf.col.state") }), h("th.action"))),
-        tabBody
+      tablePanel(
+        h(
+          "table.table.perf-tabs",
+          h("thead", h("tr", h("th", { text: t("perf.col.tab") }), h("th.state", { text: t("perf.col.state") }), h("th.action"))),
+          tabBody
+        )
       )
     ),
-    section(t("perf.nav"), navTable, navNone),
+    section(t("perf.nav"), tablePanel(navTable), navNone),
     section(
       t("perf.counters"),
       h("div.tiles.counters", Object.values(counters).map((counter) => counter.node))

@@ -20,9 +20,10 @@
   height: 56px;
   margin-bottom: 8px;
   border-radius: calc(18px * var(--round));
-  background: var(--bg-2);
-  box-shadow: var(--shadow-1);
-  color: var(--text-2);
+  background: var(--panel);
+  box-shadow: var(--panel-shadow);
+  color: var(--glint);
+  border: 1px solid var(--panel-line);
 }
 .err-icon .icon {
   width: 26px;
@@ -33,6 +34,7 @@
   font-size: calc(24px + var(--font-delta));
   font-weight: 650;
   letter-spacing: -0.02em;
+  font-family: var(--font-display);
 }
 .err-text {
   color: var(--text-2);
@@ -84,9 +86,10 @@
   gap: 6px 16px;
   margin: 12px 0 0;
   padding: 12px 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--panel-line);
   border-radius: var(--radius-m);
-  background: var(--bg-1);
+  background: var(--panel);
+  box-shadow: var(--panel-shadow);
 }
 .err-details dd {
   margin: 0;

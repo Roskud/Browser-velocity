@@ -47,7 +47,7 @@ mount(
       "div.content",
       h(
         "div.page-header",
-        h("h1", { text: t("page.bookmarks") }),
+        h("h1", icon("bookmark"), t("page.bookmarks")),
         h(
           "div.actions",
           h("button.btn", { attrs: { "data-action": "new-folder" }, onclick: () => edit(null, true) }, icon("folder"), t("bm.new_folder")),

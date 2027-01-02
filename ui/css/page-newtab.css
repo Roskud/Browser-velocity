@@ -332,9 +332,10 @@ html[data-surfaces="on"] .ob-overlay {
   gap: 22px;
   padding: 28px 30px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-l);
-  background: var(--bg-1);
+  border-radius: var(--radius-xl);
+  background: var(--panel-raised);
   box-shadow: var(--shadow-2);
+  border-color: var(--glass-edge);
 }
 .ob-progress {
   display: flex;
@@ -371,11 +372,15 @@ html[data-surfaces="on"] .ob-overlay {
   font-size: calc(22px + var(--font-delta));
   font-weight: 650;
   color: var(--text-1);
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
 }
 .ob-title {
   margin: 0 0 6px;
   font-size: calc(22px + var(--font-delta));
   color: var(--text-1);
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
 }
 .ob-sub {
   margin: 0 0 18px;
@@ -448,13 +453,13 @@ html[data-surfaces="on"] .ob-overlay {
   flex-direction: column;
 }
 .ob-preview.theme-dark {
-  background: #151515;
+  background: #101923;
 }
 .ob-preview.theme-light {
-  background: #fafaf9;
+  background: #edf2f7;
 }
 .ob-preview.theme-system {
-  background: linear-gradient(135deg, #151515 50%, #fafaf9 50%);
+  background: linear-gradient(118deg, #101923 50%, #edf2f7 50%);
 }
 .ob-preview-bar {
   display: flex;

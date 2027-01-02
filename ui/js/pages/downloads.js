@@ -120,7 +120,7 @@ mount(
       "div.content",
       h(
         "div.page-header",
-        h("h1", { text: t("page.downloads") }),
+        h("h1", icon("download"), t("page.downloads")),
         h(
           "div.actions",
           retryFailedBtn,

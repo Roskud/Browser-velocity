@@ -273,7 +273,7 @@ mark.found {
 /* About Velocity */
 .about-hero {
   gap: 18px;
-  padding: 20px 16px;
+  padding: 26px 20px;
 }
 .about-logo {
   display: grid;
@@ -285,12 +285,13 @@ mark.found {
 .about-logo .brand-logo {
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 4px 14px color-mix(in srgb, var(--accent) 30%, transparent));
+  filter: drop-shadow(0 4px 14px color-mix(in srgb, var(--glint) 25%, transparent));
 }
 .about-name {
-  font-size: calc(17px + var(--font-delta));
+  font-size: calc(21px + var(--font-delta));
   font-weight: 650;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
+  font-family: var(--font-display);
 }
 .about-status {
   display: flex;
@@ -565,4 +566,8 @@ html[data-theme="light"] .appearance-previews [data-choice="glow"]::before {
     overflow-wrap: anywhere;
   }
   .appearance-previews .segmented button::before { height: 44px; }
+}
+
+html[data-surfaces="on"] .about-hero {
+  background: radial-gradient(ellipse 290px 160px at 5% 0, color-mix(in srgb, var(--glint) 17%, transparent), transparent);
 }

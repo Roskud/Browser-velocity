@@ -5,11 +5,11 @@
   flex-direction: column;
   gap: 10px;
   margin-bottom: 18px;
-  padding: 16px 18px;
-  box-shadow: var(--shadow-1);
+  padding: 18px 20px;
+  box-shadow: var(--panel-shadow);
   border-radius: var(--radius-l);
-  background: linear-gradient(110deg, var(--accent-softer), transparent 70%), var(--bg-1);
-  border: 1px solid var(--line);
+  background: linear-gradient(112deg, var(--accent-softer), transparent 74%), var(--panel);
+  border: 1px solid var(--panel-line);
 }
 /* The selected route stays legible alongside the everyday controls. */
 .mode-identity, .mode-switch {
@@ -23,14 +23,15 @@
 .mode-copy { min-width: 0; overflow-wrap: anywhere; }
 .mode-current { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mode-symbol {
-  border-radius: var(--radius-m);
-  width: 38px;
-  height: 38px;
+  border-radius: var(--radius-l);
+  width: 42px;
+  height: 42px;
   flex: none;
   display: grid;
   place-items: center;
-  color: var(--accent-text);
+  color: var(--glint);
   background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--panel-line);
 }
 .mode-options[aria-expanded="true"] svg { transform: rotate(180deg); }
 .mode-head {
@@ -41,8 +42,10 @@
   gap: 12px 24px;
 }
 .mode-title {
-  font-size: var(--font-size-l);
+  font-size: calc(17px + var(--font-delta));
   font-weight: 620;
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
 }
 .mode-desc {
   max-width: 62ch;
@@ -60,14 +63,16 @@
 
 /* A table never hides a column: when it cannot fit, it scrolls. */
 .table-wrap {
-  border: 1px solid var(--line);
+  border: 1px solid var(--panel-line);
   border-radius: var(--radius-l);
-  background: var(--bg-1);
+  background: var(--panel);
   overflow-x: auto;
+  box-shadow: var(--panel-shadow);
 }
 .table-wrap:has(> .empty-state) {
   border-color: transparent;
   background: none;
+  box-shadow: none;
 }
 .empty-actions {
   display: flex;
@@ -85,6 +90,7 @@
 }
 .proxy-table tr.current {
   background: var(--accent-softer);
+  box-shadow: inset 3px 0 var(--glint);
 }
 /* Switched off by the user: kept, readable, but visibly out of the way. */
 .proxy-table tr.off td.name,
@@ -894,9 +900,10 @@ pre.pac {
   flex-direction: column;
   gap: 6px;
   padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-m);
-  background: var(--bg-1);
+  border: 1px solid var(--panel-line);
+  border-radius: var(--radius-l);
+  background: var(--panel);
+  box-shadow: var(--panel-shadow);
 }
 .sub-card.warn {
   border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
@@ -1195,9 +1202,10 @@ pre.pac {
 .country-picker {
   margin-bottom: 18px;
   padding: 16px;
-  background: linear-gradient(145deg, var(--bg-2), var(--bg-1));
-  border: 1px solid var(--line);
+  background: var(--panel);
+  border: 1px solid var(--panel-line);
   border-radius: var(--radius-l);
+  box-shadow: var(--panel-shadow);
 }
 .country-grid {
   display: grid;
@@ -1214,7 +1222,7 @@ pre.pac {
   text-align: left;
   border-radius: var(--radius-m);
   border: 1px solid var(--line);
-  background: var(--bg-1);
+  background: var(--menu-glint);
   color: var(--text-1);
   transition: background var(--fast) var(--ease), border-color var(--fast) var(--ease);
 }
@@ -1233,6 +1241,7 @@ pre.pac {
   background: var(--bg-2);
   font-size: var(--font-size-xs);
   font-variant-numeric: tabular-nums;
+  font-weight: 600;
 }
 .country-time { flex: none; color: var(--ok); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .table-wrap:empty { display: none; }
@@ -1283,4 +1292,54 @@ pre.pac {
 .proxy-more-count {
   font-size: var(--font-size-s);
   font-variant-numeric: tabular-nums;
+}
+
+/* A narrow panel still needs the name and all five actions. Lay out
+   live rows only. Parked row groups keep their measured spacer height. */
+.table-wrap:has(> .proxy-table) { container: proxies / inline-size; }
+.proxy-table thead { background-color: var(--menu-glint); }
+@container proxies (max-width: 595px) {
+  .proxy-table, .proxy-table thead, .proxy-table tbody { display: block; }
+  .proxy-table thead tr, .proxy-table tbody:not([aria-hidden]) tr {
+    display: grid;
+    grid-template-columns: 30px 40px minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 8px;
+    gap: 6px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .proxy-table tbody:last-child tr:last-child { border-bottom: 0; }
+  .proxy-table tr > :is(td, th),
+  .proxy-table tr > :is(td, th).tight {
+    padding: 0;
+    width: auto;
+    min-width: 0;
+    border: 0;
+  }
+  .proxy-table tr > :nth-child(-n + 2) { justify-self: center; }
+  .proxy-table tr > :nth-child(3) { grid-column: 3 / -1; max-width: 100%; }
+  .proxy-table tr :is(.type, .reliability-cell),
+  .proxy-table th.probe-cell, .proxy-table th:last-child { display: none; }
+  .proxy-table .sub-kind { display: inline; }
+  .proxy-table .probe-cell { grid-column: 1 / 4; padding-left: 6px; }
+  .proxy-table .history-open, .proxy-table .probe { width: 100%; max-width: 100%; min-width: 0; }
+  .proxy-table td.actions { grid-column: 4; justify-self: end; }
+  .proxy-table td.actions .icon-btn { opacity: 1; }
+}
+@container proxies (max-width: 360px) {
+  .proxy-table tr .probe-cell { grid-column: 3 / -1; padding-left: 0; }
+  .proxy-table td.actions { grid-column: 1 / -1; }
+  .proxy-table td.actions .icon-btn { width: 34px; }
+}
+@media (max-width: 430px) {
+  .mode-card { padding: 14px; }
+  .mode-switch .segmented { max-width: 100%; }
+  .mode-switch .segmented button {
+    max-width: 100%;
+    padding-inline: 8px;
+    min-height: 28px;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

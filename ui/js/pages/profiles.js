@@ -18,7 +18,7 @@ mount(
       "div.content",
       h(
         "div.page-header",
-        h("h1", { text: t("page.profiles") }),
+        h("h1", icon("user"), t("page.profiles")),
         h("div.actions", h("button.btn.primary", { onclick: () => editProfile(null) }, icon("plus"), t("prof.new")))
       ),
       h("p.page-sub", { text: t("prof.intro") }),

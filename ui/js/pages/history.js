@@ -67,7 +67,7 @@ mount(
       "div.content",
       h(
         "div.page-header",
-        h("h1", { text: t("page.history") }),
+        h("h1", icon("history"), t("page.history")),
         h("div.actions", h("button.btn", { attrs: { "data-action": "clear" }, onclick: clearDialog }, icon("trash"), t("hist.clear")))
       ),
       h("div.tools", h("div.search-box.grow", icon("search"), search), mode, summary),

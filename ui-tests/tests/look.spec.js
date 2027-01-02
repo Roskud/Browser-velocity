@@ -351,3 +351,44 @@ test("in a narrow window the widget control scrolls clear of the page and the sh
   await expect(button).not.toBeInViewport();
   await expect(page.locator(".nt-site-add")).toBeInViewport();
 });
+
+test("Arctic can be chosen by name and applied to the live UI", async ({ page }) => {
+  await installMockHost(page, {
+    "page.init": { ...defaults["page.init"], section: "appearance" },
+    "settings.set": { restart_required: false },
+  });
+  await page.goto("/pages/settings.html?lang=ru&theme=dark");
+  const swatch = page.getByRole("button", { name: "Арктический", exact: true });
+  await swatch.click();
+  await expect.poll(() => page.evaluate(() => window.__mock.last("settings.set"))).toEqual({ key: "accent", value: "arctic" });
+  await page.evaluate(() => window.__mock.emit("ui.config", { accent: "arctic" }));
+  await expect(page.locator("html")).toHaveAttribute("data-accent", "arctic");
+  await expect(swatch).toBeVisible();
+  const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent-fill").trim());
+  expect(accent).toBe("#94ddff");
+});
+
+for (const theme of ["dark", "light"]) {
+  test(`internal pages keep large text and actions inside a narrow ${theme} viewport`, async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 700 });
+    await installMockHost(page, {
+      "page.init": {
+        ...defaults["page.init"],
+        ui: { ...defaults["page.init"].ui, theme, accent: "arctic", ui_font_size: "large" },
+      },
+    });
+    for (const [name, ready] of [
+      ["downloads", ".download"], ["history", ".list-item"], ["bookmarks", ".list-item"],
+      ["profiles", ".profile-card"], ["extensions", ".ext-card"], ["performance", ".perf-tabs tbody tr"],
+      ["privacy", ".tile"], ["settings", ".group"],
+    ]) {
+      await page.goto(`/pages/${name}.html?theme=${theme}&lang=ru&font=large`);
+      await expect(page.locator(ready).first()).toBeVisible();
+      await page.evaluate(() => document.fonts.ready);
+      const overflow = await page.locator(".main, .page-header, .ext-card, .tile, .profile-card").evaluateAll(nodes =>
+        nodes.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className)
+      );
+      expect(overflow, name).toEqual([]);
+    }
+  });
+}
