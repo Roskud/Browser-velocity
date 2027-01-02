@@ -2143,7 +2143,10 @@ impl ProxyService {
         }
     }
 
-    fn rule_pool_label(&self, subscription_id: i64, code: &str) -> Option<&str> {
+    fn rule_pool_label<'a>(&'a self, subscription_id: i64, code: &'a str) -> Option<&'a str> {
+        if code.len() == 2 && code.bytes().all(|c| c.is_ascii_uppercase()) {
+            return Some(code);
+        }
         self.subscription_pools
             .iter()
             .find(|pool| pool.subscription == subscription_id && pool.key == code)
@@ -2452,9 +2455,13 @@ impl ProxyService {
             for profile in self
                 .profiles
                 .iter()
-                .filter(|p| p.enabled && p.favorite == favorite)
+                .filter(|p| p.enabled && !p.subscription_missing && p.favorite == favorite)
             {
-                if need_choices {
+                // A site rule stores the group, not today's fastest member.
+                if need_choices
+                    && !grouped.contains(&profile.id)
+                    && !self.unusable.contains(&profile.id)
+                {
                     choices.push(json!({"id": profile.id, "name": profile.name}));
                 }
                 if grouped.contains(&profile.id) && Some(profile.id) != selected {
@@ -2471,7 +2478,10 @@ impl ProxyService {
             }
         }
         if !selected_visible {
-            if let Some(profile) = selected.and_then(|id| self.profile(id)) {
+            if let Some(profile) = selected
+                .and_then(|id| self.profile(id))
+                .filter(|p| !p.subscription_missing)
+            {
                 if profile.favorite {
                     favorites.push(row(profile));
                 } else {
@@ -2742,6 +2752,7 @@ mod tests {
             })
             .collect();
         for profile in &mut fx.service.profiles {
+            profile.name = "Germany".into();
             profile.subscription_id = Some(if profile.id == ids[4] { 2 } else { 1 });
             profile.enabled = profile.id != ids[1];
             profile.subscription_missing = profile.id == ids[2];
@@ -2794,6 +2805,21 @@ mod tests {
             fx.service.quick_state(&fx.settings, site, Value::Null)["rule_name"],
             "Server for AI"
         );
+
+        let region = RulePool {
+            subscription_id: 1,
+            code: "DE".into(),
+        };
+        assert_eq!(fx.service.rule_pool_ids(&region, &[]).len(), 2);
+        let popup = fx
+            .service
+            .quick_state(&fx.settings, json!({"rules_apply":true}), Value::Null);
+        assert_eq!(popup["choices"], json!([]));
+        assert!(popup["countries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["country"][0] == 1 && g["country"][1] == "DE" && g["count"] == 2));
 
         fx.service.shared.router.mark_checked(ids[0], false, "down");
         assert_eq!(explain("work.invalid")["route"], "block");

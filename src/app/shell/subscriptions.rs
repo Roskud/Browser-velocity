@@ -162,7 +162,7 @@ impl App {
                                 if read.truncated {
                                     subscriptions::Feed::Truncated
                                 } else {
-                                    subscriptions::Feed::Complete(fetched.pools.as_deref())
+                                    subscriptions::Feed::Refresh(fetched.pools.as_deref())
                                 },
                             )?
                         }

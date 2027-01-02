@@ -1186,6 +1186,33 @@ impl RuleError {
     }
 }
 
+// Only accept country groups that actually exist in this subscription.
+// The same parser drives the manager, switcher and live routing.
+fn rule_group_exists(conn: &Connection, pool: &RulePool) -> Result<bool> {
+    if pool.code.starts_with("pool:") {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proxy_subscription_pools
+              WHERE subscription_id = ?1 AND pool_key = ?2)",
+            params![pool.subscription_id, pool.code],
+            |row| row.get(0),
+        )?);
+    }
+    if pool.code.len() != 2 || !pool.code.bytes().all(|c| c.is_ascii_uppercase()) {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT name FROM proxies WHERE subscription_id = ?1 AND enabled = 1 AND subscription_missing = 0",
+    )?;
+    let mut rows = stmt.query([pool.subscription_id])?;
+    while let Some(row) = rows.next()? {
+        if super::service::region(&row.get::<_, String>(0)?).as_deref() == Some(pool.code.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A validated rule: canonical pattern text, a proxy only where the action
 /// uses one, and a cleaned note.
 type ValidRule = (String, Option<i64>, Option<RulePool>, String);
@@ -1203,12 +1230,7 @@ fn validate_rule(
         RuleAction::Proxy => match (input.proxy_id, &input.proxy_pool) {
             (Some(_), Some(_)) => return Ok(Err(RuleError::UnknownProxy)),
             (None, Some(pool)) => {
-                let found: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM proxy_subscription_pools
-                      WHERE subscription_id = ?1 AND pool_key = ?2)",
-                    params![pool.subscription_id, pool.code],
-                    |row| row.get(0),
-                )?;
+                let found = rule_group_exists(conn, pool)?;
                 // A disappeared/deleted pool never becomes a concrete proxy
                 // just because a note or the enabled flag was edited.
                 if !found {
@@ -1446,11 +1468,30 @@ pub fn route_site(
         tx.commit()?;
         return Ok(Ok(changed));
     };
+    save_site_target(conn, site, &existing, Some(proxy_id), None)
+}
+
+pub fn route_site_pool(
+    conn: &mut Connection,
+    site: &str,
+    pool: RulePool,
+) -> Result<std::result::Result<usize, RuleError>> {
+    let existing = list_rules(conn)?;
+    save_site_target(conn, site, &existing, None, Some(pool))
+}
+
+fn save_site_target(
+    conn: &mut Connection,
+    site: &str,
+    existing: &[SiteRule],
+    proxy_id: Option<i64>,
+    proxy_pool: Option<RulePool>,
+) -> Result<std::result::Result<usize, RuleError>> {
     let input = RuleInput {
         pattern: site.to_string(),
         action: RuleAction::Proxy,
-        proxy_id: Some(proxy_id),
-        proxy_pool: None,
+        proxy_id,
+        proxy_pool,
         enabled: true,
         note: String::new(),
     };

@@ -10,9 +10,9 @@
 //! * a key for a server that already has a profile updates that profile in
 //!   place - its id, its rules, its favourite mark and its on/off state
 //!   stay what they were ([`store::save_keys`]);
-//! * a key the list no longer has is only marked ([`ProxyProfile::
-//!   subscription_missing`](super::model::ProxyProfile)); it is the user who
-//!   deletes it, through the dialog that looks after its rules;
+//! * a complete refresh retires absent servers without adding them to the
+//!   user's exclusions. Partial responses cannot prove absence. Imports
+//!   retain the legacy missing markers until a successful refresh;
 //! * a key the user deleted is remembered per subscription and not brought
 //!   back by the next fetch;
 //! * an answer without a single usable key changes nothing: a panel that
@@ -514,6 +514,8 @@ pub fn apply(
 /// describe the complete membership of a provider pool.
 pub enum Feed<'a> {
     Complete(Option<&'a [ObservedXrayPool]>),
+    /// The saved source was fetched and verified, not a local import.
+    Refresh(Option<&'a [ObservedXrayPool]>),
     Truncated,
 }
 
@@ -584,8 +586,9 @@ pub fn apply_with_pools(
         });
     }
     let truncated = matches!(feed, Feed::Truncated);
+    let refresh = matches!(feed, Feed::Refresh(_));
     let pools = match feed {
-        Feed::Complete(pools) => pools,
+        Feed::Complete(pools) | Feed::Refresh(pools) => pools,
         Feed::Truncated => None,
     };
     let mut pool_routes = HashMap::new();
@@ -597,8 +600,8 @@ pub fn apply_with_pools(
         Some(id),
         pools.map(|_| &mut pool_routes),
     )?;
+    let selection = id_list(&outcome.all_ids)?;
     if !outcome.all_ids.is_empty() {
-        let selection = id_list(&outcome.all_ids)?;
         tx.prepare_cached(
             "UPDATE proxies SET subscription_id = ?1, subscription_missing = 0
              WHERE (subscription_id IS NOT ?1 OR subscription_missing IS NOT 0)
@@ -606,7 +609,17 @@ pub fn apply_with_pools(
         )?
         .execute(params![id, selection])?;
     }
-    let missing = if truncated {
+    let complete_refresh = refresh && rejected == 0 && !outcome.all_ids.is_empty();
+    let missing = if complete_refresh {
+        // The membership update, cleanup and success timestamp commit together.
+        // Foreign keys clear concrete rule targets (which still block) and
+        // remove obsolete pool members. Never record a user exclusion here.
+        tx.execute(
+            "DELETE FROM proxies WHERE subscription_id = ?1
+             AND id NOT IN (SELECT value FROM json_each(?2))",
+            params![id, selection],
+        )? as u32
+    } else if truncated || refresh {
         0
     } else {
         let kept: HashSet<i64> = outcome.all_ids.iter().copied().collect();
@@ -644,6 +657,14 @@ pub fn apply_with_pools(
         if countries.is_none() {
             replace_pools(&tx, id, pools, &pool_routes)?;
         }
+    }
+    if complete_refresh {
+        tx.execute(
+            "DELETE FROM proxy_subscription_pools WHERE subscription_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM proxy_subscription_pool_members AS member
+             WHERE member.subscription_id = ?1 AND member.pool_key = proxy_subscription_pools.pool_key)",
+            [id],
+        )?;
     }
     record_success(&tx, id, meta, now)?;
     tx.commit()?;
@@ -965,6 +986,85 @@ mod tests {
             "not_found"
         );
         assert_eq!(store::count(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn only_a_complete_refresh_prunes_and_a_returning_server_is_not_excluded() {
+        let mut conn = open_memory_connection(&PROFILE_SCHEMA).unwrap();
+        let vault = MemoryVault::new();
+        let id = remember(&conn, &vault, &new(), 1).unwrap();
+        let first = read(&format!(
+            "{}\n{}",
+            vless("a.example", 443, UUID_A, "Germany"),
+            vless("b.example", 443, UUID_A, "Netherlands")
+        ));
+        let refresh = |conn: &mut Connection, keys: &[ServerKey], rejected| {
+            apply_with_pools(
+                conn,
+                &vault,
+                id,
+                keys,
+                rejected,
+                &meta(100),
+                "VPN",
+                20,
+                Feed::Refresh(None),
+            )
+        };
+        refresh(&mut conn, &first, 0).unwrap().unwrap();
+        let old = store::list(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "Netherlands")
+            .unwrap()
+            .id;
+        store::route_site(&mut conn, "work.example", Some(old))
+            .unwrap()
+            .unwrap();
+        let pool = crate::proxy::rules::RulePool {
+            subscription_id: id,
+            code: "DE".into(),
+        };
+        store::route_site_pool(&mut conn, "docs.example", pool.clone())
+            .unwrap()
+            .unwrap();
+        assert!(store::route_site_pool(
+            &mut conn,
+            "other.example",
+            crate::proxy::rules::RulePool {
+                subscription_id: id + 1,
+                code: "DE".into()
+            }
+        )
+        .unwrap()
+        .is_err());
+        assert!(refresh(&mut conn, &[], 0).unwrap().is_err());
+        refresh(&mut conn, &first[..1], 1).unwrap().unwrap();
+        assert!(
+            !store::get(&conn, old)
+                .unwrap()
+                .unwrap()
+                .subscription_missing
+        );
+        conn.execute(
+            "UPDATE proxies SET subscription_missing=1 WHERE id=?1",
+            [old],
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_cleanup BEFORE DELETE ON proxies BEGIN SELECT RAISE(ABORT, 'disk error'); END;").unwrap();
+        assert!(refresh(&mut conn, &first[..1], 0).is_err());
+        assert!(store::get(&conn, old).unwrap().is_some());
+        conn.execute_batch("DROP TRIGGER reject_cleanup").unwrap();
+        assert_eq!(
+            refresh(&mut conn, &first[..1], 0).unwrap().unwrap().missing,
+            1
+        );
+        assert!(store::get(&conn, old).unwrap().is_none());
+        let rules = store::list_rules(&conn).unwrap();
+        assert_eq!(rules[0].proxy_pool.as_ref(), Some(&pool));
+        assert!(rules[1].enabled && rules[1].proxy_id.is_none());
+        assert_eq!(refresh(&mut conn, &first, 0).unwrap().unwrap().added, 1);
+        assert_eq!(store::list(&conn).unwrap().len(), 2);
     }
 
     #[test]

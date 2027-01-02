@@ -270,7 +270,7 @@ impl ProxyService {
         pool: &crate::proxy::rules::RulePool,
         down: &[i64],
     ) -> Vec<i64> {
-        if pool.subscription_id <= 0 || !pool.code.starts_with("pool:") {
+        if pool.subscription_id <= 0 {
             return Vec::new();
         }
         let Some(subscription) = self
@@ -428,7 +428,9 @@ impl ProxyService {
                 .members
                 .iter()
                 .filter_map(|&id| self.profile(id))
-                .filter(|p| self.country_candidate(p))
+                .filter(|p| {
+                    p.subscription_id == Some(pool.subscription) && self.country_candidate(p)
+                })
                 .collect();
             if let Some(index) = &mut index {
                 index.push(&members);

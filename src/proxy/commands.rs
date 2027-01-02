@@ -1462,8 +1462,13 @@ pub fn handle(
                 /// rules that name it.
                 #[serde(default)]
                 proxy_id: Option<i64>,
+                #[serde(default)]
+                proxy_pool: Option<rules::RulePool>,
             }
             let route = parse!(SiteRoute);
+            if route.proxy_id.is_some() && route.proxy_pool.is_some() {
+                return Some(Err(CmdError::invalid("ambiguous site route")));
+            }
             let site = match rules::Pattern::parse(&route.site) {
                 Ok(pattern @ (rules::Pattern::Domain(_) | rules::Pattern::Ip(_))) => {
                     pattern.canonical()
@@ -1477,7 +1482,11 @@ pub fn handle(
             let vault = core.vault.clone();
             core.db_then(
                 move |conn| {
-                    let reply = match store::route_site(conn, &site, route.proxy_id)? {
+                    let changed = match route.proxy_pool {
+                        Some(pool) => store::route_site_pool(conn, &site, pool)?,
+                        None => store::route_site(conn, &site, route.proxy_id)?,
+                    };
+                    let reply = match changed {
                         Ok(changed) => Ok(json!({ "changed": changed })),
                         Err(err) => Err(invalid(err.code(), err)),
                     };
